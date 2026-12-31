@@ -205,7 +205,7 @@ struct AddonSubtitleHearingToggle: View {
     @AppStorage private var enabled: Bool
 
     init?(core: CoreBridge) {
-        let target = core.captureNativePlaybackTarget()
+        let target = core.captureNativeViewerTarget()
         guard PlayerAutomaticCaptionChoice.enabled,
               let profile = PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) else { return nil }
         self.core = core

@@ -80,7 +80,7 @@ final class ServiceHealthSession: ObservableObject {
               sync.accountRestoreState != .failed, !sync.accountReconnectRequired,
               !sync.nativeOwnAccountResyncUnavailable.contains(profile.id),
               let selection = LegacyWatchOwnership.captureApplicationEpoch() else { return nil }
-        let target = CoreBridge.shared.captureNativePlaybackTarget()
+        let target = CoreBridge.shared.captureNativeViewerTarget()
         guard case .native(let binding?) = target, let epoch = binding.accountGeneration,
               binding.profileID == profile.id, profiles.nativePreferenceProjectionMatches(target) else { return nil }
         return Installation(selection: selection, installation: binding.sessionGeneration, accountEpoch: epoch,
@@ -99,7 +99,7 @@ final class ServiceHealthSession: ObservableObject {
     func isCurrent(_ expected: UUID) -> Bool {
         guard owner == expected, let installation,
               installation.selection == LegacyWatchOwnership.captureApplicationEpoch() else { return false }
-        let target = CoreBridge.shared.captureNativePlaybackTarget()
+        let target = CoreBridge.shared.captureNativeViewerTarget()
         guard case .native(let binding?) = target,
               binding.sessionGeneration == installation.installation,
               binding.accountGeneration == installation.accountEpoch,

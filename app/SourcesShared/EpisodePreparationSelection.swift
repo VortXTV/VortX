@@ -522,7 +522,7 @@ struct WatchedRelease: Sendable {
                                          resolvedHash: stream.infoHash, groups: groups, profile: profile,
                                          selectedInstallation: selectedInstallation) else { return nil }
         return groups.first {
-            $0.streams.contains(stream) && PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation
+            PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation && lists(stream, in: $0)
         }?.id
     }
 
@@ -568,10 +568,12 @@ struct WatchedRelease: Sendable {
             groups = [CoreStreamSourceGroup(id: mount.base, addon: addon, streams: [stream])]
         }
         guard let origin = mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash, groups: groups,
-                                         profile: profile, selectedInstallation: installation) else { return nil }
+                                         profile: profile, selectedInstallation: installation,
+                                         season: season, episode: episode) else { return nil }
         let matches = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == origin.installation }
         guard matches.count == 1, let group = groups.first(where: {
-            PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation && $0.streams.contains(stream)
+            PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation
+                && $0.streams.contains { sameMount($0, stream: stream, url: url, resolvedHash: resolvedHash) }
         }) else { return nil }
         let accepted = CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: [stream])
         return Panel(titleID: titleID, videoID: videoID, groups: [], evidence: [accepted],
@@ -580,17 +582,18 @@ struct WatchedRelease: Sendable {
 
     static func episodePanel(titleID: String, videoID: String, groups: [CoreStreamSourceGroup],
                              previous: Panel?, stream: CoreStream?, url: URL?, resolvedHash: String?,
-                             profile: String?, installation: String?) -> Panel {
+                             profile: String?, installation: String?, season: Int? = nil, episode: Int? = nil) -> Panel {
         guard let previous, let profile, previous.titleID == titleID, previous.videoID == videoID else {
             return Panel(titleID: titleID, videoID: videoID, groups: groups, evidence: groups)
         }
         let proof = refreshingPanel(groups, previous: previous.evidence, stream: stream, url: url,
                                     resolvedHash: resolvedHash, profile: profile,
-                                    installation: installation ?? previous.resumeInstallation)
+                                    installation: installation ?? previous.resumeInstallation,
+                                    season: season, episode: episode)
         var panel = Panel(titleID: titleID, videoID: videoID, groups: groups, evidence: proof)
         if installation == nil, let launch = previous.resumeInstallation,
            mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash, groups: proof,
-                         profile: profile, selectedInstallation: nil)?.installation == launch {
+                         profile: profile, selectedInstallation: nil, season: season, episode: episode)?.installation == launch {
             panel.resumeInstallation = launch
         }
         return panel
@@ -601,20 +604,25 @@ struct WatchedRelease: Sendable {
     /// or resolve conflicting evidence in favour of the older list.
     static func refreshingPanel(_ fresh: [CoreStreamSourceGroup], previous: [CoreStreamSourceGroup],
                                 stream: CoreStream?, url: URL?, resolvedHash: String?, profile: String,
-                                installation: String?) -> [CoreStreamSourceGroup] {
+                                installation: String?, season: Int? = nil, episode: Int? = nil) -> [CoreStreamSourceGroup] {
         guard !fresh.isEmpty else { return previous }
         guard let stream, let installation,
               mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash,
-                            groups: previous, profile: profile, selectedInstallation: installation) != nil,
+                            groups: previous, profile: profile, selectedInstallation: installation,
+                            season: season, episode: episode) != nil,
               let prior = previous.first(where: {
-                  PlaybackInstallation.token(for: $0.id, profile: profile) == installation && $0.streams.contains(stream)
+                  PlaybackInstallation.token(for: $0.id, profile: profile) == installation
+                      && $0.streams.contains { sameMount($0, stream: stream, url: url, resolvedHash: resolvedHash) }
               }) else { return fresh }
         var slot: Int?
         for (index, group) in fresh.enumerated() {
             guard PlaybackInstallation.token(for: group.id, profile: profile) == installation else { continue }
             if group.streams.contains(where: { sameMount($0, stream: stream, url: url, resolvedHash: resolvedHash) }) {
-                // The refresh already speaks for this identity. Duplicate or
-                // contradictory rows must still fail mountedOrigin's check.
+                // Keep the live picker intact, but never attribute an ambiguous
+                // same-address reply to the episode that is already playing.
+                guard mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash,
+                                    groups: fresh, profile: profile, selectedInstallation: installation,
+                                    season: season, episode: episode) != nil else { return [] }
                 return fresh
             }
             if slot == nil { slot = index }
@@ -637,18 +645,88 @@ struct WatchedRelease: Sendable {
         return row.url.flatMap(URL.init(string:)) == url
     }
 
+    private static func lists(_ stream: CoreStream, in group: CoreStreamSourceGroup) -> Bool {
+        group.streams.contains {
+            sameMount($0, stream: stream, url: stream.url.flatMap(URL.init(string:)), resolvedHash: stream.infoHash)
+        }
+    }
+
+    // Saved rows may omit a field that two fresh listings disagree about. Collect
+    // file evidence across the whole mount so a sparse first row cannot break a tie.
+    private struct MountedFile {
+        var group: String?
+        var filename: String?
+        var videoHash: String?
+        var infoHash: String?
+        var index: Int?
+        var codes = Set<[Int]>()
+
+        mutating func accepts(_ row: CoreStream, season: Int?, episode: Int?) -> Bool {
+            func keep<T: Equatable>(_ value: T?, in field: inout T?) -> Bool {
+                guard let value else { return true }
+                if let field { return field == value }
+                field = value
+                return true
+            }
+            func present(_ text: String?) -> String? {
+                guard let text, !text.isEmpty else { return nil }
+                return text
+            }
+            let hints = row.behaviorHints
+            guard keep(present(hints?.bingeGroup), in: &group),
+                  keep(present(hints?.filename)?.lowercased(), in: &filename),
+                  keep(present(hints?.videoHash)?.lowercased(), in: &videoHash),
+                  keep(present(row.infoHash)?.lowercased(), in: &infoHash),
+                  keep(row.fileIdx, in: &index) else { return false }
+            if let season, let episode {
+                return permitsCoordinates(row, season: season, episode: episode) &&
+                    matchesEpisode(row, season: season, episode: episode)
+            }
+            let named = episodeCodes(row)
+            if !named.isEmpty {
+                if !codes.isEmpty, named != codes { return false }
+                codes = named
+            }
+            return true
+        }
+    }
+
+    private static let episodeCode = try? NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9])(?:s([0-9]{1,4})[ ._-]*e|([0-9]{1,2})x)([0-9]{1,4})(?![0-9])"#)
+
+    private static func episodeCodes(_ row: CoreStream) -> Set<[Int]> {
+        let text = [row.name, row.description, row.behaviorHints?.filename].compactMap { $0 }.joined(separator: "\n")
+        let codes = episodeCode?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
+        return Set(codes.compactMap { code in
+            let numbers = (1...3).compactMap { Range(code.range(at: $0), in: text).flatMap { Int(text[$0]) } }
+            return numbers.count == 2 ? numbers : nil
+        })
+    }
+
     static func mountedOrigin(stream: CoreStream?, url: URL?, resolvedHash: String?,
                               groups: [CoreStreamSourceGroup], profile: String,
-                              selectedInstallation: String? = nil) -> (addon: String, installation: String)? {
+                              selectedInstallation: String? = nil, season: Int? = nil,
+                              episode: Int? = nil) -> (addon: String, installation: String)? {
         guard let stream else { return nil }
         var match: (addon: String, installation: String)?
+        var evidence = MountedFile()
+        var checkingListings = false
         for group in groups {
             let token = PlaybackInstallation.token(for: group.id, profile: profile)
             if let selectedInstallation, token != selectedInstallation { continue }
             for row in group.streams {
                 guard sameMount(row, stream: stream, url: url, resolvedHash: resolvedHash) else { continue }
-                // Count collisions on the mounted identity before trusting a reconstructed first row.
-                guard match == nil, let token, row == stream else { return nil }
+                guard let token, match == nil || match?.installation == token else { return nil }
+                // A refresh can change flags, seeder counts and other display text.
+                // Keep the cheap exact match for the ordinary, non-refreshed path.
+                if row != stream {
+                    guard row.vortxProvider == stream.vortxProvider, row.indicatesLive == stream.indicatesLive else { return nil }
+                    if !checkingListings {
+                        guard evidence.accepts(stream, season: season, episode: episode) else { return nil }
+                        checkingListings = true
+                    }
+                    guard evidence.accepts(row, season: season, episode: episode) else { return nil }
+                }
                 match = (group.addon, token)
             }
         }
@@ -2288,10 +2366,47 @@ extension EpisodeSourceReceipt.DirectNext {
 extension WatchedRelease {
     // Only persistent direct media may survive from preparation to playback.
     // A short-lived provider action must come from this advance's own reply.
+    // An add-on can label each episode with a different file hash. Reuse only
+    // the proved direct member of the watched edition, never the changed group alone.
+    fileprivate func changedFileGroup(_ row: CoreStream) -> Bool {
+        guard usesPerFileGroups, let group = row.behaviorHints?.bingeGroup, group != release else { return false }
+        return Self.perFileNamespace(group) == Self.perFileNamespace(release)
+    }
+
+    fileprivate func directSuccessors(_ groups: [CoreStreamSourceGroup], watching current: CoreStream,
+                                      title: String, target: DebridEpisode) -> [CoreStreamSourceGroup] {
+        guard usesPerFileGroups, let prior = EpisodePreparationSelection(current)?.url, ownsCurrent(current),
+              sameAddonName, let grade, StreamRanking.episodeFile(current).grade == grade,
+              groups.contains(where: { $0.streams.contains(where: changedFileGroup) }) else { return [] }
+        // Check the original reply for contradictory members before applying any viewer filter.
+        let verified = directNextGroups(groups, title: title, season: target.season, episode: target.episode,
+                                        watching: current, audio: observedAudio, excluding: [prior])
+        return verified.compactMap { group in
+            guard group.addon == addon else { return nil }
+            let rows = group.streams.filter { row in
+                guard changedFileGroup(row), let url = EpisodePreparationSelection(row)?.url,
+                      Self.admitsDirectURL(url, signedQueryOnly: true),
+                      matchesFileEdition(row, watching: current),
+                      Self.confirmsEpisode(row, season: target.season, episode: target.episode),
+                      let host = url.host, SourceIndexContract.isPublicPooledHost(host),
+                      !url.pathComponents.contains(where: { ["redirect", "resolve", "unrestrict"].contains($0.lowercased()) })
+                else { return false }
+                return true
+            }
+            return rows.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: rows)
+        }
+    }
+
     func admitsRetainedMember(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
                               season: Int?, episode: Int?, title: String?) -> Bool {
         guard let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
               Self.confirmsEpisode(row, season: target.season, episode: target.episode) else { return false }
+        if changedFileGroup(row) {
+            guard let base, let current, let title, EpisodePreparationSelection(row)?.url == url else { return false }
+            return !directSuccessors([.init(id: base, addon: addon, streams: [row])],
+                                     watching: current, title: title,
+                                     target: .init(season: target.season, episode: target.episode)).isEmpty
+        }
         if let current, requiresFileProof(row) || (!usesPerFileGroups && current.behaviorHints?.bingeGroup == release),
            EpisodePreparationSelection(current) != nil {
             return admitsWatchedMember(row, url: url, base: base, watching: current,
@@ -2438,7 +2553,7 @@ extension EpisodeSourceReceipt {
               meta.libraryId == choice.seriesKey,
               let proof = owner.watchedRelease(choice, watching: directNext?.current, seriesTitle: directNext?.title, episodeTitle: directNext?.episodeTitle)
         else { return false }
-        if proof.requiresFileProof(row) {
+        if proof.requiresFileProof(row) || (prepared && proof.changedFileGroup(row)) {
             guard !resolved, let target = directNext, target.numberedCurrent else { return false }
             if !prepared { return admitsFreshResolution(row, url: url, base: base, meta: meta, choice: choice) }
             // Revalidate the live player's retained pair. No stale reply,
@@ -2512,7 +2627,8 @@ extension EpisodeSourceReceipt {
             }
         }
         if resolved { return true } // DebridRef admission and cache evidence are checked by the resolver.
-        if proof.admitsRetainedMember(row, url: url, base: base, watching: directNext?.current,
+        if !proof.changedFileGroup(row),
+           proof.admitsRetainedMember(row, url: url, base: base, watching: directNext?.current,
                                       season: meta.season, episode: meta.episode, title: meta.name) { return true }
         return !prepared && admitsFreshResolution(row, url: url, base: base, meta: meta, choice: choice)
     }
@@ -2930,6 +3046,17 @@ extension EpisodeSourceOwner {
             } == true
         }
         if proof.usesPerFileGroups {
+            if directOnly, cold == nil, ordinary.isEmpty, let origin, origin.libraryId == choice?.seriesKey,
+               origin.name == target.title, WatchedRelease.confirmsEpisode(current, meta: origin) {
+                let rotated = proof.directSuccessors(groups, watching: current, title: target.title,
+                                                      target: .init(season: numbers.season, episode: numbers.episode))
+                let prepared = rotated.compactMap { group -> CoreStreamSourceGroup? in
+                    let rows = group.streams.filter { allowed($0) }
+                    guard !rows.isEmpty else { return nil }
+                    return .init(id: group.id, addon: group.addon, streams: proof.preferredFiles(rows, watching: current))
+                }
+                if !prepared.isEmpty { return prepared }
+            }
             // The watched release under a new file group goes before a copy without one.
             if !compareFiles || !ordinary.isEmpty { return ordinary }
             let own = proof.directNextGroups(groups, title: target.title, season: numbers.season, episode: numbers.episode,

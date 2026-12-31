@@ -5034,7 +5034,7 @@ struct iOSDetailView: View {
         guard meta?.id == metaRequestID else { return false }
         if core.usesNativeProfileState {
             return core.metaDetails?.watchedVideoIds != nil
-                && core.nativePlaybackTargetIsCurrent(.capture(core: core))
+                && core.nativeViewerTargetIsCurrent(.capture(core: core))
         }
         return true
     }

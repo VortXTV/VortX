@@ -70,6 +70,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     // Production stored state read by the extracted `isAvailable`; same default as the facade.
     private var checkpointReopenRequired = false
     private var pendingProfileTransitions = 0
+    private var pendingSyncMerges = 0
     private var accountEpoch = UUID()
     private var watchlistProfileGeneration = UUID()
     private var registryGeneration = UUID()
@@ -80,6 +81,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     // PRODUCTION_FACADE
     func replaceProjection(_ projection: VortxJSON?) { lock.withLock { values["native_playback"] = projection } }
     func setPending(_ value: Int) { lock.withLock { pendingProfileTransitions = value } }
+    func setMerging(_ value: Int) { lock.withLock { pendingProfileTransitions = value; pendingSyncMerges = value } }
     func setUncertain(_ value: Bool) { lock.withLock { checkpointReopenRequired = value } }
     func rotateAccount() { lock.withLock { accountEpoch = UUID() } }
     func select(_ profile: String) {
@@ -175,6 +177,11 @@ extension LegacyCoreBridge {
         check(bridge.nativePlaybackSnapshot() == nil, "bridge rejects pending transition")
         facade.setPending(0)
         check(facade.playbackSnapshot(expected: receipt) == value, "cleared pending transition remains fresh")
+        facade.setMerging(1)
+        check(facade.registryBinding == nil, "account and add-on edits wait for a sync of the same viewer")
+        check(facade.playbackSnapshot(expected: receipt) == value, "a sync of the same viewer keeps the history readable")
+        check(bridge.nativePlaybackSnapshot() == value, "the bridge reads history during a sync of the same viewer")
+        facade.setMerging(0)
         facade.setUncertain(true)
         check(facade.playbackSnapshot(expected: receipt) == nil, "uncertain store hides the last published projection")
         check(bridge.nativePlaybackSnapshot() == nil, "reader refuses uncertain state before reopen")

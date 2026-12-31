@@ -18,7 +18,7 @@ assert(view.includes('.onDisappear {'), 'dismissal must retire presentation and 
 assert(view.includes('manualWatchedAction.cancel()'), 'scope changes must retire the action');
 assert(view.includes('TVEpisodeInitialPositionPolicy()'), 'initial vertical placement must use production policy');
 assert(view.includes('watchedVideoIds != nil'), 'missing restored native history cannot mean unwatched');
-assert(view.includes('core.nativePlaybackTargetIsCurrent(.capture(core: core))'), 'initial placement requires a current native binding');
+assert(view.includes('core.nativeViewerTargetIsCurrent(.capture(core: core))'), 'initial placement requires a current native binding');
 assert(view.includes('watched: localWatched'), 'initial placement uses profile authority, not Trakt display ticks');
 assert(view.includes('initialPosition.userInteracted('), 'remote interaction must retire initial placement');
 assert(view.includes('pendingFocusEpisode == request'), 'deferred focus must reject replaced requests');

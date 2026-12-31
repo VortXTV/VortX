@@ -135,11 +135,11 @@ typealias PlaybackMutationTarget = PlaybackMutationOwnershipPolicy.Target
 extension PlaybackMutationTarget {
 
     static func capture(core: CoreBridge) -> PlaybackMutationTarget {
-        return core.captureNativePlaybackTarget()
+        return core.captureNativeViewerTarget()
     }
 
     func stillOwnsCurrentContext(core: CoreBridge) -> Bool {
-        return core.nativePlaybackTargetIsCurrent(self)
+        return core.nativeViewerTargetIsCurrent(self)
     }
 
     func stillOwnsAccountContext(core: CoreBridge) -> Bool {

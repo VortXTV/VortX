@@ -9,7 +9,7 @@ struct AutoSkipKindToggles: View {
     @AppStorage private var recap: Bool
 
     init?(core: CoreBridge) {
-        let target = core.captureNativePlaybackTarget()
+        let target = core.captureNativeViewerTarget()
         guard let profile = PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) else { return nil }
         self.core = core
         self.target = target
@@ -43,7 +43,7 @@ struct IntroPromptControl: View {
     @State private var confirmForget = false
 
     init?(core: CoreBridge) {
-        let target = core.captureNativePlaybackTarget()
+        let target = core.captureNativeViewerTarget()
         guard let profile = PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) else { return nil }
         self.core = core
         self.target = target

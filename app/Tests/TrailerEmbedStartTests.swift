@@ -58,6 +58,17 @@ private enum TrailerEmbedStartTests {
         }
         run("missing host", "until(14999); expect([],0); until(15001); expect([15000],0);")
         run("late callback", "host(); until(16000); signalReady(); change(1); until(40000); expect([15000],0);")
+        run("host after timeout", """
+            until(16000); host(); expect([15000], 0);
+            if (player !== null) throw Error("constructed a player after failure");
+            """)
+        run("playing after refusal", """
+            var intervals = 0;
+            function clearInterval() {}
+            function setInterval() { intervals++; }
+            host(); signalReady(); error(150); change(1); change(0); expect([0]);
+            if (intervals) throw Error("started a loop after refusal");
+            """, mode: .clip(startSeconds: 7, windowSeconds: 5))
         run("slow script", "until(7500); host(); until(8550); signalReady(); until(9000); change(1); until(91000); expect([]);")
         run("slow ready", "host(); until(14999); signalReady(); until(21000); change(1); until(91000); expect([]);")
         run("ready but stuck", "until(3000); host(); signalReady(); until(9999); expect([]); until(10000); expect([10000]);")

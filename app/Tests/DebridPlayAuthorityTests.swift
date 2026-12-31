@@ -54,12 +54,16 @@ struct CredentialScopeRegistry {
     struct Registry { let profileID: String; var generation = UUID() }
     struct Facade {
         var registryBinding: Registry?
+        var viewerBinding: Registry? { registryBinding }
         var isCurrent = true
         func addonOrderIsCurrent(_ urls: [String], registry: Registry) -> Bool { isCurrent }
     }
     var nativeFacade: Facade?
     func captureNativePlaybackTarget() -> UUID { session }
     func nativePlaybackTargetIsCurrent(_ target: UUID) -> Bool { target == session }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> UUID { captureNativePlaybackTarget() }
+    func nativeViewerTargetIsCurrent(_ target: UUID) -> Bool { nativePlaybackTargetIsCurrent(target) }
 }
 struct PlaybackMutationTarget: Equatable, Sendable {
     let session: UUID

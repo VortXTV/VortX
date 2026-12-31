@@ -114,6 +114,24 @@ private struct Candidate: EpisodeEndRow {
         let moved = Candidate(id: "opaque", season: 2, episode: 2, endTitle: "Moved", permitted: true)
         let collision = Candidate(id: "other", season: 2, episode: 1, endTitle: "Wrong", permitted: true)
         let original = [origin, release]
+        // A manual press after a saved-link launch can lack release evidence. The
+        // source page must still belong to these two episodes, including any launch veto.
+        func pick(_ rows: [Candidate], launch: [Candidate] = [], playing: Row = current) -> Int? {
+            displayed.manualSourceIndex(playing: playing, rows: rows, launch: launch)
+        }
+        check(pick(original) == 1, "Next after a direct resume with no launch rows")
+        check(pick([updated, origin], launch: original) == 0, "Fresh titles and new order keep the exact pick")
+        check(pick(original, playing: Row(id: current.id, season: nil, episode: nil)) == 1,
+              "A sparse resume gets its missing numbers from the accepted inventory")
+        check(pick(original, playing: next) == nil, "An old card cannot steer the replacement episode")
+        check(pick(original, playing: Row(id: current.id, season: 1, episode: 6)) == nil, "Conflicting current episode")
+        for stale in [[origin], [release], [origin, origin, release], [origin, moved], [origin, veto],
+                      [origin, release, release], [origin, release, collision]] {
+            check(pick(stale) == nil, "A stale or ambiguous destination cannot open a source page")
+        }
+        for bad in [[origin, veto], [origin, moved], [origin, release, collision]] {
+            check(pick(original, launch: bad) == nil, "A new inventory cannot override a disputed launch")
+        }
         func denied(_ fresh: [Candidate], _ initial: [Candidate]? = nil) -> Set<String> {
             EpisodeHandoffEvidence.denied(series: "show", ordered: original, launch: initial ?? original, refreshed: fresh)
         }

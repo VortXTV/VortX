@@ -108,7 +108,8 @@ enum AppleCWSelectionTests {
               "never attribute another file, different add-on, removed or ambiguous install")
         let afterRotation = WatchedRelease.refreshingPanel(beforeRotation, previous: rotatedEvidence?.evidence ?? [],
             stream: rotated, url: rotatedURL, resolvedHash: nil, profile: viewer, installation: token)
-        let collision = WatchedRelease.refreshingPanel([group(primary, [rotated, rotated])],
+        let relabelled = stream(["url": rotated.url!, "name": "Example S01E03 1080p"])
+        let collision = WatchedRelease.refreshingPanel([group(primary, [rotated, relabelled])],
             previous: rotatedEvidence?.evidence ?? [], stream: rotated, url: rotatedURL, resolvedHash: nil,
             profile: viewer, installation: token)
         check(WatchedRelease.mountedOrigin(stream: rotated, url: rotatedURL, resolvedHash: nil,
@@ -1080,8 +1081,97 @@ enum AppleCWSelectionTests {
         let partial = [group(other, [better])]
         check(panel(partial)?.evidence == [group(primary, [successor])],
               "a faster unrelated provider cannot displace the launch row before first frame")
-        check(panel([group(primary, [successor, successor])]) == nil,
-              "a duplicate mounted identity on the chosen installation cannot be repaired by attribution")
+        // Issue 372: the add-on lists the resumed link again, but never as the row that was saved.
+        func repeated(_ change: [String: Any], hints: [String: Any] = [:]) -> CoreStream {
+            var row: [String: Any] = ["url": successor.url!]
+            row["name"] = successor.name
+            row["description"] = successor.description
+            var kept: [String: Any] = [:]
+            kept["filename"] = successor.behaviorHints?.filename
+            kept["bingeGroup"] = successor.behaviorHints?.bingeGroup
+            row["behaviorHints"] = kept.merging(hints) { $1 }
+            return stream(row.merging(change) { $1 })
+        }
+        func resumed(_ rows: [CoreStream], opened: WatchedRelease.Panel? = panel()) -> String? {
+            let after = WatchedRelease.episodePanel(titleID: "fixture", videoID: "episode-two", groups: [group(primary, rows)],
+                previous: opened, stream: successor, url: URL(string: successor.url!), resolvedHash: nil,
+                profile: viewer, installation: token)
+            return WatchedRelease.mountedOrigin(stream: successor, url: URL(string: successor.url!), resolvedHash: nil,
+                groups: after.evidence, profile: viewer, selectedInstallation: token)?.installation
+        }
+        let seeded = repeated(["description": "1080p\n31 seeders"]), flagged = repeated([:], hints: ["notWebReady": true])
+        check(resumed([seeded]) == token && resumed([flagged]) == token && resumed([successor, seeded]) == token,
+              "a resumed link keeps its add-on when the list repeats it with other seeders or flags")
+        check(panel([group(primary, [seeded])])?.resumeInstallation == token
+              && panel([group(primary, [seeded])], owner: nil)?.resumeInstallation == token
+              && panel([group(primary, [successor, successor])])?.resumeInstallation == token,
+              "a list that arrived before the press proves the same link, listed once or twice")
+        for wrong in [repeated(["name": "Example S01E03 1080p", "description": ""], hints: ["filename": ""]),
+                      repeated([:], hints: ["filename": "Example.S01E03.1080p.mkv"]), repeated([:], hints: ["filename": "Example.S01E02.720p.Other.mkv"]),
+                      repeated([:], hints: ["bingeGroup": "other"])] {
+            check(resumed([wrong]) == nil && resumed([successor, wrong]) == nil && resumed([wrong, successor]) == nil
+                  && panel([group(primary, [wrong])]) == nil && panel([group(primary, [successor, wrong])]) == nil,
+                  "another episode, file or release on the same address still withdraws the proof")
+        }
+        let minimal = stream(["url": successor.url!, "behaviorHints": ["bingeGroup": "fixture"]])
+        func restored(_ rows: [CoreStream]) -> String? {
+            WatchedRelease.resumeEvidence(titleID: "fixture", videoID: "episode-two",
+                scopedGroups: [group(primary, rows)], stream: minimal, url: URL(string: successor.url!),
+                resolvedHash: nil, profile: viewer, installation: nil, installed: [(primary, "Same name")],
+                season: 1, episode: 2)?.resumeInstallation
+        }
+        check(restored([seeded, flagged]) == token && restored([minimal, seeded, flagged]) == token,
+              "a bare saved link can be corroborated by compatible repeated replies")
+        for (first, second) in [
+            (seeded, repeated([:], hints: ["filename": "Example.S01E02.1080p.Rival.mkv"])),
+            (repeated([:], hints: ["videoHash": "aaaaaaaaaaaaaaaa"]), repeated([:], hints: ["videoHash": "bbbbbbbbbbbbbbbb"])),
+            (repeated(["fileIdx": 0]), repeated(["fileIdx": 1]))
+        ] {
+            check(restored([first, second]) == nil && restored([second, first]) == nil &&
+                  restored([minimal, first, minimal, second]) == nil,
+                  "an omitted field on a saved link cannot hide contradictory fresh rows")
+        }
+        for mismatch in [
+            repeated([:], hints: ["filename": "Example.S01E03.1080p.English.mkv"]),
+            repeated(["name": "Example S01E03"], hints: ["filename": ""]),
+            repeated(["description": "S01E02\nExample.S01E03.1080p.mkv"]),
+            repeated(["description": "Season 1 Episode 3"], hints: ["filename": ""])
+        ] {
+            check(restored([mismatch]) == nil && restored([seeded, mismatch]) == nil,
+                  "the fresh listing cannot borrow a saved link's different episode")
+        }
+        var oldLinkEntry = entry
+        oldLinkEntry.url = successor.url!
+        oldLinkEntry.bingeGroup = "fixture"
+        oldLinkEntry.sourceRow = nil
+        oldLinkEntry.playedRelease = nil
+        func warm(_ listings: [CoreStream]) -> Bool {
+            !oldLinkEntry.resumeGroups([group(primary, listings)], profileID: profileID).isEmpty
+        }
+        let nextOnOldLink = repeated([:], hints: ["filename": "Example.S01E03.1080p.English.mkv"])
+        let otherOnOldLink = repeated([:], hints: ["bingeGroup": "different"])
+        let original = WatchedRelease.Panel(titleID: "fixture", videoID: "episode-two", groups: [],
+            evidence: [group(primary, [minimal])], resumeInstallation: token)
+        func panelReply(_ listings: [CoreStream], previous: WatchedRelease.Panel = original) -> WatchedRelease.Panel {
+            WatchedRelease.episodePanel(titleID: original.titleID, videoID: original.videoID,
+                groups: [group(primary, listings)], previous: previous, stream: minimal,
+                url: URL(string: successor.url!), resolvedHash: nil, profile: viewer, installation: nil, season: 1, episode: 2)
+        }
+        let lateValid = panelReply([seeded, flagged])
+        check(lateValid.resumeInstallation == token && lateValid.groups == lateValid.evidence,
+              "the panel can confirm a late repeated E2 from a sparse launch")
+        for wrongRows in [[nextOnOldLink], [minimal, nextOnOldLink], [nextOnOldLink, minimal],
+                          [seeded, otherOnOldLink], [seeded, nextOnOldLink]] {
+            let conflict = panelReply(wrongRows)
+            check(conflict.groups == [group(primary, wrongRows)] && conflict.evidence.isEmpty &&
+                  conflict.resumeInstallation == nil && panelReply([better], previous: conflict).resumeInstallation == nil,
+                  "the current picker keeps its listings but an ambiguous same-address reply cannot supply launch evidence")
+        }
+        check(warm([seeded, flagged]) && !warm([nextOnOldLink]) && !warm([otherOnOldLink]) &&
+              !warm([nextOnOldLink, seeded]) && !warm([seeded, nextOnOldLink]),
+              "a reply already on screen cannot replace an older card's episode or release before attribution")
+        check(oldLinkEntry.resumeGroups([group(primary, [seeded]), group(other, [flagged])], profileID: profileID).isEmpty,
+              "a card without an installation cannot borrow the first of two identical addresses")
         check(panel(partial, episode: 1) == nil && panel(partial, owner: nil) == nil,
               "a partial list must not admit a mismatched episode or an unowned row")
         let hydrated = WatchedRelease.episodePanel(titleID: "fixture", videoID: "episode-two",

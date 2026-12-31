@@ -94,7 +94,7 @@ extension LastStreamStore {
             played.sourceRow = .init(source)
             let origin = installation ?? WatchedRelease.mountedOrigin(
                 stream: source, url: URL(string: played.url), resolvedHash: played.infoHash,
-                groups: groups(), profile: profileID.uuidString)?.installation
+                groups: groups(), profile: profileID.uuidString, season: entry.season, episode: entry.episode)?.installation
             played.playedRelease = CWPlayedRelease(stream: source, installation: origin)
             if entry.type == "series", source.behaviorHints?.bingeGroup?.hasPrefix("torrentio|") == true,
                let origin, let identity = played.playedRelease,
@@ -210,8 +210,21 @@ extension LastStreamStore.Entry {
 
     /// Only attach metadata from the installation and member that actually played.
     /// While the list is loading we can still play the live request without guessing an origin.
+    @MainActor
     func resumeGroups(_ groups: [CoreStreamSourceGroup], profileID: UUID?) -> [CoreStreamSourceGroup] {
-        guard let playedRelease else { return groups }
+        guard let playedRelease else {
+            // A legacy direct link can open before or after the add-on replies.
+            // Check the saved row first, before either player takes the first
+            // listing at this address as the source that was actually played.
+            guard type == "series", torrent != true, infoHash == nil, debridService == nil,
+                  !groups.isEmpty, let address = URL(string: url),
+                  groups.contains(where: { $0.streams.contains { $0.url == url } }) else { return groups }
+            guard let profileID, let saved = replayRow(url: address),
+                  WatchedRelease.mountedOrigin(stream: saved, url: address, resolvedHash: nil, groups: groups,
+                                               profile: profileID.uuidString, season: season, episode: episode) != nil
+            else { return [] }
+            return groups
+        }
         guard let profileID, let group = playedRelease.origin(in: groups, profile: profileID.uuidString),
               let match = playedRelease.uniqueMatch(in: group.streams, identity: {
                   CWPlayedRelease(stream: $0, installation: releaseInstallation)

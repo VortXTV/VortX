@@ -217,8 +217,8 @@ for (start, end) in profileWrapperBoundaries {
     check(appearsBefore("let target = CoreBridge.shared.captureNativePlaybackTarget()", "Task { @MainActor", in: admission)
           && admission.contains("target: target"), "profile wrapper captures immutable account/session before queued Task: \(start)")
 }
-check(nativeTarget.contains("core.captureNativePlaybackTarget()")
-                && nativeTarget.contains("core.nativePlaybackTargetIsCurrent(self)")
+check(nativeTarget.contains("core.captureNativeViewerTarget()")
+                && nativeTarget.contains("core.nativeViewerTargetIsCurrent(self)")
                 && nativeBinding.contains("CredentialScopeRegistry.shared.isCurrent(capture)")
                 && nativeBinding.contains("sessionGeneration: nativeInstallGeneration")
                 && nativeBinding.contains("PlaybackMutationOwnershipPolicy.allowsNative(target, binding: binding)")

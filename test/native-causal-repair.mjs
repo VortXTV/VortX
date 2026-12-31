@@ -13,11 +13,11 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const managerMarkers = [
   '    private func dirtySettingsKey(', '    private var dirtySettings:', '    private var nativeDurablePushPending:', '    private var hasPendingPush:',
   '    private func currentSyncableDomain(', '    private func refreshSettingsShadow(', '    private func noteLocalSettingsChange(',
-  '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
+  '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func bindNativePushQueue(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
   '    func withRemoteApplySuppressed(', '    nonisolated static func suppressHousekeeping(', '    func requestSyncSoon(',
   '    private func nativeGlobalEdits(', '    private func nativeGlobalValue(', '    private func nativeDirtySettingsForExport(', '    private func nativeDirtySettingIsExported(', '    private func nativePreferenceStampIsAttributed(',
   '    private static var nativePreferenceProjectionKeys:',
-  '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
+  '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func rememberAcceptedUpload(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
   // The worker waits for this account's upload or receive already in flight instead of colliding with it.
   '    private func activeSyncOperation(', '    private func awaitSyncCompletion(_ operationID: UUID) async {',
   '    private func mergeLocalIntoDoc(',

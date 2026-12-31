@@ -25,7 +25,7 @@ private struct PlaybackCheckViewer: Hashable {
         let profiles = ProfileStore.shared
         let sync = VortXSyncManager.shared
         let core = CoreBridge.shared
-        let target = core.captureNativePlaybackTarget()
+        let target = core.captureNativeViewerTarget()
         guard case .native(let binding?) = target, case .account(let account) = binding.credential.scope,
               sync.accountRestoreState == .ready, !sync.accountSignInAgainRequired,
               profiles.active?.isOwner == true, profiles.nativeProfileError == nil,

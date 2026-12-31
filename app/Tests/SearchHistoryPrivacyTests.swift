@@ -40,6 +40,8 @@ enum CredentialScope: Equatable {
     static let shared = CoreBridge()
     var binding: Binding?
     func captureNativePlaybackTarget() -> Target { .native(binding) }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> Target { captureNativePlaybackTarget() }
 }
 
 @main struct SearchHistoryPrivacyTests {

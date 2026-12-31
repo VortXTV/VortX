@@ -217,6 +217,10 @@ private typealias VortXSyncManager = Manager
         return true
     }
 
+    func finishApplying() {
+        isApplyingRemote = false
+        drainNativeMutationPush()
+    }
     /* PRODUCTION_WORKER_METHODS */
 }
 
@@ -578,6 +582,59 @@ private typealias VortXSyncManager = Manager
 
     /// The upload worker after a manual Sync now, and a replay of the owner's Mac log.
     static func workerChecks() async {
+        // A local tick can land in the short interval that suppresses remote write echoes.
+        // It still belongs to the playing episode and must not trigger a full sync mid-play.
+        let changed = WorkerHost()
+        changed.isApplyingRemote = true
+        let oldCapture = changed.credentialAuthority.capture()
+        changed.nativeMutationDidCommit(credentialCapture: oldCapture)
+        changed.credentialAuthority.generation += 1
+        let currentCapture = changed.credentialAuthority.capture()
+        changed.nativePushQueue.holdForPlayback(owner: UUID())
+        changed.nativeMutationDidCommit(credentialCapture: currentCapture, progressOnly: true)
+        changed.nativeMutationDidCommit(credentialCapture: oldCapture)
+        let latest = changed.nativePushQueue.generation
+        changed.finishApplying()
+        expect(!changed.nativePushQueue.hasUrgentPush && changed.nativePushQueue.generation == latest,
+               "do not inherit a different account's urgency or count the tick again")
+        await changed.pendingSync?.value
+        expect(changed.uploadsStarted == 0 && changed.nativePushQueue.hasPendingPush,
+               "only new viewer progress remains in the queue")
+        let playing = WorkerHost()
+        let viewer = playing.credentialAuthority.capture()
+        playing.nativePushQueue.holdForPlayback(owner: UUID())
+        playing.isApplyingRemote = true
+        playing.nativeMutationDidCommit(credentialCapture: viewer, progressOnly: true)
+        expect(playing.nativeDurablePushPending && playing.pendingSync == nil, "retain progress across a merge")
+        playing.finishApplying()
+        expect(!playing.nativePushQueue.hasUrgentPush, "a merge must not make a progress update urgent")
+        await playing.pendingSync?.value
+        expect(playing.uploadsStarted == 0 && playing.nativePushQueue.hasPendingPush, "playback still holds progress")
+        let previous = playing.nativePushQueue.generation
+        playing.nativeMutationDidCommit(credentialCapture: viewer, progressOnly: true)
+        expect(playing.nativePushQueue.generation == previous + 1, "a commit registers one generation")
+        await playing.pendingSync?.value
+        playing.isApplyingRemote = true
+        playing.nativeMutationDidCommit(credentialCapture: viewer)
+        let urgent = playing.nativePushQueue.generation
+        playing.finishApplying()
+        expect(playing.nativePushQueue.hasUrgentPush && playing.nativePushQueue.generation == urgent,
+               "wake a real edit once and keep its priority")
+        let edit = playing.pendingSync!
+        await settle { FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await edit.value
+        expect(playing.uploads == 1 && !playing.nativeDurablePushPending, "a real edit uploads once")
+
+        let covered = WorkerHost()
+        covered.isApplyingRemote = true
+        covered.nativeMutationDidCommit(credentialCapture: covered.credentialAuthority.capture(), progressOnly: true)
+        covered.nativePushQueue.acknowledge(covered.nativePushQueue.generation, accepted: true)
+        covered.nativeDurablePushPending = false
+        covered.finishApplying()
+        expect(covered.pendingSync == nil && !covered.nativePushQueue.hasPendingPush,
+               "applying a pull must not repeat a covered position")
+
         let acknowledged = WorkerHost()
         acknowledged.nativeMutationDidCommit(credentialCapture: acknowledged.credentialAuthority.capture())
         let sleepingWorker = acknowledged.pendingSync!

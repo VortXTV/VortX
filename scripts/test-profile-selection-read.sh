@@ -79,7 +79,7 @@ fs.writeFileSync(out + '/Combined.swift', template
 function checkWorkerReads(source) {
   const startup = full(source, 'func start()');
   assert.ok(startup.indexOf('_ = ProfileStore.shared') >= 0 && startup.indexOf('_ = ProfileStore.shared') < startup.indexOf('started = true'), 'startup finishes profile initialization before native bootstrap');
-  for (const marker of ['private func currentNativePlaybackBinding()', 'private func captureNativeWatchlistTarget()']) {
+  for (const marker of ['private func currentNativeViewerBinding()', 'private func captureNativeWatchlistTarget()']) {
     const member = full(source, marker);
     assert.equal(member.split('ProfileSelectionRead.snapshot()').length - 1, 1, 'one immutable selection moment per native capture');
     assert.ok(!member.includes('ProfileStore.shared'), 'native worker helper cannot access live profile owner');
@@ -95,7 +95,7 @@ function mutateMember(marker, before, after) {
   assert.ok(original.includes(before), 'negative control has a source-bound target');
   return core.replace(original, original.replace(before, after));
 }
-const playback = 'private func currentNativePlaybackBinding()';
+const playback = 'private func currentNativeViewerBinding()';
 const controls = [
   mutateMember('func start()', '_ = ProfileStore.shared', '_ = 0'),
   mutateMember(playback, 'let profile = selection.activeProfile?.id', 'let profile = selection.activeID'),

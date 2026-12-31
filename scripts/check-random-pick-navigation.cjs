@@ -31,6 +31,8 @@ function contract(s) {
     'values["native_state"]?["activeProfileId"]', 'scope: session.scope, profileID: profile, accountGeneration: accountEpoch,',
     'profileGeneration: watchlistProfileGeneration'], 'acknowledged owner');
   has(full(s.facade, 'var registryBinding: RegistryBinding? {'), ['pendingProfileTransitions == 0'], 'mutation fence unchanged');
+  has(full(s.facade, 'var viewerBinding: RegistryBinding? {'), ['!closed, pendingOwnerTransitions == 0,'], 'the viewer survives a same-owner merge only');
+  has(full(s.facade, 'private var pendingOwnerTransitions: Int {'), ['pendingProfileTransitions - pendingSyncMerges'], 'owner transitions exclude merges only');
   const queue = full(s.facade, 'private func enqueueMutation(');
   has(queue, ['["switch_profile", "delete_profile", "merge_native_sync", "patch_profile", "rebind_profile_account"].contains(type)',
     'if profileTransition { pendingProfileTransitions += 1 }', 'tasks["native_state"] = Task',
@@ -57,7 +59,9 @@ function contract(s) {
   has(full(s.bridge, 'func installNativeSession('), ['let installGeneration = UUID()', 'nativeInstallGeneration = installGeneration'], 'install ABA producer');
   has(full(s.bridge, 'private func revokeNativeSession()'), ['nativeInstallGeneration = UUID()',
     'nativeFacadeStorage = nil; nativeCredentialCapture = nil', 'old?.close()'], 'session retirement producer');
-  has(full(s.bridge, 'private func currentNativePlaybackBinding()'), ['facade.isAvailable, facade.registryBinding?.profileID == profile.uuidString'], 'pending mutation binding remains strict');
+  has(full(s.bridge, 'private func currentNativePlaybackBinding()'), ['guard let binding = currentNativeViewerBinding(),',
+    'nativeFacadeStorage?.registryBinding?.profileID == binding.profileID.uuidString'], 'pending mutation binding remains strict');
+  has(full(s.bridge, 'private func currentNativeViewerBinding()'), ['facade.isAvailable, facade.viewerBinding?.profileID == profile.uuidString'], 'viewer binding follows the acknowledged viewer');
   const accessCapture = full(s.access, 'static func capture(');
   has(accessCapture, ['let target = PlaybackMutationTarget.capture(core: core)', 'core.captureNativeAcceptedNavigationTarget()',
     'profiles.active == profile', 'core.nativeAcceptedNavigationTargetIsCurrent(navigationTarget)'], 'initial full admission');
@@ -92,6 +96,8 @@ const mutations = [
   ['facade', 'var isAvailable: Bool {', '!closed && !checkpointReopenRequired', '!closed'],
   ['facade', 'var watchlistBinding: WatchlistBinding? {', 'profileGeneration: watchlistProfileGeneration', 'profileGeneration: UUID()'],
   ['facade', 'var registryBinding: RegistryBinding? {', 'pendingProfileTransitions == 0,', ''],
+  ['facade', 'var viewerBinding: RegistryBinding? {', 'pendingOwnerTransitions == 0,', ''],
+  ['facade', 'private var pendingOwnerTransitions: Int {', 'pendingProfileTransitions - pendingSyncMerges', '0'],
   ['facade', 'private func enqueueMutation(', 'if accountChanged { self.accountEpoch = UUID() }', ''],
   ['facade', 'private func enqueueMutation(', 'self.watchlistProfileGeneration = UUID()', ''],
   ['facade', 'private func enqueueMutation(', 'self.registryGeneration = UUID()', ''],
@@ -103,7 +109,8 @@ const mutations = [
     'nativeInstallGeneration == captured.owner.sessionGeneration', 'ProfileStore.shared.activeID == captured.owner.profileID',
     'nativePublishedAccountGeneration == captured.binding.accountGeneration'].map(token =>
       ['bridge', '@MainActor private func acceptedNavigationOwnerIsCurrent(', token, 'true']),
-  ['bridge', 'private func currentNativePlaybackBinding()', 'facade.registryBinding?.profileID == profile.uuidString', 'true'],
+  ['bridge', 'private func currentNativePlaybackBinding()', 'nativeFacadeStorage?.registryBinding?.profileID == binding.profileID.uuidString', 'true'],
+  ['bridge', 'private func currentNativeViewerBinding()', 'facade.viewerBinding?.profileID == profile.uuidString', 'true'],
   ['access', 'static func capture(', 'target.stillOwnsCurrentContext(core: core)', 'true'],
   ['access', 'func isCurrent(', 'target.stillOwnsCurrentContext(core: core)', 'true'],
   ['access', 'func isNavigationCurrent(', 'core.nativeAcceptedNavigationTargetIsCurrent(navigationTarget)', 'target.stillOwnsCurrentContext(core: core)'],

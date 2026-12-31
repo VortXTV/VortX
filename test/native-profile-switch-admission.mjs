@@ -126,6 +126,10 @@ async function extract(outDir, baselineRef) {
     balancedMember(core, "func saveNativeProfile(_ profile: UserProfile"),
     balancedMember(core, "private final class NativeProfilePreferenceAuthority"),
     balancedMember(core, "func switchNativeProfile(_ id: UUID"),
+    balancedMember(core, "func captureNativeViewerTarget()"),
+    balancedMember(core, "func nativeViewerTargetIsCurrent("),
+    balancedMember(core, "private func currentNativeViewerBinding()"),
+    balancedMember(core, "private func nativeViewerBinding("),
   ];
   const managerMembers = [
     balancedMember(manager, "private func quarantineNativePreferenceStamps("),

@@ -1238,11 +1238,12 @@ enum BingeSourceMemoryRaceContractTests {
         expect(anchored(refresh(firstRefresh).evidence) && !anchored(refresh(resume, title: "other").evidence)
                && !anchored(refresh(resume, video: "E3").evidence),
                "later same-episode refreshes keep the resume proof without leaking to a neighbour")
-        expect(opening([fromChosen([watched, watched])]) == nil &&
+        expect(opening([fromChosen([watched, watched])])?.resumeInstallation == token &&
+               opening([fromChosen([watched, contradiction])]) == nil &&
                opening([fromChosen([watched]), CoreStreamSourceGroup(id: other, addon: "Same", streams: [watched])]) == nil &&
                opening([fromChosen([contradiction])]) == nil &&
                opening([fromChosen([watched])], url: URL(string: "https://fixture.invalid/e1.mkv")) == nil,
-               "must prove a single mounted row before the first refresh")
+               "must prove one mounted file from one add-on before the first refresh")
         expect(opening([fromChosen([watched])], registry: []) == nil &&
                opening([fromChosen([watched])], registry: installed + installed) == nil,
                "an absent or duplicate installation cannot establish launch authority")
@@ -1282,15 +1283,16 @@ enum BingeSourceMemoryRaceContractTests {
                "complete and repeated panel refreshes do not duplicate the winner")
         expect(!anchored(panel([fromChosen([contradiction])])) &&
                !anchored(panel([fromChosen([watched, contradiction])])) &&
-               !anchored(panel([partial], old: [fromChosen([watched, watched])])) &&
+               anchored(panel([partial], old: [fromChosen([watched, watched])])) &&
+               !anchored(panel([partial], old: [fromChosen([watched, contradiction])])) &&
                !anchored(panel([partial], old: [fromChosen([different])])) &&
                !anchored(panel([partial], selected: nil)) && !anchored(panel([partial], owner: "other")),
-               "a panel cannot manufacture proof for a conflict, duplicate, absent row, stale profile or missing installation")
+               "a panel cannot manufacture proof for a conflict, absent row, stale profile or missing installation")
         let indexed = WatchedRelease.refreshingPanel([fromChosen([sibling])], previous: [fromChosen([confirmed])],
             stream: confirmed, url: nil, resolvedHash: "abcdef", profile: profile, installation: token)
         expect(indexed.first?.streams == [confirmed, sibling] &&
                WatchedRelease.refreshingPanel([fromChosen([wrongFile])], previous: indexed, stream: confirmed,
-                   url: nil, resolvedHash: "abcdef", profile: profile, installation: token) == [fromChosen([wrongFile])],
+                   url: nil, resolvedHash: "abcdef", profile: profile, installation: token).isEmpty,
                "an indexed file is identified by hash and index, including conflicting replies")
         expect(proof.groups([fromChosen([watched, contradiction])]).isEmpty
                && proof.groups([fromChosen([contradiction]), fromChosen([watched])]).isEmpty,

@@ -15,6 +15,7 @@
     func saveNative(_ profile: UserProfile, creating: Bool, target: PlaybackMutationTarget, preferenceIntents: [NativePreferenceIntentStore.Intent]) async -> Bool { preconditionFailure("profile edit outside causal repair proof") }
 // END PROFILE ENVIRONMENT
 // BEGIN MANAGER ENVIRONMENT
+    private var acceptedSyncUp: (id: UUID, generation: UInt64)?
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var settingsShadow: [String: Any] = [:]
     var isApplyingRemote = false

@@ -64,8 +64,9 @@ const currentWatchlistCore = read('app/SourcesShared/CoreBridge.swift', 'working
 const currentWatchlistHelpers = ['struct NativeWatchlistTarget: Sendable {', 'private func captureNativeWatchlistTarget()']
   .map(marker => member(currentWatchlistCore, marker)).join('\n');
 const fixture = fs.readFileSync('app/Tests/NativePlaybackSnapshotTests.swift', 'utf8');
-const facadeMarkers = ['struct RegistryBinding:', 'struct WatchlistBinding:', 'var accountGeneration:', 'var watchlistBinding:', 'var isAvailable:', 'var registryBinding:', 'func stateData(', 'func playbackSnapshot(', 'private func string('];
-const bridgeMarkers = ['func nativePlaybackSnapshot()', 'private func currentNativePlaybackBinding()', 'private func nativePlaybackBinding('];
+const facadeMarkers = ['struct RegistryBinding:', 'struct WatchlistBinding:', 'var accountGeneration:', 'var watchlistBinding:', 'var isAvailable:', 'var registryBinding:', 'var viewerBinding:', 'private var pendingOwnerTransitions:', 'func stateData(', 'func playbackSnapshot(', 'private func string('];
+const legacyBridgeMarkers = ['func nativePlaybackSnapshot()', 'private func currentNativePlaybackBinding()', 'private func nativePlaybackBinding('];
+const bridgeMarkers = [...legacyBridgeMarkers, 'private func currentNativeViewerBinding()', 'private func nativeViewerBinding('];
 let combined = fixture
   .replace('// PRODUCTION_SELECTION_READ', selectionRead)
   .replace('// PRODUCTION_SELECTION_SNAPSHOT', selectionSnapshot)
@@ -74,7 +75,7 @@ let combined = fixture
   .replace('// PRODUCTION_POLICY', member(policy, 'enum PlaybackMutationOwnershipPolicy {'))
   .replace('// PRODUCTION_FACADE', facadeMarkers.map(m => member(facade, m)).join('\n'))
   .replace('// PRODUCTION_BRIDGE', bridgeMarkers.map(m => member(core, m)).join('\n'))
-  .replace('// PRODUCTION_BASELINE_BRIDGE', bridgeMarkers.map(m => member(oldCore, m)).join('\n'));
+  .replace('// PRODUCTION_BASELINE_BRIDGE', legacyBridgeMarkers.map(m => member(oldCore, m)).join('\n'));
 fs.writeFileSync(`${out}/Combined.swift`, combined);
 const inputs = {sourceRef: ref, baselineRef: baseline, facadeRef: 'working-tree', profileSelectionRef: 'working-tree', currentWatchlistRef: 'working-tree', profileSelectionBoundary: 'Real current mirror and projector; RAM singleton initializes once and brackets roster/activeID mutation; context seeds explicit synthetic roster flags. Current watchlist capture is a separately hashed fixture dependency; historical bridge bodies remain exact.', note: 'No engine/session SDK, network, account storage, or customer state. Production declarations are unchanged; collaborators only provide controlled state and lock-boundary scheduling.', inputs: {}};
 for (const [name, value] of Object.entries({CoreBridge: core, LegacyCoreBridge: oldCore, VortxNativeCoreFacade: facade, VortxResourceBridge: resource, PlaybackMutationOwnershipPolicy: policy, ProfileSelectionDependency: selectionProfiles, ProfileSelectionRead: selectionRead, ProfileSelectionSnapshot: selectionSnapshot, CurrentWatchlistCoreBridge: currentWatchlistCore, CurrentWatchlistHelpers: currentWatchlistHelpers, Fixture: fixture, Combined: combined})) {

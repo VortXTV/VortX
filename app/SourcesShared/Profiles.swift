@@ -441,7 +441,7 @@ final class ProfileStore: ObservableObject {
     @discardableResult
     func retryNativePreferenceProjection(keys: Set<String>) async -> Bool {
         guard let original = active, let target = nativeProjectionTarget,
-              target.stillOwnsCurrentContext(core: .shared) else { return false }
+              CoreBridge.shared.nativePlaybackTargetIsCurrent(target) else { return false }
         let playback = currentPlaybackPrefs(), discovery = currentDiscoveryPrefs(), theme = currentNativeThemeProjection()
         let retryPlayback = !keys.isDisjoint(with: Self.nativePlaybackProjectionKeys)
             && nativePublishedPlayback != nil && nativePublishedPlayback != playback
@@ -569,7 +569,7 @@ final class ProfileStore: ObservableObject {
             continueWatchingMigration = nil; return
         }
         guard continueWatchingMigrationAttempt == nil, profile.id == witness.profileID,
-              profile.usesEngineHistory, witness.target.stillOwnsCurrentContext(core: .shared),
+              profile.usesEngineHistory, CoreBridge.shared.nativePlaybackTargetIsCurrent(witness.target),
               TraktAuth.storedSessionID == witness.session else { return }
         let attempt = UUID()
         continueWatchingMigrationAttempt = attempt
@@ -591,7 +591,7 @@ final class ProfileStore: ObservableObject {
                   currentWitness.target == witness.target,
                   currentWitness.session == witness.session,
                   self.activeID == witness.profileID,
-                  witness.target.stillOwnsCurrentContext(core: .shared),
+                  CoreBridge.shared.nativePlaybackTargetIsCurrent(witness.target),
                   TraktAuth.storedSessionID == witness.session else { return }
             // Publication comes only from saveNative's existing checkpoint-acknowledged projection.
             // On failure retain this exact witness for a later same-installation retry.

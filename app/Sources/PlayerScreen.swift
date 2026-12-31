@@ -3355,6 +3355,7 @@ struct PlayerScreen: View {
     @State private var failedEpisodeResolutionID: String?
     @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
     @State private var episodeStart = EpisodeStartPosition()
+    @State private var completedEpisodeLoad: PlayerLoadToken?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -6478,6 +6479,7 @@ struct PlayerScreen: View {
             }
             if let loadToken, !(data is SeekEOFRecoveryExhaustion),
                let nextID = takeClosingEpisode(loadToken: loadToken) {
+                completedEpisodeLoad = loadToken
                 keepsBingePrefetch = advanceToAiredEpisode(nextID)
                 return
             }
@@ -6525,8 +6527,14 @@ struct PlayerScreen: View {
                 }
             }
             // EOF completes a file. A short online file with unconfirmed runtime cannot complete its title.
+            if isEpisodePlaybackContext, let loadToken, loadToken == committedLoadToken {
+                completedEpisodeLoad = loadToken
+            }
             guard let historyDuration = automaticHistoryDuration(owner: loadToken) else {
-                if !completionOnly { leavePlayback() }
+                if !completionOnly {
+                    if isEpisodePlaybackContext { VXProbe.log("binge", "episode end stop reason=history_ineligible") }
+                    leavePlayback()
+                }
                 return
             }
             // Mark watched if the 90% tick didn't already, then advance or finish.
@@ -6544,6 +6552,7 @@ struct PlayerScreen: View {
             // An interruption can park Next before the outgoing EOF or pause event arrives.
             if stillWatchingPrompt && pendingStillWatchingEpisodeId != nil { return }
             if sleepAtEpisodeEnd {
+                VXProbe.log("binge", "episode end stop reason=sleep_timer")
                 // Sleep timer set to "End of episode": this one finished, so stop here. Do NOT auto-advance,
                 // and do NOT finishedWatching (that would clear the whole series from Continue Watching).
                 sleepAtEpisodeEnd = false
@@ -6553,6 +6562,7 @@ struct PlayerScreen: View {
                 invalidateEpisodeWorkForExit()
                 onClose()
             } else if upNextSuppressed {
+                VXProbe.log("binge", "episode end stop reason=watch_credits")
                 // User chose "Watch Credits": play through to the end, then stop here instead of
                 // auto-advancing. The episode is already marked watched above, so Continue Watching
                 // rolls to the next episode on its own without yanking the viewer out of the credits.
@@ -6572,13 +6582,22 @@ struct PlayerScreen: View {
                     leavePlayback()
                 }
             } else if isEpisodePlaybackContext, !episodeEndAutoplay, !skipEditActive {
-                if episodeAdvanceInFlightTarget == nil { leavePlayback() }
+                if episodeAdvanceInFlightTarget == nil {
+                    let reason = !episodeEndPreferences.autoplay ? "autoplay_off"
+                        : episodeSourceUnavailable ? "source_unavailable" : "viewer_unavailable"
+                    VXProbe.log("binge", "episode end stop reason=\(reason)")
+                    leavePlayback()
+                }
             } else if downloadedPlayback != nil, isEpisodePlaybackContext, !skipEditActive {
                 let progress = loadToken.flatMap { completionEvidence.settledProgress(owner: $0) }
                 finishDownloadedEpisode(eligibleEOF: DownloadRecord.permitsDownloadedAdvance(
                     position: progress?.position, duration: progress?.duration ?? 0))
             } else if canNextEpisode, !skipEditActive {
-                guard let nextID = automaticEpisodeRoute.target, episodeHasAired(nextID) else { leavePlayback(); return }
+                guard let nextID = automaticEpisodeRoute.target, episodeHasAired(nextID) else {
+                    VXProbe.log("binge", "episode end stop reason=no_aired_target")
+                    leavePlayback()
+                    return
+                }
                 keepsBingePrefetch = advanceToAiredEpisode(nextID)
             } else if hasNext, !skipEditActive {
                 onNext()                                  // legacy non-episode caller (in-place)
@@ -6593,6 +6612,7 @@ struct PlayerScreen: View {
                         presentUnavailableEpisodeInventory()
                         return
                     }
+                    VXProbe.log("binge", "episode end stop reason=series_complete")
                 } else if let m = curMeta, terminalRewindGate.issueTerminalRewind() {
                     core.finishedWatching(libraryId: m.libraryId, target: playbackMutationTarget)
                 }
@@ -7237,6 +7257,7 @@ struct PlayerScreen: View {
                                 expectedPreparedRemuxOwner: VortXPreparedRemuxOwnerIdentity? = nil,
                                 finalTransport: URL? = nil,
                                 incomingPickWasExplicit: Bool? = nil,
+                                resumingPendingPick: Bool = false,
                                 nativeSource: UsenetNodeClient.PlaybackSource = .mounted) -> PlayerLoadToken? {
         guard nativeSource.admits(u, mounted: activeNativeLease) else { return nil }
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
@@ -7339,7 +7360,7 @@ struct PlayerScreen: View {
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused
         if let mpv = player as? MPVMetalViewController, let pending = pendingAdvance,
-           !pending.terminal, !pending.issued, pending.generation == episodeSwitchGeneration,
+           !pending.terminal, (!pending.issued || resumingPendingPick), pending.generation == episodeSwitchGeneration,
            let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice) {
             mpv.nextEpisodeAudioLanguage = choice.audioLanguage
         }
@@ -7590,11 +7611,13 @@ struct PlayerScreen: View {
         live: Bool,
         resumeTarget: Double,
         recoveryOwner: PlayerLoadToken? = nil,
-        audioRecoveryOwner: PlayerLoadToken? = nil
+        audioRecoveryOwner: PlayerLoadToken? = nil,
+        resumingPendingPick: Bool = false
     ) -> PlayerLoadToken? {
         guard let issuedToken = loadIntoPlayer(
             u, headers: headers, live: live, resumeOrigin: resumeTarget,
-            preservingAbandonedResume: true, recoveryOwner: recoveryOwner, audioRecoveryOwner: audioRecoveryOwner
+            preservingAbandonedResume: true, recoveryOwner: recoveryOwner, audioRecoveryOwner: audioRecoveryOwner,
+            resumingPendingPick: resumingPendingPick
         ) else { return nil }
         if coordinator.player is MPVMetalViewController {
             // The old file may have reported a duration but no frame, or neither. Once a
@@ -7789,21 +7812,26 @@ struct PlayerScreen: View {
         recoverCurrentNativeDebridLink(reason: "resume")
     }
 
-    /// A stream ending a little before its declared runtime can still hand off to Next.
+    /// Real EOF after a viewer jump or a slightly short file can still hand off to Next.
     /// Never turn an exhausted seek, protected scene or missing successor into a completion.
     private func takeClosingEpisode(loadToken: PlayerLoadToken) -> String? {
         guard loadToken == coordinator.player?.activeLoadToken, isEpisodePlaybackContext,
-              allowsWholeEpisodeChoices, acceptsPlayerCommand(), !isPaused, !sleepAtEpisodeEnd,
+              allowsWholeEpisodeChoices, acceptsPlayerCommand(), !playbackDeadlineClock.isPaused, !sleepAtEpisodeEnd,
               !upNextSuppressed, !showPlaybackProblem, subtitleTiming.earTool == nil,
-              watchPartyScenePhase == .active, !holdsSeekProgress(loadToken), !skipTimingPending,
-              currentSkip?.manualOnly != true, episodeEndAutoplay,
+              watchPartyScenePhase == .active, episodeEndAutoplay,
               terminalAction(for: loadToken, kind: .error) == .handleCommitted,
               assetSanityAttempt.isAccepted(owner: loadToken), automaticHistoryDuration(owner: loadToken) != nil,
-              let progress = completionEvidence.settledProgress(owner: loadToken),
-              !skipTimeline.holdsAdvance(at: progress.position),
               let target = automaticEpisodeRoute.target, target != curMeta?.videoId,
               episodeHasAired(target) else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
+        if completionEvidence.takeEndSeek(owner: loadToken,
+                protectedUntil: skipTimeline.terminalBoundary(pending: skipTimingPending), now: now) {
+            DiagnosticsLog.log("binge", "viewer reached episode end before seek landing, advancing without completion")
+            return target
+        }
+        guard !isPaused, !holdsSeekProgress(loadToken), !skipTimingPending, currentSkip?.manualOnly != true,
+              let progress = completionEvidence.settledProgress(owner: loadToken),
+              !skipTimeline.holdsAdvance(at: progress.position) else { return nil }
         let tail = (coordinator.player as? MPVMetalViewController)?.episodeFileTailReached(
             owner: loadToken, seconds: progress.position, now: now)
         guard completionEvidence.takeClosingEpisode(owner: loadToken,
@@ -7920,7 +7948,8 @@ struct PlayerScreen: View {
               let meta = curMeta, let failed = curURL, let stream = curSourceStream,
               stream.url == failed.absoluteString,
               let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
-                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile
+                stream: stream, url: failed, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile,
+                season: meta.season, episode: meta.episode
               )?.installation,
               let request = AppleDirectSourceRefresh(
                 type: meta.type, libraryID: meta.libraryId, videoID: meta.videoId, season: meta.season,
@@ -8232,7 +8261,8 @@ struct PlayerScreen: View {
 
     /// Reload the current stream in place. Manual retries reset the auto-recovery budget; the auto-retry
     /// path passes `false` so its bounded count keeps counting down toward the overlay.
-    private func retryLoad(resetAutoRetries: Bool = true, trailerRetry: TrailerRenditionRecovery.Retry? = nil) {
+    private func retryLoad(resetAutoRetries: Bool = true, trailerRetry: TrailerRenditionRecovery.Retry? = nil,
+                           replayingEpisode: Bool = false) {
         guard playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
         if isTrailer, deferTrailerRetry(of: trailerRetry?.url ?? curURL ?? url, {
             retryLoad(resetAutoRetries: resetAutoRetries, trailerRetry: trailerRetry)
@@ -8274,7 +8304,7 @@ struct PlayerScreen: View {
         avToMPVHandoffBlocked = false
         #endif
         srcProbe("retryLoad reload-in-place (resetAutoRetries=\(resetAutoRetries)) host=\((curURL ?? url).host ?? "-")")
-        let resume = trailerRetry?.position ?? retryResumeTarget()
+        let resume = replayingEpisode ? 0 : (trailerRetry?.position ?? retryResumeTarget())
         let recoveryOwner = coordinator.player?.activeLoadToken ?? terminalRetiredAssetSanityOwner
         withAnimation { loadFailed = false }
         bufferedTime = 0   // reload: clear the buffered-ahead band so the buffer-grace watchdog re-baselines against the new fill, not the previous source's edge
@@ -8292,6 +8322,17 @@ struct PlayerScreen: View {
         }
         curURL = replacementURL
         pendingAdvance?.url = replacementURL
+        if replayingEpisode {
+            completedEpisodeLoad = nil
+            playbackSessionID = UUID().uuidString
+            markedWatched = false
+            suppressedResumeFloor = nil
+            currentTime = 0
+            lastReported = 0
+            midPlayFailureResume = nil
+            appliedInitialResume = true
+            viewerPlay()
+        }
         startLoadTimeout()
     }
 
@@ -9333,6 +9374,11 @@ struct PlayerScreen: View {
     }
 
     private func handleDeferredResumeUserSeek(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {
+        if let finished = completedEpisodeLoad, finished == committedLoadToken,
+           finished == coordinator.player?.activeLoadToken,
+           intent.leavesEnd(duration: duration, position: currentTime) {
+            completedEpisodeLoad = nil
+        }
         if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
         let initialTarget = InitialResumeUserIntentPolicy.target(
@@ -10855,9 +10901,11 @@ struct PlayerScreen: View {
         guard isEpisodePlaybackContext, seriesStickyKey != nil, downloadedPlayback == nil,
               let profile = ProfileStore.shared.activeID?.uuidString else { return nil }
         let ref = pendingAdvance == nil ? curDebridRef : pendingAdvance?.debridRef
+        let mounted = pendingAdvance?.meta ?? curMeta
         return WatchedRelease.mountedOrigin(
             stream: currentStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation
+            groups: mountedSourceEvidence, profile: profile, selectedInstallation: mountedInstallation,
+            season: mounted?.season, episode: mounted?.episode
         )
     }
 
@@ -10871,8 +10919,10 @@ struct PlayerScreen: View {
               mount.panel.resumeInstallation == mountedInstallation else { return panelSourceEvidence }
         guard mount.owner.isCurrent, playbackMutationTarget.stillOwnsCurrentContext(core: core),
               let profile = ProfileStore.shared.activeID?.uuidString else { return [] }
+        if let panel = isolatedEpisodeSources[meta.videoId], !panel.groups.isEmpty, panel.evidence.isEmpty { return [] }
         return WatchedRelease.refreshingPanel(panelSourceEvidence, previous: mount.panel.evidence,
-            stream: curSourceStream, url: curURL, resolvedHash: nil, profile: profile, installation: mountedInstallation)
+            stream: curSourceStream, url: curURL, resolvedHash: nil, profile: profile, installation: mountedInstallation,
+            season: meta.season, episode: meta.episode)
     }
 
     private var panelSourceEvidence: [CoreStreamSourceGroup] {
@@ -12093,6 +12143,34 @@ struct PlayerScreen: View {
         leavePlayback()
     }
 
+    /// Losing a saved link's release evidence does not mean the playing file failed.
+    /// Offer the requested episode's own sources and retire this player only on acceptance.
+    private func chooseManualEpisodeSource(_ id: String) -> Bool {
+        guard allowsWholeEpisodeChoices, watchPartyScenePhase == .active, acceptsPlayerCommand(withPanel: true),
+              let current = curMeta, current.type == "series", current.libraryId == recordMeta?.libraryId,
+              let owner = coordinator.player?.activeLoadToken, callbackBelongsToCommittedMedia(owner),
+              let row = allEpisodeRefs.first(where: { $0.id == id }), episodeHasAired(row.id) else { return false }
+        let ticket = EndTicket(series: current.libraryId, current: current.videoId,
+            video: .init(id: row.id, season: row.season, episode: row.episode),
+            episode: episodeSwitchGeneration, source: sourceSwitchGeneration,
+            epoch: autoSkipCountdown.epoch, load: owner)
+        let rows = allEpisodeRefs
+        guard canChooseNextSource(ticket),
+              let index = ticket.manualSourceIndex(
+                playing: .init(id: current.videoId, season: current.season, episode: current.episode),
+                rows: rows, launch: episodes),
+              let request = ticket.sourceRequest(rows: rows, index: index,
+                refreshed: authoritativeSeriesEpisodes, account: account, viewer: playbackMutationTarget),
+              request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
+              chooseEpisodeSources?(request) == true else {
+            showEngineNotice("Couldn’t open sources for that episode.")
+            return false
+        }
+        upNextSuppressed = true
+        leavePlayback()
+        return true
+    }
+
     private func episodeEndPreview(_ ticket: EndTicket) -> EpisodeEndPreview {
         var choices = episodeEndPreferences
         choices.autoplay = episodeEndAutoplay && !sleepAtEpisodeEnd
@@ -13099,6 +13177,32 @@ struct PlayerScreen: View {
         return true
     }
 
+    /// The label only changes at first frame. Until a replacement actually owns the
+    /// player, choosing the mounted file withdraws Next without re-opening a good link.
+    private func keepMountedEpisode(_ id: String) -> Bool {
+        guard !hasUncommittedIssuedMedia, !loadFailed, hasStartedPlaying,
+              let owner = coordinator.player?.activeLoadToken, owner == committedLoadToken,
+              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
+        clearPendingManualEpisodeNavigation(reason: "keeping current episode")
+        _ = nextSourceJoin?.withdraw()
+        if episodeResolveGeneration != nil || pendingAdvance != nil {
+            invalidateEpisodeResolution()
+            episodeSwitchGeneration &+= 1
+            pendingAdvance = nil
+            episodeResolveGeneration = nil
+            failedEpisodeResolutionID = nil
+            episodeViewerRetry = nil
+            switchingEpisode = false
+            reconnecting = false
+            buffering = false
+        }
+        episodeStart.restore(id, resume: true)
+        if completedEpisodeLoad == owner {
+            retryLoad(replayingEpisode: true)
+        }
+        return true
+    }
+
     /// The resolving task is already finished. Reuse the accepted file and require
     /// its exact player token so a retired Next cannot replace a newer selection.
     private func resumePendingPick(_ pending: PendingEpisodeAdvance) -> Bool {
@@ -13109,7 +13213,7 @@ struct PlayerScreen: View {
         let saved = pending.savedResume
         if !isLive, saved.isFinite, saved > 0 {
             guard let replacement = loadRetryIntoPlayer(u, headers: curHeaders, live: isLive,
-                                                        resumeTarget: saved) else { return false }
+                                                        resumeTarget: saved, resumingPendingPick: true) else { return false }
             pendingAdvance?.loadToken = replacement
             buffering = true
             startLoadTimeout()
@@ -13129,10 +13233,21 @@ struct PlayerScreen: View {
                              inheritedBudget: EpisodeResolutionBudget? = nil,
                              nextButton: Bool = false) -> Bool {
         guard privatePlayback == nil else { return false }
-        guard downloadedPlayback == nil else { return false }
+        guard downloadedPlayback == nil, !playbackExited else { return false }
+        // A prepared episode can reach its first frame between the tap and this callback.
+        let requestedOrigin = origin ?? (autoAdvance ? .automatic : .manual)
+        let advancesEpisode = videoId != curMeta?.videoId
+        if !advancesEpisode, requestedOrigin == .manual, !nextButton,
+           keepMountedEpisode(videoId) { return true }
+        // If Next has already issued, curURL belongs to the opening file. Compare
+        // a pick of the outgoing title with that file, never with its stale label.
+        let opening = pendingAdvance?.issued == true ? pendingAdvance : supersededAdvance?.pending
+        let sourceMeta = !advancesEpisode && opening?.issued == true
+            && PlayerLoadProvenanceState.accepts(callbackToken: opening?.loadToken, activeToken: coordinator.player?.activeLoadToken)
+            ? (opening?.meta ?? curMeta) : curMeta
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
         // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
-        let pickingStart = episodeStart.promotesPick(videoId, origin: origin ?? (autoAdvance ? .automatic : .manual), nextButton: nextButton)
+        let pickingStart = episodeStart.promotesPick(videoId, origin: requestedOrigin, nextButton: nextButton)
         if origin != .retry, origin != .languageRecovery, origin != .sourceRecovery, !loadFailed,
            let owner = episodeResolutionOwner, owner.videoID == videoId,
            episodeResolveGeneration == owner.episodeGeneration,
@@ -13146,8 +13261,6 @@ struct PlayerScreen: View {
             DiagnosticsLog.log("binge", "episode reentry joined before player admission")
             return true
         }
-        // Another episode reached in place is a binge pick; a retry or audio restart of this one keeps its scope.
-        let advancesEpisode = videoId != curMeta?.videoId
         episodeInventoryUnavailable = false
         if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != videoId {
             playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
@@ -13164,6 +13277,12 @@ struct PlayerScreen: View {
             )
         guard !playbackExited, resolverRoute != nil else {
             if !playbackExited { DiagnosticsLog.log("binge", "episode advance declined reason=missing-route") }
+            // A refreshed episode can have no in-player resolver. Never use the old
+            // ID-only resolver for it. An explicit pick can still open its own list.
+            if !playbackExited, advancesEpisode, !autoAdvance, requestedOrigin == .manual,
+               openingRetry == nil, inheritedBudget == nil, episodeResolutionTargetVideoID == nil {
+                return chooseManualEpisodeSource(videoId)
+            }
             return false
         }
         loadFailed = false
@@ -13186,7 +13305,7 @@ struct PlayerScreen: View {
             return true
         }
         let resolutionBudget = inheritedBudget ?? EpisodeResolutionBudget(episodeID: videoId,
-            origin: origin ?? (autoAdvance ? .automatic : .manual), now: ProcessInfo.processInfo.systemUptime)
+            origin: requestedOrigin, now: ProcessInfo.processInfo.systemUptime)
         let previousStart = episodeStart
         _ = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if inheritedBudget == nil, watchPartyScenePhase == .active,
@@ -13238,9 +13357,17 @@ struct PlayerScreen: View {
             videoId, after: curMeta?.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(videoId)
         ) else {
-            episodeStart = previousStart
+            // Retry belongs to this start unless a different episode still owns the player.
             if let activeID = episodeResolutionTargetVideoID ?? pendingAdvance?.meta.videoId,
-               activeID != videoId, pendingAdvance?.terminal != true { return false }
+               activeID != videoId, pendingAdvance?.terminal != true {
+                episodeStart = previousStart
+                return false
+            }
+            if !ownsRelease, advancesEpisode, resolutionBudget.origin == .manual,
+               requestedOrigin == .manual, !autoAdvance, openingRetry == nil {
+                episodeStart = previousStart
+                return chooseManualEpisodeSource(videoId)
+            }
             failedEpisodeResolutionID = videoId
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))
             loadErrorMsg = "Choose a source for this episode."
@@ -13291,9 +13418,9 @@ struct PlayerScreen: View {
                 rows: episodeSnapshot.navigation, current: currentStream, url: curURL, exhausted: exhaustedURLs,
                 audio: choice?.audioLanguage ?? selected?.lang ?? observedAudioLanguage,
                 verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
-        } else if sourceReceipt.directNext == nil, let current = curMeta,
+        } else if sourceReceipt.directNext == nil, let sourceMeta,
                   resolutionBudget.origin == .manual || resolutionBudget.origin == .retry {
-            sourceReceipt.expectSelectedEpisode(from: current, rows: episodeSnapshot.navigation, current: currentStream,
+            sourceReceipt.expectSelectedEpisode(from: sourceMeta, rows: episodeSnapshot.navigation, current: currentStream,
                 url: curURL, exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(videoId),
                 verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         }
@@ -13443,7 +13570,7 @@ struct PlayerScreen: View {
                 return
             }
             guard EpisodePlaybackIdentity.canIssueEpisodeSwitch(
-                currentVideoID: curMeta?.videoId, targetVideoID: es.meta.videoId,
+                currentVideoID: sourceMeta?.videoId, targetVideoID: es.meta.videoId,
                 currentURL: curURL, targetURL: es.url
             ) else {
                 es.preparedRemux?.abandon(reason: "duplicate episode media rejected")
@@ -14862,7 +14989,9 @@ struct PlayerScreen: View {
         noteTorrentReadSeek()
         subtitleTiming.playbackSeeked()   // the line tool's anchor and the ear tool's presses end here
         let mpvOwner = (coordinator.player as? MPVMetalViewController)?.activeLoadToken
+        let seekOwner = coordinator.player?.activeLoadToken
         let handled = handleDeferredResumeUserSeek(.absolute(target))
+        completionEvidence.noteSeek(to: target, reason: handled ? "resume" : reason, owner: seekOwner)
         if reason != "replay" { replayTools.seek(to: target, manual: handled ? nil : manualRewind) }
         if let owner = mpvOwner, coordinator.player?.activeLoadToken == owner {
             if reason == "scrub" || reason == "watch-party" || reason == "watch-party-sync" {
@@ -14909,6 +15038,7 @@ struct PlayerScreen: View {
         #endif
         guard delta.isFinite, currentTime.isFinite else { return }
         if handleDeferredResumeUserSeek(.relative(delta)) {
+            completionEvidence.noteSeek(to: currentTime, reason: "resume", owner: coordinator.player?.activeLoadToken)
             replayTools.seek(to: currentTime)
             problemRecorder.accept(.seek, read: playbackProblemReading)
             noteTorrentReadSeek()
@@ -19200,7 +19330,8 @@ struct PlayerScreen: View {
         let panel = WatchedRelease.episodePanel(
             titleID: titleID, videoID: videoID, groups: groups, previous: prior,
             stream: curSourceStream, url: curURL, resolvedHash: ref?.infoHash ?? currentTorrentHash,
-            profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation)
+            profile: ProfileStore.shared.activeID?.uuidString, installation: mountedInstallation,
+            season: media?.season, episode: media?.episode)
         isolatedEpisodeSources = stillCurrent ? isolatedEpisodeSources.filter { $0.key == curMeta?.videoId } : [:]
         isolatedEpisodeSources[videoID] = panel
         isolatedEpisodeSourceOwner = owner
@@ -19720,6 +19851,7 @@ struct PlayerScreen: View {
         switch pick {
         case .current:
             closePlayerBrowser()
+            if isEpisodePlaybackContext, let id = curMeta?.videoId { goToEpisode(id) }
         case .episode(let target):
             guard episodeHasAired(target) else { return }
             guard allEpisodeRefs.contains(where: { $0.id == target }) else { return }

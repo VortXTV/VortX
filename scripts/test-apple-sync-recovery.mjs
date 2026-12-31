@@ -42,12 +42,14 @@ for (const marker of ['enum ConflictResolutionOutcome:', 'enum SignInReconcile:'
   methods.push(declaration);
 }
 // The real upload worker; only its clock is replaced so the checks decide when it wakes.
-const worker = method(manager, 'func requestSyncSoon(progressOnly: Bool = false) {')
+const worker = method(manager, 'func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) {')
   .replaceAll('Task.sleep(nanoseconds:', 'FixtureSleep.sleep(nanoseconds:');
 assert.equal(worker.split('FixtureSleep.sleep(nanoseconds:').length, 2, 'the worker has one clock dependency');
 const workerMethods = [
   ...slotMarkers, ...manualMarkers,
   'func confirmOwnerAddonUpload(',
+  'private func bindNativePushQueue(to capture: CredentialScopeRegistry.Capture) {',
+  'private func drainNativeMutationPush() {',
   'func nativeMutationDidCommit(credentialCapture capture: CredentialScopeRegistry.Capture, progressOnly: Bool = false) {',
 ].map(marker => method(manager, marker)).concat(manualDeclarations, worker);
 const pushQueue = method(policy, 'struct PushQueue: Equatable {');
