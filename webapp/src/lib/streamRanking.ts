@@ -1308,6 +1308,22 @@ export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
   return matchesDirectFile(row, episode, "incoming");
 }
 
+// Random codes are not labels. Keep every readable folder and the file name.
+function withoutAddressCodes(path: string) {
+  const end = path.lastIndexOf("/") + 1;
+  const folders = path.slice(0, end).replace(/^(\/api\/v1\/proxy\/)[eu]\.[\w-]+={0,2}\.[\w-]+={0,2}\//, "$1_/")
+    .replace(/\/(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?=\/)/gi, "/_");
+  return folders + path.slice(end);
+}
+
+function collectionHeading(line: string, season: number) {
+  const range = /(?<![a-z0-9])(?:seasons?|s)[ ._]*0*(\d{1,2})[ ._]*(?:-|to|\+|&|,)[ ._]*(?:seasons?|s)?[ ._]*0*(\d{1,2})(?![a-z0-9])/gi;
+  const kept = line.replace(range, (match, from, to) => +from <= season && season <= +to ? " " : match);
+  const numbered = kept !== line || new RegExp("(?<![a-z0-9])(?:season|s)[ ._-]*0*" + season + "(?![a-z0-9])").test(line) || /(?<![a-z0-9])complete(?![a-z0-9])/.test(line);
+  return numbered ? kept.replace(/(?<![a-z0-9])(?:season[ ._]+)?pack(?![a-z0-9])/g, " ").replace(/(?:\+|&|with|incl(?:uding)?\.?)[ ._]*(?:extras?|bonus)(?![a-z0-9])/g, " ") :
+    /^[^\p{L}\p{N}]*season[ ._]+pack[^\p{L}\p{N}]*$/u.test(line) ? " " : kept;
+}
+
 // A played link supplies file identity only. It is never reopened after the episode ends.
 export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming" | "renewal",
   action?: "advance"): boolean {
@@ -1322,7 +1338,14 @@ export function matchesDirectFile(row: Stream, episode: Video | null, use: "play
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
     }
-    const text = reportedText(row, "\n") + "\n" + members.join("\n").toLowerCase();
+    members[0] = withoutAddressCodes(members[0]);
+    const listed = row.behaviorHints?.filename;
+    const own = episode && typeof listed === "string" && new RegExp("[ ._-]s0*" + episode.season + "e0*" + episode.episode + "(?=[ ._])", "i").test(listed);
+    // A heading may describe the collection that holds this exactly named
+    // episode. Drop only a season range that includes it and a pack label.
+    const headings = (value: string) => !own ? value : value.split("\n").map(line => line.includes(listed.toLowerCase()) || /e\d/.test(line) ? line :
+      collectionHeading(line, episode.season!)).join("\n");
+    const text = headings(reportedText(row, "\n")) + "\n" + members.join("\n").toLowerCase();
     if (members.some(member => /\.(?:torrent|nzb|rar|zip|7z|tar|tgz)$/i.test(member.trim())) ||
         bounded(text, "sample|trailer|preview|extras?|bonus|pack")) return false;
     for (const match of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {

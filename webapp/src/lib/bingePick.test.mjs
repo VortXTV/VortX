@@ -453,6 +453,40 @@ test("uncredited upload needs the same service, namespace, file and route", () =
   assert.deepEqual(recheck(bare(first),[bare(right)]),[]);
 });
 
+for (const shape of ["short hex","32 hex","40 hex","bare","filename"]) {
+  test("a per-file group uses verified release and numbering (" + shape + ")", () => {
+    const file = (n, name = chapterName(n), provider = "service") => {
+      const row = chapterFile(n,name);
+      const width = shape === "short hex" ? 4 : shape === "32 hex" ? 32 : 40;
+      const id = shape === "filename" ? name : String(n).repeat(width);
+      row.behaviorHints.bingeGroup = shape === "bare" ? id : provider + "|" + id;
+      return row;
+    };
+    const first = file(1), right = file(2);
+    const wrong = [file(3), ...["Other","Crew"].flatMap(team => ["AV1","HEVC.Extended","HEVC.DV"].map(
+      variant => file(2,chapterName(2).replace("HEVC-Crew",variant + "-" + team))))];
+    wrong.push(file(2,chapterName(2).replace("Crew","Other")),file(2,chapterName(2).replace("HEVC-Crew.mkv","HEVC.Atmos-Crew.mp4")));
+    if (shape !== "bare") wrong.push(file(2,chapterName(2).replace("HEVC","HEVC.Atmos"),"other"));
+    assert.deepEqual(recheck(first,wrong,{title:"Harbour"}),[]);
+    assert.deepEqual(recheck(first,[right],{title:"Harbour"}),[right]);
+    const atmos = file(2,chapterName(2).replace("HEVC","HEVC.Atmos"));
+    assert.deepEqual(recheck(first,[atmos],{title:"Harbour"}),[atmos]);
+    const replayed = file(2);
+    replayed.url = first.url;
+    assert.deepEqual(recheck(first,[replayed],{title:"Harbour"}),[]);
+  });
+}
+test("a name or group-like word is not an upload identifier", () => {
+  const pair = [chapterFile(1),chapterFile(2)];
+  for (const [first,other] of [["service|main","service|free"],["service|four","service|1234"],
+      ["service|1111","other|2222"],["service|1111","service|22222"],
+      ["service|Harbour.mp4","service|Harbour2.mp4"]]) {
+    pair[0].behaviorHints.bingeGroup = first;
+    pair[1].behaviorHints.bingeGroup = other;
+    assert.deepEqual(recheck(pair[0],[pair[1]],{title:"Harbour"}),[]);
+  }
+});
+
 test("uncredited upload prefers an unchanged technical ending before an added language", () => {
   const file = (n,token,tag) => {
     const name = "Harbour.S01E0" + n + ".1080p.WEB-DL." + tag + "HEVC.mkv";

@@ -1,5 +1,6 @@
 import type { StreamGroup } from "./addon";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { fileNamespace } from "./bingePick";
 import { directPath } from "./sourceShortlist";
 import { cwSource } from "./store";
 import { isWebReady, linkAvailability, matchesFileQuery, providerEpisodeFile, releaseClassScore, resolutionOf, sourceExpired, statedAudio } from "./streamRanking";
@@ -13,8 +14,8 @@ const providerKey = (base: string) => canonicalJSONHashSync(base, "continue-sour
 
 // An optional installation digest lets a restart put the provider in the first
 // batch. It only affects scheduling. The original file proof is still required.
-export function rememberProvider(file: string, base: string): string {
-  return file + ":" + providerKey(base);
+export function rememberProvider(file: string, base: string, release?: string): string {
+  return file + ":" + providerKey(base) + (release ? ":" + release : "");
 }
 
 export function resumeProvider(key: string) {
@@ -22,42 +23,65 @@ export function resumeProvider(key: string) {
   return provider ? (base: string) => providerKey(base) === provider : undefined;
 }
 
+// Only a known, explicitly indexed resolver member can renew. An
+// arbitrary redirect path or another service cannot stand in for it.
+function resolverRoute(path: string, videoHash?: string) {
+  const route = /^(\/resolve\/(?:torbox|realdebrid|alldebrid|premiumize|debridlink)\/[\w.=-]+\/)([a-f0-9]{40})(\/(?:null|\d{1,10})\/\d{1,10}\/)[^/]+$/i.exec(path);
+  if (!route || /^0+$/.test(route[2])) return;
+  // Only a separately verified video hash plus the file key's exact name
+  // and size may bridge a pack change. Both member selectors must agree.
+  return route[1] + (videoHash ? "file-" + videoHash.toLowerCase() : route[2].toLowerCase()) + route[3];
+}
+
 function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now(), renewing: boolean | "mounted" | "reopen" = false): string | undefined {
   if (row.infoHash !== undefined && (typeof row.infoHash !== "string" || /^0+$/.test(row.infoHash))) return;
-  const path = directPath(row);
+  const path = directPath(row, episode);
   if (!path || !row.url?.startsWith("https://") || row.url.includes("#") || /[\\\p{Cc}]/u.test(path)) return;
   const link = new URL(row.url);
   // An expired signature is no longer a second way to open this file.
   if (!matchesFileQuery(link, episode, "signed") || sourceExpired(link, at, episode)) return;
-  if (/%(?:25|2f|5c|23|3f)/i.test(link.pathname) || /(?:^|\/)(?:redirect|resolve)(?:[./]|$)/i.test(path)) return;
+  if (/%(?:25|2f|5c|23|3f)/i.test(link.pathname) || /(?:^|\/)redirect(?:[./]|$)/i.test(path)) return;
   const proxy = /(?:^|\/)proxy(?:[./]|$)/i.test(path);
-  if (proxy && (!renewing || !/^\/api\/v1\/proxy\/[eu]\.[\w=-]+\.[\w=-]+\/[^/]+$/.test(path))) return;
+  if (proxy && ((!renewing && !isWebReady(row)) || !/^\/api\/v1\/proxy\/[eu]\.[\w=-]+\.[\w=-]+\/[^/]+$/.test(path))) return;
   const { filename, videoHash, videoSize, bingeGroup } = row.behaviorHints ?? {};
   if (videoSize !== undefined && (!Number.isSafeInteger(videoSize) || videoSize <= 0)) return;
   if (videoHash !== undefined && (typeof videoHash !== "string" || !/^(?!0+$)[a-f0-9]{16}$/i.test(videoHash))) return;
+  const resolver = /(?:^|\/)resolve(?:[./]|$)/i.test(path);
+  const member = resolver ? resolverRoute(path, videoHash) : undefined;
+  if (resolver && (!renewing || !member || !videoSize || path.slice(path.lastIndexOf("/") + 1) !== filename ||
+      link.pathname.slice(0, link.pathname.lastIndexOf("/")) !== path.slice(0, path.lastIndexOf("/")))) return;
   const leaf = path.slice(path.lastIndexOf("/") + 1);
   if (!leaf || (filename && /[\\/\r\n]/.test(filename))) return;
   // A changed route requires independent file evidence. A name alone cannot
   // move a generic /play endpoint to another host or a different member.
   // A measured decoder can prove a container the initial picker cannot.
-  // Keep these renewals on the same host and delivery type with independent
-  // name and size evidence. Never issue this identity for Continue Watching.
+  // A proxy stays on the same host and route, with a verified file name and
+  // size. A measured-only container or resolver cannot seed Continue Watching.
   // "reopen" compares named files on the original host and delivery route.
   // It can only authorise another read of the exact address already playing.
-  const activeOnly = renewing && (renewing === "reopen" || proxy || !isWebReady(row));
-  const mountedOnly = activeOnly && (renewing === "mounted" || renewing === "reopen");
-  if (activeOnly && ((!videoSize && !mountedOnly) || !filename || leaf !== filename ||
+  const bound = proxy || (renewing && (renewing === "reopen" || resolver || !isWebReady(row)));
+  const mountedOnly = bound && (renewing === "mounted" || renewing === "reopen");
+  if (bound && ((!videoSize && !mountedOnly) || !filename || leaf !== filename ||
       !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(filename))) return;
-  const named = activeOnly || !!filename && /\.(?:mp4|m4v|webm|mov)$/i.test(filename);
+  const named = bound || !!filename && /\.(?:mp4|m4v|webm|mov)$/i.test(filename);
   const stable = row.infoHash || videoHash || (named && (videoSize || /^torrentio\|[a-f0-9]{40}$/i.test(bingeGroup ?? "")));
   if (named && leaf !== filename && /\.(?:mp4|m4v|webm|mov)$/i.test(leaf) &&
       !/^(?:\d+|[a-f0-9]{16,64})\./i.test(leaf)) return;
   if (!stable && !mountedOnly && !/\.(?:mp4|m4v|webm|mov)$/i.test(leaf)) return;
-  const route = activeOnly ? [link.origin, proxy ? "proxy" : path.startsWith("/api/v1/debrid/playback/") ? "playback" : "direct"] :
+  const route = bound ? [link.origin, proxy ? "proxy" : member ? member :
+    path.startsWith("/api/v1/debrid/playback/") ? "playback" : "direct"] :
     stable ? null : link.origin + link.pathname;
   return canonicalJSONHashSync(JSON.stringify([base, route, row.infoHash?.toLowerCase(), row.fileIdx, filename,
     videoHash?.toLowerCase(), videoSize, bingeGroup, row.name, linkAvailability(row), resolutionOf(row),
     [...statedAudio(row)].sort()]), "continue-source-file-v1");
+}
+
+// Resume may prefer a matching mirror, never use it to renew a playing
+// file. The digest already binds the group, height, size, name and audio.
+function namedMirror(row: Stream, episode: Video | null): boolean {
+  const { filename, videoSize, bingeGroup } = row.behaviorHints ?? {};
+  return !!videoSize && typeof bingeGroup === "string" && !!bingeGroup.trim() && !!filename && !!resolutionOf(row) &&
+    !!releaseClassScore({ name: filename }) && !!directPath(row, episode)?.endsWith("/" + filename);
 }
 
 // Count against the original reply before a filter or a ranking choice hides a duplicate.
@@ -68,7 +92,8 @@ export function playedFile(groups: StreamGroup[], row: Stream, episode: Video | 
   const key = fileKey(transportUrl, row, episode, at, renewing);
   if (!key || groups.filter(group => group.transportUrl === transportUrl).length !== 1 ||
       groups.flatMap(group => group.streams).filter(other => other.url === row.url).length !== 1 ||
-      streams.some(other => other !== row && fileKey(transportUrl, other, episode, at, renewing) === key)) return;
+      streams.some(other => other !== row && fileKey(transportUrl, other, episode, at, renewing) === key &&
+        (renewing || !namedMirror(row, episode)))) return;
   return key;
 }
 
@@ -76,19 +101,21 @@ export function preferredFile(groups: StreamGroup[], key: string, episode: Video
   key = key.split(":")[0];
   const now = Date.now();
   const matches = groups.flatMap(group => group.streams.filter(row => fileKey(group.transportUrl, row, episode, now, renewing) === key));
-  const row = matches[0];
-  return matches.length === 1 && allowed(row) && playedFile(groups, row, episode, now, renewing) === key ? row : undefined;
+  if (matches.length > 1 && (renewing || !matches.every(row => namedMirror(row, episode)))) return;
+  const row = matches.find(allowed);
+  return row && playedFile(groups, row, episode, now, renewing) === key ? row : undefined;
 }
 
-/** A retry may change the address, never the named edition. Require the
- *  actual leaf, release credit and quality on both copies. Version counters
- *  on otherwise identical encodes vary within a single add-on release. */
+/** A retry may change the address, never the named edition. Compare
+ *  versions only within a credited release. Without a group or credit
+ *  require the same complete leaf, quality, codec and reported size. */
 export function directRelease(row: Stream, episode: Video | null, title: string, year?: string) {
-  const path = directPath(row);
+  const path = directPath(row, episode);
   const file = row.behaviorHints?.filename;
   if (!path || typeof file !== "string" || !file || !path.endsWith("/" + file) || row.infoHash || row.fileIdx !== undefined ||
       !fileKey("", row, episode, Date.now(), "mounted") || releaseClassScore({ name: file }) <= 0 ||
-      !resolutionOf({ name: file }) || !/-(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45])\.)[a-z0-9][a-z0-9_]{1,39}\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file)) return;
+      !resolutionOf({ name: file }) || !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file)) return;
+  const credit = /-(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45])\.)[a-z0-9][a-z0-9_]{1,39}\.[a-z0-9]+$/i.test(file);
   const words = (text: string) => text.normalize("NFKD").replace(/[\u0300-\u036f'\u2019]/g, "").replace(/&/g, " and ")
     .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const name = words(title), leaf = words(file);
@@ -117,17 +144,19 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
       // named file. A second member, transport or edition is not decoration.
       if (/\.(?:mp4|m4v|webm|mov|mkv|avi)\b|\b(?:p2p|torrent|magnet|uncached|download|commentary)\b/i.test(line) ||
           /\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)[+⚡]?\]/i.test(line) ||
-          /\b(?:audio descriptions?|descriptive audio) only\b/.test(said)) return;
+          /\b(?:teasers?|featurettes?|making of|behind the scenes|deleted scenes?|interviews?|(?:audio descriptions?|descriptive audio) only)\b/.test(said)) return;
       const suffix = (" " + said + " ").split(" " + name + " ")[1]?.trim();
       const claim = /^(?:19|20)\d\d\b/.exec(suffix ?? "")?.[0];
-      if ((claim && (dated || catalogue) && claim !== (dated || catalogue)) ||
+      if (/^(?:\d{1,2}|[ivx]{1,5})(?: (?:19|20)\d\d)?$/.test(suffix ?? "") ||
+          (claim && (dated || catalogue) && claim !== (dated || catalogue)) ||
           /^(?:uk|us|usa|au|ca|nz|in|jp|kr|fr|de|es|br|it)\b/.test(suffix ?? "")) return;
       if (suffix === undefined && !/^(?:audio|size|quality|source)\s*[:=]/i.test(line.trim()) &&
           /^.*\p{L}.* (?:19|20)\d\d\b/u.test(said)) unusual = true;
     }
   }
   const link = new URL(row.url!);
-  const route = path.startsWith("/api/v1/proxy/") ? "proxy" : path.startsWith("/api/v1/debrid/playback/") ? "playback" : "direct";
+  const route = path.startsWith("/api/v1/proxy/") ? "proxy" : path.startsWith("/api/v1/debrid/playback/") ? "playback" :
+    resolverRoute(path) ?? "direct";
   // An opaque routing component is not a title. Any explicit film heading
   // naming a second year or media file is contradictory evidence.
   if (!episode) for (const folder of path.split("/").slice(0, -1)) {
@@ -135,9 +164,22 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   }
   const group = row.behaviorHints?.bingeGroup;
   if (group !== undefined && typeof group !== "string") return;
-  const release = group?.trim() ? file.replace(/([._])v\d+(?=[._](?:[hx]\.?26[45]|hevc|av1)\b)/i, "$1v") : file;
-  const key = JSON.stringify([link.origin, route, group, release.toLowerCase(), row.name, linkAvailability(row)]);
+  const exact = !group?.trim() || !credit;
+  if (exact && (!row.behaviorHints?.videoSize || !/(?:^|[ ._-])(?:[hx]\.?26[45]|hevc|avc|av1)\b/i.test(file))) return;
+  const release = exact ? file : file.replace(/([._])v\d+(?=[._](?:[hx]\.?26[45]|hevc|av1)\b)/i, "$1v").toLowerCase();
+  const key = JSON.stringify([link.origin, route, (group && fileNamespace(group)) ?? group, release,
+    exact ? row.behaviorHints?.videoSize : null, row.name, linkAvailability(row)]);
   return { key, languages: statedAudio(row, true), unusual };
+}
+
+// This is only a local preference, never a credential or evidence for a
+// running player. Keep the installation, named edition and stated audio
+// together if a later listing changes size or rotates its per-file group.
+export function resumeRelease(base: string, row: Stream, episode: Video | null, title: string, year?: string) {
+  const release = directRelease(row, episode, title, year);
+  if (release && !release.unusual && release.languages.size) {
+    return canonicalJSONHashSync([base, release.key, row.behaviorHints?.filename, [...release.languages].sort()], "continue-source-release-v1");
+  }
 }
 
 export function canonicalAddress(address: string) {
@@ -199,6 +241,15 @@ export function directFileRecovery(input: {
     unavailable: () => unavailable,
     retryNow: () => unchanged,
     expired: () => sourceExpired(new URL(mountedUrl), Date.now(), episode),
+    // An unanswered first read may retry its exact listed address. This
+    // permits neither a new signature nor a return to a retired selection.
+    opening(url: string) {
+      const address = canonicalAddress(url);
+      return !requested && !pending && selected.url === url && mountedUrl === url && current() &&
+        !groups.some(group => (group !== owner && group.transportUrl === base) || group.streams.some(row =>
+          row.url && (group !== owner || row.url !== url) && canonicalAddress(row.url) === address)) &&
+        listed(owner, url, Date.now());
+    },
     // A transient connection loss can leave the installed file unchanged.
     // An unreachable provider gives no new file identity or permission to switch.
     reopen(url: string) {

@@ -14,7 +14,7 @@ registerHooks({ resolve(name, context, next) {
   }
   return next(name, context);
 } });
-const { directFileRecovery, playedFile } = await import("./continueSource.ts");
+const { directFileRecovery, directRelease, playedFile } = await import("./continueSource.ts");
 const base = "https://addon.invalid/manifest.json";
 const episode = { id: "show:1:2", season: 1, episode: 2 };
 const file = (signature, name = "[RD+]") => ({
@@ -33,6 +33,56 @@ function listing(selected, ...replies) {
   return { recovery, accepted, reads: () => reads, retire: () => { valid = false; },
     next: (floor = 2160) => recovery.next(floor, new AbortController().signal, () => true) };
 }
+
+test("a pack heading may describe one verified episode without authorising other members", () => {
+  const selected = file("signed","[RD+] 1080p");
+  const group = [{transportUrl:base,streams:[selected]}];
+  for (const heading of ["Season 1 pack","Season 1-2 Complete","Season pack","S01-S03 + Extras"]) {
+    selected.title = heading;
+    assert.ok(playedFile(group,selected,episode),heading);
+  }
+  for (const heading of ["Season 2 pack","Season 2-3 Complete","Season 1 S01E02-E04","Disc 2","3 of 5",
+      "Complete • bonus feature","Season pack S01E05"]) {
+    selected.title = heading;
+    assert.equal(playedFile(group,selected,episode),undefined,heading);
+  }
+  selected.title = "Season 1 pack";
+  assert.equal(playedFile(group,selected,null),undefined);
+  selected.url = selected.url.replace(".invalid/",".invalid/Disc-1/");
+  selected.title = "Volume 1";
+  assert.equal(playedFile(group,selected,episode),undefined);
+});
+
+test("a resolver may renew only a proven member of its own service, never replay from CW", async () => {
+  const member = (service = "torbox", key = "a") => {
+    const row = file("one","2160p");
+    const name = row.behaviorHints.filename = "Show.S01E02.2160p.WEB-DL.HEVC-Group.mp4";
+    row.url = "https://media.invalid/resolve/" + service + "/cfg/" + key.repeat(40) + "/null/0/" + name;
+    return row;
+  };
+  const initial = member(), rotated = member("torbox","b");
+  const fresh = {...initial,url:initial.url + "?sig=renewed"};
+  assert.equal(playedFile([{transportUrl:base,streams:[initial]}], initial, episode),undefined);
+  assert.equal(await listing(initial,[fresh]).next(),fresh.url);
+  const key = row => directRelease(row,episode,"Show")?.key;
+  assert.ok(key(initial));
+  for (const invalid of [member("other","b"),member("torbox/resolve/other","b"),
+      {...fresh,url:fresh.url.replace("/cfg/","/")},{...fresh,url:fresh.url.replace(".mp4",".mkv")},
+      {...fresh,url:fresh.url.replace("S01E02","S01E03")}, {...fresh,url:fresh.url.replace("/null/0/","/null/1/")},
+      {...fresh,url:fresh.url.replace("/cfg/","/other/")}, {...fresh,url:fresh.url.replace("/null/0/","/1/0/")}, rotated]) {
+    assert.equal(await listing(initial,[invalid]).next(),null);
+    assert.notEqual(key(invalid),key(initial));
+  }
+  // A changed pack needs independent proof of the same media file.
+  initial.behaviorHints.videoHash = rotated.behaviorHints.videoHash = "ab".repeat(8);
+  assert.equal(await listing(initial,[rotated]).next(),rotated.url);
+  for (const invalid of [{...rotated,url:rotated.url.replace("/null/0/","/null/1/")},
+      {...rotated,url:rotated.url.replace("/cfg/","/other/")},
+      {...rotated,behaviorHints:{...rotated.behaviorHints,videoHash:"cd".repeat(8)}},
+      {...rotated,behaviorHints:{...rotated.behaviorHints,videoSize:111111111}}]) {
+    assert.equal(await listing(initial,[invalid]).next(),null);
+  }
+});
 
 test("an active proxy or MKV renewal never relaxes the Continue Watching key", async () => {
   for (const route of ["api/v1/proxy/e.auth.old/","original/"]) {

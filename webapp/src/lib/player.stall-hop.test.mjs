@@ -1520,7 +1520,7 @@ for (const japaneseDefault of [true, false]) {
 }
 
 for (const type of ["series","movie"]) for (const background of [false,true]) {
-  test("measured " + type + " playback restores a direct renewal after a minute (background=" + background + ")", withClock(async () => {
+  test("measured " + type + " playback restores a direct renewal after forward progress (background=" + background + ")", withClock(async () => {
     const { options, choices } = newsSession(undefined, {usenetRecovery:undefined});
     options.item.type = type;
     const renewed = [CHAIN[1],CHAIN[2]], rearmed = [];
@@ -1541,7 +1541,7 @@ for (const type of ["series","movie"]) for (const background of [false,true]) {
     loadedNews(current());
     document.hidden = background;
     try {
-      playFor(45);
+      playFor(9);
       current().currentTime += 200;
       current().dispatchEvent(new Event("seeking"));
       current().dispatchEvent(new Event("seeked"));
@@ -1802,7 +1802,8 @@ for (const direct of [true, false]) {
       assert.equal(current().currentTime, 600);
       assert.deepEqual(current().audioTracks.map(t => t.enabled), [false, true]);
     }
-    assert.deepEqual(calls, ["original", "original", "sibling"]);
+    // A direct renewal that immediately failed has already used this source's request.
+    assert.deepEqual(calls, direct ? ["original", "sibling"] : ["original", "original", "sibling"]);
     assert.deepEqual(choices, []);
   }));
 }

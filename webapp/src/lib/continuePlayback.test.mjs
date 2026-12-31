@@ -137,10 +137,56 @@ async function rememberPlay(t, meta, row) {
   options.continuity.measured(1280, 720);
   options.onSourceOutcome(url, { kind: "played", width: 1280, height: 720 });
   const source = options.continueSource(url);
-  assert.match(source, /^[0-9a-f]{64}:[0-9a-f]{64}$/);
+  assert.match(source, /^[0-9a-f]{64}(?::[0-9a-f]{64}){1,2}$/);
   f.store.recordProgress(options.item, 43, 120, options.continuity.current, source);
   assert.equal(f.store.cwSource(meta.type, meta.id, options.item.resumeId), source);
   return f;
+}
+
+for (const meta of [series,movie]) for (const shape of ["proxy","direct","playback"]) {
+  for (const copies of [1,2]) {
+    test("resume the named release on a rotated address (" + [meta.type, shape, copies] + ")", async t => {
+      const copy = (key, team = "Crew", language = "English") => {
+        const name = (meta === series ? "Seaside.S01E02" : "River.2024") + ".720p.WEB-DL.x264-" + team + ".mp4";
+        const route = shape === "proxy" ? "api/v1/proxy/e.auth." : shape === "playback" ? "api/v1/debrid/playback/config/-/" : "copy/";
+        return { name:"[RD+] 720p WEB-DL", description:"Audio: " + language, url:"https://media.invalid/" + route + key + "/" + name,
+          behaviorHints:{ filename:name, videoSize:876543210, bingeGroup:"pack-" + team } };
+      };
+      const before = await rememberPlay(t,meta,copy("mounted"));
+      const f = await setup(t,meta,undefined,false,null,null,before.local);
+      f.streams = [copy("other","Else","Italian"),copy("fresh")];
+      if (copies === 2) f.streams.push(copy("mirror"));
+      await f.click();
+      assert.equal(f.plays[0]?.url,f.streams[1].url,"the same release wins over another team's first row");
+      assert.equal(f.plays[0].options.startSeconds,43);
+      const key = f.plays[0].options.continueSource(f.plays[0].url);
+      assert.equal(key,before.store.cwSource(meta.type,meta.id,f.plays[0].options.item.resumeId));
+      assert.doesNotMatch(JSON.stringify([...f.local.values].filter(([name])=>name.startsWith("vortx.web.continue-source."))),
+        /Crew|media\.invalid|auth|fixture\.invalid|Seaside|River|tt72/);
+    });
+  }
+}
+
+for (const meta of [series,movie]) for (const change of ["same release","different team","other audio","expired","same path wrong episode"]) {
+  test("the saved release only authorises a matching fresh CW choice (" + meta.type + ", " + change + ")", async t => {
+    const copy = (token, team = "Crew", audio = "English") => {
+      const file = (meta === series ? "Seaside.S01E02" : "River.2024") + ".720p.WEB-DL.x264-" + team + ".mp4";
+      return { name:"[RD+] 720p WEB-DL",description:"Audio: " + audio,url:"https://media.invalid/api/v1/proxy/e.auth." + token + "/" + file,
+        behaviorHints:{ filename:file, videoSize:876543210, bingeGroup:"service|" + token.repeat(40) } };
+    };
+    const before = await rememberPlay(t,meta,copy("a"));
+    const f = await setup(t,meta,undefined,false,null,null,before.local);
+    const next = copy("b",change === "different team" ? "Another" : "Crew",change === "other audio" ? "Italian" : "English");
+    next.behaviorHints.videoSize++;
+    if (change === "expired") next.url += "?expires=10";
+    if (change === "same path wrong episode") next.url = next.url.replace("S01E02","S01E04").replace("2024","1999");
+    f.streams = [copy("c","Other","Italian"),next];
+    await f.click();
+    if (change === "same release") {
+      assert.equal(f.plays[0]?.url,next.url);
+      assert.equal(f.plays[0].options.startSeconds,43);
+    } else assert.equal(f.plays.length,0,"let the viewer choose a different release");
+  });
 }
 
 const refreshFile = (options, floor = 720, signal = new AbortController().signal) =>

@@ -190,8 +190,19 @@ for (const n of [2,1,0]) for (const kind of ["proxy mkv","proxy mp4","playback m
       if (n !== 2 && action === "same") {
         const before = route.opens.length;
         await interrupt(301);
-        assert.equal(route.opens.length,before);
-        assert.equal(player.isPlayerOpen(),false,"an immediate second failure exhausts the retry");
+        await waitForRepair(t,4999);
+        assert.equal(route.opens.length,before,"no tight loop on a second interruption");
+        assert.equal(player.isPlayerOpen(),true);
+        await waitForRepair(t,1);
+        assert.equal(route.opens.length,before+1);
+        assert.deepEqual(reads,[n],"a short outage reuses the verified file");
+        assert.equal(video().src,candidate.url);
+        video().dispatchEvent(new FakeEvent("loadedmetadata"));
+        const recovered = playing();
+        assert.equal(recovered.currentTime,301);
+        recovered.currentTime = 303;
+        recovered.dispatchEvent(new FakeEvent("timeupdate"));
+        assert.equal(recovered.paused,false);
       }
     });
   }
@@ -1850,12 +1861,202 @@ for (const n of [0,1,2]) for (const delivery of ["direct mp4","proxy mkv"]) {
   }
 }
 
+for (const n of [0,1,2]) for (const mode of ["healthy","replay","only a seek","five outages","new window"]) {
+  test("independent network breaks require real progress past the last break (" + n + ", " + mode + ")", async t => {
+    const ticks = new Set();
+    t.mock.method(window,"setInterval",(cb,ms) => { if (ms === 1000) ticks.add(cb); return cb; });
+    t.mock.method(window,"clearInterval",cb => ticks.delete(cb));
+    const same = recoveryFile(n,"proxy mp4","old");
+    const reads = await startRepair(t,n,"proxy mp4",() => [same]);
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+    const count = ["healthy","replay","only a seek"].includes(mode) ? 1 : 5;
+    for (let i = 0; i < count; i++) {
+      const spot = 300 + 26*i;
+      const failed = await interrupt(spot,2,"HTTP 503");
+      assert.equal(reads.length,i+1);
+      assert.notEqual(video(),failed);
+      const live = video();
+      live.dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,spot);
+      if (mode === "replay" || mode === "only a seek") {
+        live.dispatchEvent(new FakeEvent("seeking"));
+        live.currentTime += mode === "replay" ? -40 : 60;
+        live.dispatchEvent(new FakeEvent("seeked"));
+      }
+      const span = mode === "new window" && i === count-1 ? 626 : 26;
+      live.readyState = 4;
+      for (let seconds=0; seconds<span; seconds++) {
+        t.mock.timers.tick(1000);
+        if (mode !== "only a seek") live.currentTime++;
+        if (seconds+1 === span) live.dispatchEvent(new FakeEvent("timeupdate"));
+        for (const poll of [...ticks]) poll();
+      }
+      assert.equal(video(),live);
+    }
+    const spot = video().currentTime;
+    const stopped = await interrupt(spot,2,"HTTP 503");
+    const renewed = mode === "healthy" || mode === "new window";
+    assert.equal(reads.length,count + Number(renewed));
+    if (!renewed) {
+      assert.equal(video(),stopped,"one bad spot cannot loop through new lookups");
+      await waitForRepair(t,5000);
+    }
+    assert.equal(video()?.src,same.url);
+    video().dispatchEvent(new FakeEvent("loadedmetadata"));
+    assert.equal(playing().currentTime,spot);
+  });
+}
+
+for (const mode of ["normal","jump","end while seeking","jump back then end","seek cancelled","Back"]) {
+  test("Continue Watching hands an actual end to the next local episode once (" + mode + ")", async t => {
+    const first = listedCopy(1,1), second = listedCopy(2,1);
+    await startCopies(t,1,[first],"Resume");
+    const reads = [];
+    route.read = id => {
+      reads.push(id);
+      return [{transportUrl:"a",addonName:"A",streams:[second]}];
+    };
+    const v = video();
+    assert.equal(v.currentTime,120);
+    if (mode === "jump back then end") {
+      v.currentTime = 2;
+      v.dispatchEvent(new FakeEvent("seeking"));
+      v.dispatchEvent(new FakeEvent("seeked"));
+    }
+    v.currentTime = v.duration;
+    v.seeking = !["normal","jump back then end"].includes(mode);
+    if (v.seeking) v.dispatchEvent(new FakeEvent("seeking"));
+    if (mode === "jump") {
+      v.seeking = false;
+      v.dispatchEvent(new FakeEvent("seeked"));
+    }
+    v.ended = true;
+    v.dispatchEvent(new FakeEvent("timeupdate"));
+    v.dispatchEvent(new FakeEvent("ended"));
+    if (v.seeking) {
+      await flush();
+      assert.equal(video(),v,"a preload may run without replacing the live player");
+      if (mode === "Back") player.close();
+      if (mode === "seek cancelled") Object.assign(v,{currentTime:22,ended:false});
+      v.seeking = false;
+      v.dispatchEvent(new FakeEvent("seeked"));
+    }
+    await flush();
+    if (mode === "Back" || mode === "seek cancelled") {
+      assert.equal(route.opens.length,1);
+      return;
+    }
+    assert.equal(video()?.src,second.url);
+    v.dispatchEvent(new FakeEvent("ended"));
+    await flush();
+    assert.deepEqual(reads,["tt7:1:2"]);
+    video().dispatchEvent(new FakeEvent("loadedmetadata"));
+    assert.equal(playing().currentTime,0);
+  });
+}
+
+for (const from of ["Next","drawer","end"]) for (const reply of ["empty","503","timeout","recovered","Back","other audio","other provider"]) {
+  test("a failed episode listing preserves the mounted player and retry (" + from + ", " + reply + ")", async t => {
+    await startCopies(t,1,[listedCopy(1,1)],from === "Next" ? "Resume" : "Watch");
+    const first = video();
+    const target = listedCopy(2,1);
+    let reads = 0, ready = false;
+    route.read = id => {
+      assert.equal(id,"tt7:1:2");
+      reads++;
+      const success = ready || reads === 3 && reply === "recovered";
+      return [{transportUrl:"a",addonName:"A",streams:success ? [target] : [],
+        issue:success || reply === "empty" ? undefined : reply === "timeout" ? "Request timed out" : "HTTP 503"},
+        ...(reply === "other provider" && !success ? [{transportUrl:"unrelated",addonName:"Else",streams:[listedCopy(2,2)]}] : [])];
+    };
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+    if (from === "end") {
+      first.currentTime = first.duration;
+      first.ended = true;
+      first.dispatchEvent(new FakeEvent("timeupdate"));
+      first.dispatchEvent(new FakeEvent("ended"));
+    } else if (from === "drawer") drawer(2);
+    else await next();
+    await flush();
+    assert.equal(video(),first,"the working file must not disappear");
+    if (reply === "Back") player.close();
+    if (reply === "other audio") updateSettings({audioLang:"fr"});
+    await waitForRepair(t,2400);
+    if (reply === "Back" || reply === "other audio") {
+      assert.equal(reads,2);
+      assert.equal(route.opens.length,1);
+      return;
+    }
+    if (reply !== "recovered") {
+      assert.equal(video(),first);
+      assert.equal(reads,reply === "empty" || reply === "timeout" ? 2 : 3);
+      ready = true;
+      await next();
+    }
+    assert.equal(video()?.src,target.url);
+    if (reply === "recovered") {
+      await interrupt(0,4,"HTTP 503");
+      await waitForRepair(t,1500);
+      assert.equal(video()?.src,target.url,"a fresh listing is valid for a local opening retry");
+      assert.equal(reads,3);
+    }
+    video().dispatchEvent(new FakeEvent("loadedmetadata"));
+    const live = playing();
+    live.currentTime += 2;
+    live.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.equal(live.paused,false);
+    assert.deepEqual(route.opens,[listedCopy(1,1).url,target.url,...(reply === "recovered" ? [target.url] : [])]);
+  });
+}
+
 function listedCopy(n, version, kind = "direct mp4") {
   const file = recoveryFile(n,kind,"copy"+version);
   file.url = file.url.replace(".V1.",".V"+version+".");
   file.behaviorHints.filename = file.behaviorHints.filename.replace(".V1.",".V"+version+".");
   return file;
 }
+for (const action of ["Watch movie","Watch","Resume movie","Resume","Next","end","drawer"]) {
+  test("one transient refusal during opening never loses the requested file (" + action + ")", async t => {
+    const episode = action.endsWith(" movie") ? 0 : ["Watch","Resume"].includes(action) ? 1 : 2;
+    const file = listedCopy(episode,1);
+    const resume = action.startsWith("Resume");
+    if (episode === 2) {
+      await startCopies(t,1,[listedCopy(1,1)]);
+      route.read = () => [{transportUrl:"a",addonName:"A",streams:[file]}];
+      if (action === "end") {
+        const first = video();
+        first.currentTime = first.duration;
+        first.ended = true;
+        first.dispatchEvent(new FakeEvent("timeupdate"));
+        first.dispatchEvent(new FakeEvent("ended"));
+      } else if (action === "drawer") drawer(2);
+      else await next();
+      await flush();
+    } else await startCopies(t,episode,[file],resume ? "Resume opening" : "Watch opening");
+    assert.equal(video()?.src,file.url);
+    const old = video();
+    if (resume) {
+      old.dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(old.currentTime,120);
+      old.seeking = true;
+      old.dispatchEvent(new FakeEvent("seeking"));
+    } else Object.assign(old,{duration:NaN,readyState:0});
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+    await interrupt(resume ? 120 : 0, resume ? 2 : 4, resume ? "HTTP 503" : "");
+    await waitForRepair(t,2000);
+    const live = video();
+    assert.notEqual(live,old);
+    assert.equal(live?.src,file.url,"retry only the requested file");
+    live.dispatchEvent(new FakeEvent("loadedmetadata"));
+    assert.equal(playing().currentTime,resume ? 120 : 0);
+    live.currentTime += 2;
+    live.dispatchEvent(new FakeEvent("timeupdate"));
+    assert.equal(video(),live);
+    assert.equal(live.paused,false);
+    assert.equal(live.currentTime,resume ? 122 : 2);
+  });
+}
+
 async function startCopies(t, n, files, action = "Watch", others = [], name = "Harbour", settings = {}) {
   route.quality = "";
   route.opens = [];
@@ -2062,6 +2263,28 @@ for (const n of [0,1,2]) for (const expires of [3,8]) {
 }
 
 for (const n of [0,1,2]) {
+  for (const target of [0,120]) for (const clock of [0,300]) {
+    test("an interrupted seek wins over a stale clock on a sibling (" + [n,target,clock] + ")", async t => {
+      const files = [1,2].map(i => listedCopy(n,i));
+      await startCopies(t,n,files);
+      const old = video(), seek = host.querySelector("#pl-seek");
+      old.currentTime = 300;
+      old.dispatchEvent(new FakeEvent("timeupdate"));
+      seek.getBoundingClientRect = () => ({left:0,width:old.duration});
+      seek.setPointerCapture = () => {};
+      seek.hasPointerCapture = () => true;
+      for (const type of ["pointerdown","pointerup"]) {
+        seek.dispatchEvent(new FakeEvent(type,{button:0,pointerId:1,clientX:target}));
+      }
+      assert.equal(old.currentTime,target);
+      old.seeking = true;
+      old.dispatchEvent(new FakeEvent("seeking"));
+      await interrupt(clock,2,"HTTP 503");
+      assert.equal(video()?.src,files[1].url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,target);
+    });
+  }
   test("a later file outage uses the latest witnessed copy and clock (" + n + ")", async t => {
     const files = [1,2,3].map(i => listedCopy(n,i));
     await startCopies(t,n,files);
@@ -2494,14 +2717,33 @@ for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
 
 for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
   for (const reason of ["410","404","empty","decode","network","silent","buffered","pause","hidden","live clock",
-      "lower","conflict","forbidden","explicit language","different language","no group","wrong service","no proof","wrong route",
+      "lower","conflict","forbidden","explicit language","different language","no group","no group conflict","no credit","no credit conflict",
+      "own upload","different provider","teaser","interview","sequel","tiny clip","wrong service","no proof","wrong route",
       "withdrawn","changed owner","restricted","bad filename","no code","resume","private","hash","expired","uncached","title","raw torrent","header","frozen frame","row","distinct version"]) {
     test("first picture recovery (" + [n,kind,reason] + ")", async t => {
       const a = listedCopy(n,1,kind);
       a.description = "📁 2.79 GB\n" + a.behaviorHints.filename;
-      if (reason === "no group") delete a.behaviorHints.bingeGroup;
+      if (reason.startsWith("no group")) delete a.behaviorHints.bingeGroup;
+      if (reason.startsWith("no credit")) {
+        a.behaviorHints.filename = a.behaviorHints.filename.replace("-Crew","");
+        a.description = a.description.replace("-Crew","");
+        a.url = a.url.replace("-Crew","");
+      }
       const b = structuredClone(a);
       b.url = b.url.replace("copy1","copy2");
+      if (reason === "no group conflict" || reason === "no credit conflict") {
+        b.behaviorHints.filename = b.behaviorHints.filename.replace("V1","V2");
+        b.description = b.description.replace("V1","V2");
+        b.url = b.url.replace("V1","V2");
+      }
+      if (reason === "own upload" || reason === "different provider") {
+        a.behaviorHints.bingeGroup = "provider|" + "a".repeat(40);
+        b.behaviorHints.bingeGroup = (reason === "own upload" ? "provider|" : "other|") + "b".repeat(40);
+      }
+      if (reason === "teaser") b.title = "Teaser";
+      if (reason === "interview") b.title = "Behind the Scenes";
+      if (reason === "sequel") b.title = "Harbour II (2028)";
+      if (reason === "tiny clip") b.behaviorHints.videoSize = 42_000_000;
       if (reason === "hash") {
         a.behaviorHints.videoHash = "1".repeat(16);
         b.behaviorHints.videoHash = "2".repeat(16);
@@ -2557,7 +2799,8 @@ for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
         }
       } else await interrupt(0,reason === "network" ? 2 : reason === "decode" ? 3 : reason === "no code" ? 1 : 4,
         reason === "forbidden" ? "HTTP 403" : reason === "404" ? "HTTP 404" : reason === "empty" ? "" : "HTTP 410");
-      if (!["410","404","empty","decode","network","silent","buffered","lower","different language","resume","frozen frame","row","distinct version"].includes(reason)) {
+      if (!["410","404","empty","decode","network","silent","buffered","lower","different language","no group","no credit",
+          "own upload","resume","frozen frame","row","distinct version"].includes(reason)) {
         assert.deepEqual(route.opens,[a.url]);
         return;
       }

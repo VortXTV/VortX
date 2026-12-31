@@ -3231,6 +3231,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       return true;
     }
     if (seek && canSeek() && ctx.onReconnectSkip?.((action === "seekForward" ? 1 : -1) * ctx.skipStep * multiplier)) return true;
+    // A file that failed or is still opening has no length yet.
+    if (!ctx.live && canSeek() && (video.error || !(video.duration > 0))) {
+      if (action === "previous") return previousEpisode();
+      if (action === "next" && ctx.hasNextEpisode && ctx.onNextEpisode) { requestNextEpisode(); return true; }
+    }
     if (!onDemand() || !canSeek() || !Number.isFinite(video.currentTime)) return false;
     if (seek) {
       const delta = ctx.skipStep * multiplier;

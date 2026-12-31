@@ -1214,10 +1214,11 @@ function sourceMemory(key: string, create = false) {
     session ? Array.from(session.dataKey) : null], "continue-source-viewer-v1");
   const name = "vortx.web.continue-source.v1." + owner;
   const raw = localStorage.getItem(name);
-  if ((!raw && !create) || (raw && raw.length > 8192)) return;
+  if ((!raw && !create) || (raw && raw.length > 12 * 1024)) return;
   const files: Record<string, string> = JSON.parse(raw ?? "{}");
   const digest = /^[0-9a-f]{64}$/;
-  const choice = /^[0-9a-f]{64}(?::[0-9a-f]{64})?$/;
+  // Up to 40 rows, each with a digest for the file, installation and optional release.
+  const choice = /^[0-9a-f]{64}(?::[0-9a-f]{64}){0,2}$/;
   if (!files || typeof files !== "object" || Array.isArray(files) ||
     Object.entries(files).some(([id, value]) => !digest.test(id) || typeof value !== "string" || !choice.test(value))) return;
   const stamp = (row: CWEntry) => canonicalJSONHashSync([row.type, row.id, row.resumeId, row.updatedAt,
