@@ -117,10 +117,12 @@ struct SyncMainActorBudget {
             }
         }
         defer { ticker.cancel() }
+        let start = DispatchTime.now().uptimeNanoseconds
         let edits = try await merge.checkedWebsiteEdits(bytes, prepared: nil)
         heartbeat.sample()
         ticker.cancel()
-        precondition(heartbeat.samples > 2, "large website edits blocked the main actor")
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        precondition(heartbeat.samples > 2 && heartbeat.maxGap < elapsed / 3, "large website edits blocked the main actor")
         precondition(edits.profiles.count == 2 && edits.profiles == expected && edits.addons == expectedAddons)
         for invalid in [#"{"profileEditEvents":{"schemaVersion":-1,"events":[]}}"#,
                         #"{"webAddonEdits":{"schemaVersion":1,"events":[{"eventId":"a"},{"eventId":"a"}]}}"#,

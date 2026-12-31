@@ -2339,7 +2339,6 @@ final class VortXSyncManager: ObservableObject {
                     prepared = try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
                                                                          sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers)
                 }
-                stage = "legacy_watchlists"
                 @MainActor func validateRestoreSource() throws {
                     guard self.isCurrent(capture), self.dataKey == keyBytes, !Task.isCancelled, self.nativeCheckpointGeneration == generation,
                           ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
@@ -2348,8 +2347,10 @@ final class VortXSyncManager: ObservableObject {
                     try cloudAuthority.withActive {}
                     try prepared?.authority?.withActive {}
                 }
+                stage = "website_edits"
                 let website = try await self.checkedWebsiteEdits(documentBytes, prepared: prepared, enforceMountedFence: false)
                 try validateRestoreSource()
+                stage = "legacy_watchlists"
                 // The checkpoint opens immediately. Pass this exact validation to its
                 // deferred conversion instead of processing the same edit queues twice.
                 if openFromCheckpoint && self.nativeLegacyConversionDecision(document, capture: capture).convert {
