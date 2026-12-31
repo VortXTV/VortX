@@ -1,5 +1,7 @@
 package com.vortx.android.player.mpv
 
+import java.util.Locale
+
 /** Caller owns subtitleGenerationGate. Native events arrive in FIFO order. */
 internal class MpvMetadataLoadIdentity {
     @ConsistentCopyVisibility
@@ -86,9 +88,14 @@ internal class MpvMetadataLoadIdentity {
         if (readThrough || discontinuity) return
         val read = capture(generation, playing()) ?: return
         val size = property("file-size")?.toLongOrNull() ?: return
-        if (size <= 0L || property("stream-pos")?.toLongOrNull() != size) return
-        val format = property("file-format")?.substringBefore(',') ?: return
-        if (format !in listOf("matroska", "webm", "mov", "mp4", "avi")) return
+        val position = property("stream-pos")?.toLongOrNull() ?: return
+        if (size <= 0L || position !in 0L..size || size - position > size / 1_000L) return
+        val time = property("time-pos")?.toDoubleOrNull() ?: return
+        val readAhead = property("demuxer-cache-time")?.toDoubleOrNull() ?: return
+        if (!time.isFinite() || !readAhead.isFinite() || time < 0.0 || readAhead < 0.0 ||
+            kotlin.math.abs(time - readAhead) > MAX_READ_AHEAD_SKEW) return
+        val format = property("file-format")?.substringBefore(',')?.trim()?.lowercase(Locale.ROOT) ?: return
+        if (format !in SUPPORTED_FORMATS) return
         readThrough = accepts(read, generation, playing())
     }
 
@@ -132,4 +139,9 @@ internal class MpvMetadataLoadIdentity {
 
     fun accepts(read: Read, generation: Long, playingEntryID: Long?): Boolean =
         capture(generation, playingEntryID) == read
+
+    companion object {
+        private const val MAX_READ_AHEAD_SKEW = 2.0
+        private val SUPPORTED_FORMATS = setOf("matroska", "mkv", "webm", "mov", "mp4", "avi")
+    }
 }
