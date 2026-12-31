@@ -111,7 +111,11 @@ class PreparedUpNextWiringContractTest {
         assertTrue(start.contains("continueWatching = target"))
         assertTrue(start.contains("preparedRow != null && !prepared.torrent"))
         assertTrue(start.contains("saved?.takeIf { it.debridService != null }?.infoHash"))
-        assertTrue(start.contains("startPositionOverrideMs = target.offsetMs.takeIf { upNext == null }"))
+        assertTrue(start.contains("startPositionOverrideMs = target.offsetMs,"))
+        assertTrue(start.contains("continueAudio = continueWatchingAudioIntent(saved != null && source === remembered,"))
+        assertTrue(start.contains("matchesWatchedTeam(source), (saved ?: prior)?.dialogue"))
+        assertTrue(model.contains("continueAudio?.takeIf { chosen === source && playable.audioUrl == null"))
+        assertTrue(model.contains("!playbackSourcePreferences().preferredAudioOnly"))
     }
 
     @Test fun `both hosts renew one failed mount from new admitted rows before the existing retry ladder`() {

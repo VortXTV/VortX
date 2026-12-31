@@ -457,6 +457,8 @@ private fun TvDetailContent(
     val watchEnabled = hasSources && playback !is Playback.Resolving && serverProgress?.pending != true
     val trailerCard = viewModel.detailTrailerCard(detail)
     val hasTrailer = detail.hasManualTrailer || trailerCard != null
+    com.vortx.android.ui.components.DetailTrailerOffer(viewModel, playback, tv = true,
+        trigger = secondaryFocus.takeIf { hasTrailer })
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
     val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)
     val scope = rememberCoroutineScope()

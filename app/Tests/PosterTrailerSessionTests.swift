@@ -63,15 +63,18 @@ struct PosterTrailer: Equatable {
         let id = UUID()
         let url = URL(string: "https://media.invalid/film.mp4")!
         let audio: URL? = nil
-        let youTubeID: String? = nil
+        let youTubeID: String?
         let title: String
+        @MainActor func report(opening: String?) { PosterTrailer.openings.append(opening) }
     }
     @MainActor static var lookup: (([URL]) -> Bool)?
+    @MainActor static var selectedID: String?
+    @MainActor static var openings: [String?] = []
     @MainActor func resolve(sources: [URL], current: @escaping @MainActor @Sendable () -> Bool) async -> Playback? {
         guard current(), Self.lookup?(sources) == true else { return nil }
         await Task.yield()
         // Deliberately deliver the result even when cancellation was requested.
-        return .init(title: title)
+        return .init(youTubeID: Self.selectedID, title: title)
     }
 }
 extension EnvironmentValues {
@@ -111,10 +114,106 @@ extension View {
     func platformFullScreenPlayerCover<Item: Identifiable, C: View>(
         item: Binding<Item?>, @ViewBuilder content: @escaping (Item) -> C) -> some View { self }
 }
+enum Theme {
+    enum Space { static let md: CGFloat = 12 }
+    enum Typography { static let label: Font = .body }
+}
+extension View {
+    func vortxGlassDisc(in shape: Circle) -> some View { self }
+}
+
+struct YouTubeEmbedView: View {
+    enum Mode { case interactive }
+    let youTubeID: String
+    let mode: Mode
+    let onFailure: () -> Void
+    static var refuse: (() -> Void)?
+    var body: some View {
+        Color.clear.onAppear { Self.refuse = onFailure }
+    }
+}
+
+#if os(macOS)
+// Exercise both production covers. Only the network host and the movie player are doubles.
+@MainActor private func checkTrailerCover() {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    let size = CGRect(x: 0, y: 0, width: 640, height: 360)
+    let panel = NSPanel(contentRect: size, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    let movie = URL(string: "https://media.invalid/video")!
+    let sound = URL(string: "https://media.invalid/sound")!
+    let launch = ManualTrailerLaunch(title: "Fixture", source: .embed("testclip123"),
+                                     fallback: .player(movie, audio: sound))
+    let host = NSHostingView(rootView: AnyView(launch.player { preconditionFailure("refusal closed the player") }))
+    host.frame = size
+    panel.setFrameOrigin(CGPoint(x: -6000, y: -5000))
+    panel.alphaValue = 0
+    panel.contentView = host
+    panel.orderBack(nil)
+    defer { panel.orderOut(nil) }
+    func settle() {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.10))
+        host.layoutSubtreeIfNeeded()
+    }
+    func check(_ value: Bool, _ note: String = "", line: Int = #line) {
+        if !value { print("Cover assertion failed", line, note); exit(1) }
+    }
+    let gate = FullscreenPlaybackGate.shared
+    settle()
+    check(gate.activePlayers == 1 && YouTubeEmbedView.refuse != nil)
+    YouTubeEmbedView.refuse?()
+    settle()
+    check(gate.activePlayers == 1)
+    check(PlayerScreen.preview == nil, "a short preview must be explicitly requested")
+    // The title sits directly above the Preview button. Inspect only that strip
+    // of the offscreen view. The failed cover stays black outside its text.
+    let strip = CGRect(x: 225, y: 150, width: 190, height: 21)
+    let image = host.bitmapImageRepForCachingDisplay(in: strip)!
+    host.cacheDisplay(in: strip, to: image)
+    let hasMessage = (0..<image.pixelsHigh).contains { y in
+        (0..<image.pixelsWide).contains { x in
+            (image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)?.redComponent ?? 0) > 0.5
+        }
+    }
+    check(hasMessage, "missing notice")
+    // Send directly to this isolated panel. Do not activate the app or move the cursor.
+    for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let e = NSEvent.mouseEvent(with: kind, location: CGPoint(x: size.midX, y: size.midY - 15),
+            modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        panel.sendEvent(e)
+    }
+    settle()
+    check(PlayerScreen.preview?.url == movie && PlayerScreen.preview?.audio == sound)
+    check(gate.activePlayers == 0, "the retired embed still blocks the backdrop")
+    host.rootView = AnyView(EmptyView())
+    settle()
+    check(gate.activePlayers == 0)
+    YouTubeEmbedView.refuse = nil
+    PlayerScreen.preview = nil
+    panel.contentView = nil
+    print("Trailer refusal, user-selected preview with sound and presentation counter passed")
+}
+#endif
+
+@MainActor enum YouTubeDirectResolver {
+    static var denied = false
+    static var afterRead: (() -> Void)?
+    static var probes = 0
+    static func stopsEarly(_ url: URL) async -> Bool {
+        probes += 1
+        await Task.yield()
+        afterRead?()
+        return denied
+    }
+}
 struct PlayerScreen: View {
     let url: URL, title: String, headers: [String: String]?, resumeSeconds: Double, recordMeta: String?
-    let isTrailer: Bool, audioSidecarURL: URL?, onClose: () -> Void
-    var body: some View { EmptyView() }
+    let isTrailer: Bool, audioSidecarURL: URL?, onTrailerStartFailure: (() -> Void)?, onClose: () -> Void
+    static var preview: (url: URL, audio: URL?)?
+    var body: some View {
+        Color.clear.onAppear { Self.preview = (url, audioSidecarURL) }
+    }
 }
 #endif
 
@@ -139,6 +238,7 @@ struct PosterTrailerButtonFixture: View {
 @main enum PosterTrailerSessionTests {
     @MainActor static func main() async {
         #if os(macOS)
+        checkTrailerCover()
         let session = PosterTrailerSession()
         let core = CoreBridge.shared
         let viewer = PlaybackMutationTarget.capture(core: core)
@@ -212,6 +312,11 @@ struct PosterTrailerButtonFixture: View {
                                               { LiveStationPrivacy.shared.revision = UUID() },
                                               { core.addons = [] }, { profiles.active?.isKids = true },
                                               { MacPlayerHost.shared.content = AnyView(Text("Another movie")) },
+                                              {
+                                                  let screen = UUID()
+                                                  FullscreenPlaybackGate.shared.playerDidAppear(screen)
+                                                  FullscreenPlaybackGate.shared.playerDidDisappear(screen)
+                                              },
                                               { session.cancel(card: old) }]
         for revoke in changes {
             PosterTrailer.lookup = { _ in revoke(); return true }
@@ -224,6 +329,48 @@ struct PosterTrailerButtonFixture: View {
             profiles.active?.isKids = false
             MacPlayerHost.shared.content = nil
         }
+        precondition(YouTubeDirectResolver.probes == 0, "skip the tail read without a video id")
+        PosterTrailer.openings = []
+        let picked = "Abc123abc_X"
+        PosterTrailer.selectedID = picked
+        YouTubeDirectResolver.denied = true
+        PosterTrailer.lookup = { _ in true }
+        press()
+        await completed()
+        precondition(session.launch?.source == .embed(picked), "use the same clip in the interactive player")
+        precondition(session.launch?.fallback == .player(URL(string: "https://media.invalid/film.mp4")!, audio: nil))
+        session.close(session.launch!)
+        YouTubeDirectResolver.denied = false
+        press()
+        await completed()
+        precondition(session.launch?.source == .player(URL(string: "https://media.invalid/film.mp4")!, audio: nil))
+        precondition(session.launch?.fallback == .embed(picked))
+        session.close(session.launch!)
+        precondition(YouTubeDirectResolver.probes == 2)
+        for revoke in changes {
+            YouTubeDirectResolver.afterRead = revoke
+            press()
+            await completed()
+            precondition(session.launch == nil && !session.unavailable, "lost ownership during tail read")
+            core.viewer = viewer.viewer
+            visible = true
+            core.addons = original
+            profiles.active?.isKids = false
+            MacPlayerHost.shared.content = nil
+        }
+        precondition(PosterTrailer.openings == ["embed", "whole"], "report only live choices")
+        YouTubeDirectResolver.afterRead = nil
+        let next = PosterTrailer(type: "movie", id: "tt7654321", title: "Replacement")
+        YouTubeDirectResolver.afterRead = {
+            YouTubeDirectResolver.afterRead = nil
+            session.play(next, card: old, viewer: viewer, stillVisible: { true })
+        }
+        press()
+        await completed()
+        precondition(session.launch?.title == "Replacement" && MacPlayerHost.shared.owner == session.launch?.id,
+                     "the first end check cannot clear a second press on the same card")
+        session.close(session.launch!)
+        PosterTrailer.selectedID = nil
         let newer = PosterTrailer(type: "movie", id: "tt7654321", title: "Second")
         PosterTrailer.lookup = { _ in
             PosterTrailer.lookup = { _ in true }

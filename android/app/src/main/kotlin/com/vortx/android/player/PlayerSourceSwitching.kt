@@ -11,6 +11,7 @@ import com.vortx.android.model.MediaRef
 import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.mediaserver.serverAccessEnded
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SourceSortPolicy
@@ -138,6 +139,7 @@ internal data class PendingPlayerSourceSwitch(
     val authority: PlayerSourceSwitchAuthority,
     val source: StreamSource,
     val automatic: Boolean = false,
+    val verified: VerifiedEpisodeCopy? = null,
 ) {
     val sourceHandle: String = playerSourceHandle(source)
     val providerGesture = if (automatic) null else captureProviderGesture()
@@ -274,6 +276,37 @@ class PlayerSourceSwitchResolution internal constructor(
     }
 }
 
+/** One outer player sitting, including its launch episode. Never retain a URL, a decoder,
+ * or a position here. The authenticated resolver supplies the target's current saved clock. */
+internal class PresentedEpisodes {
+    private data class Seen(val owner: PlaybackContext.Owner, val revision: Long, val series: String,
+                            val video: String, val season: Int, val episode: Int)
+    private val shown = mutableSetOf<Seen>()
+
+    private fun Playable.seriesContext(): PlaybackContext? = playbackContext?.takeIf {
+        !isLive && !isTrailer && privateSession == null && it.type == "series" && it.nativeSessionRevision != null &&
+            it.owner.profileId.isNotBlank() && it.contentId.isNotBlank() && it.videoId.isNotBlank() &&
+            it.videoId == watchPartyVideoId
+    }
+
+    fun record(video: Playable, evidence: PlaybackStartupEvidence) {
+        if (!BingeQualityAdmission.rendersPicture(evidence)) return
+        val context = video.seriesContext() ?: return
+        if (!context.hasExplicitSeason || !context.hasExplicitEpisode) return
+        shown += Seen(context.owner, context.nativeSessionRevision ?: return, context.contentId, context.videoId,
+            context.season ?: return, context.episode ?: return)
+    }
+
+    fun contains(playing: Playable, target: Episode): Boolean {
+        val from = playing.seriesContext() ?: return false
+        return target.hasExplicitSeason && target.hasExplicitEpisode &&
+            Seen(from.owner, from.nativeSessionRevision ?: return false, from.contentId, target.id,
+                target.season, target.episode) in shown
+    }
+
+    fun clear() = shown.clear()
+}
+
 /**
  * Source-owned player state. [revision] changes only after a replacement has resolved successfully, so a
  * failed switch leaves the live engine and every keyed playback effect untouched. The accepted revision is
@@ -289,7 +322,18 @@ internal data class PlayerSourceSwitchState(
     val errorMessage: String? = null,
     val failedEpisode: Episode? = null,
     val failedEpisodeWasPick: Boolean = false,
+    val episodeResume: ManualEpisodeResume? = null,
+    val presentedEpisodes: PresentedEpisodes = PresentedEpisodes(),
 ) {
+    fun retryPosition(fallback: Long) = episodeResume?.protectedPositionMs ?: fallback.coerceAtLeast(0L)
+
+    // A resumed episode defers its opening seek to the first usable picture.
+    fun forEngine(resumeAt: Long): Playable = when {
+        episodeResume?.pending == true -> playable.copy(startPositionMs = 0L)
+        resumeAt >= 0L -> playable.copy(startPositionMs = retryPosition(resumeAt))
+        else -> playable
+    }
+
     val isSwitching: Boolean get() = pendingSwitch != null || pendingEpisodeSwitch != null
     val sessionKey: PlayerPlaybackSessionKey get() = PlayerPlaybackSessionKey(outerSessionId, playable, revision)
 }
@@ -600,8 +644,16 @@ internal fun beginPlayerSourceSwitch(
     source: StreamSource,
     authority: PlayerSourceSwitchAuthority,
     automatic: Boolean,
+): PlayerSourceSwitchState = beginPlayerSourceSwitch(state, source, authority, automatic, null)
+
+internal fun beginPlayerSourceSwitch(
+    state: PlayerSourceSwitchState,
+    source: StreamSource,
+    authority: PlayerSourceSwitchAuthority,
+    automatic: Boolean,
+    verified: VerifiedEpisodeCopy?,
 ): PlayerSourceSwitchState = if (state.playable.privateSession != null) state else state.copy(
-    pendingSwitch = PendingPlayerSourceSwitch(authority, source, automatic),
+    pendingSwitch = PendingPlayerSourceSwitch(authority, source, automatic, verified),
     pendingEpisodeSwitch = null,
     errorMessage = null,
 )
@@ -622,6 +674,21 @@ internal fun beginPlayerEpisodeSwitch(
     errorMessage = null,
 )
 
+/** Only the Retry button can capture a new Play, and only for the exact failed
+ * manual pick. A retry scheduled by recovery cannot reuse this authority. */
+internal fun beginPressedEpisodeRetry(
+    state: PlayerSourceSwitchState,
+    episode: Episode,
+    authority: PlayerSourceSwitchAuthority,
+    capture: () -> (() -> Boolean) = ::captureProviderGesture,
+): PlayerSourceSwitchState {
+    if (authority.outerSessionId != state.outerSessionId || state.failedEpisode != episode ||
+        state.isSwitching || state.playable.privateSession != null || state.playable.serverAccessEnded()) return state
+    val retry = beginPlayerEpisodeSwitch(state, episode, authority, retry = true)
+    val pending = retry.pendingEpisodeSwitch?.takeIf { it.manualPick } ?: return retry
+    return retry.copy(pendingEpisodeSwitch = pending.copy(providerGesture = capture()))
+}
+
 internal data class PlayerSourceSwitchCompletion(
     val state: PlayerSourceSwitchState,
     val requestAccepted: Boolean,
@@ -638,10 +705,23 @@ private fun PlayerSourceSwitchState.episodeFailed(pending: PendingPlayerEpisodeS
     copy(pendingEpisodeSwitch = null, failedEpisode = pending.episode, failedEpisodeWasPick = pending.manualPick,
         errorMessage = message)
 
-/**
- * Accept only the result for the pending episode. Success advances the session key and starts the new
- * episode from the top; failure keeps the current [Playable] and revision so playback continues.
- */
+/** A saved clock belongs to the resolved episode and its authenticated viewer. Never borrow the
+ * outgoing clock, a title-level offset, or a position from a different owner or episode. */
+private fun PendingPlayerEpisodeSwitch.resumeMs(state: PlayerSourceSwitchState, incoming: Playable): Long {
+    val outgoing = state.playable
+    if ((!manualPick && !state.presentedEpisodes.contains(outgoing, episode)) ||
+        incoming.isLive || incoming.isTrailer || incoming.startPositionMs <= 5_000L) return 0L
+    val from = outgoing.playbackContext ?: return 0L
+    val to = incoming.playbackContext ?: return 0L
+    if (to.owner.profileId.isBlank() || to.owner != from.owner || to.nativeSessionRevision == null ||
+        to.nativeSessionRevision != from.nativeSessionRevision || to.contentId.isBlank() ||
+        to.contentId != from.contentId || to.type != "series" || from.type != "series" ||
+        episode.id.isBlank() || to.videoId != episode.id || incoming.watchPartyVideoId != episode.id ||
+        to.season != null && to.season != episode.season || to.episode != null && to.episode != episode.episode) return 0L
+    return incoming.startPositionMs
+}
+
+/** Only a manual pick or a return to a shown episode can resume. A failed switch leaves the session intact. */
 internal fun completePlayerEpisodeSwitch(
     state: PlayerSourceSwitchState,
     pending: PendingPlayerEpisodeSwitch,
@@ -664,9 +744,11 @@ internal fun completePlayerEpisodeSwitch(
                     requestAccepted = true,
                 )
             } else {
+                val start = pending.resumeMs(state, resolution.playable)
                 PlayerEpisodeSwitchCompletion(
                     state = state.copy(
-                        playable = resolution.playable.copy(startPositionMs = 0L),
+                        playable = resolution.playable.copy(startPositionMs = start),
+                        episodeResume = start.takeIf { it > 0L }?.let(::ManualEpisodeResume),
                         currentSource = resolution.resolvedSource,
                         revision = state.revision + 1L,
                         pendingEpisodeSwitch = null,
@@ -764,9 +846,34 @@ internal fun acceptedEpisodeReplacement(
 internal fun StreamSource.sameAutomaticRelease(candidate: StreamSource): Boolean =
     addon.isNotBlank() && addon == candidate.addon && !bingeGroup.isNullOrBlank() && bingeGroup == candidate.bingeGroup
 
-internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean {
+/** The live player callback exposes one verified delivery only while its publication
+ * and language policy are current. Keep that authority on this pending switch alone. */
+internal class VerifiedEpisodeCopy(
+    private val before: PlayerSourceSwitchState,
+    private val offered: StreamSource,
+    private val current: () -> List<StreamSource>,
+) {
+    fun permits(state: PlayerSourceSwitchState, candidate: StreamSource): Boolean {
+        val from = before.currentSource ?: return false
+        val video = before.playable
+        return state.outerSessionId == before.outerSessionId && state.revision == before.revision &&
+            state.playable === video && state.currentSource === from && candidate === offered &&
+            video.inheritedAudioIntent?.requireDecodedMain == true && video.mountIdentity != null &&
+            !video.watchPartyVideoId.isNullOrBlank() && !video.isTorrent && !from.isTorrent && !candidate.isTorrent &&
+            !candidate.isUsenet && !candidate.url.isNullOrBlank() && candidate.url != from.url &&
+            from.addon.isNotBlank() && from.addon == candidate.addon && from.sourceInstallation != null &&
+            from.sourceInstallation === candidate.sourceInstallation && current().singleOrNull() == candidate
+    }
+}
+
+internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource): Boolean =
+    admitsAutomaticSource(candidate, null)
+
+internal fun PlayerSourceSwitchState.admitsAutomaticSource(candidate: StreamSource, verified: VerifiedEpisodeCopy?): Boolean {
     val current = currentSource ?: return false
-    if (playable.serverAccessEnded() || !current.sameAutomaticRelease(candidate)) return false
+    if (playable.serverAccessEnded()) return false
+    val admitted = verified?.permits(this, candidate) ?: current.sameAutomaticRelease(candidate)
+    if (!admitted) return false
     val preference = SeriesSourceSticky.Preference(
         current.addon, current.bingeGroup, playable.bingeQualityFloor ?: StreamRanking.knownResolution(current),
     )
@@ -795,7 +902,7 @@ internal fun completePlayerSourceSwitch(
         onSuccess = { resolution ->
             val incompatible = pending.automatic && (
                 (!state.playable.isTorrent && resolution.playable.isTorrent) ||
-                    !state.admitsAutomaticSource(pending.source)
+                    !state.admitsAutomaticSource(pending.source, pending.verified)
                 )
             if (resolution.playable.url.isBlank() || incompatible) {
                 resolution.discard()
@@ -804,6 +911,8 @@ internal fun completePlayerSourceSwitch(
                     requestAccepted = true,
                 )
             } else {
+                val opening = resolution.playable.episodeRetryStart(state.playable,
+                    state.retryPosition(latestPositionMs), state.episodeResume?.pending == true)
                 resolution.automaticSelection = pending.automatic
                 val replacement = resolution.playable
                     .atSourceSwitchPosition(latestPositionMs, state.playable)
@@ -818,7 +927,13 @@ internal fun completePlayerSourceSwitch(
                     )
                 PlayerSourceSwitchCompletion(
                     state = state.copy(
-                        playable = replacement,
+                        playable = when {
+                            opening != null -> replacement.copy(startPositionMs = opening)
+                            state.episodeResume?.protecting == true ->
+                                replacement.atSourceSwitchPosition(state.retryPosition(latestPositionMs), state.playable)
+                            else -> replacement
+                        },
+                        episodeResume = opening?.takeIf { it > 0L }?.let(::ManualEpisodeResume),
                         currentSource = pending.source,
                         revision = state.revision + 1L,
                         pendingSwitch = null,
@@ -884,7 +999,7 @@ internal suspend fun resolveAndApplyPlayerSourceSwitch(
         val state = currentState()
         if (state.playable.privateSession != null) return
         val binge = pending.automatic
-        if (binge && !state.admitsAutomaticSource(pending.source)) {
+        if (binge && !state.admitsAutomaticSource(pending.source, pending.verified)) {
             Result.failure(IllegalStateException("Choose another source to continue."))
         } else {
             withBingeTransport(binge && !state.playable.isTorrent) { resolver(pending.source) }
@@ -977,6 +1092,23 @@ internal suspend fun resolveAndApplyPlayerEpisodeSwitch(
     } finally {
         result.getOrNull()?.discard()
     }
+}
+
+/** A source retry can re-arm an unfinished jump only on the same owner's exact episode and cut.
+ * Null leaves the normal retry policy in charge. Zero discards an incompatible opening clock. */
+internal fun Playable.episodeRetryStart(outgoing: Playable, requestedMs: Long, pending: Boolean): Long? {
+    if (!pending) return null
+    val from = outgoing.playbackContext ?: return 0L
+    val to = playbackContext ?: return 0L
+    val server = playbackLease as? MediaServerPlayback
+    if (server != null && server.editionHandle.isNullOrBlank()) return 0L
+    if (requestedMs <= 5_000L || requestedMs != outgoing.startPositionMs || isTrailer || isLive ||
+        privateSession != null || outgoing.privateSession != null || from.owner.profileId.isBlank() ||
+        to.owner != from.owner || from.nativeSessionRevision == null || to.nativeSessionRevision != from.nativeSessionRevision ||
+        from.type != "series" || to.type != from.type || from.contentId.isBlank() || to.contentId != from.contentId ||
+        from.videoId.isBlank() || to.videoId != from.videoId || watchPartyVideoId != to.videoId ||
+        outgoing.watchPartyVideoId != from.videoId || to.season != from.season || to.episode != from.episode) return 0L
+    return atSourceSwitchPosition(requestedMs, outgoing).startPositionMs
 }
 
 /** Preserve the live offset within an edition. A different cut may have a different timeline. */

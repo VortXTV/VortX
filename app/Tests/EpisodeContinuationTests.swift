@@ -1367,6 +1367,37 @@ extension EpisodeContinuationTests {
             checkingAudioFor: "Example").flatMap(\.streams)
         check(noLinkPick == [fullWithUploader], "cached no-link clip yields to the full episode")
 
+        // One team often posts an episode with and without HDR. The kind being watched comes first and the other copy
+        // stays behind it, but the picture never costs the heard language.
+        for (watched, other) in [("", "HDR."), ("HDR.", ""), ("", "DV.HDR."), ("HDR.", "DV.HDR."), ("DV.HDR.", "HDR."), ("HLG.", "")] {
+            for release in ["watched", nil, "comet|torbox|"] {
+                func file(_ episode: Int, _ kind: String, _ language: String = "") -> CoreStream {
+                    let own = release.map { $0.hasSuffix("|") ? $0 + String(repeating: kind == watched ? "1" : "2", count: 39) + "\(episode)" : $0 }
+                    return row("Example.S01E0\(episode).\(language)2160p.WEB-DL.DDP5.1.\(kind)H.265-NTb.mkv", release: own,
+                               size: kind.isEmpty ? 5_000_000_000 : 7_400_000_000)
+                }
+                func order(_ language: String, _ rows: [CoreStream]) -> [CoreStream] {
+                    let current = file(1, watched, language)
+                    func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
+                        StreamRanking.rankedCandidates(groups, continuity: StreamRanking.signature(current), binge: current.behaviorHints?.bingeGroup,
+                            sticky: (addon, current.behaviorHints?.bingeGroup), stickyAuthoritative: false, preserveChosenRelease: true,
+                            desiredAudioLanguage: "en", qualityFloor: 1080, keepInstantSource: true, strictEpisode: true)
+                    }
+                    let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
+                    let cold = receipt(current, rows), pick = choice(current, release: current.behaviorHints?.bingeGroup)
+                    let found = rank(owner.automaticGroups([.init(id: base, addon: addon, streams: rows)], choice: pick, season: 1,
+                        episode: 2, directOnly: false, cold: cold, watching: current, checkingAudioFor: "Example"))
+                    return found.isEmpty ? cold.recoverDirectNext(video, choice: pick, rank: rank)?.candidates ?? [] : found
+                }
+                let same = file(2, watched), changed = file(2, other), name = "[\(release ?? "no group")] \(watched)"
+                check(order("", [same, changed]) == [same, changed] && order("", [changed, same]) == [same, changed],
+                      "\(name) goes on beside \(other) and keeps it as a second try")
+                check(order("", [changed]) == [changed], "\(name) plays \(other) when it is the only copy")
+                let heard = file(2, other, "ENGLISH.")
+                check(order("ENGLISH.", [file(2, watched, "GERMAN."), heard]).first == heard, "\(name) never costs the heard language")
+            }
+        }
+
         // A non-playable notice must not turn on per-file proof. The same
         // exact row is otherwise prepared by the instant preload.
         let currentGroup = "comet|torbox|" + String(repeating: "1", count: 40)

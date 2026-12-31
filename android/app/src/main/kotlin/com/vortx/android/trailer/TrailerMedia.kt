@@ -17,7 +17,7 @@ internal fun isTrailerPlaylist(raw: String): Boolean {
     return ".m3u8" in path || ".mpd" in path || "/api/manifest/" in path || "/hls_variant/" in path || "/hls_playlist/" in path
 }
 
-private fun URI.providerMedia(): Boolean {
+internal fun URI.providerMedia(): Boolean {
     val name = host?.lowercase() ?: return false
     return scheme.equals("https", true) && userInfo == null && port in listOf(-1, 443) && fragment == null &&
         (name == "googlevideo.com" || name.endsWith(".googlevideo.com"))
@@ -34,6 +34,7 @@ internal fun trailerMasterUrl(raw: String): Boolean {
 internal class TrailerMedia(
     private val open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
     private val proxy: (String, String, String) -> String? = VXTrailerProxy::proxied,
+    private val denied: (String) -> Boolean = VXTrailerProxy::denied,
 ) {
     private val refusals = TrailerRefusals()
 
@@ -43,28 +44,49 @@ internal class TrailerMedia(
         data object Refused : Selection
     }
 
-    suspend fun select(source: YouTubeDirectResolver.Resolved, title: String, remainingMs: Long): Selection {
+    suspend fun select(
+        source: YouTubeDirectResolver.Resolved, title: String, remainingMs: Long, manual: Boolean = false,
+    ): Selection {
         currentCoroutineContext().ensureActive()
+        // A separate Range probe may be refused even for an otherwise healthy stream.
+        // Trust the actual delivery result, declared durations and provider expiration only.
+        fun unavailable(track: String) = denied(track) ||
+            trailerExpired(track, source.trailerTime(android.os.SystemClock.elapsedRealtime()))
         val ua = source.userAgent
         val master = source.hlsManifestUrl
+        val alternate = source.manualFile?.takeIf { manual }
         if (master != null) {
             if (!trailerMasterUrl(master)) return Selection.Miss
-            if (refusals.denial(master) != null) return Selection.Refused
-            val budget = remainingMs.coerceIn(0L, 2_000L)
-            val rendition = withTimeoutOrNull(budget) {
-                withContext(Dispatchers.IO) { selectFromMaster(master, ua, source.hlsHeightCap, budget.toInt()) }
+            var blocked = refusals.denial(master) != null || manual && unavailable(master)
+            if (!blocked) {
+                val budget = remainingMs.coerceIn(0L, 2_000L)
+                val rendition = withTimeoutOrNull(budget) {
+                    withContext(Dispatchers.IO) { selectFromMaster(master, ua, source.hlsHeightCap, budget.toInt()) }
+                }
+                currentCoroutineContext().ensureActive()
+                blocked = refusals.denial(master) != null || rendition != null &&
+                    (refusals.denial(rendition) != null || manual && unavailable(rendition))
+                if (!blocked && rendition != null) {
+                    val playable = Playable(url = rendition, title = title, isTrailer = true, userAgent = ua)
+                    return Selection.Ready(if (!manual) playable else playable.copy(mountIdentity =
+                        TrailerDelivery(playable, refusals.Track(rendition), master = refusals.Track(master))))
+                }
             }
-            currentCoroutineContext().ensureActive()
-            if (refusals.denial(master) != null) return Selection.Refused
-            if (rendition != null) return Selection.Ready(
-                Playable(url = rendition, title = title, isTrailer = true, userAgent = ua),
-            )
+            // A denial never starts another lookup. Only an independently supplied manual
+            // file from the same response can still be considered, under its own checks.
+            if (blocked && alternate == null) return Selection.Refused
         }
-        if (source.videoUrl == master || isTrailerPlaylist(source.videoUrl) ||
-            source.audioUrl?.let(::isTrailerPlaylist) == true) return Selection.Miss
-        val video = proxy(source.videoUrl, "video/mp4", ua) ?: source.videoUrl
-        val audio = source.audioUrl?.let { proxy(it, "audio/mp4", ua) ?: it }
-        return Selection.Ready(Playable(url = video, title = title, isTrailer = true, audioUrl = audio, userAgent = ua))
+        val file = alternate ?: source
+        if (file.videoUrl == master || isTrailerPlaylist(file.videoUrl) ||
+            file.audioUrl?.let(::isTrailerPlaylist) == true)
+            return if (alternate == null) Selection.Miss else Selection.Refused
+        if (manual && (file.incompleteFile || !file.isMuxed && file.audioUrl == null ||
+                unavailable(file.videoUrl) || file.audioUrl?.let(::unavailable) == true)) return Selection.Refused
+        val video = proxy(file.videoUrl, "video/mp4", ua) ?: file.videoUrl
+        val audio = file.audioUrl?.let { proxy(it, "audio/mp4", ua) ?: it }
+        val playable = Playable(url = video, title = title, isTrailer = true, audioUrl = audio, userAgent = ua)
+        return Selection.Ready(if (!manual) playable else playable.copy(mountIdentity =
+            TrailerDelivery(playable, VXTrailerProxy.track(file.videoUrl), file.audioUrl?.let(VXTrailerProxy::track))))
     }
 
     private suspend fun selectFromMaster(url: String, agent: String, height: Int, timeout: Int): String? {

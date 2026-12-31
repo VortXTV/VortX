@@ -168,6 +168,7 @@ export interface PlayerControlsCtx {
   onShowSources?: () => boolean;
   onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
+  onViewerSeek?: (position: number) => void;
   speedMemory?: SpeedMemory;
   nightMemory?: NightMemory;
   live?: boolean;
@@ -198,7 +199,14 @@ export interface PlayerControlsCtx {
   /** The main browser player still owns a confirmed manual Next target. */
   systemNextAllowed?: (confirm: boolean) => boolean;
   /** A single episode's automatic advance. A retired source has no authority. */
-  autoAdvance?: { status(): "ready" | "stay" | "requested" | null; staying?(): boolean; stay(keepWarm?: boolean): void };
+  autoAdvance?: {
+    status(): "ready" | "stay" | "requested" | null;
+    interrupted?(): { position: number; duration: number } | undefined;
+    readyAfterFailure?(): boolean;
+    afterFailure?(): void;
+    staying?(): boolean;
+    stay(keepWarm?: boolean): void;
+  };
   upNext?: UpNext;
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
@@ -268,6 +276,7 @@ export interface PlayerController {
   manualSkip?(): boolean;
   /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
   atEpisodeEnd(next: () => void): void;
+  atEpisodeFailure?(): boolean;
   atFeatureEnd(): void;
   /** Remove listeners + timers. */
   dispose(): void;
@@ -519,6 +528,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const manualSeek = (time: number) => {
     if (replay) replay.manualSeek(time);
     else video.currentTime = time;
+    ctx.onViewerSeek?.(time);
   };
   const skipTo = (time: number) => {
     replay?.stopManual();
@@ -798,19 +808,50 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   nextButton?.addEventListener("click", requestNextEpisode);
   const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let upcoming: ReturnType<typeof mountUpNext> | undefined;
+  let failureSeconds = 0, failureTimer: number | undefined;
+  const cancelFailureTimer = () => {
+    if (failureTimer === undefined) return;
+    window.clearInterval(failureTimer);
+    failureTimer = undefined;
+    failureSeconds = 0;
+    document.removeEventListener("visibilitychange", cancelFailureTimer);
+    window.removeEventListener("pagehide", cancelFailureTimer);
+    renderStay();
+  };
+  const canAdvanceAfterFailure = () => !disposed && !mini?.active() && !panelOpen() && actions.panel.hidden &&
+    !stillWatching.isPrompting() && !document.pictureInPictureElement && !document.hidden &&
+    !!upcoming?.visible() && upcoming.root.isConnected && !upcoming.root.hasAttribute("inert") &&
+    !!ctx.autoAdvance?.readyAfterFailure?.();
+  const startFailureTimer = () => {
+    if (!canAdvanceAfterFailure()) return;
+    failureSeconds = 10;
+    failureTimer = window.setInterval(() => {
+      if (failureTimer === undefined) return;
+      if (!canAdvanceAfterFailure()) return cancelFailureTimer();
+      if (--failureSeconds > 0) return renderStay();
+      cancelFailureTimer();
+      ctx.autoAdvance?.afterFailure?.();
+    }, 1000);
+    document.addEventListener("visibilitychange", cancelFailureTimer);
+    window.addEventListener("pagehide", cancelFailureTimer);
+    renderStay();
+  };
   if (skipCorner && ctx.upNext && ctx.autoAdvance) {
     upcoming = mountUpNext(skipCorner, ctx.upNext, {
       clock(confirm) {
         if (confirm) skipSegments = ctx.refreshSkipTiming?.(true) ?? skipSegments;
         const state = ctx.autoAdvance?.status();
         if ((state !== "ready" && !(state === "stay" && upcoming?.held())) ||
-            !ownsVideo() || !onDemand() || video.seeking || video.error || previewTime !== null ||
-            stillWatching.isPrompting() || document.hidden || video.readyState < 2) return null;
+            !ownsVideo() || previewTime !== null || stillWatching.isPrompting() || document.hidden) return null;
+        const interrupted = ctx.autoAdvance?.interrupted?.();
+        if (interrupted) return { ...interrupted, paused: true, interrupted: true, failureSeconds };
+        if (!onDemand() || video.seeking || video.error || video.readyState < 2) return null;
         const position = video.currentTime;
         return { position, duration: video.duration, rate: video.playbackRate, ended: video.ended,
           paused: video.paused || video.readyState < 3,
           credits: skipSegments.some(s => s.kind === "credits" && position >= s.start && position < s.end) };
       },
+      cancelFailureTimer,
       hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
       restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
       sourcesOnly: !ctx.onRetryEpisode,
@@ -842,7 +883,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const dismissUpcoming = (action: "back" | "stay"): boolean => {
     if (upcoming?.visible()) {
       // Back leaves an ended file. Hiding its only recovery actions would strand the viewer.
-      if (action === "back" && video.ended) return false;
+      if (action === "back" && (video.ended || ctx.autoAdvance?.interrupted?.())) return false;
       if (action === "back" && activeSeg?.kind !== "credits" && cancelCountdown()) return true;
       return upcoming.dismiss();
     }
@@ -1098,7 +1139,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       host.querySelector<HTMLElement>(".pl-back")?.click();
     },
   });
-  const noteStillHere = () => stillWatching.noteInteraction();
+  const noteStillHere = () => { cancelFailureTimer(); stillWatching.noteInteraction(); };
   host.addEventListener("pointerdown", noteStillHere);
   document.addEventListener("keydown", noteStillHere);
   // One chained timeout, the same timer idiom as the rest of the controls; dispose stops the chain.
@@ -1855,6 +1896,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // listener; stopPropagation() alone does not prevent another listener on the same target from closing the
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
+    cancelFailureTimer();
     if (e.defaultPrevented) return;
     if (mini?.active()) {
       if (e.key === "Escape" && !editingKey(e) && !e.altKey && !e.ctrlKey && !e.metaKey &&
@@ -3112,7 +3154,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input[data-scene], input[data-together], input[data-picture]")).filter(btn =>
     !btn.disabled && !btn.hasAttribute("disabled") && !btn.closest("[hidden]") &&
-    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
+    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,.trailer-alternative,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
 
   const gamepad = ({ action, multiplier, repeat }: Pick<ControllerInputEvent, "action" | "multiplier" | "repeat">): boolean => {
@@ -3397,6 +3439,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         if (restore && ownsVideo()) { stage.focus({ preventScroll: true }); show(); }
       });
     },
+    atEpisodeFailure() {
+      if (!ownsVideo() || !upcoming || !ctx.onRetryEpisode) return false;
+      renderStay();
+      startFailureTimer();
+      return document.hidden || upcoming.visible();
+    },
     atEpisodeEnd(next: () => void) {
       stillWatching.atEpisodeEnd(next);
       renderStay();
@@ -3415,6 +3463,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       dropPreview();
       document.removeEventListener("visibilitychange", hidePreview);
       mini?.dispose();
+      cancelFailureTimer();
       upcoming?.dispose();
       document.removeEventListener("visibilitychange", renderStay);
       sound.dispose();

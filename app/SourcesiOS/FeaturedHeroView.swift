@@ -73,17 +73,10 @@ struct FeaturedHeroView: View {
     /// stops this ambient clip, not just reduced-motion.
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
 
-    /// The trailer presented full-screen IN-APP by the Trailer chip via the keyless WKWebView IFrame cover
-    /// (`TrailerEmbedCover`) - the iOS/Mac FALLBACK path only, used when the native `/yt` resolver is
-    /// unavailable (Lite build / no embedded server) but a YouTube id exists. Drives a cover.
-    @State private var trailerEmbed: TrailerEmbedLaunch?
-    /// The trailer presented full-screen IN-APP via the NATIVE libmpv/AVPlayer player - the PRIMARY full-trailer
-    /// path (owner FINAL architecture): the server's `/yt/{id}` resolver URL, else the 10s `/clip` mp4 as a last
-    /// resort. Native so nothing in the hero can show a YouTube error card or hand off to a browser (#103).
-    @State private var trailerPlay: TrailerNativeLaunch?
-    /// Transient "trailer is preparing" notice for the rare both-paths-out case (cold /clip AND no
-    /// YouTube id): a small auto-dismissing capsule over the hero, never the full source-error screen.
+    @Environment(\.trailerAutoplayCovered) private var trailerCovered
+    @State private var fullTrailer: ManualTrailerLaunch?
     @State private var trailerNotice = false
+    @State private var trailerTask: Task<Void, Never>?
     @State private var trailerNoticeTask: Task<Void, Never>?
     /// Dynamic dominant-color backdrop: the featured art's average color (PosterImageLoader.averageColor),
     /// painted as the band's BASE layer in place of flat canvas, so the load-in / fallback state and the
@@ -153,6 +146,9 @@ struct FeaturedHeroView: View {
     var body: some View {
         confinedHero
             .onAppear { model.setLightweightBrowsing(rendering.lightweight) }
+            .onDisappear { cancelTrailerLookup() }
+            .onValueChange(of: model.hero?.id) { _ in cancelTrailerLookup() }
+            .onValueChange(of: trailerCovered) { if $0 { cancelTrailerLookup() } }
             .onValueChange(of: rendering.lightweight) { model.setLightweightBrowsing($0) }
             .trailerExpandControl()
             .trailerIdleScope(fadesPage: fadesWhenIdle, onPlaying: model.setAudiblePreview)
@@ -198,8 +194,12 @@ struct FeaturedHeroView: View {
         // The rare "no trailer available right now" notice (both trailer paths out). A small capsule,
         // auto-dismissed by `showTrailerNotice`, so the Trailer chip never opens the source-error screen.
         .overlay(alignment: .bottom) {
-            if trailerNotice {
-                Text("Trailer is preparing, try again shortly")
+            if trailerTask != nil {
+                ProgressView("Loading trailer…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.bottom, Theme.Space.md).allowsHitTesting(false)
+            } else if trailerNotice {
+                Text("Trailer unavailable")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .padding(.horizontal, Theme.Space.md)
@@ -226,20 +226,8 @@ struct FeaturedHeroView: View {
             let tint = await PosterImageLoader.averageColor(requested.artwork)
             await MainActor.run { publishHeroTint(tint, for: requested) }
         }
-        // FALLBACK cover (iOS/Mac, no server): the keyless WKWebView IFrame, used only when the native /yt
-        // resolver is unavailable (Lite build) but a YouTube id exists. Fills the window on macOS too.
-        .platformFullScreenPlayerCover(item: $trailerEmbed) { launch in
-            TrailerEmbedCover(youTubeID: launch.youTubeID, title: launch.title, onClose: { trailerEmbed = nil })
-                .ignoresSafeArea()
-        }
-        // PRIMARY cover: the FULL trailer via the native /yt resolver (else the 10s /clip mp4) in libmpv/AVPlayer,
-        // so the hero can never show a YouTube error card. This is the owner FINAL full-trailer path.
-        .platformFullScreenPlayerCover(item: $trailerPlay) { launch in
-            PlayerScreen(url: launch.url, title: launch.title, headers: nil, resumeSeconds: 0,
-                         recordMeta: nil, isTrailer: true, audioSidecarURL: launch.audioSidecarURL,
-                         onClose: { trailerPlay = nil })
-                .id(launch.id)
-                .ignoresSafeArea()
+        .platformFullScreenPlayerCover(item: $fullTrailer, requiresVacancy: { _ in true }) { launch in
+            launch.player { fullTrailer = nil }.ignoresSafeArea()
         }
     }
 
@@ -264,7 +252,7 @@ struct FeaturedHeroView: View {
 
     /// Gate the whole preview, including the direct resolver and the decoder's reachability probe.
     private var heroTrailerBlockReason: String? {
-        if playbackGate.playerActive || trailerEmbed != nil || trailerPlay != nil { return "playback_active" }
+        if playbackGate.playerActive || fullTrailer != nil || trailerTask != nil { return "playback_active" }
         if !autoplayTrailers { return "autoplay_off" }
         if !RemoteConfig.snapshot.isFeatureOn("trailers", default: true) { return "remote_off" }
         return reduceMotion ? "reduce_motion" : nil
@@ -573,58 +561,58 @@ struct FeaturedHeroView: View {
         .padding(.top, Theme.Space.xs)
     }
 
-    /// The Trailer chip, shown only when the enriched hero carries a trailer whose `playableURL`
-    /// resolves (so the Lite build, with no proxy, auto-hides it the same way the detail page does).
-    /// Tapping it opens an explicit full-screen IN-APP player cover; it never autoplays inline.
+    private func cancelTrailerLookup() {
+        trailerTask?.cancel()
+        trailerTask = nil
+    }
+
+    private func playHeroTrailer(_ hero: FeaturedHeroItem) {
+        guard !trailerCovered, ManualTrailerLaunch.canPresent else { return }
+        model.noteInteraction()
+        cancelTrailerLookup()
+        let ticket = model.beginTrailerLookup()
+        let stationRevision = LiveStationPrivacy.shared.revision
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
+        let owner = PlaybackMutationTarget.capture(core: .shared)
+        func isCurrent() -> Bool {
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+                && owner.stillOwnsCurrentContext(core: .shared) && !playbackGate.playerActive
+                && model.hero?.id == hero.id && model.hero?.type == hero.type
+                && !trailerCovered && fullTrailer == nil && ManualTrailerLaunch.canPresent
+        }
+        trailerTask = Task { @MainActor in
+            defer {
+                if !Task.isCancelled { trailerTask = nil }
+                model.endTrailerLookup(ticket)
+            }
+            guard isCurrent() else { return }
+            let name = "\(hero.name) Trailer"
+            let localized = await iOSDetailView.preferredManualID(id: hero.id, type: hero.type)
+            guard isCurrent() else { return }
+            let launch = await iOSDetailView.resolveManualTrailer(
+                title: name, videoID: localized ?? hero.trailerYouTubeID,
+                page: (hero.id, hero.type, localized != nil), current: isCurrent
+            )
+            guard isCurrent() else { return }
+            if let launch {
+                fullTrailer = launch
+            } else {
+                if let clip = hero.clipURL, await TrailerClipProbe.isReady(clip) {
+                    guard isCurrent() else { return }
+                    fullTrailer = ManualTrailerLaunch(title: name, source: .player(clip, audio: nil))
+                } else if isCurrent() {
+                    showTrailerNotice()
+                }
+            }
+        }
+    }
+
     @ViewBuilder private func trailerButton(_ hero: FeaturedHeroItem) -> some View {
         let yt = hero.trailerYouTubeID
         if hero.clipURL != nil || (yt.map { !$0.isEmpty } ?? false) {
             Button {
-                let name = hero.name, clip = hero.clipURL, ytID = yt
-                let heroItem = hero, heroID = hero.id, heroType = hero.type
-                Task { @MainActor in
-                    // A6 (owner FINAL architecture): the Trailer BUTTON plays the FULL trailer ON DEMAND through
-                    // the app's own server route (server.js `/yt/:id`, InnerTube -> a direct stream) NATIVELY in
-                    // libmpv/AVPlayer - the SAME path our YouTube URL playback uses. The /clip mp4 is ONLY the 10s
-                    // ambient billboard loop, so it is the last-resort fallback here, never the primary.
-                    // D11 language pick: if the viewer prefers a non-English language and TMDB has a trailer in it,
-                    // use that localized id. Only a genuine preferred-language hit (matchedPreferred) overrides,
-                    // and only non-English prefs, so an English-default viewer keeps the default id. Fail-soft.
-                    var chosenYT = (ytID?.isEmpty == false) ? ytID : nil
-                    let prefs = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
-                    if !prefs.isEmpty {
-                        let pick = await TMDBClient.preferredTrailerPick(metaID: heroID, type: heroType, preferredLanguages: prefs)
-                        if pick.matchedPreferred, let localized = pick.key, !localized.isEmpty { chosenYT = localized }
-                    }
-                    let lang = TMDBClient.trailerLanguageBaseCode
-                    // 0) DEVICE-DIRECT FIRST (yt-direct): resolve the YouTube stream on the user's own IP
-                    //    (InnerTube from the app; a residential IP gets adaptive 1080p+, which plays in
-                    //    libmpv with the separate audio stream as an --audio-file sidecar). Fail-soft: a
-                    //    miss falls through to the /yt worker exactly as before.
-                    if let ytID2 = chosenYT,
-                       let resolved = await YouTubeDirectResolver.resolve(videoID: ytID2, maxHeight: 1080) {
-                        NSLog("[yt-direct] hero trailer button: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-                        trailerPlay = TrailerNativeLaunch(url: resolved.videoURL, title: "\(name) Trailer",
-                                                          audioSidecarURL: resolved.audioURL)
-                    }
-                    // 1) The FULL trailer via the native /yt resolver, played in the libmpv player cover.
-                    else if let ytID2 = chosenYT, let native = heroItem.nativeTrailerURL(youTubeID: ytID2, languageCode: lang) {
-                        NSLog("[yt-direct] hero trailer button: fallback-worker")
-                        trailerPlay = TrailerNativeLaunch(url: native, title: "\(name) Trailer")
-                    } else if let ytID2 = chosenYT {
-                        // 2) FALLBACK (iOS/Mac only, no server / Lite): the FULL YouTube trailer via the keyless
-                        //    IFrame embed cover.
-                        trailerEmbed = TrailerEmbedLaunch(youTubeID: ytID2, title: "\(name) Trailer")
-                    } else if let clip, await TrailerClipProbe.isReady(clip) {
-                        // 3) LAST RESORT: no YouTube id at all - play the 10s /clip mp4 in libmpv, but ONLY if it
-                        //    is actually warmed in R2 (a cold clip returns 404 clip_warming and libmpv would
-                        //    dead-end). The probe miss queues the worker's background extract for a later tap.
-                        trailerPlay = TrailerNativeLaunch(url: clip, title: "\(name) Trailer")
-                    } else {
-                        // 4) Nothing playable yet: a small transient notice, never the full source-error screen.
-                        showTrailerNotice()
-                    }
-                }
+                playHeroTrailer(hero)
             } label: {
                 // The secondary hero action rides VortX's warm liquid-glass material as a floating glass
                 // capsule (redesign mockup), next to the ember-filled primary. Appearance only: the tap
@@ -652,7 +640,7 @@ struct FeaturedHeroView: View {
         // The capsule is visual-only (allowsHitTesting false, no focus); speak it so a VoiceOver user who
         // tapped Trailer gets the same feedback instead of the tap appearing to do nothing.
         #if canImport(UIKit)
-        UIAccessibility.post(notification: .announcement, argument: "Trailer is preparing, try again shortly")
+        UIAccessibility.post(notification: .announcement, argument: String(localized: "Trailer unavailable"))
         #endif
         trailerNoticeTask?.cancel()
         trailerNoticeTask = Task { @MainActor in
@@ -997,22 +985,6 @@ private struct KenBurnsLayerHost: NSViewRepresentable {
     }
 }
 #endif
-
-/// Identifiable launch box for the hero Trailer chip's in-app IFrame cover (`platformFullScreenPlayerCover(item:)`).
-private struct TrailerEmbedLaunch: Identifiable {
-    let id = UUID()
-    let youTubeID: String
-    let title: String
-}
-
-/// Identifiable launch box for the hero Trailer chip's NATIVE libmpv player cover (#103, the /clip mp4 path).
-private struct TrailerNativeLaunch: Identifiable {
-    let id = UUID()
-    let url: URL
-    let title: String
-    /// yt-direct adaptive pair: the separate audio stream mpv mounts alongside a video-only `url`.
-    var audioSidecarURL: URL? = nil
-}
 
 #if os(macOS)
 /// Two-finger trackpad swipes page the home hero. The scroll-wheel monitor exists only while the pointer is

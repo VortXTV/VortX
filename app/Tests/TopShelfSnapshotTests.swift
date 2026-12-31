@@ -2333,6 +2333,43 @@ do {
     check(false, "disposable wide prune fixture failed: \(error)")
 }
 
+section("moving the wide folder into another container")
+
+do {
+    let shared = try disposableDirectory("wide-move-shared")
+    let own = try disposableDirectory("wide-move-own")
+    defer { for directory in [shared, own] { try? FileManager.default.removeItem(at: directory) } }
+    func fill(_ container: URL, _ names: [String]) throws -> [URL] {
+        let folder = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return try names.map { name in
+            let file = folder.appendingPathComponent(name, isDirectory: false)
+            try jpegBytes.write(to: file)
+            return file
+        }
+    }
+    func names(_ container: URL) -> [String] {
+        let folder = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+    }
+    let files = try fill(shared, ["a.jpg", "b.jpg", "c.part"])
+    let old = try fill(own, ["old.jpg"])
+    check(TopShelfSnapshot.moveWideArtwork(keeping: [files[0], files[1]], from: shared, to: own)
+            && names(own) == ["a.jpg", "b.jpg"] && !onDisk(files[0].deletingLastPathComponent()) && !onDisk(old[0]),
+          "only the named files arrive, what was there before is gone and the source folder is gone")
+    check(!TopShelfSnapshot.moveWideArtwork(keeping: [], from: shared, to: own) && names(own).isEmpty,
+          "with no source folder nothing arrives, and the destination is still emptied")
+
+    let stuck = try fill(shared, ["a.jpg"])
+    let parent = TopShelfSnapshot.storageDirectoryURL(inContainer: own)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+    check(!TopShelfSnapshot.moveWideArtwork(keeping: Set(stuck), from: shared, to: own) && !onDisk(stuck[0]) && names(own).isEmpty,
+          "a move the system refuses deletes the files instead of leaving them where others can read them")
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+} catch {
+    check(false, "disposable wide move fixture failed: \(error)")
+}
+
 section("a publication that runs no pass prunes to the wide files it names")
 
 do {

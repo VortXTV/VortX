@@ -76,20 +76,21 @@ class NextEpisodeArrivalTest {
             assertTrue(tag, WatchedRelease.observeEpisodeAudio(row))
             for (claim in listOf("MULTI", "Dual Audio", "Audio: und", "Audio: EN/FR"))
                 assertTrue(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
-            for (claim in listOf("DV", "Audio: dv")) {
-                assertFalse(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
-            }
+            assertTrue(WatchedRelease.observeEpisodeAudio(row.copy(description = "DV")))
+            assertFalse(WatchedRelease.observeEpisodeAudio(row.copy(description = "Audio: dv")))
             val french = row.copy(description = "Audio: fr")
             val video = Playable(french.url!!, "First", watchPartyVideoId = "one", mountIdentity = Any())
-            // A foreign file can report what actually played. It cannot claim an English handoff.
+            // A confirmed English track can contradict this label. It still needs decoder admission.
             assertTrue(WatchedRelease.observeEpisodeAudio(french))
-            assertNull(WatchedRelease.capture(french, video, 2160, "en", 2L))
+            val heard = requireNotNull(WatchedRelease.capture(french, video, 2160, "en", 2L))
+            assertEquals("en", heard.language)
+            assertTrue(heard.observedOnly)
             assertNotNull(WatchedRelease.capture(french, video, 2160, "fr", 2L))
         }
-        for (tag in listOf("DV+ENG", "MULTI.DV")) {
+        for (tag in listOf("DV+ENG", "MULTI.DV", "EN.DV", "DV.EN")) {
             assertTrue(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))
         }
-        for (tag in listOf("EN.DV", "DV.EN", "DV.FR", "Audio.DV", "FR")) {
+        for (tag in listOf("DV.FR", "Audio.DV", "FR")) {
             assertFalse(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))
         }
     }
@@ -577,5 +578,39 @@ class NextEpisodeArrivalTest {
             assertFalse(exact(partial.copy(groups = listOf(group.copy(streams = listOf(row))))))
         }
         assertFalse(partial.readyForAdvance(target, installation) { null })
+    }
+
+    @Test fun aMissingGroupCanPrepareAndClaimANewEpisodeWithoutReadingItsChangedDelivery() = runBlocking {
+        val detail = MetaDetail("series", MediaType.SERIES, "Show", videos = listOf(Episode("one", "First", 1, 1), target))
+        val first = direct(1).copy(bingeGroup = null)
+        val playing = Playable(first.url!!, "First", watchPartyVideoId = "one", mountIdentity = Any())
+        val release = requireNotNull(WatchedRelease.capture(first, playing, 2160, null, 2L))
+        val playback = "api/v1/debrid/playback/config/-/FHBlQSmsecond"
+        for (delivery in listOf("cdn.invalid/media", "video.invalid/$playback", "cdn.invalid/$playback")) {
+            val candidate = direct(2).let { it.copy(url = "https://$delivery/" + it.filename) }
+            val published = listOf(group.copy(streams = listOf(candidate)))
+            val context = PlaybackContext(PlaybackContext.Owner("owner", true), detail.id, target.id, detail.type.id,
+                target.season, target.episode, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 1L)
+            val preparation = Preparation(context = context) {
+                emit(partial.copy(groups = published, selectionReady = true, loaded = 4, terminal = true))
+            }.apply { groups = published }
+            val slot = PreparedEpisodeSlot<Int>({ it == 1 })
+            val reading = SourcePrefsSnapshot.DEFAULT.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+            assertTrue(slot.prepare(slot.begin(1), target.id, preparation, choose = { null },
+                completeChoice = PreparedEpisodeSlot.CompleteChoice({ raw ->
+                    release.freshEpisode(raw, raw, detail, target, reading, false, UsenetReleaseMemory.Snapshot.EMPTY) { false }
+                        .flatMap { it.streams }
+                }) { row, video -> video.matchesDirectEpisode(row, target, detail, preparation.owner) }))
+            requireNotNull(slot.peek(target.id)).use { prepared ->
+                assertEquals("batch", prepared.completePublication)
+                assertEquals(candidate, prepared.source)
+                assertEquals(1, preparation.resolves)
+                NextVideoSlot(prepared.episodeId, prepared.playable, candidate.videoSize, group.base,
+                    connection = { _, _ -> error("unexpected delivery read") }).use { video ->
+                    assertNull(video.start(this, playing, 180_000, 540_000, "VortX", true) { true })
+                }
+                assertSame(prepared, slot.claim(target.id)?.episode)
+            }
+        }
     }
 }

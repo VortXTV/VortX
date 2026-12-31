@@ -1,11 +1,12 @@
-import { trailerPicture } from "../lib/trailerPlayback";
+import { trailerPicture, validTrailerID } from "../lib/trailerPlayback";
 import { networkUse, watchNetworkUse } from "../lib/networkUse";
 import { captureTrailerCard } from "../lib/cardmenu";
 import { expandTrailer } from "./expandedTrailer";
 import { autoplayTrailerUrl } from "../lib/autoplayTrailer";
+import { backendTrailerVideoUrl } from "../lib/trailer";
 import { nativePlaybackOwned } from "../lib/desktop";
-import { readPlayerVolume, remoteSound, VOL_KEY } from "../lib/playerVolume";
-import { soundSession, soundLimit } from "../lib/nightSound";
+import { canAdjustVolume, readPlayerVolume, remoteSound, VOL_KEY } from "../lib/playerVolume";
+import { soundAt, soundLimit, soundSession, soundSettings } from "../lib/nightSound";
 import { viewerLocal } from "../lib/viewerLocal";
 import { type Settings, getSettings, onBrowserPermissionsChange, onSettingsChange, updateSettings } from "../lib/settings";
 import type { MetaItem } from "../lib/types";
@@ -149,7 +150,13 @@ export function previewFeatured(host: HTMLElement, item: MetaItem, current: () =
   // These listeners belong to the selection, not its disposable player. They
   // must still see Back or a returning window when no video remains mounted.
   const refresh = () => { if (blocked()) release(); else restore(); };
-  const suspend = () => { suspended = true; release(); };
+  const suspend = (event: Event) => {
+    // Focusing the cross-origin player blurs the parent window too.
+    if (event.type === "blur" && document.hasFocus?.() && document.activeElement &&
+        document.activeElement === host.querySelector("#featured-expanded .trailer-frame")) return;
+    suspended = true;
+    release();
+  };
   const resume = () => { suspended = false; refresh(); };
   let wasCovered = covered(host);
   const overlay = typeof MutationObserver !== "undefined" ? new MutationObserver(() => {
@@ -222,7 +229,8 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
     !document.pictureInPictureElement && !nativePlaybackOwned() && current();
   let timer: number | undefined;
   let video: HTMLVideoElement | undefined;
-  const sound = soundSession(viewerLocal("night-sound"), () => { if (video) lowerVolume(video); });
+  const volumeOwner = viewerLocal("night-sound");
+  const sound = soundSession(volumeOwner, () => { if (video) lowerVolume(video); });
   let mute: HTMLButtonElement | undefined;
   let expand: HTMLButtonElement | undefined;
   let layer: HTMLElement | undefined;
@@ -436,12 +444,20 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
 
   function offerExpansion(container: HTMLElement, clip: HTMLVideoElement, url: string) {
     const source = clip.currentSrc;
-    const sameSource = () => visible() && clip.isConnected && clip.src === url && clip.currentSrc === source && !clip.ended;
+    const sameSource = () => visible() && clip.isConnected &&
+      (expanded?.embedded || (clip.src === url && clip.currentSrc === source && !clip.ended));
     const canHear = () => {
-      if (!soundAllowed || !hasAudio(clip) || getSettings("permissions").trailerAutoplaySound !== true || clip.volume <= 0) return false;
+      if (!soundAllowed || (!expanded?.embedded && !hasAudio(clip)) ||
+          getSettings("permissions").trailerAutoplaySound !== true || clip.volume <= 0) return false;
       const saved = previewVolume();
       if (!saved || saved.muted === true || saved.volume === 0) return false;
       return saved.volume === undefined || clip.volume <= saved.volume;
+    };
+    const mayTransferSound = () => {
+      // Read again at failure. A storage notice or the next scheduled sound change can still be queued.
+      const saved = previewVolume(), settings = soundSettings(volumeOwner);
+      return !!saved && !saved.muted && (saved.volume ?? 1) === 1 && !!settings &&
+        soundLimit(soundAt(settings.value, sound.choice())) === 1 && canAdjustVolume() && canHear();
     };
     const button = expand = document.createElement("button");
     button.type = "button";
@@ -451,7 +467,7 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
     button.setAttribute("aria-haspopup", "dialog");
     const back = () => {
       if (!expanded) return;
-      if (networkUse().pauseTrailers || !sameSource() || clip.paused) return stop();
+      if (expanded.embedded || networkUse().pauseTrailers || !sameSource() || clip.paused) return stop();
       expanded.dispose();
       expanded = undefined;
       host.classList.remove("preview-expanded");
@@ -466,7 +482,12 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       releaseOverlay?.();
       releaseOverlay = undefined;
       host.classList.add("preview-expanded");
-      expanded = expandTrailer(container, clip, item.name, sameSource, canHear, back, failed);
+      // A language/title selection does not identify the cut. Only a fixed video key
+      // with the same loaded source can carry its position to the official iframe.
+      const key = url.slice(-11);
+      const exact = source === url && validTrailerID(key) && url === backendTrailerVideoUrl(key);
+      expanded = expandTrailer(container, clip, item.name, sameSource, canHear, back, failed,
+        exact ? { id: key, allowed: mayTransferSound } : undefined);
     });
     host.querySelector(".featured-actions")?.appendChild(button);
   }
@@ -484,8 +505,10 @@ function mountPreview(host: HTMLElement, item: MetaItem, current: () => boolean,
       clip.setAttribute("aria-hidden", "true");
       clip.playsInline = true;
       clip.disablePictureInPicture = true;
-      clip.addEventListener("error", failed, { once: true });
-      clip.addEventListener("ended", stop, { once: true });
+      clip.addEventListener("error", () => {
+        if (!expanded?.recover()) failed();
+      }, { once: true });
+      clip.addEventListener("ended", () => { if (!expanded?.embedded) stop(); }, { once: true });
       const saved = previewVolume();
       clip.muted = true;
       if (getSettings("permissions").trailerAutoplaySound !== true || !saved || saved.muted === true || saved.volume === 0) silence();

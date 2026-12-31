@@ -1,5 +1,68 @@
 import SwiftUI
 
+#if !os(tvOS)
+/// An explicit trailer never writes viewing progress. Keep the exact selected
+/// video in the interactive player when a direct track has a refused end.
+struct ManualTrailerLaunch: Identifiable {
+    enum Source: Equatable {
+        case player(URL, audio: URL?)
+        case embed(String)
+    }
+    let id = UUID()
+    let title: String
+    let source: Source
+    // A complete official cut can fall back to the host. If the host refuses
+    // embedding, an incomplete direct pair is offered only as a preview.
+    var fallback: Source?
+
+    @MainActor static var canPresent: Bool {
+        guard !FullscreenPlaybackGate.shared.playerActive else { return false }
+        #if os(macOS)
+        return MacPlayerHost.shared.content == nil
+        #else
+        return true
+        #endif
+    }
+
+    @MainActor static func checked(title: String, url: URL, audio: URL?, videoID: String?,
+                                   current: @MainActor () -> Bool) async -> Self? {
+        guard current() else { return nil }
+        if let videoID, await YouTubeDirectResolver.stopsEarly(url) {
+            guard current() else { return nil }
+            return Self(title: title, source: .embed(videoID), fallback: .player(url, audio: audio))
+        }
+        guard current() else { return nil }
+        return Self(title: title, source: .player(url, audio: audio), fallback: videoID.map(Source.embed))
+    }
+
+    @MainActor @ViewBuilder func player(onClose: @escaping () -> Void) -> some View {
+        ManualTrailerPlayer(launch: self, onClose: onClose).id(id)
+    }
+}
+
+/// Keep the cover in place through one change of player. A refused embed
+/// never automatically starts the same short rendition from the beginning.
+private struct ManualTrailerPlayer: View {
+    let launch: ManualTrailerLaunch
+    let onClose: () -> Void
+    @State private var switched = false
+
+    var body: some View {
+        let source = switched ? (launch.fallback ?? launch.source) : launch.source
+        let canSwitch = !switched && launch.fallback != nil
+        switch source {
+        case let .player(url, audio):
+            PlayerScreen(url: url, title: launch.title, headers: nil, resumeSeconds: 0,
+                         recordMeta: nil, isTrailer: true, audioSidecarURL: audio,
+                         onTrailerStartFailure: canSwitch ? { switched = true } : nil, onClose: onClose)
+        case let .embed(videoID):
+            TrailerEmbedCover(youTubeID: videoID, title: launch.title, onClose: onClose,
+                              onPreview: canSwitch ? { switched = true } : nil)
+        }
+    }
+}
+#endif
+
 /// One pending gesture per shell, even when two different posters are pressed.
 @MainActor final class PosterTrailerSession: ObservableObject {
     @Published private(set) var pending: UUID?
@@ -7,16 +70,17 @@ import SwiftUI
     #if os(tvOS)
     weak var presenter: PlayerPresenter?
     #else
-    @Published var launch: PosterTrailer.Playback?
+    @Published var launch: ManualTrailerLaunch?
 
-    func player(_ playback: PosterTrailer.Playback) -> some View {
-        PlayerScreen(url: playback.url, title: playback.title, headers: nil, resumeSeconds: 0,
-                     recordMeta: nil, isTrailer: true, audioSidecarURL: playback.audio,
-                     onClose: { [weak self] in self?.close(playback) })
+    func player(_ playback: ManualTrailerLaunch) -> some View {
+        playback.player { [weak self] in self?.close(playback) }
             .id(playback.id).ignoresSafeArea()
+            #if os(macOS)
+            .onDisappear { [weak self] in self?.close(playback) }
+            #endif
     }
 
-    func close(_ playback: PosterTrailer.Playback) {
+    func close(_ playback: ManualTrailerLaunch) {
         guard launch?.id == playback.id else { return }
         #if os(macOS)
         MacPlayerHost.shared.dismiss(owner: playback.id)
@@ -79,9 +143,11 @@ import SwiftUI
         let generation = presenter.requestGeneration
         #endif
         let stationRevision = LiveStationPrivacy.shared.revision
+        let revision = FullscreenPlaybackGate.shared.presentationRevision
         let permitted: @MainActor @Sendable () -> Bool = { [weak self] in
             guard let self, !Task.isCancelled, stillVisible(), stationRevision == LiveStationPrivacy.shared.revision,
                   viewer.stillOwnsCurrentContext(core: .shared), Self.permitted(.shared),
+                  revision == FullscreenPlaybackGate.shared.presentationRevision,
                   !FullscreenPlaybackGate.shared.playerActive else { return false }
             #if os(tvOS)
             return self.presenter?.requestGeneration == generation && self.presenter?.request == nil
@@ -101,18 +167,40 @@ import SwiftUI
         }
         work = Task { @MainActor [weak self] in
             let playback = await title.resolve(sources: endpoints, current: current)
+            #if os(tvOS)
+            let opening = await TrailerOpening.choose(playback?.url, youTubeID: playback?.youTubeID, current: current)
+            if opening != .abandoned { playback?.report(opening: opening.rawValue) }
+            let selection = playback
+            #else
+            var selection: ManualTrailerLaunch?
+            if let playback {
+                selection = await ManualTrailerLaunch.checked(title: playback.title, url: playback.url,
+                                                              audio: playback.audio, videoID: playback.youTubeID,
+                                                              current: current)
+                if current(), let selection {
+                    if case .embed = selection.source {
+                        playback.report(opening: "embed")
+                    } else {
+                        playback.report(opening: "whole")
+                    }
+                }
+            }
+            #endif
             guard let self, !Task.isCancelled, self.pending == card else { return }
             defer { self.work = nil; self.pending = nil }
             guard current() else { return }
-            guard let playback else {
+            guard let playback = selection else {
                 VXProbe.log("trailer", "poster lookup unavailable")
                 self.unavailable = true
                 return
             }
             VXProbe.log("trailer", "poster playback requested")
             #if os(tvOS)
+            guard opening.plays else { return }
+            let stopsEarly = opening == .firstMinute
             presenter.request = PlaybackRequest(url: playback.url, title: playback.title, isTrailer: true,
-                                                trailerYouTubeID: playback.youTubeID, audioSidecarURL: playback.audio)
+                                                trailerYouTubeID: stopsEarly ? nil : playback.youTubeID,
+                                                trailerStopsEarly: stopsEarly, audioSidecarURL: playback.audio)
             #else
             self.launch = playback
             #if os(macOS)

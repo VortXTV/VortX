@@ -3,21 +3,25 @@ package com.vortx.android.profile
 import android.content.Context
 import android.content.SharedPreferences
 import com.vortx.android.data.ContinueWatchingOwner
-import com.vortx.android.model.MetaItem
-import com.vortx.android.model.SourceInstallation
-import com.vortx.android.sources.SourcePinOrigin
+import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Playable
+import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.sources.SourcePinOrigin
+import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.sync.RevisionContext
 import com.vortx.android.ui.viewmodel.EpisodeSourceSettlement
 import com.vortx.android.ui.viewmodel.awaitRememberedPublication
+import com.vortx.android.ui.viewmodel.continueWatchingSources
 import com.vortx.android.ui.viewmodel.currentRememberedSource
 import com.vortx.android.ui.viewmodel.missingDirectRelease
+import com.vortx.android.ui.viewmodel.orderedForUpNext
 import com.vortx.android.ui.viewmodel.renewedDirectSource
-import com.vortx.android.sync.RevisionContext
 import java.io.File
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -47,6 +51,263 @@ class LastStreamStoreAccountOwnerTest {
     // A new process: nobody is confirmed as the owner yet.
     @Before fun launch() = LastStreamStore.resetOwnerForTest()
     @After fun quit() = LastStreamStore.resetOwnerForTest()
+
+    @Test fun upNextUsesThePresentedEditionAcrossSignedUrlRenewalWithoutReplayingTheOldLink() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json?config=fixture-a"
+        val before = "tt0001:1:1"
+        val episode = Episode("tt0001:1:2", "Two", 1, 2)
+        val installed = SourceInstallation()
+        fun group(rows: List<StreamSource>, configured: String = base): StreamGroup {
+            val descriptor = JSONObject().put("transportUrl", configured).put("manifest", JSONObject().put("name", "Same"))
+            val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(configured)
+            return StreamGroup("Same", rows, configured, origin)
+        }
+        fun row(n: Int, team: String, key: String, tags: String = "1080p.WEB-DL", text: String? = null): StreamSource {
+            val name = "Show.S01E0$n.$tags.DDP5.1.H.264-$team.mkv"
+            val expires = if (n == 1) 1L else 4_102_444_800L
+            return StreamSource(key, "Same", "[TB+] " + tags.substringBefore('.'), description = text,
+                filename = name, bingeGroup = "addon.id|1080p|WEB-DL", sourceInstallation = installed,
+                url = "https://media.invalid/api/v1/debrid/playback/$key/-/stamp/opaque/$name?sig=secret-$key&expires=$expires",
+                nativePlaybackToken = "current-$key")
+        }
+        fun present(team: String) {
+            val previous = row(1, team, "previous")
+            val played = Playable(previous.url!!, "Show", watchPartyVideoId = before,
+                mediaRef = MediaRef(true, "tt0001", season = 1, episode = 1))
+            store().saveReady("tt0001", MediaType.SERIES, played, previous, null, null, "presented",
+                listOf(group(listOf(previous))))
+        }
+        present("NTb")
+        val exact = row(2, "NTb", "fresh")
+        fun choose(vararg rows: StreamSource, owner: String = before, configured: String = base,
+                   pin: Boolean = false, reading: SourcePrefsSnapshot = SourcePrefsSnapshot.DEFAULT): List<StreamSource> {
+            val prior = store().load("tt0001", MediaType.SERIES)
+            val choices = continueWatchingSources(null, rows.first(), rows.toList(), 1080, episode)
+            return choices.orderedForUpNext(prior, owner, episode, listOf(group(rows.toList(), configured)), profile, reading, pin)
+        }
+        for (rival in listOf(row(2, "FLUX", "different"), row(2, "FLUX", "higher", "2160p.WEB-DL"),
+            row(2, "Rival", "disc", "1080p.BluRay.REMUX"), row(2, "FLUX", "atmos", "1080p.WEB-DL.Atmos")))
+            assertEquals(exact, choose(rival, exact).first())
+        val rival = row(2, "FLUX", "rival")
+        val proxy = exact.copy(url = exact.url!!.replace("/debrid/playback/", "/proxy/"))
+        assertEquals(proxy, choose(rival, proxy).first())
+        val resume = store().load("tt0001", MediaType.SERIES)
+        val replacement = exact.copy(sourceInstallation = SourceInstallation())
+        val installations = listOf(group(listOf(exact)), group(listOf(replacement), base + "-changed"))
+        assertEquals(LastStreamStore.UpNextMatch.TEAM,
+            resume!!.upNextMatch(exact, installations, profile, episode.season, episode.episode))
+        assertEquals(LastStreamStore.UpNextMatch.OTHER,
+            resume.upNextMatch(replacement, installations, profile, episode.season, episode.episode))
+        assertEquals(rival, listOf(rival, exact).orderedForUpNext(resume, null, episode,
+            listOf(group(listOf(rival, exact))), profile, SourcePrefsSnapshot.DEFAULT, false).first())
+        assertEquals(rival, choose(rival, exact, pin = true).first())
+        assertEquals(rival, choose(rival, exact, reading = SourcePrefsSnapshot.DEFAULT.copy(useAddonOrder = true)).first())
+        assertEquals(rival, choose(rival, exact, owner = episode.id).first())
+        assertEquals(rival, choose(rival, exact, owner = "other").first())
+        assertEquals(rival, choose(rival, exact, configured = base + "-changed").first())
+        assertEquals(rival, choose(rival, exact.copy(sourceInstallation = null)).first())
+        assertEquals(listOf(rival), choose(rival, exact.copy(url = exact.url + "&episode=3")))
+        assertEquals(listOf(rival), choose(rival, row(2, "NTb", "low", "720p.WEB-DL")))
+        val torrent = exact.copy(isTorrent = true, url = null, infoHash = "a".repeat(40))
+        assertEquals(listOf(rival), choose(rival, torrent.copy(title = "P2P 1080p")))
+        assertEquals(rival, choose(rival, torrent).first())
+        assertEquals(listOf(rival), choose(rival, exact.copy(url = exact.url!!.replace("4102444800", "1"))))
+        val english = row(2, "NTb", "english", text = "Audio: English")
+        val french = row(2, "NTb", "french", text = "Audio: French")
+        val preferred = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+        fun checkVoices(heard: Boolean) {
+            val failures = mutableListOf<String>()
+            for (word in listOf("German", "French", "Italian", "Hindi")) {
+                val foreign = row(2, "NTb", "foreign", text = "Audio: $word")
+                val otherForeign = row(2, "FLUX", "other", text = "Audio: $word")
+                val suitable = listOf(rival, rival.copy(description = "Audio: English"), rival.copy(description = "MULTi"))
+                for (candidate in suitable) {
+                    if (choose(foreign, candidate, reading = preferred).firstOrNull() != candidate) failures += "$word first"
+                    if (choose(otherForeign, foreign, candidate, reading = preferred).firstOrNull() != candidate)
+                        failures += "$word budget"
+                }
+                if (choose(otherForeign, foreign, reading = preferred) != listOf(foreign)) failures += "$word fallback"
+                if (choose(otherForeign, reading = preferred).isNotEmpty()) failures += "$word alternate"
+                if (choose(otherForeign, reading = preferred, pin = true).isNotEmpty()) failures += "$word pinned"
+                if (choose(otherForeign, foreign, rival, reading = preferred.copy(preferredAudioOnly = true)) != listOf(rival))
+                    failures += "$word strict"
+            }
+            val unlabelled = rival.copy(filename = null, url = "https://media.invalid/download/opaque")
+            val keep = preferred.copy(preferredAudioOnly = true)
+            if (choose(unlabelled, french, reading = keep) != listOf(unlabelled)) failures += "unknown without filename"
+            if (choose(unlabelled.copy(description = "Audio: French"), exact, reading = keep) != listOf(exact))
+                failures += "foreign without filename"
+            val voice = row(2, "FLUX", "fitting", text = "Audio: English")
+            val mixed = row(2, "NTb", "mixed", text = "MULTi")
+            val order = listOf(english, exact, mixed, voice, rival, french)
+            val shuffled = listOf(french, rival, voice, exact, mixed, english)
+            if (choose(*shuffled.toTypedArray(), reading = preferred) != order) failures += "five ranks"
+            if (choose(french, voice, exact, reading = preferred).firstOrNull() != exact) failures += "watched before other"
+            if (choose(french, voice, rival, reading = preferred.copy(audioLanguages = listOf("fr"))).firstOrNull() !=
+                (if (heard) voice else french)) failures += "active preference"
+            assertTrue("heard=$heard $failures", failures.isEmpty())
+        }
+        checkVoices(false)
+        store().saveProgress("tt0001", "presented", 15_000L, true, "eng")
+        store().saveProgress("tt0001", "retired", 16_000L, true, "fr")
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        checkVoices(true)
+        assertEquals(listOf(english, exact, french), choose(french, exact, english))
+        val strict = SourcePrefsSnapshot.DEFAULT.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+        assertEquals(listOf(rival), choose(french, rival, reading = strict))
+        assertEquals(emptyList<StreamSource>(), choose(french, reading = strict))
+        assertEquals(french, choose(french).single())
+        val raw = prefs.all.values.joinToString()
+        assertFalse(raw.contains("secret-previous") || raw.contains("current-previous") ||
+            raw.contains("fixture-a") || raw.contains("Show.S01E01"))
+        LastStreamStore.activateAccount("account-b")
+        assertEquals(rival, choose(rival, exact).first())
+        LastStreamStore.activateAccount("account-a")
+        profile = "child"
+        assertEquals(rival, choose(rival, exact).first())
+        profile = UserProfile.OWNER_ID
+        val viewer = ContinueWatchingOwner(profile, "slot", "account.account-a", true, 1)
+        val stale = requireNotNull(store().observeMembership(viewer))
+        present("FLUX")
+        stale(emptyList())
+        assertEquals(rival, choose(exact, rival).first())
+        assertEquals(rival, choose(rival).single())
+        requireNotNull(store().observeMembership(viewer))(listOf(MetaItem("tt0001", MediaType.SERIES, "Show")))
+        requireNotNull(store().observeMembership(viewer))(emptyList())
+        assertNull(store().load("tt0001", MediaType.SERIES))
+        assertEquals(exact, choose(exact, rival).first())
+    }
+
+    @Test fun upNextRemembersTheTeamAndProvenFormatAcrossSparseLabelsAndRestart() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json?config=fixture-a"
+        val descriptor = JSONObject().put("transportUrl", base).put("manifest", JSONObject().put("name", "Same"))
+        val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(base)
+        val installed = SourceInstallation()
+        val before = "tt0001:1:1"
+        val target = Episode("tt0001:1:2", "Two", 1, 2)
+        val preferred = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+        val strict = preferred.copy(preferredAudioOnly = true)
+        fun group(rows: List<StreamSource>) = StreamGroup("Same", rows, base, origin)
+        fun row(key: String, file: String, badge: String = "[TB+]", family: String? = "fixed") =
+            StreamSource(key, "Same", "$badge 1080p", filename = file, bingeGroup = family, sourceInstallation = installed,
+                url = "https://media.invalid/files/$file?sig=private-$key", nativePlaybackToken = "current-$key")
+        fun watch(file: String, badge: String = "[TB+]", year: Int? = null, family: String? = "fixed") {
+            val previous = row("watched", file, badge, family)
+            val played = Playable(previous.url!!, "Show", watchPartyVideoId = before,
+                mediaRef = MediaRef(true, "tt0001", season = 1, episode = 1, year = year))
+            store().saveReady("tt0001", MediaType.SERIES, played, previous, null, null, "mounted",
+                listOf(group(listOf(previous))), dialogue = "eng")
+            LastStreamStore.resetOwnerForTest()
+            LastStreamStore.activateAccount("account-a")
+        }
+        fun order(vararg rows: StreamSource, reading: SourcePrefsSnapshot = preferred): List<String> {
+            val prior = store().load("tt0001", MediaType.SERIES)
+            return continueWatchingSources(null, rows.first(), rows.toList(), null, target)
+                .orderedForUpNext(prior, before, target, listOf(group(rows.toList())), profile, reading, false)
+                .map { it.id }
+        }
+
+        for ((mode, other) in listOf("" to "HDR10.", "HDR10." to "", "DV.HDR10." to "HDR10.", "HDR10." to "DV.HDR10.")) {
+            fun file(n: Int, picture: String, speech: String = "") = "Show.S01E0$n.${speech}1080p.WEB-DL.${picture}x265-NTb.mkv"
+            watch(file(1, mode))
+            val same = row("same", file(2, mode))
+            val changed = row("changed", file(2, other))
+            assertEquals(listOf("same", "changed"), order(changed, same))
+            assertEquals(listOf("same", "changed"), order(same, changed))
+            assertEquals(listOf("changed"), order(changed))
+            assertEquals(listOf("changed", "same"), order(changed, same, reading = preferred.copy(useAddonOrder = true)))
+            assertEquals(listOf("heard", "dub"), order(row("dub", file(2, mode, "GERMAN.")), row("heard", file(2, other, "ENGLISH."))))
+            val saved = requireNotNull(store().load("tt0001", MediaType.SERIES))
+            val legacy = saved.copy(format = saved.format?.copy(picture = null))
+            val offered = listOf(changed, same)
+            assertEquals(offered, offered.orderedForUpNext(legacy, before, target, listOf(group(offered)), profile, preferred, false))
+            assertEquals(offered, offered.orderedForUpNext(saved, before, target, listOf(group(offered)), profile, preferred, true))
+            // Resuming the same episode still requires the recorded member.
+            val current = row("watched", file(1, mode))
+            val alternate = row("alternate", file(1, other))
+            assertNull(currentRememberedSource(listOf(group(listOf(alternate))), saved, profile))
+            assertEquals(current, currentRememberedSource(listOf(group(listOf(alternate, current))), saved, profile))
+            assertFalse(prefs.all.values.joinToString().contains("Show.S01E01"))
+        }
+
+        val first = "Show.S01E01.1080p.WEB-DL.x265-NTb.mkv"
+        val next = first.replace("E01", "E02")
+        val exact = row("team", next)
+        val rival = row("rival", next.replace("NTb", "FLUX"))
+        val failures = mutableListOf<String>()
+        for (pair in listOf(
+            "Show.S01E01.1080p.HEVC.x265-MeGusta.mkv" to "Show.S01E02.1080p.HEVC.x265-MeGusta.mkv",
+            "Show.S01E01.HEVC.x265-ELiTE.mkv" to "Show.S01E02.HEVC.x265-ELiTE.mkv",
+            "Show.S01E01 (1080p WEB-DL x265 Ghost).mkv" to "Show.S01E02 (1080p WEB-DL x265 Ghost).mkv",
+            "[SubsPlease] Show - 01 (1080p) [12ABCD34].mkv" to "[SubsPlease] Show - 02 (1080p) [ABCDEF12].mkv",
+            first to next.replace(".mkv", "[TGx].mkv"), first.replace(".mkv", "[rartv].mkv") to next,
+            first to next.replace("1080p.", ""), first.replace("WEB-DL.", "") to next,
+            first to next.replace("Show.", "Show.2022."), first.replace("Show.", "Show.2022.") to next,
+        )) {
+            watch(pair.first)
+            val team = row("team", pair.second)
+            if (order(rival, team).firstOrNull() != "team" || order(rival, team, reading = strict).firstOrNull() != "team")
+                failures += pair.first + " -> " + pair.second
+        }
+        watch(first, badge = "")
+        if (order(rival, exact).firstOrNull() != "team") failures += "missing first badge"
+        watch(first)
+        if (order(rival, exact.copy(title = "1080p")).firstOrNull() != "team") failures += "missing next badge"
+        if (order(rival, exact.copy(bingeGroup = null)).firstOrNull() != "team") failures += "missing next group"
+        watch(first, family = null)
+        if (order(rival, exact).firstOrNull() != "team") failures += "missing watched group"
+        assertTrue(failures.toString(), failures.isEmpty())
+
+        watch(first, year = 2022)
+        val foreign = exact.copy(description = "Audio: French")
+        val taller = row("taller", next.replace("1080p", "2160p").replace("NTb", "FLUX"))
+        val broadcast = row("broadcast", next.replace("WEB-DL", "HDTV").replace("NTb", "FLUX"))
+        // Legacy Android digest for Same/fixed/Show/1080/WEB-DL/NTb/TorBox.
+        val legacy = requireNotNull(store().load()).copy(format = null,
+            editionKey = "6b6ae6f86c76f110089804cef7dd1e731689dbdc85f53d6bb74cb927f2f93f9e")
+        val choices = listOf(taller, foreign, rival)
+        assertEquals(listOf(rival, foreign, taller), choices.orderedForUpNext(legacy, before, target,
+            listOf(group(choices)), profile, preferred, false))
+        assertEquals(listOf("rival", "team", "taller", "broadcast"), order(taller, broadcast, foreign, rival))
+        assertEquals(listOf("rival", "taller", "broadcast"), order(taller, broadcast, rival))
+        assertEquals(listOf("team"), order(foreign))
+        for (language in listOf("FRENCH", "ITALIAN", "GERMAN", "iTA", "SPANISH", "HINDI", "RUS")) {
+            for (file in listOf(next.replace("1080p", "$language.1080p"), next.replace("-NTb", ".$language-NTb"))) {
+                val other = row("team", file)
+                if (order(other, rival) != listOf("rival", "team") || order(other, rival, reading = strict) != listOf("rival") ||
+                    order(taller, other) != listOf("team", "taller")) failures += file
+            }
+        }
+        for (line in listOf("French", "Audio: German", "🇮🇹")) {
+            val other = exact.copy(description = line)
+            if (order(other, rival) != listOf("rival", "team") || order(other, reading = strict).isNotEmpty())
+                failures += line
+        }
+        val frenchOnly = strict.copy(audioLanguages = listOf("fr"))
+        if (order(rival, foreign, reading = frenchOnly) != listOf("team", "rival")) failures += "strict change"
+        assertTrue(failures.toString(), failures.isEmpty())
+        assertEquals(emptyList<String>(), order(foreign, reading = strict))
+        assertEquals(listOf("team", "rival"), order(rival, row("team", next.replace("Show.", "Show.2023."))))
+        assertEquals(listOf("team", "rival"), order(rival, exact.copy(description = "Show (2022-2025) S01")))
+        for (bad in listOf(exact.copy(title = "[RD+] 1080p"), exact.copy(title = "[TB+] [AD+] 1080p"),
+            exact.copy(description = "Show UK S01"), exact.copy(description = "Show (1998) S01E02"),
+            row("wrong", next.replace("Show.", "Show.1998.")), row("wrong", next.replace("Show.", "Show.UK."))))
+            assertEquals(listOf("rival"), order(bad, rival))
+        watch(first, year = 2024)
+        assertEquals(listOf("team", "rival"), order(rival, exact.copy(description = "Show (2022-2025) S01")))
+        watch(first.replace("Show.", "Show.US.2022."))
+        assertTrue(order(exact).isEmpty())
+        assertTrue(order(rival).isEmpty())
+        assertEquals(listOf("team"), order(row("wrong", next.replace("Show.", "Show.UK.2022.")),
+            row("wrong-year", next.replace("Show.", "Show.US.1998.")),
+            row("team", next.replace("Show.", "Show.US."))))
+        val raw = prefs.all.values.joinToString()
+        assertFalse(raw.contains("current-watched") || raw.contains("private-watched") || raw.contains("Show.US.") ||
+            raw.contains("NTb") || raw.contains("fixture-a"))
+    }
 
     @Test fun retainedTitlesSurviveRestartInterveningPlaysAndAccountSwitches() {
         LastStreamStore.activateAccount("account-a")

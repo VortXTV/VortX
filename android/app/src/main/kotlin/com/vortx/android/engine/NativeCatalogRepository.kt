@@ -4452,6 +4452,37 @@ internal class NativeCatalogRepository(
         }
     }
 
+    /** A prepared link may be older than the viewer's last position. Refresh only the exact
+     * episode under its original source owner, without another provider or resolver request. */
+    internal fun preparedEpisodePositionMs(preparation: SourcePreparation, source: StreamSource,
+                                           playable: Playable, episode: Episode): Long? {
+        val context = preparation as? SourceContext ?: return null
+        val video = playable.playbackContext ?: return null
+        val owner = context.read.owner
+        if (!context.prepared || context.downloadOnly || context.station != null ||
+            context.type != MediaType.SERIES || context.id != video.contentId ||
+            context.episodeId != episode.id || video.videoId != episode.id || episode.id.isBlank() ||
+            context.episode?.season != episode.season || context.episode.episode != episode.episode ||
+            video.season != null && video.season != episode.season || video.episode != null && video.episode != episode.episode ||
+            video.owner != PlaybackContext.Owner(owner.profileID, true) || video.nativeSessionRevision != owner.revision)
+            return null
+        return runCatching {
+            context.session.withSourceOwner(owner) {
+                check(context.session === sessionProvider() && context.currentUnderAdmission(context.session, owner))
+                val binding = synchronized(this@NativeCatalogRepository) {
+                    checkNotNull(context.bindings[source.nativePlaybackToken])
+                }
+                check(binding.owner == owner && binding.context.identityKey == video.identityKey)
+                val server = binding.server
+                check(server == null || binding.context === video)
+                if (server == null) context.session.playbackResumeMs(owner, episode.id)
+                else synchronized(this@NativeCatalogRepository) {
+                    editionResume.selected(owner, video, server) { context.session.resolve(it, owner) }
+                }
+            }
+        }.getOrNull()
+    }
+
     override suspend fun resolve(source: StreamSource, episode: Episode?): Result<Playable> =
         resolveForeground(source, episode, permitsUsenetFallbackCreate = false)
     override suspend fun resolveForDownload(source: StreamSource, episode: Episode?): Result<Playable> =

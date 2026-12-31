@@ -1155,3 +1155,49 @@ test("in-person desktop manual transport supersedes pending Match and Start read
     assert.doesNotMatch(find("status").textContent, /playing in/i);
   });
 });
+
+for (const mode of ["drawer", "next", "user zero", "user forward", "failed seek"]) {
+  test("episode start on Desktop preserves the target until a bound sample or deliberate seek (" + mode + ")", async () => {
+    const { recordProgress } = await import("./store.ts");
+    await withTimers(async () => {
+      const host = bridge.host = dom.document.createElement("div");
+      dom.document.body.appendChild(host);
+      const item = { id:"tt98766", type:"series", name:"Harbour", resumeId:"tt98766:1:2" };
+      recordProgress(item,417.5,1500);
+      try {
+        await playNative({ infoHash:"a".repeat(40), fileIdx:2 }, item.name, {
+          item, checkedFile:{ permits:(_,id) => id === item.resumeId }, episodeStart:mode === "next" ? "next" : "drawer", canControl:() => true,
+        });
+        assert.equal(bridge.startSeconds,mode === "next" ? 0 : 417.5);
+        const sample = (ms, bound = true) => bridge.progress({ positionMs:ms, durationMs:1500_000 },bound);
+        sample(422_000,false);
+        sample(5_000);
+        if (mode === "next") return assert.equal(cwPosition(item.resumeId),5);
+        assert.equal(cwPosition(item.resumeId),417.5);
+        if (mode.startsWith("user") || mode === "failed seek") {
+          sample(10_000);
+          assert.equal(bridge.tools,undefined);
+          let acknowledge;
+          bridge.pendingSeek = new Promise(resolve => { acknowledge = resolve; });
+          const before = bridge.seeks.length;
+          const forward = mode === "user forward", seconds = forward ? 20 : 0;
+          const action = forward ? "fwd10" : "back10";
+          host.onclick({ target:host.querySelector('[data-native-action="' + action + '"]') });
+          assert.deepEqual(bridge.seeks.slice(before),[forward ? 10 : -10]);
+          sample(seconds * 1000);
+          assert.equal(cwPosition(item.resumeId),417.5, "wait for the transport acknowledgement");
+          acknowledge(mode !== "failed seek");
+          await new Promise(resolve => setImmediate(resolve));
+          sample(seconds * 1000);
+          assert.equal(cwPosition(item.resumeId),mode === "failed seek" ? 417.5 : seconds);
+        }
+        sample(423_000);
+        assert.equal(cwPosition(item.resumeId),423);
+      } finally {
+        delete bridge.pendingSeek;
+        await closeNative();
+        host.remove();
+      }
+    });
+  });
+}

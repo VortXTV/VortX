@@ -97,6 +97,42 @@ private enum DecodedImageLRUConcurrencyProbe {
                 && replacementLRU.insert(3, forKey: "other", cost: 6)
                 && replacementLRU.residentCost() == 10)
 
+        let releasedLRU = DecodedImageLRU<NSObject>(countCapacity: 3, byteCapacity: 10)
+        let onScreen = NSObject()
+        autoreleasepool {
+            _ = releasedLRU.insert(onScreen, forKey: "on screen", cost: 4)
+            _ = releasedLRU.insert(NSObject(), forKey: "off screen", cost: 4)
+            releasedLRU.releaseAll()
+        }
+        check("releasing the cache lets go of every image",
+              releasedLRU.residentCount() == 0 && releasedLRU.residentCost() == 0)
+        check("an image nothing shows is gone", releasedLRU.value(forKey: "off screen") == nil)
+        check("an image a card still shows is found again and counted again",
+              releasedLRU.value(forKey: "on screen") === onScreen && releasedLRU.residentCost() == 4)
+        releasedLRU.releaseAll()
+        releasedLRU.releaseAll()
+        check("a second release does not lose the image a card still shows",
+              releasedLRU.value(forKey: "on screen") === onScreen)
+        releasedLRU.releaseAll()
+        let newer = NSObject()
+        _ = releasedLRU.insert(newer, forKey: "on screen", cost: 6)
+        check("a newer image wins over the one that was let go",
+              releasedLRU.value(forKey: "on screen") === newer && releasedLRU.residentCost() == 6)
+
+        let budgetLRU = DecodedImageLRU<NSObject>(countCapacity: 9, byteCapacity: 100)
+        autoreleasepool {
+            for (key, cost) in [("oldest", 2), ("middle", 2), ("large", 9), ("newest", 2), ("poster", 1)] {
+                _ = budgetLRU.insert(NSObject(), forKey: key, cost: cost)
+            }
+            _ = budgetLRU.value(forKey: "oldest")
+            budgetLRU.releaseAll(keepingUpTo: 5) { $0 != "poster" && $0 != "large" }
+        }
+        check("a budget keeps the chosen images used last and lets go of the rest",
+              budgetLRU.residentCount() == 2 && budgetLRU.residentCost() == 4
+                && budgetLRU.value(forKey: "oldest") != nil && budgetLRU.value(forKey: "newest") != nil
+                && budgetLRU.value(forKey: "middle") == nil && budgetLRU.value(forKey: "large") == nil
+                && budgetLRU.value(forKey: "poster") == nil)
+
         let detailSource = try? String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
         check("series poster fallback explicitly opts out of ultra-HD",
               detailSource?.contains("allowsUltraHD: meta.background != nil") == true)

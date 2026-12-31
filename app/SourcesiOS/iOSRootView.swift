@@ -314,7 +314,7 @@ struct iOSRootView: View {
         .trailerAutoplayCovered(!launchReady || !shellVisible || controllerMenuOpen
                                 || quickViewPresenter.presentation != nil || updates.prompt != nil || showSeedingNag)
         #if os(macOS)
-        .trailerAutoplayCovered(macSearchPresented || updateCheckFeedback != nil)
+        .trailerAutoplayCovered(macSearchPresented || macSearchFocused || updateCheckFeedback != nil)
         .modifier(SearchViewerObserver {
             macQuery = ""
             macQueryViewer = nil

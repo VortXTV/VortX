@@ -70,8 +70,9 @@ internal class AdmittedPlayerPosition(private val playable: Playable) {
     var positionMs: Long = playable.startPositionMs.coerceAtLeast(0L)
         private set
 
-    fun observe(state: PlayerState, pending: Boolean, terminal: Boolean, required: PlaybackAudioIntent?) {
-        if (pending || terminal || state.hasError || state.hasEnded || state.engineFallbackReason != null ||
+    fun observe(state: PlayerState, pending: Boolean, terminal: Boolean, required: PlaybackAudioIntent?,
+                opening: ManualEpisodeResume? = null) {
+        if (opening?.protecting == true || pending || terminal || state.hasError || state.hasEnded || state.engineFallbackReason != null ||
             state.startupEvidence == PlaybackStartupEvidence.AWAITING ||
             !canReportPlayerProgress(playable, state.positionMs, state.durationMs)) return
         // Inventory changes can arrive before the asynchronous audio verdict is reflected in the UI.
@@ -132,6 +133,10 @@ internal fun knownWrongAutomaticAudio(
 
 /** Per-target automatic audio recovery is finite and cannot revisit the same source after an ABA update. */
 internal class AutomaticAudioAlternates(private val maxAlternates: Int = 2) {
+    constructor(intent: PlaybackAudioIntent?) : this(
+        if (intent != null && !intent.requireDecodedMain) 1 else com.vortx.android.engine.BingeCandidates.LIMIT - 1
+    )
+
     private val rejected = mutableSetOf<String>()
     private var attempts = 0
     fun next(current: StreamSource?, candidates: List<StreamSource>): StreamSource? {

@@ -45,6 +45,9 @@ object VXTrailerProxy {
 
     private val windows = TrailerWindowReader()
 
+    internal fun denied(track: String): Boolean = windows.denial(track) != null
+    internal fun track(track: String) = windows.track(track)
+
     /// How long a client has to send a complete request header before its socket is dropped, so a client that
     /// connects then stalls cannot pin a worker thread forever.
     private const val HEADER_TIMEOUT_MS = 15_000
@@ -172,7 +175,9 @@ object VXTrailerProxy {
         }
         out.write(head.toByteArray(Charsets.UTF_8))
         out.flush()
-        streamWindows(out, upstream, userAgent, start, end, clen, audio = mime == "audio/mp4")
+        streamWindows(out, upstream, userAgent, start, end, clen, audio = mime == "audio/mp4") {
+            it.openConnection() as HttpURLConnection
+        }
     }
 
     // MARK: - Windowed streaming
@@ -180,8 +185,9 @@ object VXTrailerProxy {
     /// Fetch `[start, end]` from googlevideo one <=1 MiB `&range=` window at a time, writing each to the client
     /// before requesting the next (backpressure keeps memory bounded to a single window). Advances by the bytes
     /// ACTUALLY delivered so a short upstream read cannot skip bytes and truncate the fixed-length 206.
-    private fun streamWindows(
+    internal fun streamWindows(
         out: OutputStream, upstream: String, userAgent: String, start: Long, end: Long, length: Long, audio: Boolean,
+        open: (URL) -> HttpURLConnection,
     ) {
         var pos = start
         var previous: TrailerWindowReader.Window? = null
@@ -189,7 +195,7 @@ object VXTrailerProxy {
             val stop = pos + minOf(end - pos, TrailerWindowReader.requestSize(audio, previous) - 1L)
             previous = windows.transfer(upstream, pos, stop, length, out) { next ->
                 val windowUrl = appendRange(upstream, next, stop)
-                (URL(windowUrl).openConnection() as HttpURLConnection).apply {
+                open(URL(windowUrl)).apply {
                     requestMethod = "GET"
                     useCaches = false
                     if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)

@@ -120,6 +120,7 @@ import com.vortx.android.downloads.refreshDownloadedPlaybackAdmission
 import com.vortx.android.model.PreferredEpisode
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.atSourceSwitchPosition
+import com.vortx.android.player.episodeRetryStart
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
 import com.vortx.android.player.BingePrefetchConfig
@@ -161,6 +162,7 @@ import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.components.LocalCardTrailerPlayer
+import com.vortx.android.ui.components.rememberFailedTrailer
 import com.vortx.android.ui.components.LocalSavedPosters
 import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
@@ -1080,6 +1082,10 @@ fun VortXApp(
         // Player is the topmost layer: when a source resolves to a Playable, it covers everything and
         // back returns to the detail page underneath.
         val playable = playing
+        val failedTrailer = rememberFailedTrailer(detailGeneration, tv = false) {
+            nativePickerHost && playing == null && activeProfile?.isKids == false &&
+                profileStore?.needsPicker == false && !fileRecoveryPausedNow()
+        }
         importedCollectionsEntry?.let { originalEntry -> key(originalEntry) {
             XperienceCollectionsEntry(
                 entryId = originalEntry,
@@ -1316,6 +1322,8 @@ fun VortXApp(
             var recoveringNearEnd by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
             var retryResumePositionMs by remember(playable) { mutableStateOf(playable.startPositionMs) }
+            var retryOpening by remember(historyIdentity) { mutableStateOf(false) }
+            var openingMount by remember { mutableStateOf<Any?>(null) }
             val mountedVm = remember(playable) { advanceVm }
             fun ownsReplacement(): Boolean = playing === playable && mountedVm === advanceVm &&
                 repo.continueWatchingOwner() == historyOwnerToken && advanceVm?.isRouteAdmissionCurrent() == true
@@ -1485,7 +1493,7 @@ fun VortXApp(
                             upNext = null
                             val identity = historyIdentity
                             val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish) { remaining, publication, current ->
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent) { remaining, publication, current ->
                                 preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
                                     requestCurrent() && ownsReplacement() && historyIdentity === identity &&
                                         !retryingSource && !manualSourcePick && current()
@@ -1520,9 +1528,9 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
-                    onSourcePresented = { video, progressOwner, heardLanguage ->
+                    onSourcePresented = { video, progressOwner, heardLanguage, hasShown ->
                         if (ownsReplacement()) {
-                            advanceVm?.confirmPresentedSource(video, progressOwner, heardLanguage)
+                            advanceVm?.confirmPresentedSource(video, progressOwner, heardLanguage, hasShown)
                             episodeEnd.preload?.wake()
                         }
                     },
@@ -1582,6 +1590,7 @@ fun VortXApp(
                         advanceVm?.abandonPlaybackRoute()
                         playing = null
                     },
+                    onTrailerRefused = { offer -> if (playing === playable) failedTrailer.value = offer },
                     onError = {
                         advanceVm?.abandonPlaybackRoute()
                         playing = null
@@ -1604,10 +1613,12 @@ fun VortXApp(
                     // detail ViewModel exists (a local download / ad-hoc play) or the kill switch
                     // [BadSourceAutoRetrySetting] is off.
                     episodeRecoveryPending = retryingSource && recoveringNearEnd,
+                    resumePendingEpisode = openingMount != null && openingMount === playable.mountIdentity,
                     onSourceFailed = if (advanceVm != null && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                        failed@{ positionMs, failed, nearEnd ->
+                        failed@{ positionMs, failed, nearEnd, resumePending ->
                             if (!ownsReplacement() || retryingSource || manualSourcePick) return@failed
                             retryResumePositionMs = positionMs
+                            retryOpening = resumePending
                             recoveringNearEnd = nearEnd
                             // SAME-SOURCE TIER FIRST (audit 05.1): a fresh mount of the same source heals
                             // link-shaped failures without a quality/continuity downgrade; hop only after.
@@ -1767,11 +1778,14 @@ fun VortXApp(
                                 // A pick made on the MANUAL fallback is the viewer's own, warned
                                 // choice: mark it userForcedSource so the player lets it play
                                 // instead of condemning it again (the never-poison gates stay on).
-                                playing = if (manualSourcePick) {
+                                val replacement = if (manualSourcePick) {
                                     pb.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                                 } else {
                                     pb.playable
                                 }
+                                val start = replacement.episodeRetryStart(historyIdentity.playable, retryResumePositionMs, retryOpening)
+                                openingMount = replacement.mountIdentity.takeIf { start != null && start > 0L }
+                                playing = if (start != null) replacement.copy(startPositionMs = start) else replacement
                             }
                             is Playback.Failed -> {
                                 advanceVm.clearPlayback()

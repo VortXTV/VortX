@@ -59,6 +59,14 @@ class DirectTrailerTest {
         assertTrue(mixed.hasManualTrailer)
         assertEquals("manual00001", mixed.trailerYouTubeId)
         assertNull(mixed.manualDirectTrailer(listOf("fr")))
+        val native = requireNotNull(mixed.directTrailer)
+        assertEquals(direct, native.preferred(mixed, "fr", explicit = false)?.url)
+        assertNull(native.preferred(mixed, "fr", explicit = true))
+        assertNull(native.preferred(mixed.copy(trailerYouTubeId = "manual00002"), "fr", explicit = false))
+        val frenchMixed = detail(row(french).put("language", "fr-CA"), JSONObject().put("ytId", "manual00001"))
+        assertEquals(french, frenchMixed.directTrailer?.preferred(frenchMixed, "fr-FR", explicit = true)?.url)
+        assertNull(frenchMixed.directTrailer?.preferred(frenchMixed, "en", explicit = true))
+        assertFalse(frenchMixed.toString().contains(french))
     }
 
     @Test fun urlsRequiringExtraAuthorityAndConflictingCopiesStayInert() {

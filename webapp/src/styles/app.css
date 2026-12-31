@@ -4393,6 +4393,7 @@ a.poster, .featured-actions a[data-trailer-title] { -webkit-touch-callout: none;
 /* A running countdown stays on screen with the rest of the chrome hidden, so a skip never comes unannounced. The
    controls set .counting (not :has(), which the browsers in older TVs drop along with the whole rule). */
 .pl-stage.pl-hidden .pl-corner.intro-prompt,
+.pl-stage.pl-hidden .pl-corner.trailer-choice,
 .pl-stage.pl-hidden .pl-corner.up-next,
 .pl-stage.pl-hidden .pl-corner.counting { opacity: 1; pointer-events: auto; }
 .pl-next .ico { width: 1.2rem; height: 1.2rem; }

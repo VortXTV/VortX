@@ -1213,6 +1213,10 @@ struct WatchedRelease: Sendable {
             let ending = Self.ending(previous)
             let matching = copies.filter { Self.memberLeaf($0).map(Self.ending) == ending }
             if !matching.isEmpty { copies = matching }
+        } else if let previous = Self.memberLeaf(watching) {
+            func change(_ row: CoreStream) -> Int { Self.memberLeaf(row).map { StreamRanking.pictureChange($0, from: previous) } ?? 0 }
+            copies = copies.enumerated().map { (offset: $0.offset, row: $0.element, change: change($0.element)) }
+                .sorted { ($0.change, $0.offset) < ($1.change, $1.offset) }.map(\.row)
         }
         guard copies.count > 1, let heard = confirmedLanguage else { return copies }
         let labelled = copies.filter { StreamRanking.episodeAudioPriority($0, desired: heard, text: audioText($0)) > 0 }

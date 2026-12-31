@@ -3738,13 +3738,94 @@ for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", 
       assert.deepEqual(f.web[0].options.fallbacks, [direct.url]);
       assert.equal(f.web[0].options.continuity.minimumFloor, 2160);
       assert.equal(f.web[0].options.continuity.episodeSiblings, true);
+      assert.equal(f.web[0].options.episodeStart, mode === "direct drawer" ? "drawer" : "next");
       assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
     }
     assert.equal(f.creates.length, checked ? 2 : 1, f.requests.join(", "));
     assert.equal(f.urls.length, allowed ? 2 : 1);
     if (allowed) {
       assert.equal(f.urls[1], "http://127.0.0.1:49152/" + next.infoHash + "/" + next.fileIdx);
+      assert.equal(f.starts[1], mode === "drawer jump" ? 75 : null, "only the chosen episode sends a start to mpv");
       assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
     }
+  });
+}
+
+for (const action of ["EOF","Next","drawer"]) for (const mode of ["direct","playback","missing next","strict","wrong team","peer only"]) {
+  test("desktop named successor uses the ready HTTP file without a peer job (" + action + ", " + mode + ")",async () => {
+    const f = await setup("#/detail/series/tt9");
+    // The real autoplay preference is scoped to the guest selected in this fixture's storage.
+    f.profile = (await import("./profiles.ts")).activeProfile();
+    f.metadata = {id:"tt9",type:"series",name:"Title",videos:[1,2,3].map(episode =>
+      ({id:"tt9:1:"+episode,season:1,episode,title:"Part "+episode}))};
+    const target = action === "drawer" ? 3 : 2;
+    const ready = (n,playback) => {
+      const filename = "Title.S01E0"+n+".1080p.WEB-DL.x264-" + (mode === "wrong team" && n !== 1 ? "Other" : "Crew") + ".mp4";
+      const base = "https://cdn"+n+".invalid/" + (playback ? "api/v1/debrid/playback/config/-/FHBlQSm/" : "files/");
+      return {name:"[RD+] 1080p",url:base+filename,behaviorHints:{filename}};
+    };
+    const first = ready(1,mode !== "playback"), next = ready(target,mode === "playback");
+    if (mode === "missing next") first.behaviorHints.bingeGroup = "edition";
+    else next.behaviorHints.bingeGroup = "edition";
+    if (mode === "strict") { f.episodeSettings = {preferredAudioOnly:true}; next.name += " French"; }
+    const peer = {...torrent,behaviorHints:{...next.behaviorHints}};
+    f.rows = async id => id.endsWith(":1") ? rows(first) :
+      [{...rows()[0],streams:mode === "peer only" ? [peer] : [peer,next]}];
+    await open(); await press();
+    const {url,options} = f.web[0];
+    if (action === "EOF") assert.equal(options.upNext.automatic(),true);
+    options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+    if (action === "drawer") options.browse.play(options.browse.episodes()[2]);
+    else options.onNextEpisode(action === "EOF" ? "eof" : undefined);
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[]);
+    assert.deepEqual(f.creates,[]);
+    assert.equal(f.web[1]?.url,["direct","playback","missing next"].includes(mode) ? next.url : undefined);
+    if (f.web[1]) assert.equal(f.web[1].options.episodeStart, action === "drawer" ? "drawer" : "next");
+  });
+}
+
+for (const action of ["Next","EOF","viewer change"]) {
+  test("revisit a checked Desktop episode after a return through Browse (" + action + ")", async () => {
+    const f = await setup("#/detail/series/tt9");
+    const fileName = n => "Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv";
+    const peer = n => ({ name:"4K", infoHash:(n === 1 ? "c" : "d").repeat(40), fileIdx:0,
+      behaviorHints:{ filename:fileName(n), bingeGroup:"watched" } });
+    f.rows = async id => rows(peer(+id.at(-1)));
+    globalThis.fetch = async url => {
+      const n = url.includes(peer(1).infoHash) ? 1 : 2;
+      assert.equal(url,"http://127.0.0.1:49152/" + peer(n).infoHash + "/create");
+      const response = new Response(JSON.stringify({infoHash:peer(n).infoHash,files:[{name:fileName(n),length:2345678901}]}));
+      Object.defineProperty(response,"url",{value:url});
+      return response;
+    };
+    const advance = async id => {
+      for (const positionMs of [81000,84000,88000]) f.progress({payload:{sessionId:String(id),positionMs,durationMs:100000}});
+      await flush();
+    };
+    const next = () => f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+    await open();
+    await press();
+    await advance(1);
+    next();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[75,null]);
+    await advance(2);
+    f.player.querySelector("#pl-browse").click();
+    const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E1/.test(row.textContent));
+    episode.onclick();
+    if (episode.isConnected) episode.onclick();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[75,null,75]);
+    await advance(3);
+    f.resume = 42;
+    if (action === "viewer change") f.account++;
+    if (action === "EOF") {
+      f.progress({payload:{sessionId:"3",positionMs:99000,durationMs:100000}});
+      f.readStatus = () => eof("3");
+      await pollStatus();
+    } else next();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,action === "viewer change" ? [75,null,75] : [75,null,75,42]);
   });
 }

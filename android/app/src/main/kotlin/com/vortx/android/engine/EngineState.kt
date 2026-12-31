@@ -650,7 +650,7 @@ internal object EngineState {
             libraryItem = parseLibraryItemInfo(root.optJSONObject("libraryItem")),
             watchedVideoIds = parseWatchedVideoIds(root),
             trailerYouTubeId = youtube,
-            directTrailer = if (youtube == null) com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys) else null,
+            directTrailer = com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys, youtube),
             relations = parseRelations(metaObj),
             movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
             information = com.vortx.android.model.DetailInformation.selected(metaObj),

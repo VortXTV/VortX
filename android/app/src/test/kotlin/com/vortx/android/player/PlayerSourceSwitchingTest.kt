@@ -4,6 +4,7 @@ import com.vortx.android.engine.StreamRanking
 import com.vortx.android.mediaserver.MediaServerPlayback
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import kotlinx.coroutines.CancellationException
@@ -23,6 +24,194 @@ import org.junit.Test
 import java.io.File
 
 class PlayerSourceSwitchingTest {
+
+    @Test fun panelAndPreviousKeepOnlyTheChosenOwnersPositionIncludingManualRetry() {
+        val owner = PlaybackContext.Owner("viewer", true)
+        fun context(n: Int) = PlaybackContext(owner, "series", "ep-$n", "series", 1, n, "Show", null,
+            PlaybackContext.Provenance(null, null, false, null, null), nativeSessionRevision = 17)
+        val current = Playable("https://fixture.invalid/current", "Current", startPositionMs = 417_000,
+            playbackContext = context(3), watchPartyVideoId = "ep-3")
+        val row = StreamSource("row", "Fixture", "Target")
+        fun accept(n: Int, automatic: Boolean = false, advance: Boolean = false, retry: Boolean = false,
+                   actual: PlaybackContext = context(n), start: Long = 83_000L,
+                   shown: PresentedEpisodes = PresentedEpisodes()): Long {
+            val episode = Episode("ep-$n", "Target", 1, n)
+            val mounted = PlayerSourceSwitchState(12L, current, null, presentedEpisodes = shown,
+                failedEpisode = episode.takeIf { retry }, failedEpisodeWasPick = retry && !advance && !automatic)
+            val state = beginPlayerEpisodeSwitch(mounted, episode, PlayerSourceSwitchAuthority(12L, 3L),
+                automatic = automatic, advance = advance, retry = retry)
+            val result = PlayerSourceSwitchResolution(Playable("https://fixture.invalid/target", "Target",
+                startPositionMs = start, playbackContext = actual, watchPartyVideoId = episode.id),
+                row, PlayerSourceSwitchCommitGate(), commitAuthorityIsCurrent = { true }, commitAccepted = {})
+            val pending = requireNotNull(state.pendingEpisodeSwitch)
+            val accepted = completePlayerEpisodeSwitch(state, pending, Result.success(result)).state
+            assertEquals(0L, accepted.forEngine(-1L).startPositionMs)
+            assertEquals(if (accepted.episodeResume != null) 0L else 61_000L, accepted.forEngine(61_000L).startPositionMs)
+            assertEquals(accepted.playable.startPositionMs > 0L, accepted.episodeResume != null)
+            return accepted.playable.startPositionMs
+        }
+        val shown = PresentedEpisodes()
+        val target = current.copy(playbackContext = context(4), watchPartyVideoId = "ep-4")
+        for (evidence in listOf(PlaybackStartupEvidence.AWAITING, PlaybackStartupEvidence.AUDIO_ONLY,
+            PlaybackStartupEvidence.UNAVAILABLE, PlaybackStartupEvidence.SAME_MEDIA_REMOUNT)) {
+            shown.record(target, evidence)
+            assertEquals(0L, accept(4, advance = true, shown = shown))
+        }
+        for (evidence in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+            PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+            shown.record(target, evidence)
+            assertEquals(83_000L, accept(4, advance = true, shown = shown))
+            assertEquals(83_000L, accept(4, automatic = true, shown = shown))
+            assertEquals(83_000L, accept(4, automatic = true, retry = true, shown = shown))
+            assertEquals(0L, accept(5, automatic = true, shown = shown))
+            assertEquals(0L, accept(4, automatic = true, shown = shown, actual = context(5)))
+            assertEquals(0L, accept(4, automatic = true, shown = shown, actual = context(4).copy(nativeSessionRevision = 18)))
+            val next = Episode("ep-4", "Target", 1, 4)
+            assertFalse(shown.contains(current.copy(playbackContext = context(3).copy(contentId = "different")), next))
+            assertFalse(shown.contains(current.copy(playbackContext = context(3).copy(owner = owner.copy(profileId = "other"))), next))
+            assertFalse(shown.contains(current.copy(playbackContext = context(3).copy(nativeSessionRevision = 18)), next))
+            assertFalse(shown.contains(current, next.copy(season = 2)))
+            shown.clear()
+            assertEquals(0L, accept(4, advance = true, shown = shown))
+        }
+        for (retry in listOf(false, true)) {
+            assertEquals(0L, accept(4, advance = true, retry = retry))
+            assertEquals(0L, accept(4, automatic = true, retry = retry))
+            assertEquals(0L, accept(4, automatic = true, advance = true, retry = retry))
+            assertEquals(0L, accept(2, actual = context(3)))
+            assertEquals(0L, accept(2, actual = context(2).copy(owner = owner.copy(profileId = "other"))))
+            assertEquals(0L, accept(2, actual = context(2).copy(nativeSessionRevision = 19)))
+            assertEquals(0L, accept(2, actual = context(2).copy(contentId = "other")))
+            assertEquals(0L, accept(2, actual = context(2).copy(season = 3)))
+            assertEquals(0L, accept(2, actual = context(2).copy(episode = 4)))
+            assertEquals(0L, accept(2, start = -1L))
+            assertEquals(0L, accept(2, start = 5_000L))
+            assertEquals(5_001L, accept(2, start = 5_001L))
+            for (n in listOf(4, 2, 7)) assertEquals("ep=$n retry=$retry", 83_000L, accept(n, retry = retry))
+        }
+    }
+
+    @Test fun onlyPicksAndPresentedEpisodesRequestTheTargetClockAndDeferItToTheMountedEngine() {
+        val base = File("src/main/kotlin/com/vortx/android")
+        val player = base.resolve("player/PlayerScreen.kt").readText()
+        assertTrue("onSwitchEpisode = { requestEpisodeSwitch(it) }" in player)
+        assertTrue("advance = shortcut == PlayerKeyboardShortcut.NEXT_EPISODE" in player)
+        assertTrue("requestEpisodeSwitch(episode, advance = true)" in player)
+        assertTrue("providerGesture = request.providerGesture, advance = true" in player)
+        val vm = base.resolve("ui/viewmodel/DetailViewModel.kt").readText().substringAfter("suspend fun resolveEpisodeSwitch(")
+        assertTrue("val resumePick = !automatic && !advance || canResumeShownEpisode(target)" in vm)
+        assertTrue("shown.record(currentPlayable, state.startupEvidence)" in player)
+        assertTrue("host.value.presentedEpisodes.clear()" in player)
+        assertTrue("startPositionMs = if (resumePick) resolved.startPositionMs else 0L" in vm)
+        val claim = vm.substringAfter("preparedEpisodeSlot.claim(target.id)").substringBefore("val previousTarget")
+        assertTrue(claim.indexOf("!resumePick -> 0L") in 0 until claim.indexOf("repo.preparedEpisodePositionMs("))
+        assertTrue("preparedEpisodeResolution(claimed, target, detail, selection, start)" in claim)
+        assertTrue("?.let(::canResumeShownEpisode) == true" in vm)
+        assertTrue("peek.playable.copy(startPositionMs = position" in vm)
+        assertTrue("val playableForEngine = mountedSource.forEngine(resumeAt)" in player)
+        assertTrue("it.episodeResume = mountedSource.episodeResume" in player)
+        assertTrue("progressTimeline.resumeEpisode(sample, engineHolder)" in player.substringAfter("engine.state.collect { sample ->"))
+    }
+
+    private fun openingState(edition: String? = null): PlayerSourceSwitchState {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "series", "episode-2", "series", 1, 2,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null), nativeSessionRevision = 17)
+        val file = edition?.let(::serverFile) ?: Playable("https://fixture.invalid/opening", "Opening")
+        val playable = file.copy(startPositionMs = 83_000L, playbackContext = context, watchPartyVideoId = context.videoId)
+        return PlayerSourceSwitchState(12L, playable, null, episodeResume = ManualEpisodeResume(83_000L))
+    }
+
+    @Test fun firstFrameAndPendingSeekCannotReplaceTheClockUsedForRetry() {
+        val state = openingState()
+        val clock = AdmittedPlayerPosition(state.playable)
+        val opening = requireNotNull(state.episodeResume)
+        val frame = PlayerState(positionMs = 1_000, durationMs = 2_700_000,
+            startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME, seekLoad = 3, seekRevision = 3)
+        clock.observe(frame, pending = false, terminal = false, required = null, opening = opening)
+        assertEquals(83_000L, clock.positionMs)
+        clock.observe(frame.copy(positionMs = 300, seekRevision = 4, seekPending = true), false, false, null, opening)
+        assertEquals(83_000L, clock.positionMs)
+        val token = Any()
+        opening.observe(token, frame) { frame.copy(seekRevision = 4, seekPending = true) }
+        val landed = frame.copy(positionMs = 83_040, seekRevision = 4, seekLandingMs = 83_040)
+        opening.observe(token, landed) { error("The original target was already reached") }
+        clock.observe(landed, false, false, null, opening)
+        assertEquals(83_040L, clock.positionMs)
+        clock.observe(landed.copy(positionMs = 0L, seekRevision = 5, seekLandingMs = 0), false, false, null, opening)
+        assertEquals(0L, clock.positionMs)
+        assertEquals(0L, state.retryPosition(clock.positionMs))
+        assertEquals(1_000L, state.forEngine(1_000L).startPositionMs)
+        assertNull(state.playable.episodeRetryStart(state.playable, 83_000L, opening.pending))
+    }
+
+    @Test fun inFlightManualResumeSurvivesOnlyAnExactTimelineReplacement() {
+        fun replacement(initial: PlayerSourceSwitchState, incoming: Playable): PlayerSourceSwitchState {
+            val row = source("retry", "Show 1080p")
+            val pending = beginPlayerSourceSwitch(initial, row, PlayerSourceSwitchAuthority(12L, 4L))
+            return completePlayerSourceSwitch(pending, requireNotNull(pending.pendingSwitch),
+                Result.success(resolution(incoming)), latestPositionMs = 1_000L).state
+        }
+        for (edition in listOf(null, "A")) {
+            val old = openingState(edition)
+            val incoming = openingState(edition).playable.copy(startPositionMs = 0L, mountIdentity = Any())
+            val resumed = replacement(old, incoming)
+            assertEquals(83_000L, resumed.playable.startPositionMs)
+            assertTrue(resumed.episodeResume?.protecting == true)
+            assertTrue(resumed.episodeResume !== old.episodeResume)
+            assertEquals(0L, resumed.forEngine(1_000L).startPositionMs)
+            assertSame(incoming.mountIdentity, resumed.playable.mountIdentity)
+            // The outer retry and picker fallback use the same exact proof as a switch inside the player.
+            assertEquals(83_000L, incoming.episodeRetryStart(old.playable, 83_000L, true))
+            assertEquals(0L, incoming.episodeRetryStart(old.playable, 0L, true))
+            assertNull(incoming.episodeRetryStart(old.playable, 0L, false))
+            assertNull(incoming.episodeRetryStart(old.playable, 83_000L, false))
+            val fresh = requireNotNull(resumed.episodeResume)
+            val frame = PlayerState(positionMs = 300L, durationMs = 2_700_000,
+                startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)
+            var attempts = 0
+            val engine = Any()
+            repeat(2) { fresh.observe(engine, frame) { attempts++; frame } }
+            assertEquals(1, attempts)
+            val context = requireNotNull(incoming.playbackContext)
+            for (other in listOf(incoming.copy(playbackContext = context.copy(videoId = "episode-3")),
+                    incoming.copy(playbackContext = context.copy(owner = context.owner.copy(profileId = "other"))),
+                    incoming.copy(playbackContext = context.copy(contentId = "other")),
+                    incoming.copy(playbackContext = context.copy(nativeSessionRevision = 18L)),
+                    incoming.copy(playbackContext = context.copy(episode = 3)),
+                    incoming.copy(playbackContext = context.copy(season = 10)),
+                    incoming.copy(watchPartyVideoId = "episode-3"), openingState("B").playable, openingState("").playable)) {
+                assertEquals(0L, other.episodeRetryStart(old.playable, 83_000L, true))
+                val refused = replacement(old, other)
+                assertNull(refused.episodeResume)
+                assertEquals(0L, refused.playable.startPositionMs)
+            }
+        }
+    }
+
+    @Test fun bothShellRetriesBindTheFlagToTheNewMountOnlyAndIntroWaits() {
+        val base = File("src/main/kotlin/com/vortx/android")
+        for (name in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
+            val shell = base.resolve(name).readText()
+            assertTrue("retryOpening = resumePending" in shell)
+            assertTrue("openingMount != null && openingMount === playable.mountIdentity" in shell)
+            assertTrue("replacement.episodeRetryStart(historyIdentity.playable, retryResumePositionMs, retryOpening)" in shell)
+            assertTrue("openingMount = replacement.mountIdentity.takeIf { start != null && start > 0L }" in shell)
+        }
+        val screen = base.resolve("player/PlayerScreen.kt").readText()
+        assertTrue("resumePendingEpisode && it > 5_000L" in screen)
+        assertTrue("rememberPlayerSwitchHost(outerPlaybackSessionId, playable, currentSource, resumePendingEpisode)" in screen)
+        val resume = screen.substringAfter("fun BindResumeEffects() {").substringBefore("    BindResumeEffects()")
+        assertTrue("LaunchedEffect(progressTimeline, engine, castOwner, awaitingQuality)" in resume)
+        assertTrue("builtEngine === engine && engineHolder.get() === engine && currentCastOwner == castOwner" in resume)
+        assertTrue("remember(playbackSessionKey, forceExoPlayer, enginePreference) { AtomicReference<PlayerEngine?>(null) }" in screen)
+        assertTrue("failed(mountedSource.retryPosition(positionMs), renewable, nearEnd," in screen)
+        assertTrue("engineSwitchResumeMs[0] = mountedSource.retryPosition(playerState.positionMs)" in screen)
+        assertTrue("engineSwitchResumeMs[0] = mountedSource.retryPosition(latestState.positionMs)" in screen)
+        assertTrue("val suppressAutomaticSkip = mountedSource.episodeResume?.protecting == true" in screen)
+        assertTrue("mountedSource.episodeResume?.protecting != true" in screen.substringAfter("val stillCurrent = autoSkipCountdown.mediaId")
+            .substringBefore("if (stillCurrent)"))
+    }
+
     private fun serverFile(edition: String): Playable {
         val lease = MediaServerPlayback("vortx-server://media/$edition", "", null, { true }, {},
             editionHandle = edition)
@@ -1232,4 +1421,149 @@ class PlayerSourceSwitchingTest {
         title = title,
         url = "https://cdn.example/$id",
     )
+
+    @Test fun aDecodedMismatchCanUseOnlyTheVerifiedSiblingDespiteDifferentLanguageFields() = runBlocking {
+        val installation = com.vortx.android.model.SourceInstallation()
+        val first = Episode("series:1:1", "First", 1, 1)
+        val target = Episode("series:1:2", "Second", 1, 2)
+        val detail = com.vortx.android.model.MetaDetail("series", com.vortx.android.model.MediaType.SERIES, "Show",
+            videos = listOf(first, target))
+        val strict = com.vortx.android.sources.SourcePrefsSnapshot.DEFAULT.copy(
+            preferredAudioOnly = true, audioLanguages = listOf("en"))
+        val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        val failures = mutableListOf<String>()
+        for (route in listOf("api/v1/proxy/e.", "api/v1/debrid/playback/config/-/", "files/")) {
+            fun row(n: Int, suffix: String, key: String): StreamSource {
+                val file = "Show.S01E0$n.1080p.WEB-DL.x264-NTb.mkv"
+                return StreamSource(key, "AIO", "[TB+] 1080p", filename = file, sourceInstallation = installation,
+                    bingeGroup = if (route == "files/") "comet|torbox|" + when (key) {
+                        "mounted" -> "a"
+                        "primary" -> "b"
+                        else -> "c"
+                    }.repeat(40) else "aio|1080p|WEB-DL$suffix", nativePlaybackToken = key,
+                    url = "https://addon.invalid/$route$key/$file")
+            }
+            for ((one, two) in listOf("|English" to "|Multi", "|English" to "", "|Dual Audio" to "|English",
+                "|MULTI" to "|Dual Audio")) {
+                if (route == "files/" && two != "|Multi") continue
+                val watched = row(1, one, "mounted")
+                val playing = Playable(watched.url!!, "Show", watchPartyVideoId = first.id, mountIdentity = Any())
+                val proof = requireNotNull(com.vortx.android.engine.WatchedRelease.capture(watched, playing, 1080, "en", 1))
+                val a = row(2, one, "primary")
+                val b = row(2, two, "backup")
+                val third = if (route == "files/") null else row(2, one, "third")
+                val copies = listOfNotNull(a, b, third)
+                val groups = listOf(StreamGroup("AIO", copies, "https://addon.invalid"))
+                val manual = com.vortx.android.engine.ManualEpisodeTarget(target) { true }
+                for (pick in listOf(null, manual)) {
+                    val rows = proof.freshEpisode(groups, groups, detail, target, strict, true,
+                        com.vortx.android.usenet.UsenetReleaseMemory.Snapshot.EMPTY, pick,
+                        com.vortx.android.engine.EpisodePlaybackAccess()) { false }.flatMap { it.streams }
+                    assertEquals(copies.toSet(), rows.toSet())
+                    val held = com.vortx.android.engine.EpisodeDeliveries("active", copies)
+                    for (evidence in listOf(PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME,
+                        PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) {
+                        val coordinator = PlayerSourceSwitchCoordinator()
+                        val outer = coordinator.replaceOuterSession()
+                        val now = playing.copy(url = a.url!!, watchPartyVideoId = target.id, mountIdentity = Any(),
+                            inheritedAudioIntent = intent, bingeQualityFloor = 1080, bingeMeasuredHeight = 1080)
+                        var host = PlayerSourceSwitchState(outer, now, a)
+                        fun verdict(language: String): MountedAudioVerdict {
+                            val admission = PlayerMountAdmission(host.playable, false, androidx.compose.runtime.mutableStateOf(null))
+                            admission.pendingPicture = false
+                            val main = PlayerTrack(2, "Main", language, selected = true, fileAudio = true)
+                            val frame = PlayerState(startupEvidence = evidence, metadata = PlaybackMetadata(audioSelected = true,
+                                audioTrackId = 2, audioLanguage = language, audioCodec = "aac"), audioTracks = listOf(main))
+                            return admission.settledAudio(frame, inheritedAudioDecision(intent, frame.audioTracks))
+                        }
+                        assertEquals(MountedAudioVerdict.WRONG, verdict("ja"))
+                        var active = true
+                        fun eligible() = held.next(a, if (active) "active" else "stale", groups) { false }.flatMap { it.streams }
+                        val offered = eligible()
+                        assertEquals(listOf(b), offered)
+                        assertFalse(host.admitsAutomaticSource(b))
+                        val ticket = VerifiedEpisodeCopy(host, offered.single(), ::eligible)
+                        assertFalse(ticket.permits(host.copy(revision = 42), b))
+                        assertFalse(ticket.permits(host, b.copy(sourceInstallation = com.vortx.android.model.SourceInstallation())))
+                        val options = offered.filter { host.admitsAutomaticSource(it, ticket) }
+                        val alternates = AutomaticAudioAlternates(intent)
+                        val alternate = alternates.next(a, options)
+                        if (alternate != b) {
+                            failures += "$one-$two $evidence"
+                            continue
+                        }
+                        val stale = beginPlayerSourceSwitch(host, alternate, coordinator.request(outer), true, ticket)
+                        active = false
+                        assertFalse(host.admitsAutomaticSource(b, ticket))
+                        val denied = completePlayerSourceSwitch(stale, requireNotNull(stale.pendingSwitch),
+                            Result.success(resolution(now.copy(url = alternate.url!!))), 0L)
+                        assertSame(now, denied.state.playable)
+                        active = true
+                        host = beginPlayerSourceSwitch(host, alternate, coordinator.request(outer), true, ticket)
+                        resolveAndApplyPlayerSourceSwitch(coordinator, requireNotNull(host.pendingSwitch), resolver = { chosen ->
+                            Result.success(resolution(now.copy(url = chosen.url!!, mountIdentity = Any())))
+                        }, currentState = { host }, latestPositionMs = { 0L }, publishState = { replacement, confirm ->
+                            host = replacement
+                            confirm()
+                        })
+                        assertEquals(b, host.currentSource)
+                        assertEquals(MountedAudioVerdict.ACCEPTED, verdict("en"))
+                        if (third != null) {
+                            // A second rejection must leave the final verified copy reachable.
+                            fun remaining() = held.next(b, "active", groups) { false }.flatMap { it.streams }
+                            val last = VerifiedEpisodeCopy(host, third, ::remaining)
+                            assertFalse(ticket.permits(host, b))
+                            assertTrue(host.admitsAutomaticSource(third, last))
+                            assertEquals(third, alternates.next(b, remaining()))
+                            assertNull(alternates.next(third, copies))
+                        }
+                        active = false
+                    }
+                }
+            }
+        }
+        assertTrue("blocked " + failures.size + " " + failures.take(5), failures.isEmpty())
+    }
+
+    @Test fun onlyAnExplicitRetryOfTheFailedManualEpisodeCapturesAFreshPlayDecision() {
+        val target = Episode("series:1:3", "Third", 1, 3)
+        val coordinator = PlayerSourceSwitchCoordinator()
+        val outer = coordinator.replaceOuterSession()
+        val rows = listOf(
+            StreamSource("peer", "Addon", "Pack", isTorrent = true, infoHash = "a".repeat(40), fileIdx = 1),
+            StreamSource("single", "Addon", "Single", isTorrent = true, infoHash = "b".repeat(40)),
+            StreamSource("news", "Addon", "Usenet", nzbUrl = "https://news.invalid/file.nzb"),
+            StreamSource("direct", "Addon", "No group", url = "https://video.invalid/one"),
+        )
+        for (row in rows) {
+            val original = Playable("https://video.invalid/one", "First", watchPartyVideoId = "series:1:1",
+                isTorrent = row.isTorrent, mountIdentity = Any())
+            val state = PlayerSourceSwitchState(outer, original, row)
+            val first = beginPlayerEpisodeSwitch(state, target, coordinator.request(outer), providerGesture = { false })
+            val pending = requireNotNull(first.pendingEpisodeSwitch)
+            val failure = completePlayerEpisodeSwitch(first, pending, Result.failure(IllegalStateException("offline")))
+            val failed = applyPlayerEpisodeSwitchCompletion(first, pending, failure) { true }
+            assertTrue(failed.failedEpisodeWasPick)
+            var live = true
+            var captures = 0
+            fun retry(from: PlayerSourceSwitchState = failed, episode: Episode = target): PendingPlayerEpisodeSwitch? =
+                beginPressedEpisodeRetry(from, episode, coordinator.request(outer)) {
+                    captures++
+                    { live }
+                }.pendingEpisodeSwitch
+            val next = requireNotNull(retry())
+            assertTrue(next.manualPick)
+            assertFalse(next.automaticResolution)
+            assertTrue(next.providerGesture?.invoke() == true)
+            assertFalse(next.providerGesture === pending.providerGesture)
+            val access = com.vortx.android.engine.EpisodePlaybackAccess(peerPlay = next.providerGesture)
+            assertEquals(row.isTorrent, access.peerGrant(row) != null)
+            live = false
+            assertNull(access.peerGrant(row))
+            assertTrue(next.providerGesture?.invoke() == false)
+            assertNull(retry(episode = target.copy(id = "series:1:4"))?.providerGesture)
+            assertNull(retry(failed.copy(failedEpisodeWasPick = false))?.providerGesture)
+            assertEquals(1, captures)
+        }
+    }
 }

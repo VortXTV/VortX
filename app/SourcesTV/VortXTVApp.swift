@@ -86,6 +86,7 @@ struct VortXTVApp: App {
         // Install the dedicated, large image URLCache BEFORE any poster loads (parity with iOS/Mac). The
         // default shared cache cannot hold a catalog page of posters, so posters re-fetch on every scroll.
         PosterImageLoader.configureSharedCache()
+        TopShelfSnapshotWriter.removeLeftoverWideArt()
         // Safety sweep: clear any leftover libmpv on-disk streaming cache from a previous run. The
         // player wipes it on a genuine exit, but a crash mid-playback could leave bytes behind; this
         // guarantees a fresh, bounded start so the configurable cache can never accumulate unbounded.
@@ -178,6 +179,12 @@ struct VortXTVApp: App {
             .environmentObject(ThemeManager.shared)
             .environmentObject(ProfileStore.shared)
             .environmentObject(VortXSyncManager.shared)
+            // The player needs the memory more than the pages under it. What a card shows, the card holds itself.
+            // The views that only look for a decoded poster and never load one (cards of private rows that come into
+            // view later, folder covers, the suggestions after the end) show their symbol until a page loads it again.
+            .onChange(of: core.playerActive) { _, open in
+                if open { PosterImageLoader.releaseDecodedImages(reason: "player", keepingStills: true) }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     InfuseReturnCoordinator.applyReturned()   // a position Infuse reported before VortX was ready

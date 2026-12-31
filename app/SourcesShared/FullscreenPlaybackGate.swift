@@ -26,6 +26,8 @@ final class FullscreenPlaybackGate: ObservableObject {
     /// (that would keep hero trailers off and the browse screens from observing the engine).
     @Published private(set) var activePlayers = 0
     private var mounted: Set<UUID> = []
+    // A slow trailer lookup must stay retired even if a newer player has already closed.
+    private(set) var presentationRevision = UUID()
 
     /// True while at least one fullscreen player screen is mounted.
     var playerActive: Bool { activePlayers > 0 }
@@ -34,6 +36,7 @@ final class FullscreenPlaybackGate: ObservableObject {
 
     @MainActor func playerDidAppear(_ screen: UUID) {
         guard mounted.insert(screen).inserted else { return }
+        presentationRevision = UUID()
         activePlayers = mounted.count
     }
     @MainActor func playerDidDisappear(_ screen: UUID) {

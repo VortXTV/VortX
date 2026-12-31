@@ -15,7 +15,7 @@ registerHooks({ resolve(specifier, context, next) {
   return next(specifier, context);
 } });
 
-const { admittedGroups, bingePick, coldPick, coldSource, episodeSiblings, episodeSource, peerEpisodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
+const { admittedGroups, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, peerEpisodeSource, noteEpisodeNumbers, preloadEpisodeFile, reanchor, sourceAnchor } = await import("./bingePick.ts");
 const { pickPreferred, applyStreamFilters } = await import("./streamRanking.ts");
 const { EMPTY_RELEASES } = await import("./usenetReleaseMemory.ts");
 const timing = await import("./nextEpisodeTiming.ts");
@@ -62,6 +62,184 @@ function recheck(first, rows, { previous = [first], from = chapter(1), next = ch
 }
 
 const packHash = "b".repeat(40);
+for (const prefix of ["Kitchen Show •","Kitchen Show |","Kitchen Show • Harbour","Kitchen Show | 1080p · Harbour",
+  "1.44 GB •","52m ·","English ·","TorBox · Harbour","1080p • Harbour"]) {
+  test("a provider separator preserves the title before the chapter (" + prefix + ")", () => {
+    const item = {...chapterFile(2),description:prefix + " S01E02"};
+    assert.deepEqual(recheck(chapterFile(1),[item]),[item]);
+    const clean = chapterFile(2,chapterName(2),"mirror/" + chapterName(2));
+    if (prefix === "Kitchen Show •") assert.deepEqual(recheck(chapterFile(1),[item,clean]),[clean,item]);
+  });
+}
+for (const heading of ["Folder FRENCH > ","Audio: French > ","Audio: French · ","Folder: FRENCH → "]) {
+  test("a provider separator preserves an audio claim before the member (" + heading + ")", () => {
+    const first = chapterFile(1), item = {...chapterFile(2),description:heading + chapterName(2)};
+    const clean = chapterFile(2,chapterName(2),"d/b/" + chapterName(2));
+    assert.deepEqual(recheck(first,[item,clean]),[clean,item]);
+    assert.deepEqual(recheck(first,[clean,item],{language:"fr"}),[item,clean]);
+  });
+}
+
+for (const [service,url] of [["tb","https://store-002.wnam.tb-cdn.io/dld/23?token=synthetic"],
+  ["comet","https://comet.invalid/cfg/playback/" + "b".repeat(40) + "/0/1/1/2"]]) {
+  test("provider handoff verifies the file behind an opaque " + service + " address", () => {
+    const first = chapterFile(1,chapterName(1),"api/v1/proxy/e.data.sign/" + chapterName(1));
+    const file = filename => ({ ...chapterFile(2,filename),url,name:"1080p WEB-DL" });
+    first.name = "1080p WEB-DL";
+    const right = file(chapterName(2));
+    assert.deepEqual(recheck(first,[right]),[right]);
+    for (const item of ["Harbour.S01E02-Crew.mkv","Harbour.S01E02.1080p-Crew.mkv",
+      "Harbour.S01E02.WEB-DL-Crew.mkv","Harbour.S01E02.720p.WEB-DL-Crew.mkv",
+      "Harbour.S01E02.1080p.WEB-DL-Other.mkv","Harbour.S02E02.1080p.WEB-DL-Crew.mkv"]) {
+      assert.deepEqual(recheck(first,[file(item)]),[],item);
+    }
+  });
+}
+
+for (const service of ["comet","fusion","tb","ad","pm","easynews"]) {
+  test("provider handoff requires the existing checks on a matched member (" + service + ")", () => {
+    const base = "api/v1/proxy/e.data.sign/";
+    const first = chapterFile(1,chapterName(1),base + chapterName(1));
+    const file = chapterName(2);
+    const hash = "b".repeat(40);
+    const address = {
+      comet: "https://comet.invalid/cfg/playback/" + hash + "/0/1/1/2/" + file,
+      fusion: "https://fusion.invalid/streaming_provider/cfg/playback/realdebrid/" + hash + "/1/2/" + file,
+      tb: "https://store-002.wnam.tb-cdn.io/dld/SyntheticB?token=synthetic",
+      ad: "https://ab2c.debrid.it/dl/Code234/" + file,
+      pm: "https://cdn2.energycdn.com/dl/Code234/2/1/Key.35/" + file,
+      easynews: "https://members.easynews.com/dl/auto/auto/" + hash + ".mkv/" + file,
+    }[service];
+    const tag = ({ easynews:"",comet:"rd",fusion:"rd" })[service] ?? service;
+    const right = { ...chapterFile(2),url:address };
+    first.name = right.name = tag ? "[" + tag.toUpperCase() + "+] 1080p" : "1080p";
+    assert.equal(preloadEpisodeFile(right,[]),false);
+    const urls = [address.replace("https:","http:"),address.replace("https://","https://name@"),
+      address.replace(/https:\/\/[^/]+/,"https://127.0.0.1"),address.replace(/https:\/\/[^/]+/,"https://media.invalid:9090"),
+      address.replace(/^https:\/\/([^/]+)/,"https://$1:9443"),address + (address.includes("?") ? "&" : "?") + "redirect=true",
+      address + (address.includes("?") ? "&" : "?") + "url=https://other.invalid",
+      address.replace(/\/(playback|dl|dld)\//,"/resolve/other/"),address.replace(/\/(playback|dl|dld)\//,"/dl/arbitrary/")];
+    if (service === "comet" || service === "fusion") {
+      urls.push(address.replace("/1/2/","/1/3/"),address.replace("/1/2/","/2/2/"));
+    } else urls.push(address.replace(/^https:\/\/([^/]+)/,"https://$1.invalid"));
+    if (service !== "tb") urls.push(address.replace(file,chapterName(3)),address.replace("Crew","Other"));
+    if (service === "tb") urls.push(address.split("?")[0],address + "&token=duplicate");
+    if (service === "easynews") urls.push(address.replace(".mkv/",".mp4/"));
+    const wrong = [...urls.map(url => ({...right,url})),{...right,sources:["tracker"]},{...right,name:"[ED+] 1080p"},
+      {...right,behaviorHints:{...right.behaviorHints,filename:chapterName(3)}},
+      {...right,behaviorHints:{...right.behaviorHints,bingeGroup:"somewhere else"}},
+      {...right,behaviorHints:{...right.behaviorHints,proxyHeaders:{request:{Cookie:"test"}}}}];
+    assert.deepEqual(recheck(first,wrong),[]);
+    assert.deepEqual(recheck(first,[...wrong,right]),[right]);
+  });
+}
+
+test("undated daily chapters prefer exact coordinates and then the nearest inferred day", () => {
+  const from = chapter(1), next = chapter(2);
+  noteEpisodeNumbers("tt7",[from,next],[from,next]);
+  const daily = day => releaseFile("Night.Harbour","2026.03." + String(day).padStart(2,"0") + ".Guest");
+  const near = daily(11), far = daily(27), exact = releaseFile("Night.Harbour","S01E02");
+  const select = rows => recheck(daily(10),rows,{from,next});
+  assert.deepEqual(select([far]),[far]);
+  assert.deepEqual(select([far,near,exact]),[exact,near,far]);
+  assert.deepEqual(select([near,far]),[near,far]);
+  assert.deepEqual(select([daily(9),daily(10),releaseFile("Night.Harbour","S01E03")]),[]);
+  const previous = episodeSource([{ transportUrl:"a", addonName:"Installed", streams:[far] }], far, "en",
+    next, from, { width:1920, height:1080, language:"en" }, null, "drawer");
+  assert.deepEqual(episodeSiblings([group("a",daily(9),near)],previous,from,0,[],EMPTY_RELEASES,""),[near,daily(9)]);
+});
+for (const separator of [" ",".","_","-"]) {
+  test("episode annotation allows a distant running number but not an adjacent member (" + separator + ")", () => {
+    const release = label => releaseFile("Harbour","S01E02" + separator + label);
+    const first = chapterFile(1), running = release("(E12)");
+    assert.deepEqual(recheck(first,[release("(E03)"),running]),[running]);
+    if (separator === "-") return;
+    const title = release("24");
+    for (const next of [chapter(2),{...chapter(2),title:"24"}]) {
+      assert.deepEqual(recheck(first,[release("03"),title],{next}),[title]);
+    }
+    assert.equal(recheck(releaseFile("Harbour","S01E01" + separator + "24"),[chapterFile(2)])?.length,1);
+  });
+}
+for (const name of ["The.Office","Ghosts","Shameless","Being.Human"]) {
+  test("a country suffix absent from both the watched file and catalogue cannot identify the edition (" + name + ")", () => {
+    const title = name.replaceAll("."," "), neutral = releaseFile(name,"S01E01"), clean = releaseFile(name,"S01E02");
+    const alternate = releaseFile(name + ".UK","S01E02");
+    assert.deepEqual(recheck(neutral,[alternate,clean],{title}),[clean]);
+    assert.deepEqual(recheck(neutral,[alternate],{title}),[]);
+    assert.deepEqual(recheck(neutral,[alternate],{title:title + " (US)"}),[]);
+    assert.deepEqual(recheck(releaseFile(name+".UK","S01E01"),[clean],{title}),[]);
+  });
+}
+
+for (const token of ["FRENCH","GERMAN","iTALiAN","SPANISH","HINDI","RUS","ITA","VFF","TRUEFRENCH","LATINO",
+  "DUBBED.FRENCH","FRENCH.REPACK","Half.Loop.FRENCH.PROPER","JAPANESE.HDR"]) {
+  test("episode language immediately before the resolution yields to unlabelled audio (" + token + ")", () => {
+    const first = chapterFile(1), clean = chapterFile(2), tagged = releaseFile("Harbour","S01E02",token+".");
+    assert.deepEqual(recheck(first,[tagged,clean]),[clean,tagged]);
+    assert.deepEqual(recheck(first,[tagged]),[tagged]);
+  });
+}
+test("the heard language also wins before resolution while episode titles stay neutral", () => {
+  const first = chapterFile(1), clean = chapterFile(2), french = releaseFile("Harbour","S01E02","FRENCH.");
+  assert.deepEqual(recheck(first,[clean,french],{language:"fr"}),[french,clean]);
+  for (const title of ["The French Connection","German Lessons","In French We Trust","French","Speak Spanish"]) {
+    const file = releaseFile("Harbour","S01E02",title.replaceAll(" ",".") + ".");
+    assert.deepEqual(recheck(first,[file,clean],{next:{...chapter(2),title}}),[file,clean]);
+  }
+});
+
+
+for (const heading of ["S01 E02","S1 E2","S01.E02","S01 EP02","S01 • E02","S01 | E02","[S01 E02]",
+  "📁 Harbour (2022) S01 • E02","🎬 Harbour (2022) 🍂 S01 🎞️ E02","S01-S02 • E02","S01 of 3 • E02",
+  "Harbour (Apple TV+) S01","Harbour TV Series S01","Harbour MULTi S01","Harbour.iNTERNAL.S01",
+  "{TGx} Harbour S01","Title: Half Loop","1.44 GB of 14 GB, Season 1","Episode 2 · Season 1",
+  "💾 1.44 GB • S01 E02","⏱ 52m · S01 E02","🗣️ English · S01 E02","⚡ TorBox · Harbour S01 E02",
+  "Harbour - Half Loop - S01 E02","Half Loop - S01E02","💾 1.4 GB (S01 pack)","📦 14.2 GB Season 1 Pack",
+  "S01 pack","Cached S01 pack","Season pack S01 · file 2 of 9","Harbour Season Pack","Pack","Complete Pack",
+  "📂 Harbour S01 1080p WEB-DL ┈➤ #","📁 Harbour.S01.1080p.WEB-DL-Crew/#","Harbour S01 1080p > #",
+  "Harbour S01 1080p | #","Harbour S01 1080p - #","Harbour S01 1080p → #","Harbour S01 1080p » #",
+  "Filename: #","Torrent: #","Release: #"]) {
+  test("verified episode survives provider formatting (" + heading + ")", () => {
+    const next = {...chapter(2),title:"Half Loop"};
+    const file = chapterFile(2), other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    file.description = heading.replace("#",chapterName(2));
+    assert.equal(recheck(chapterFile(1),[other,file],{next,title:"Harbour"})?.[0],file);
+    file.description += "\n" + chapterName(2);
+    assert.equal(recheck(chapterFile(1),[file],{next,title:"Harbour"})?.[0],file);
+  });
+}
+test("verified episode preserves independent heading and member conflicts", () => {
+  for (const heading of ["S01 E03","S02 • E02","S01 E02-E03","S1 E22","S02 pack","Trailer > #",
+    "Harbour S02 > #","Bonus","Other.Show.S01E02.1080p","Other.Show.S01E02.1080p.mkv / #", "Harbour S01E03 > #",
+    "Harbour (1980) S01E02","Harbour UK S01 E02"]) {
+    const item = {...chapterFile(2),description:heading.replaceAll("#",chapterName(2))};
+    assert.deepEqual(recheck(chapterFile(1),[item],{title:"Harbour (2022)"}),[],heading);
+  }
+});
+for (const line of ["Kitchen Show S01","Title: The 100","9-1-1 S01 COMPLETE","Best Match · Season 1","OVA","OVA 2","Movie",
+  "Special","ONA","OAD","NCOP","Creditless"]) {
+  test("a verified display heading stays secondary while a different anime work is refused (" + line + ")", () => {
+    const anime = n => "[SubsPlease] Harbour - 0" + n + " (1080p) [ABCD123" + n + "].mkv";
+    const name = /S01|Season|Title/.test(line) ? chapterName : anime;
+    const first = chapterFile(1,name(1)), clean = chapterFile(2,name(2));
+    const tagged = {...clean,url:clean.url.replace("invalid/","invalid/b/"),description:line + "\n" + name(2)};
+    assert.deepEqual(recheck(first,[tagged,clean]),name === anime ? [clean] : [clean,tagged]);
+    assert.deepEqual(recheck(first,[tagged]),name === anime ? [] : [tagged]);
+  });
+}
+test("the local catalogue title can supply a year but cannot change the country's edition", () => {
+  const file = n => chapterFile(n,chapterName(n).replace("Harbour","La.Casa.de.Papel"));
+  const title = "Money Heist", first = file(1);
+  const next = heading => ({...file(2),description:heading + " S01E02"});
+  for (const heading of ["Money Heist","Money Heist (2017)","Money Heist 2017"]) {
+    assert.equal(recheck(first,[next(heading)],{title})?.length,1);
+  }
+  for (const heading of ["Money Heist US","Money Heist UK"]) assert.deepEqual(recheck(first,[next(heading)],{title}),[]);
+  first.description = "Money Heist (2017) S01E01";
+  assert.deepEqual(recheck(first,[next("Money Heist (2021)")],{title}),[]);
+});
+
 for (const decoration of ["Server - 2","Runtime - 58 min","Audio - 6 ch","Grabs - 120","Age - 12 days",
   "Season - 1 Episode - #","Added 2026-12-30","alt.binaries.teevee - 2026-12-30","S01E0# • 1080p",
   "S01E0# • WEB-DL • 7.1 GB","S01E0# • Verlorene Seelen"]) {
@@ -155,6 +333,76 @@ test("choice review keeps direct playback and a witnessed HLS rendition on the s
   assert.deepEqual(recheck(chapterFile(1),[other,right]),[right]);
   assert.deepEqual(recheck(chapterFile(1),[other]),[]);
 });
+test("an HLS master can address a numbered episode and copy with independent file proof", () => {
+  const first = chapterFile(1);
+  const target = chapterFile(2,chapterName(2),"v/2/1/master.m3u8");
+  assert.deepEqual(recheck(first,[target]),[target]);
+  assert.equal(preloadEpisodeFile(target,[]),false);
+  const third = chapterFile(3,chapterName(3),"v/3/2/master.m3u8");
+  assert.deepEqual(recheck(target,[third],{from:chapter(2),next:chapter(3)}),[third]);
+});
+test("an HLS copy number never excuses a mismatched episode or an unrelated selector", () => {
+  const first = chapterFile(1);
+  const file = chapterName(2);
+  const path = "v/2/1/master.m3u8";
+  for (const label of [chapterName(3),file.replace("S01","S02"),file.replace("S01",""),
+    file.replace("Harbour","Other"),"S01E02.1080p.WEB-DL.HEVC-Crew.mkv"]) {
+    assert.deepEqual(recheck(first,[chapterFile(2,label,path)]),[],label);
+  }
+  for (const other of ["v/1/2/master.m3u8","v/3/1/master.m3u8","v/2/0/master.m3u8","v/2/1/index.m3u8",
+    "v/2/1/" + file,"v/2/1/master.m3u8?episode=3","tt7/2/1/master.m3u8","other/2/1/master.m3u8"]) {
+    assert.deepEqual(recheck(first,[chapterFile(2,file,other)]),[],other);
+  }
+  const target = chapterFile(2,file,path);
+  const fromHLS = chapterFile(1,chapterName(1),"v/1/1/master.m3u8");
+  for (const row of [chapterFile(2,file.replace("-Crew","-Other"),path),
+    { ...target, name:"[TB+] 1080p" }, { ...target, name:"1080p" },
+    { ...target, url:target.url.replace("media.invalid","other.invalid") },
+    { ...target, url:target.url.replace("media.invalid","media.invalid:9876") },
+    { ...target, url:target.url.replace("media.invalid","127.0.0.1") }]) {
+    assert.deepEqual(recheck(fromHLS,[row]),[],row.url);
+  }
+  const unknown = chapterFile(2,file,path);
+  delete unknown.behaviorHints.filename;
+  assert.deepEqual(recheck(first,[unknown]),[]);
+});
+function cachedTorbox(n, changes = {}) {
+  const hash = String(n).repeat(40);
+  const file = chapterName(n).replace(".mkv",".mp4").replace("Harbour.","Harbour ");
+  const encoded = encodeURIComponent(file);
+  const { inner = encoded, outer = encoded, hint = file, index = "3", group = "torrentio|" + hash,
+    provider = "torbox", slot = "fixture", digest = hash } = changes;
+  const item = chapterFile(n, hint, ["resolve",provider,slot,digest,inner,index,outer].join("/"));
+  item.name = "[TB+] Torrentio 1080p";
+  item.behaviorHints.bingeGroup = group;
+  return item;
+}
+
+test("cached TorBox checks the selected name, index and upload before using a resolver answer", () => {
+  const first = cachedTorbox(1), right = cachedTorbox(2);
+  const encoded = encodeURIComponent(right.behaviorHints.filename);
+  const contrary = [cachedTorbox(2,{inner:encoded.replace("Crew","Other")}),
+    cachedTorbox(2,{inner:encoded.replace("Harbour","Another")}), cachedTorbox(2,{inner:encoded.replace("E02","E03")}),
+    cachedTorbox(2,{inner:encoded.replace("%20","+")}), cachedTorbox(2,{inner:encoded.replace("%20","%2520")}),
+    cachedTorbox(2,{index:"x"}), cachedTorbox(2,{index:"-1"}), cachedTorbox(2,{digest:"3".repeat(40)}),
+    cachedTorbox(2,{index:"999999999999999999"}), cachedTorbox(2,{slot:"other"}), cachedTorbox(2,{provider:"realdebrid"}),
+    {...right,url:right.url.replace("media.invalid","another.invalid")}];
+  assert.equal(recheck(first,contrary).length,0);
+  assert.deepEqual(recheck(first,[...contrary,right]),[right]);
+  const stale = encodeURIComponent(first.behaviorHints.filename.replace("Crew","Other"));
+  assert.equal(recheck(cachedTorbox(1,{inner:stale}),[right]),null);
+  assert.equal(preloadEpisodeFile(right,[]),false);
+});
+
+test("cached TorBox keeps consistent names and independent legacy selectors", () => {
+  for (const group of ["edition",undefined]) for (const legacy of ["null","0",undefined]) {
+    const first = cachedTorbox(1,{group,inner:legacy});
+    const next = cachedTorbox(2,{group,inner:legacy});
+    assert.deepEqual(recheck(first,[next]),[next]);
+    assert.equal(preloadEpisodeFile(next,[]),false);
+  }
+});
+
 test("choice review holds private, encoded and ambiguous provider actions until actual playback", () => {
   for (const folder of ["eyJhIjoxfQ/files/v2","a%2Fb/files","resolve/realdebrid","nzb/play","v0/store/link",packHash + "/123"]) {
     assert.equal(preloadEpisodeFile(chapterFile(2,chapterName(2),folder + "/" + chapterName(2)),[]),false,folder);
@@ -177,6 +425,61 @@ for (const own of ["api/v1/proxy/e.data.sign","api/v1/debrid/playback/cfg/-/data
     });
   }
 }
+test("uncredited upload needs the same service, namespace, file and route", () => {
+  function upload(n, letter, ending = "WEB-DL") {
+    const id = letter.repeat(40), file = "Harbour.S01E0" + n + ".1080p." + ending + ".mkv";
+    const row = chapterFile(n,file,"cfg/playback/" + id + "/1/null/null/" + file);
+    row.behaviorHints.bingeGroup = "comet|" + id;
+    return row;
+  }
+  const first = upload(1,"a"), right = upload(2,"b"), another = upload(2,"c");
+  const at = (word,replacement) => ({...another,url:another.url.replace(word,replacement)});
+  const regroup = group => ({...another,behaviorHints:{...another.behaviorHints,bingeGroup:group}});
+  const wrong = [first,upload(3,"c"),upload(2,"c","WEBRip"),upload(2,"c","WEB-DL.AMZN"),upload(2,"c","WEB-DL-Other"),
+    upload(2,"c","WEB-DL.French"),at("media.invalid","other.invalid"),at("/cfg/","/cfg2/"),at("c".repeat(40),"f".repeat(40)),
+    at("Harbour","Foreign"),at(".mkv",".French.mkv"),at("S01E02","S02E02"),at("1080p","720p"),
+    regroup("other|" + "c".repeat(40)),regroup(""),regroup("comet|short"),
+    {...another,name:"[TB+] 1080p"},{...another,name:"[RD] 1080p"},{...another,name:"1080p"},
+    {...another,behaviorHints:{...another.behaviorHints,notWebReady:true}}];
+  assert.deepEqual(recheck(first,wrong),[]);
+  assert.deepEqual(recheck(first,[...wrong,right]),[right]);
+  assert.deepEqual(recheck(first,[right],{previous:[first,right]}),[]);
+  for (const ending of ["WEB-DL.AMZN","WEB-DL.English","WEB-DL.DDP5.1"]) {
+    const match = upload(2,"d",ending);
+    assert.deepEqual(recheck(upload(1,"a",ending),[right,match]),[match,...(ending === "WEB-DL.English" ? [right] : [])]);
+  }
+  assert.deepEqual(recheck(upload(1,"a","WEB-DL-Crew"),[right]),[]);
+  const bare = row => ({...row,name:"1080p"});
+  assert.deepEqual(recheck(bare(first),[bare(right)]),[]);
+});
+
+test("uncredited upload prefers an unchanged technical ending before an added language", () => {
+  const file = (n,token,tag) => {
+    const name = "Harbour.S01E0" + n + ".1080p.WEB-DL." + tag + "HEVC.mkv";
+    const result = chapterFile(n,name);
+    result.behaviorHints.bingeGroup = "comet|" + token.repeat(40);
+    return result;
+  };
+  const first = file(1,"a",""), exact = file(2,"b",""), english = file(2,"c","English.");
+  assert.deepEqual(recheck(first,[english,exact]),[exact,english]);
+});
+
+for (const language of ["MULTi","DUAL","English","French"]) {
+  test("rotating upload verifies the audio label immediately before the team (" + language + ")", () => {
+    const make = (n,tag,team = "FLUX") => {
+      const file = "Example.S01E0" + n + ".1080p.WEB-DL.DDP5.1.H.264" + (tag ? "." + tag : "") + "-" + team + ".mkv";
+      const row = chapterFile(n,file,"d/" + n + "/" + file);
+      row.behaviorHints.bingeGroup = "comet|" + String(n).repeat(40);
+      return row;
+    };
+    const plain = make(2,""), labelled = make(2,language), foreign = make(2,"French");
+    const bad = [make(3,language),make(2,language,"Other"),make(2,"Extended")];
+    assert.deepEqual(recheck(make(1,""),[...bad,labelled]),[labelled]);
+    assert.deepEqual(recheck(make(1,language),[...bad,plain]),[plain]);
+    if (language !== "French") assert.deepEqual(recheck(make(1,""),[foreign,labelled]),[labelled,foreign]);
+  });
+}
+
 for (const prefix of ["torrentio","comet|torbox"]) {
   test("choice review keeps a language variant on a per-file release last (" + prefix + ")", () => {
     const make = (n,language,team="Crew",grade="WEB-DL",height="1080p") => {
@@ -186,10 +489,25 @@ for (const prefix of ["torrentio","comet|torbox"]) {
       return row;
     };
     const first = make(1,"English"), french = make(2,"French"), unknown = make(2,""), right = make(2,"English");
+    const mixed = make(2,"MULTi");
+    assert.deepEqual(recheck(first,[french,mixed,right]),[right,mixed,french]);
     const wrong = [make(3,"French"),make(2,"French","Other"),make(2,"French","Crew","Remux"),
       make(2,"French","Crew","WEB-DL","720p"),{ ...french, name:"[AD+] 1080p" }];
     assert.deepEqual(recheck(first,[...wrong,french,unknown,right]),[right,unknown,french]);
     assert.deepEqual(recheck(first,wrong),[]);
+  });
+}
+for (const label of ["Hungarian","Ukrainian","Danish","Greek","Romanian","Thai","Tamil","CZ"]) {
+  test("My audio distinguishes a named file track from subtitles and multilingual files (" + label + ")", () => {
+    const make = tag => chapterFile(2,chapterName(2).replace("HEVC",tag + ".HEVC"));
+    const foreign = make(label), unknown = chapterFile(2), mixed = make("MULTi." + label);
+    const subs = [make(label + ".Subs"),make("Subs." + label),make("Subtitles." + label)];
+    const rows = [foreign,mixed,...subs,unknown];
+    const [allowed] = applyStreamFilters([{ transportUrl:"a",addonName:"A",streams:rows }],
+      { hideWords:"", requireWords:"", safetyFilter:"off", preferredAudioOnly:true, audioLang:"en" });
+    assert.deepEqual(allowed?.streams,rows.slice(1));
+    assert.deepEqual(recheck(chapterFile(1),[foreign,unknown]),[unknown,foreign]);
+    for (const subtitle of subs) assert.deepEqual(recheck(chapterFile(1),[subtitle,foreign]),[subtitle,foreign]);
   });
 }
 for (const shape of ["named","bare","numbered","episode only"]) for (const word of ["French","VFF","Français","German","🇫🇷","Czech","🇮🇹"]) {
@@ -229,8 +547,9 @@ for (const [wrong,correct] of [["The Office UK S01 COMPLETE","The Office US S01 
       return row;
     };
     const right = file(correct,"right"), other = file(wrong,"wrong");
-    assert.deepEqual(recheck(first,[other,right],{title}),[right]);
-    assert.deepEqual(recheck(first,[other],{title}),[]);
+    const fallback = wrong === "Other Show S01" ? [other] : [];
+    assert.deepEqual(recheck(first,[other,right],{title}),[right,...fallback]);
+    assert.deepEqual(recheck(first,[other],{title}),fallback);
   });
 }
 for (const mark of ["S01.E02.03","S01_E02_03","S01.E02~E04","S01.E02,E03","S01 E02 (E03)","S01 E02 03","S01E02.03"]) {
@@ -304,6 +623,16 @@ for (const route of ["direct","peer"]) {
     const accepts = (row,path) => route === "peer" ? !!proof?.member(row,next,path) : proof?.accepts(row);
     assert.equal(accepts(right),true);
     const fileName = right.behaviorHints.filename;
+    const bonus = fileName.replace("2160p","Behind.the.Scenes.2160p");
+    const clip = { ...right, behaviorHints:{ ...right.behaviorHints, filename:bonus } };
+    if (right.url) clip.url = right.url.replace(fileName,bonus);
+    assert.equal(accepts(clip),false);
+    for (const field of ["title","description"]) {
+      for (const separator of [" ","\n","\r\n"]) {
+        assert.equal(accepts({...right,[field]:"The Office S01E02" + separator + "Behind the Scenes"}),false);
+      }
+    }
+    if (route === "peer") assert.equal(accepts(right,bonus),false);
     const heading = prefix => ({...right,description:prefix + " S01 E01-E08\n" + fileName});
     assert.equal(accepts(heading("The Office US")),true);
     assert.equal(accepts(heading("The Office UK")),false);
@@ -732,16 +1061,63 @@ for (const route of ["peer","direct","Usenet"]) {
     if (route === "peer") assert.equal(proof(true).member(other,next,make(3,"French").behaviorHints.filename),undefined);
   });
 }
-for (const kind of ["featurette","small file","size text","behind the scenes"]) {
+for (const mark of ["S01E02v2","S01.Episode.02","Season.1.Episode.2","S01.E.02","1x02","Part.02","- 02"]) {
+  test("numbered bonus uses the same chapter spelling as the admitted file (" + mark + ")", () => {
+    const clip = releaseFile("Harbour",mark,"Behind.the.Scenes.");
+    const full = chapterFile(2,chapterName(2).replace("-Crew","-Other"));
+    clip.description = full.description = "Audio: English";
+    assert.deepEqual(recheck(chapterFile(1),[clip,full]),[full]);
+    assert.deepEqual(recheck(chapterFile(1),[clip]),[]);
+  });
+}
+test("a bonus heading must identify this chapter, even next to an ordinary filename", () => {
+  const file = chapterFile(2), next = chapter(2);
+  for (const line of ["Harbour S01E02 Behind the Scenes","Harbour 1x02 [Featurette]","S1 Episode 2 - Deleted Scenes"]) {
+    assert.equal(episodeBonus({...file,description:"2160p\n" + line + "\nAudio: English"},next),true,line);
+  }
+  for (const line of ["Behind the Scenes","Harbour S01E02 includes Behind the Scenes",
+    "Harbour S01E03 Behind the Scenes","Harbour S02E02 Behind the Scenes",
+    "Harbour S01E02 / S01E03 Behind the Scenes","Harbour S01E01\nHarbour S01E03 Behind the Scenes",
+    "Harbour S01E02-E10 Behind the Scenes","Another Show S01E02 Behind the Scenes"]) {
+    assert.equal(episodeBonus({...file,description:line},next),false,line);
+  }
+});
+for (const separator of ["\n","\r\n"]) {
+  test("a split bonus heading applies only to the adjacent chapter (" + (separator === "\n" ? "LF" : "CRLF") + ")", () => {
+    const row = description => ({...chapterFile(2),description});
+    const file = row("Harbour S01E02" + separator + "Behind the Scenes");
+    assert.deepEqual(recheck(chapterFile(1),[file]),[]);
+    assert.deepEqual(recheck(chapterFile(1),[file],{next:{...chapter(2),title:"Behind the Scenes"}}),[file]);
+    for (const note of ["Subtitles: Behind the Scenes","Includes Behind the Scenes","Behind the Scenes available",
+      separator + "Behind the Scenes","Audio: English" + separator + "Behind the Scenes"]) {
+      const full = row("Harbour S01E02" + separator + note);
+      assert.deepEqual(recheck(chapterFile(1),[full]),[full],note);
+    }
+    assert.equal(episodeBonus(row("Harbour S01E03" + separator + "Behind the Scenes"),chapter(2)),false);
+  });
+}
+test("a series or episode called Behind the Scenes stays a full-length option", () => {
+  const episode = releaseFile("Harbour","S01E02","Behind.the.Scenes.");
+  const ordinary = chapterFile(2);
+  for (const key of ["title","name"]) {
+    const next = { ...chapter(2), [key]:"Behind the Scenes" };
+    assert.deepEqual(recheck(chapterFile(1),[episode,ordinary],{next}),[episode,ordinary]);
+  }
+  const first = releaseFile("Behind.the.Scenes","S01E01"), right = releaseFile("Behind.the.Scenes","S01E02");
+  const clip = releaseFile("Behind.the.Scenes","S01E02","Behind.the.Scenes.");
+  assert.deepEqual(recheck(first,[clip,right]),[right]);
+});
+for (const kind of ["featurette","small file","size text","behind the scenes","deleted scenes"]) {
   test("selection parity keeps the normal episode before likely extras (" + kind + ")", () => {
     const first = chapterFile(1), right = chapterFile(2);
-    const extra = releaseFile("Harbour","S01E02",kind === "featurette" ? "Featurette." :
-      kind === "behind the scenes" ? "Behind.The.Scenes." : "Extra.Material.");
+    const bonus = ["behind the scenes","deleted scenes","featurette"].includes(kind);
+    const extra = releaseFile("Harbour","S01E02",bonus ? kind.replaceAll(" ",".") + "." : "Extra.Material.");
     extra.description = "English";
     if (kind === "small file") extra.behaviorHints.videoSize = 90_000_000;
     if (kind === "size text") extra.description += "\n90 MB";
-    assert.deepEqual(recheck(first,[extra,right]),[right,extra]);
-    assert.deepEqual(recheck(first,[extra]),[extra]);
+    assert.deepEqual(recheck(first,[extra,right]),bonus ? [right] : [right,extra]);
+    assert.deepEqual(recheck(first,[extra]),bonus ? [] : [extra]);
+    if (bonus) assert.deepEqual(recheck(first,[extra],{next:{...chapter(2),title:kind}}),[extra]);
   });
 }
 for (const path of ["dl?id=k#", "v/abc#?id=k#", "v/abc#?id=tt7:1:#", "v/120#", "p/" + packHash + "/#",
@@ -962,6 +1338,64 @@ for (const [without, withAudio] of [["ITA.FRE","ENG.ITA"], ["MULTi.FRENCH","MULT
     const a = sound(without,"a"), b = sound(withAudio,"b"), c = sound("English","c"), d = sound("","d");
     assert.deepEqual(recheck(chapterFile(1), [a,b]), [b,a]);
     assert.deepEqual(recheck(chapterFile(1), [a,d,b,c]), [c,b,d,a]);
+  });
+}
+for (const path of ["/api/v1/proxy/e.auth.$code/", "/api/v1/proxy/u.$code.key/",
+  "/api/v1/debrid/playback/key/-/$code/", "/api/v1/debrid/playback/$code/-/data/key/",
+  "/api/v1/debrid/playback/key/-/$code/data/", "/api/v1/debrid/playback/key/-/data/$code/"]) {
+  const item = (n, code) => {
+    const member = serviceFile(n,path.replace("$code",code) + "$file");
+    member.behaviorHints.videoSize = 3_000_000_000;
+    return member;
+  };
+  test("verified provider slots keep the exact public episode member (" + path + ")", () => {
+    const control = item(2,"FHBlQSm");
+    const accepts = serviceSelector(control);
+    for (const token of ["aA-S2-pZ","yH_s3_Njs","vT9wY5TqB1N-S03-a3sKf2YmL92","agg_sample_bCD"]) {
+      const incoming = item(3,token);
+      assert.ok(accepts(incoming),token);
+      assert.ok(serviceSelector(item(2,token))(item(3,"FHBlQSm")),token);
+      assert.equal(preloadEpisodeFile(incoming,[]),false);
+      assert.equal(accepts(item(4,token)),undefined);
+      assert.equal(accepts({...incoming,description:"Harbour S02E04"}),undefined);
+      assert.equal(accepts({...incoming,title:"Sample"}),undefined);
+    }
+  });
+  test("verified provider slots preserve standalone audio and installation checks (" + path + ")", () => {
+    const current = {...item(2,"yH_s3_Njs"),description:"Audio: English"};
+    const next = {...item(3,"yH_s3_Njs"),description:"Audio: English"};
+    const from = {season:2,episode:2,id:"tt7:2:2"};
+    const anchor = reanchor(sourceAnchor([{transportUrl:"a",streams:[current]}],current,"en",from),1920,1080);
+    assert.ok(anchor);
+    const listed = base => admittedGroups([group(base,next)],anchor,EMPTY_RELEASES,undefined,nextServiceEpisode);
+    assert.deepEqual(listed("a"),[group("a",next)]);
+    assert.deepEqual(listed("b"),[]);
+    next.description = "Audio: French";
+    assert.deepEqual(listed("a"),[]);
+  });
+  test("verified provider slots keep real path and file contradictions (" + path + ")", () => {
+    const accepts = serviceSelector(item(2,"FHBlQSm"));
+    const next = item(3,"wc_S09_rKf");
+    const url = next.url;
+    for (const changed of [url.replace("media.invalid","another.invalid"),url.replace("https:","http:"),
+      url.replace(codeFile(3),codeFile(4)),url.replace("Harbour.","Another.Show."),url + "?season=2&episode=4",
+      url + "?redirect=https%3A%2F%2Fother.invalid",url.replace("wc_","wc%2F"),url.replace("wc_","wc%252F"),
+      url.replace("wc_","wc%5C"),url.replace("/api/","/custom/"),url.replace("/api/","/S02E04/api/"),
+      url.replace("/Harbour","/secret/../Harbour"),url.replace("/Harbour","/secret/%2e%2e/Harbour")]) {
+      assert.equal(accepts({...next,url:changed}),undefined,changed);
+    }
+    for (const field of ["name","title","description"]) {
+      assert.equal(accepts({...next,[field]:"Harbour S02E04 1080p"}),undefined);
+    }
+    for (const code of ["S02E04","Episode-4","Season-4","2x04","S03","wc_S09E07_rKf","nJ-Ep4-kU","kK-5x1-Mf",
+      "aB_S07dZ_random-3x4-4rE","2mQ_S2E3-vY_S2E04_3K","yH_s3_Njs_E7_rKf","Harbour-S03-Complete"]) {
+      assert.equal(accepts(item(3,code)),undefined,code);
+    }
+    for (const missing of ["filename","videoSize","bingeGroup"]) {
+      const unproven = item(3,"yH_s3_Njs");
+      delete unproven.behaviorHints[missing];
+      assert.equal(accepts(unproven),undefined,missing);
+    }
   });
 }
 for (const address of ["/api/v1/engine/stream/$code", "/api/v1/proxy/e.z0Ww4kQj17D.$code/$file",
@@ -1398,3 +1832,1171 @@ test("open video only inside the last six minutes of a playing episode with a kn
   for (const pair of [[0, 300], [1500, 1500], [1501, 1500], [-1, 12], [NaN, 200], [600, Infinity], [901, NaN], [4, 0]])
     assert.equal(timing.preloadDue(...pair), false);
 });
+
+for (const path of ["/api/v1/proxy/e.auth.$code/", "/api/v1/debrid/playback/key/-/$code/",
+  "/dl/$code/", "/media/$code/"]) {
+  const item = (n, code) => {
+    const member = serviceFile(n,path.replace("$code",code) + "$file");
+    member.behaviorHints.videoSize = 3_000_000_000;
+    return member;
+  };
+  const left = "Zn0yuH16izMCGF3GMgYeSQ", right = "Avb9Xh9zR2caHlzL0TrgVb";
+  const control = item(2,"FHBlQSm3");
+  for (const shard of ["-S3-","_s08_","-S2019_","-S3_07-"]) {
+    test("a random code cannot supply a season by itself (" + path + ", " + shard + ")", () => {
+      const code = left + shard + right;
+      assert.ok(serviceSelector(control)(item(3,code)));
+      assert.ok(serviceSelector(item(2,code))(item(3,"FHBlQSm4")));
+    });
+  }
+  for (const label of ["-S3-E3-","_S3_EP_03_","-S03-Episode-03-","-S03E03-","-S03.E03-", "-S3-EP.03-", "_S3_Episode+03_", "-S3_Ep=03-",
+    "-S3-E4-","-S3E4-","-S3_EP4-","-2x04-","-E7-"]) {
+    test("a random code keeps explicit episode labels (" + path + ", " + label + ")", () => {
+      assert.equal(serviceSelector(control)(item(3,left + label + right)),undefined);
+    });
+  }
+  test("a random code keeps readable season and file claims (" + path + ")", () => {
+    const accepts = serviceSelector(control);
+    for (const label of ["S03","Season-3","Harbour-S03-Complete","HarbourComplete-S03-FullSeason","AllFiles-S03-Full","ChapterList-S3-End","myProgramFiles-S3-A"]) {
+      assert.equal(accepts(item(3,label)),undefined,label);
+    }
+    const next = item(3,left + "-S3-" + right);
+    assert.equal(accepts({...next,description:"Season 3"}),undefined);
+    assert.equal(accepts({...next,title:"Harbour S03E03"}),undefined);
+    assert.equal(accepts({...next,url:next.url.replace("/Harbour","/Sample/Harbour")}),undefined);
+    assert.equal(accepts({...next,url:next.url.replace("S02E03","S02E04")}),undefined);
+    delete next.behaviorHints.videoSize;
+    assert.equal(accepts(next),undefined);
+  });
+}
+
+// A change of service route applies to this episode choice only. File renewals
+// use the original membership check even after the player has advanced.
+function namedRoute(n, kind = "direct", host = "origin") {
+  const file = "Harbour.S01E0" + n + ".1080p.WEB-DL.H.264-Crew.mp4";
+  const row = chapterFile(n,file);
+  row.url = "https://" + host + ".invalid/" + (kind === "direct" ? "files/" : "api/v1/debrid/playback/config/-/FHBlQSm/") + file;
+  delete row.behaviorHints.bingeGroup;
+  return row;
+}
+
+for (const [action, n] of [["next",2],["drawer",3],["retry",1]]) {
+  for (const variation of ["expected","unchanged host","one receipt","alternate installation","incomplete","duplicate source","ambiguous source",
+    "invalid label height","inferior grade in file","reference episode","other service","other class","other filename",
+    "other title","plain directory","encoded divider","credentials","conflicting group","no team","no prior team",
+    "current no file","mismatched season","shared content hash","duplicate signature","positive signed","expired signed",
+    "no prior frame","episode label only","country change","provider action","later fresh member"]) {
+    test("only a distinct episode can change route (" + action + ", " + variation + ")", () => {
+      const first = namedRoute(1,"playback"), row = namedRoute(n,"direct","elsewhere");
+      const from = chapter(1), next = action === "retry" ? from : chapter(n);
+      const source = {transportUrl:"a",addonName:"A",streams:[first]};
+      const target = {transportUrl:"a",addonName:"A",streams:[row]};
+      const rename = (item,a,b) => {
+        item.url = item.url.replace(a,b);
+        item.behaviorHints.filename = item.behaviorHints.filename.replace(a,b);
+      };
+      let title = "Harbour";
+      switch (variation) {
+        case "unchanged host": row.url = row.url.replace("elsewhere","origin"); break;
+        case "one receipt": first.behaviorHints.videoHash = "1234567890abcdef"; break;
+        case "alternate installation": target.transportUrl = "b"; break;
+        case "incomplete": source.incompleteIdentity = true; break;
+        case "duplicate source": source.streams.push({...first}); break;
+        case "ambiguous source": source.streams.push({...first,behaviorHints:{filename:chapterName(3)}}); break;
+        case "invalid label height": rename(row,"1080p","720p"); break;
+        case "inferior grade in file": rename(row,"WEB-DL","WEBRip"); row.name += " WEB-DL"; break;
+        case "reference episode": row.description = "Harbour.S01E09.1080p.WEB-DL.H.264-Crew.mp4"; break;
+        case "other service": row.name = "[TB+] 1080p"; break;
+        case "other class": row.name += " Usenet"; break;
+        case "other filename": row.url = row.url.replace("Crew","Other"); break;
+        case "other title": title = "Another"; break;
+        case "plain directory": row.url = row.url.replace("files","s3"); break;
+        case "encoded divider": row.url = row.url.replace("files","files%2fextra"); break;
+        case "credentials": row.url = row.url.replace("elsewhere","viewer@elsewhere"); break;
+        case "conflicting group": first.behaviorHints.bingeGroup = "other"; row.behaviorHints.bingeGroup = "edition"; break;
+        case "no team": rename(row,"-Crew",""); break;
+        case "no prior team": rename(first,"-Crew",""); break;
+        case "current no file": delete first.behaviorHints.filename; first.url = "https://origin.invalid/123"; break;
+        case "mismatched season": rename(row,"S01","S02"); break;
+        case "shared content hash": first.behaviorHints.videoHash = row.behaviorHints.videoHash = "1111111111111111"; break;
+        case "duplicate signature": target.streams.push({...row,url:row.url+"?sig=other"}); break;
+        case "positive signed": row.url += "?sig=fresh"; break;
+        case "expired signed": row.url += "?expires=1000000000"; break;
+        case "episode label only": rename(row,"S01E","E"); break;
+        case "country change": rename(row,"Harbour.","Harbour.UK."); break;
+        case "provider action": row.url = row.url.replace("/files/","/proxy/"); break;
+        case "later fresh member": target.streams.unshift(namedRoute(8)); break;
+      }
+      const frame = variation === "no prior frame" ? null : {width:1920,height:1080,language:"en"};
+      const watched = episodeSource([source],first,"en",from,next,frame,null,action,title);
+      const actual = watched && episodeSiblings([group(target.transportUrl,...target.streams)],watched,next,0,[],EMPTY_RELEASES,"",[target]);
+      const expected = action !== "retry" && ["expected","unchanged host","one receipt","positive signed","duplicate source","later fresh member"].includes(variation);
+      assert.deepEqual(actual ?? [],expected ? [row] : []);
+      assert.equal(watched?.member?.(row,next),undefined,"the same-file renewal check cannot use the route change");
+    });
+  }
+}
+
+
+for (const mode of ["direct","Usenet"]) for (const shape of ["ordinary","current","next","other chapter","other episode","other season"]) {
+  test("episode word on a directly named cold release (" + mode + ", " + shape + ")",async () => {
+    const make = n => {
+      const episode = (n === 2 && shape === "other episode") ? 3 : n;
+      const season = (n === 2 && shape === "other season") ? 2 : 1;
+      const word = n===2 && shape==="other chapter" ? "The.Last.Episode.1080." :
+        shape=== (n===1 ? "current" : "next") ? "The.Last.Episode." : "";
+      const file = "Harbour.S0"+season+"E0"+episode+"."+word+"2160p.WEB-DL.x264-Crew.mp4";
+      return { name:mode === "direct" ? "Torrentio 2160p" : "Easynews 2160p",
+        url:"https://media.invalid/files/"+file,description:file, behaviorHints:{ filename:file,videoSize:3_000_000_000,
+          bingeGroup:mode === "direct" ? "torrentio|" + packHash : "edition" } };
+    };
+    const first=make(1),row=make(2);
+    const listing = (...streams) => [{transportUrl:"a",addonName:"Installed",streams}];
+    const cold = coldSource(listing(first),first,"en",chapter(1),chapter(2),null,{width:3840,height:2160},true,"Harbour");
+    assert.equal(cold?.accepts(row) ?? false,["current","next","ordinary"].includes(shape));
+  });
+}
+
+for(const height of ["240p","360i","480p","540i","576p","720i","1080p","1440i","2160p","4K","8K"]) {
+  test("a supported height after an episode title is a picture ("+height+")",async () => {
+    const {episodeFileFacts,matchesDirectFile,conflictingEpisode} = await import("./streamRanking.ts");
+    const file="Harbour.S01E02.The.Last.Episode."+height+".WEB-DL.x264-Crew.mp4";
+    const row=chapterFile(2,file);
+    assert.ok(episodeFileFacts(row,chapter(2),file));
+    assert.equal(matchesDirectFile(row,chapter(2),"renewal"),false,"renewal proof stays strict");
+    assert.equal(conflictingEpisode(file,chapter(2)),true,"file query and active file policies stay strict");
+  });
+}
+
+test("a picture title cannot supply or override a member number",async () => {
+  const { episodeFileFacts, conflictingEpisode } = await import("./streamRanking.ts");
+  for (const marker of ["Episode 1080 [1080p]","Ep 720","Ep 03","Episode 1080"]) {
+    const id = Number(marker.match(/\d+/)[0]);
+    assert.equal(conflictingEpisode(marker,chapter(id),true),false);
+    assert.equal(conflictingEpisode(marker,chapter(2),true),true);
+    assert.equal(episodeFileFacts({title:marker},chapter(2),chapterName(2)),null);
+  }
+  for (const contradicted of ["Episode.1080p","Ep.4K","S01.Episode.1080p","Episode.720i"]) {
+    assert.equal(conflictingEpisode(contradicted,chapter(2),true),true);
+    assert.equal(conflictingEpisode(chapterName(2)+"\n"+contradicted,chapter(2),true),true);
+  }
+});
+
+for (const divider of ["/"," ┈➤ "," → "," • "," · "," | "," > "," » "," - "]) {
+  test("an independent folder and its exact member keep both sets of claims (" + divider + ")", () => {
+    const entry = (n,heading) => ({...chapterFile(n),description:heading + divider + chapterName(n)});
+    const first = entry(1,"📂 " + chapterName(1).slice(0,-4));
+    const other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    for (const heading of [chapterName(2).slice(0,-4),"Harbour (2022) S01E02 1080p","S01E02","E02",
+      "Harbour S01E01-E09","Harbour S01-S09 1080p","Harbour S01-S09/Season 1"]) {
+      const right = entry(2,heading);
+      assert.equal(recheck(first,[other,right],{title:"Harbour"})?.[0],right,heading);
+    }
+    for (const heading of ["Harbour S01E03","S02E02","E03","S01E03-E09","S01E02E03","S01E02/03",
+      "Other Show S01E02","Harbour S01E02 720p","Trailer","Sample","Extras","Bonus","Preview",chapterName(3)]) {
+      assert.deepEqual(recheck(chapterFile(1),[entry(2,heading)]),[],heading);
+    }
+  });
+}
+test("each parallel season range has to include the requested chapter", () => {
+  const file = chapterFile(2);
+  for (const second of ["S01-S09","S02-S09","S01-S09 S02E02"]) {
+    const heading = "Harbour (2005) Season 1-9 " + second + " (1080p AMZN WEB-DL x265 HEVC 10bit AAC 5.1)";
+    for (const suffix of ["","/" + chapterName(2),"\n" + chapterName(2)]) {
+      const row = {...file,description:heading + suffix};
+      assert.deepEqual(recheck(chapterFile(1),[row]), second === "S01-S09" ? [row] : [],heading);
+    }
+  }
+});
+test("country and series evidence survives a combined heading and filename", () => {
+  const entry = (n,country) => ({...chapterFile(n),description:"📂 Harbour (" + country + ") ┈➤ " + chapterName(n)});
+  const first = entry(1,"US"), right = entry(2,"US"), uk = entry(2,"UK");
+  assert.deepEqual(recheck(first,[uk,right],{title:"Harbour"}),[right]);
+  assert.deepEqual(recheck(chapterFile(1),[uk],{title:"Harbour (US)"}),[]);
+});
+for (const style of ["chapter","dash"]) {
+  test("a folder or an absolute-numbered extra cannot compete with an episode (" + style + ")", () => {
+    const file = n => style === "chapter" ? chapterName(n) : "[Crew] Harbour - 0" + n + " (1080p) [1234ABCD].mkv";
+    const first = chapterFile(1,file(1)), clean = chapterFile(2,file(2));
+    const marked = chapterFile(2,file(2),"r/b/" + encodeURIComponent(file(2)));
+    for (const kind of ["Harbour OVA","Harbour Movie","Type: OVA","Specials","Featurettes","Harbour/Specials","NCOP"]) {
+      for (const divider of ["/","\n"]) {
+        marked.description = kind + divider + file(2);
+        const extra = style === "dash" || divider === "/" || kind.includes("/");
+        assert.deepEqual(recheck(first,[marked,clean]),extra ? [clean] : [clean,marked],kind);
+        assert.deepEqual(recheck(first,[marked]),extra ? [] : [marked]);
+      }
+    }
+    for (const label of ["Harbour","Harbour (TV)","Season 1","TorBox","Dark","Specials"]) {
+      marked.description = label + "\n" + file(2);
+      assert.equal(recheck(first,[marked,clean],{next:{...chapter(2),title:"Specials"}})?.[0],marked,label);
+    }
+  });
+}
+test("a numbered display heading cannot change the country, year or episode", () => {
+  const next = {...chapter(2),released:"2026-02-05"};
+  const check = description => recheck(chapterFile(1),[{...chapterFile(2),description}],{next,title:"Harbour (2022)"});
+  for (const label of ["WEB-DL • ","1080p • WEB-DL • ","HEVC • ","5.1 • ","Crew • ","👥 12 • ","TorrentGalaxy | ",
+    "⭐ 8.7 • Harbour ","2022 • ","2026 • ","TMDB: Harbour ","Series: Harbour ","Show: Harbour ",
+    "Harbour (2022-2025) ","Harbour Complete ","Harbour (Apple TV+) "]) {
+    assert.equal(check(label + "S01E02")?.length,1,label);
+  }
+  for (const label of ["Kitchen Show • ","24 • ","1923 • ","Dark | ","1080p • Kitchen Show ",
+    "Series: Other Show ","Harbour (Other Show) "]) assert.equal(check(label + "S01E02")?.length,1,label);
+  for (const label of ["Harbour UK ","Harbour (1980-1984) "]) {
+    assert.deepEqual(check(label + "S01E02"),[],label);
+  }
+  assert.deepEqual(check("WEB-DL • S01E03"),[]);
+});
+test("an exact catalogue date can advance to a correctly numbered chapter of that show", () => {
+  const [from,next] = [1,2].map(n => ({...chapter(n),released:"2026-03-" + (9+n)}));
+  noteEpisodeNumbers("tt7",[from,next],[from,next]);
+  const daily = day => chapterFile(2,chapterName(2).replace("S01E02","2026.03." + day + ".Guest"));
+  for (const team of ["Crew","Other"]) {
+    const right = chapterFile(2,chapterName(2).replace("Crew",team));
+    assert.deepEqual(recheck(daily(10),[daily("09"),daily(27),chapterFile(3),chapterFile(2,chapterName(2).replace("S01","S02")),
+      chapterFile(2,chapterName(2).replace("Harbour","Others")),right],{from,next,title:"Harbour"}),[right]);
+  }
+});
+test("nearby heading years are compatible while named files and countries stay distinct", () => {
+  const entry = (n,year) => ({...chapterFile(n),description:"Harbour (" + year + ") S01E0" + n});
+  for (const year of [2021,2023,2024,1999]) {
+    const candidate = entry(2,year);
+    for (const title of ["Harbour","Harbour (2022)"]) {
+      assert.deepEqual(recheck(entry(1,2022),[candidate],{title}),Math.abs(year-2022) === 1 ? [candidate] : [],title);
+    }
+  }
+  const first = chapterFile(1), other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+  const year = chapterFile(2,chapterName(2).replace("Harbour","Harbour.2022")), clean = chapterFile(2);
+  assert.deepEqual(recheck(first,[other,year,clean]),[clean,year,other]);
+  assert.deepEqual(recheck(first,[year],{title:"Harbour (2021)"}),[year]);
+  assert.deepEqual(recheck(first,[year],{title:"Harbour (2020)"}),[]);
+});
+
+function myAudioRows(series,video,rows,hideUnknownAudio = false) {
+  const settings = { hideWords:"", requireWords:"", safetyFilter:"off", preferredAudioOnly:true, audioLang:"en" };
+  return applyStreamFilters([{transportUrl:"a",addonName:"A",streams:rows}],settings,
+    {hideUnknownAudio},undefined,undefined,{video,series})[0]?.streams ?? [];
+}
+for (const heading of ["S01.FRENCH","S01.GERMAN.AMZN","S01.iTA.WEB-DL","S01.TRUEFRENCH","Season 1 FRENCH",
+  "S01.ENGLISH","S01.MULTi","S01.FRENCH.MULTi","S01.Subs.French","S01.GERMAN.Subtitles"]) {
+  test("a season folder retains its audio through the picture label (" + heading + ")", () => {
+    const first = chapterFile(1), clean = chapterFile(2);
+    const other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    const row = chapterFile(2,chapterName(2),"b/" + chapterName(2));
+    const foreign = !/ENGLISH|MULTi|Sub/.test(heading);
+    for (const join of ["\n","/"," ┈➤ "]) {
+      row.description = "Harbour." + heading + ".1080p.WEB-DL.H264-Crew" + join + chapterName(2);
+      assert.deepEqual(myAudioRows("Harbour",chapter(2),[row]),foreign ? [] : [row],join);
+      assert.deepEqual(recheck(first,[row]),[row]);
+      const result = recheck(first,[row,other,clean]);
+      assert.equal(result[2],foreign ? row : other,join);
+      if (!heading.includes("FRENCH.MULTi")) assert.equal(result[0],foreign ? clean : row,join);
+    }
+  });
+}
+test("the series and its own language tag are distinct before the chapter number", () => {
+  const clean = chapterFile(2);
+  const tagged = {...chapterFile(2,chapterName(2),"b/" + chapterName(2)),description:"Harbour ITA S01E02"};
+  assert.deepEqual(myAudioRows("Harbour",chapter(2),[tagged]),[]);
+  assert.deepEqual(recheck(chapterFile(1),[tagged,clean],{title:"Harbour"}),[clean,tagged]);
+  tagged.description = "Other Show ITA S01E02";
+  assert.deepEqual(recheck(chapterFile(1),[tagged]),[tagged]);
+  tagged.description = "Other.Show.ITA.S01E02.1080p.mkv";
+  assert.deepEqual(recheck(chapterFile(1),[tagged]),[]);
+});
+for (const [title,printed] of [["Who's Afraid of Big Ben?","Whos.Afraid.of.Big.Ben"],["Pan & Ben","Pan.and.Ben"],
+  ["Señor Ben","Senor.Ben"],["Going Dutch (1)","Going.Dutch"],["Going Dutch Part 2","Going.Dutch"],
+  ["The Emperor’s New Greek","The.Emperors.New.Greek"],["It's All Greek","Its.All.Greek"]]) {
+  test("a normalized episode title cannot supply or conceal an audio track (" + title + ")", () => {
+    const next = {...chapter(2),title};
+    const entry = tag => releaseFile("Harbour","S01E02",printed + "." + tag);
+    const exact = entry(""), french = entry("FRENCH."), english = entry("ENGLISH.");
+    const rows = [french,exact,entry("GERMAN."),english,entry("iTALiAN.")];
+    assert.deepEqual(myAudioRows("Harbour",next,rows),[exact,english]);
+    assert.deepEqual(myAudioRows("Harbour",next,rows,true),[english]);
+    const rival = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    assert.deepEqual(recheck(chapterFile(1),[french,rival,exact],{next,title:"Harbour"}),[exact,rival,french]);
+  });
+}
+for (const [series,word] of [["The Turkish Detective","TURKISH"],["Greek","GREEK"],["Russian Doll","RUSSIAN"],
+  ["Uncle Dutch","DUTCH"],["DAN DA DAN","DANISH"]]) {
+  test("a repeated series name cannot supply or suppress a season language (" + series + ")", () => {
+    const stem = series.replaceAll(" ","."), first = releaseFile(stem,"S01E01"), clean = releaseFile(stem,"S01E02");
+    const marked = {...clean,url:clean.url.replace("invalid/","invalid/c/")};
+    for (const join of ["/"," ┈➤ ","/Season 1/"]) {
+      clean.description = stem + ".S01.1080p.WEB-DL" + join + clean.behaviorHints.filename;
+      marked.description = stem + ".S01." + word + ".1080p.WEB-DL" + join + clean.behaviorHints.filename;
+      assert.deepEqual(myAudioRows(series,chapter(2),[marked,clean]),[clean]);
+      assert.deepEqual(recheck(first,[marked,clean],{title:series}),[clean,marked]);
+    }
+  });
+}
+
+for (const index of ["null","undefined","0","3"]) for (const label of ["[TB+] Torrentio","⚡ TorBox"]) {
+  test("a ready resolver keeps the selected member at index " + index + " (" + label + ")", () => {
+    const answer = (n,kind) => {
+      const file = cachedTorbox(n).behaviorHints.filename;
+      const stem = file.slice(0,-4);
+      const shown = kind === "file" ? file : kind === "title" ? stem.replaceAll("."," ") + "[TGx]" : stem;
+      return {...cachedTorbox(n,{index,inner:encodeURIComponent(shown),outer:encodeURIComponent(shown)}),
+        name:label + " 1080p"};
+    };
+    for (const shape of ["file","stem",...(/\D/.test(index) ? ["title"] : [])]) {
+      const first = answer(1,shape), next = answer(2,shape);
+      const modified = (old,value) => ({...next,url:next.url.replace(old,value)});
+      const wrong = [modified("E02","E03"),modified("Harbour","Another"),modified("Crew","Other"),
+        modified("1080p","720p"),modified("%20","%2520"),modified("fixture","changed"),
+        modified("media.invalid","another.invalid"),modified("2".repeat(40),"f".repeat(40)),
+        {...next,url:next.url + "?redirect=true"},{...next,name:"[TB] 1080p"},{...next,name:"1080p"},
+        {...next,name:"[RD+] 1080p"},{...next,name:"[TB+] uncached"},{...next,sources:["tracker"]}];
+      assert.deepEqual(recheck(first,[...wrong,next]),[next],shape);
+      assert.equal(recheck({...first,url:first.url.replace("Crew","Other")},[next]),null);
+      assert.equal(preloadEpisodeFile(next,[]),false);
+      const extension = next.url.replaceAll(encodeURIComponent(next.behaviorHints.filename).replace(".mp4",""),"Harbour%20S01E02.1080p.WEB-DL.HEVC-Crew.mkv%5BTGx%5D");
+      if (shape === "stem") assert.deepEqual(recheck(first,[{...next,url:extension}]),[]);
+    }
+  });
+}
+for (const route of ["comet","number","pack","tb"]) {
+  test("only the matching named service and its own query can hand off (" + route + ")", () => {
+    const answer = (n,own = false) => {
+      const file = chapterName(n);
+      const tail = route === "comet" ? "/" + file : route === "pack" ? "/Harbour.S01.1080p.WEB-DL.HEVC-Crew" : "";
+      const comet = "https://comet.invalid/cfg/playback/" + String(n).repeat(40) + "/0/1/1/" + n + tail + "?name=Harbour";
+      const tb = "https://store-001.wnam.tb-cdn.io/dld/key" + n + "/" + file + "?token=fixture";
+      const url = own ? "https://aggregate.invalid/api/v1/proxy/e.data.sign/" + file : route === "tb" ? tb : comet;
+      return {...chapterFile(n),url,name:(route === "tb" ? "[TB+]" : "[RD+]") + " 1080p"};
+    };
+    const first = answer(1,true), right = answer(2);
+    const wrong = [right.url + "&other=1",right.url + "&redirect=true",right.url + "&token=duplicate",
+      right.url.replace("https:","http:"),right.url.replace("https://","https://user@"),
+      right.url.replace(/^https:\/\/[^/]+/,"https://127.0.0.1")];
+    if (route === "tb") wrong.push(right.url.replace("tb-cdn.io","other.invalid"),right.url.replace("Crew","Other"),right.url.split("?")[0]);
+    else wrong.push(right.url.replace("/1/2","/2/2"),right.url.replace("/1/2","/1/3"),right.url.replace("name=Harbour","name=Other"),
+      right.url.replace("name=Harbour","name=Harbour%2F"),right.url + "&name=Harbour",right.url.replace("name","filename"));
+    if (route === "pack") wrong.push(right.url.replace("Harbour.S01","Other.S01"),right.url.replace("S01","S02"),
+      right.url.replace("1080p","720p"),right.url.replace("Crew","Other"));
+    assert.deepEqual(recheck(first,[...wrong.map(url => ({...right,url})),right]),[right]);
+    assert.deepEqual(recheck(answer(1),[answer(2,true)]),[answer(2,true)]);
+    assert.deepEqual(recheck(answer(1),[right]),[right]);
+    if (route !== "tb") {
+      if (route === "pack") {
+        const abbreviated = {...right,url:right.url.replace("Harbour.S01.1080p.WEB-DL.HEVC-Crew","Harbour%20Season%201")};
+        assert.deepEqual(recheck(first,[abbreviated]),[abbreviated]);
+      }
+      const query = {...right,url:right.url.replace("name=Harbour","name=" + chapterName(2))};
+      assert.deepEqual(recheck(first,[query]),[query]);
+    }
+    assert.equal(preloadEpisodeFile(right,[]),false);
+  });
+}
+for (const path of ["proxy/e.auth.$code","debrid/playback/cfg/-/$code"]) for (const sized of [false,true]) {
+  test("only a new verified episode discounts a stray season at a code edge (" + path + ", " + sized + ")", () => {
+    const named = (n,code) => {
+      const file = chapterName(n);
+      const row = chapterFile(n,file,"api/v1/" + path.replace("$code",code) + "/" + file);
+      if (sized) row.behaviorHints.videoSize = 1_500_000_000;
+      return row;
+    };
+    const first = named(1,"FHBlQSm"), next = named(2,"FHBlQSm");
+    for (const code of ["S08-" + opaqueCode,opaqueCode + "_S08",opaqueCode + "-S08_","yH_s3_Njs"]) {
+      const incoming = named(2,code);
+      assert.deepEqual(recheck(first,[incoming],{title:"Harbour"}),[incoming],code);
+      assert.deepEqual(recheck(named(1,code),[next],{title:"Harbour"}),[next],code);
+      assert.equal(preloadEpisodeFile(incoming,[]),false);
+      if (!sized) assert.deepEqual(recheck(first,[incoming],{title:"Another Show"}),[]);
+      for (const description of ["S03","Sample","Harbour S01E03"]) {
+        assert.deepEqual(recheck(first,[{...incoming,description}],{title:"Harbour"}),[]);
+      }
+    }
+    for (const code of ["S03","S03-Complete","S03E02-" + opaqueCode,opaqueCode + "_S03-E03",
+      opaqueCode + "_S03_Episode_03",opaqueCode + "-E03",opaqueCode + "-Season-3"]) {
+      assert.deepEqual(recheck(first,[named(2,code)],{title:"Harbour"}),[],code);
+    }
+    if (!sized) assert.deepEqual(recheck(first,[named(2,"sample")],{title:"Harbour"}),[]);
+    const row = named(2,"yH_s3_Njs");
+    for (const field of ["filename","bingeGroup"]) {
+      const changed = {...row,behaviorHints:{...row.behaviorHints}};
+      delete changed.behaviorHints[field];
+      assert.deepEqual(recheck(first,[changed],{title:"Harbour"}),[]);
+    }
+  });
+}
+
+for (const heading of ["[ED] ⚡ · S01E02","Some Index • S01E02","39.8 MB/s ∙ S01E02","Collector's Release S01E02",
+  "Refreshed yesterday | Harbour S01E02","Harbour (Cable 83) S01E02","🌍 Release en attente • Harbour S01E02",
+  "Harbour (2020–2026) S01E02","Harbour (2022) S01 & S02","Harbour Season 1 (S01)"]) {
+  test("a proven member does not depend on the formatter vocabulary (" + heading + ")", () => {
+    const first = chapterFile(1), entry = {...chapterFile(2),description:heading};
+    const other = chapterFile(2,chapterName(2).replace("Crew","Other")), clean = chapterFile(2,chapterName(2),"b/" + chapterName(2));
+    const check = rows => recheck(first,rows,{title:"Harbour (2022)"});
+    assert.deepEqual(check([entry]),[entry]);
+    assert.equal(check([other,entry])?.[0],entry);
+    if (/Index|Collector|Cable|Refreshed/.test(heading)) assert.equal(check([entry,clean])?.[0],clean);
+    entry.description = heading.replace("S01E02","S01E03");
+    if (entry.description !== heading) assert.deepEqual(check([entry]),[]);
+  });
+}
+test("matching edition years can occur inside a release run, never outside it", () => {
+  const first = chapterFile(1), next = chapterFile(2);
+  const check = heading => recheck(first,[{...next,description:heading}],{title:"Harbour (2022)"})?.length;
+  for (const span of ["2019-2024","2020–2022","2021","2023"]) assert.equal(check("Harbour (" + span + ") Season 1"),1,span);
+  for (const span of ["2018-2021","2023-2025","1999","2024"]) assert.equal(check("Harbour (" + span + ") S01E02"),0,span);
+});
+test("the catalogue, watched file and watched heading all contribute edition evidence", () => {
+  const heading = (n,region) => ({...chapterFile(n),description:"Harbour " + region + " S01E0" + n});
+  for (const region of ["UK","DE","FR","PL","AU","BR"]) {
+    const first = heading(1,region), right = heading(2,region), other = heading(2,"US");
+    assert.deepEqual(recheck(first,[other,right],{title:"Harbour"}),[right],region);
+    assert.deepEqual(recheck(chapterFile(1),[right],{title:"Harbour (US)"}),["UK","AU"].includes(region) ? [] : [right],region);
+  }
+  const first = chapterFile(1,chapterName(1).replace("Harbour","Harbour.US"));
+  const right = chapterFile(2,chapterName(2).replace("Harbour","Harbour.US"));
+  right.title = "Harbour (2022) S01E02";
+  assert.deepEqual(recheck(first,[right],{title:"Harbour (US)"}),[right]);
+});
+test("display labels do not neutralize real member, path and quality conflicts", () => {
+  const first = chapterFile(1);
+  for (const text of ["Harbour S02E02","Harbour S01E03","S01E02/03","Name S02E02 1080p","Folder: Other Show S01E02",
+    "Other.Show.S01E02.1080p.WEB-DL-Other.mkv","Other.Show.S01E02","Harbour 720p S01E02","Sample","Trailer"]) {
+    assert.deepEqual(recheck(first,[{...chapterFile(2),description:text}]),[],text);
+  }
+  const hidden = chapterFile(2,chapterName(2),"Other%20Show%20S01E02/" + chapterName(2));
+  assert.deepEqual(recheck(first,[hidden]),[]);
+  const bare = "S01E02.mkv";
+  assert.deepEqual(recheck(first,[{...chapterFile(2,bare),description:"Other Show S01E02"}],{title:"Harbour"}),[]);
+});
+test("a bare display role cannot disguise an anime special or a supplemental folder", () => {
+  const file = n => "[Crew] Harbour - 0" + n + " (1080p) [1234ABCD].mkv";
+  for (const name of [file,chapterName]) {
+    const first = chapterFile(1,name(1)), clean = chapterFile(2,name(2));
+    const marked = chapterFile(2,name(2),"mirror/" + encodeURIComponent(name(2)));
+    for (const tag of ["OVA","ONA","Movie","Special","Featurettes","NCOP","NCED"]) {
+      marked.description = tag + "/" + name(2);
+      assert.deepEqual(recheck(first,[marked,clean]),[clean],tag);
+      assert.deepEqual(recheck(first,[marked]),[],tag);
+      assert.deepEqual(recheck(first,[marked],{next:{...chapter(2),title:tag}}),[marked],tag);
+    }
+  }
+});
+test("a country stated only by an incoming file must be independently corroborated", () => {
+  const neutral = chapterFile(1), uk = n => releaseFile("Harbour.UK","S01E0" + n);
+  assert.deepEqual(recheck(neutral,[uk(2)],{title:"Harbour"}),[]);
+  assert.deepEqual(recheck(uk(1),[chapterFile(2)],{title:"Harbour"}),[]);
+  assert.deepEqual(recheck(uk(1),[uk(2)],{title:"Harbour"}),[uk(2)]);
+  assert.deepEqual(recheck(neutral,[uk(2)],{title:"Harbour (UK)"}),[uk(2)]);
+  assert.deepEqual(recheck({...neutral,description:"Harbour UK S01"},[uk(2)],{title:"Harbour"}),[uk(2)]);
+});
+
+for (const marker of ["Interview","Interviews","Inside.the.Episode","Previously.On","REPACK.Interview",
+  "Half.Loop.Interview","Teaser","Promo","Bloopers","Sneak.Peek","Making.Of","Extra.REPACK",
+  "Trailer.REPACK","Preview.PROPER.HDR","1080p.WEB-DL.Interview","1080p.WEB-DL.Half.Loop.Inside.the.Episode"]) {
+  test("a competing supplement cannot outrank the full episode (" + marker + ")", () => {
+    const first = chapterFile(1), clean = chapterFile(2), other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    const extra = chapterFile(2,chapterName(2).replace("1080p.WEB-DL",marker.includes("1080p") ? marker : marker + ".1080p.WEB-DL"));
+    const next = {...chapter(2),title:"Half Loop"};
+    for (const season of [1.4,14]) {
+      first.behaviorHints.videoSize = season * 1e9;
+      clean.behaviorHints.videoSize = 1_400_000_000;
+      extra.behaviorHints.videoSize = 300_000_000;
+      other.behaviorHints.videoSize = 14_000_000_000;
+      assert.equal(recheck(first,[extra,other,clean],{next})?.[0],clean,marker);
+      assert.equal(recheck(first,[other,extra],{next})?.[0],other,marker);
+    }
+  });
+}
+for (const role of ["Inside the Episode","The Interview","Previously On","Recap","Teaser","Making Of","Interview"]) {
+  test("a real catalogue title remains the preferred full episode (" + role + ")", () => {
+    const first = chapterFile(1), other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    const file = releaseFile("Harbour","S01E02",role.replaceAll(" ",".") + ".");
+    const next = {...chapter(2),title:role};
+    assert.equal(recheck(first,[other,file],{next})?.[0],file);
+    if (/^Inside|^The Interview|^Previously On/.test(role)) assert.deepEqual(recheck(first,[file]),[file]);
+  });
+}
+test("a technical team credit, subtitle label or show name cannot identify a supplement", () => {
+  for (const [name,tag,team] of [["Interview","", "Crew"],["Harbour","", "Interview"],["Harbour","Subs.Interview.", "Crew"]]) {
+    const make = (n,credit) => chapterFile(n,chapterName(n).replace("Harbour",name).replace("HEVC",tag + "HEVC").replace("Crew",credit));
+    const file = make(2,team);
+    assert.equal(recheck(make(1,team),[make(2,"Other"),file])?.[0],file);
+  }
+});
+test("a translated title and a competing clip require different evidence", () => {
+  const make = (team,tag="") => chapterFile(2,chapterName(2).replace("Crew",team).replace("1080p",tag+"1080p"));
+  const first = chapterFile(1), title = make("Crew","Previously.On.REPACK."), other = make("Other"), own = make("Crew");
+  const next = {...chapter(2),title:"Was bisher geschah"};
+  assert.equal(recheck(first,[other,title],{next})?.[0],title);
+  assert.equal(recheck(first,[title,own,other],{next})?.[0],own);
+  for (const row of [first,title,own,other]) row.behaviorHints.videoSize = 1_400_000_000;
+  assert.equal(recheck(first,[other,title],{next})?.[0],title);
+  title.behaviorHints.videoSize = 300_000_000;
+  assert.equal(recheck(first,[title,other],{next})?.[0],other);
+  assert.equal(recheck(first,[title,other],{next:{...next,title:"Previously On"}})?.[0],title);
+  assert.deepEqual(recheck(first,[title],{next}),[title]);
+});
+
+for (const [series, stem] of [["Russian Doll","Russian.Doll"],["The Turkish Detective","The.Turkish.Detective"],
+  ["Turkish Detective","The.Turkish.Detective"],["Dan Da Dan","Dandadan"],["The Dan's Danish","The.Dans.Danish"],
+  ["Greek","Greek"],["French & Saunders","French.and.Saunders"],["Uncle Ben","Uncle.Ben"]]) {
+  test("the series name is not an audio tag in a separate listing field (" + series + ")", () => {
+    const make = (n,team="Crew") => chapterFile(n,chapterName(n).replace("Harbour",stem).replace("Crew",team));
+    const first = make(1), incoming = make(2), other = make(2,"Other");
+    for (const label of ["🎬 " + series, "Title: " + series + "\nSeason: 1\nEpisode: 2", series + " • Season 1 • Episode 2",
+      series + " (S01 • E02)",series + " | S01 | E02",series + " S01E02 • " + series]) {
+      incoming.description = label;
+      assert.deepEqual(myAudioRows(series,chapter(2),[incoming]),[incoming],label);
+      assert.equal(recheck(first,[other,incoming],{title:series})?.[0],incoming,label);
+      incoming.description += "\nAudio: Japanese";
+      assert.deepEqual(myAudioRows(series,chapter(2),[incoming]),[],label);
+      assert.equal(recheck(first,[other,incoming],{title:series})?.[0],other,label);
+    }
+  });
+}
+test("an explicit language stays a language even if the show has that name", () => {
+  const file = releaseFile("Greek","S01E02");
+  for (const description of ["Audio: Greek", "Languages: Greek", "Greek S01E02\nAudio: Greek", "🔊 Greek"]) {
+    assert.deepEqual(myAudioRows("Greek",chapter(2),[{...file,description}]),[],description);
+  }
+});
+for (const language of ["FRENCH","GERMAN","ITA","TRUEFRENCH"]) {
+  test("a pack range and a bracketed audio tag survive a season heading (" + language + ")", () => {
+    const first = chapterFile(1), full = chapterFile(2), clean = chapterFile(2,chapterName(2),"mirror/" + chapterName(2));
+    const other = releaseFile("Harbour","S01E02").behaviorHints.filename.replace("Crew","Other");
+    const fallback = chapterFile(2,other);
+    for (const label of ["[" + language + "] Harbour S01 1080p WEB-DL","www.site.org - [" + language + "] Harbour S01 1080p",
+      "Harbour.S01E01-E09." + language + ".1080p.WEB-DL","Harbour.S01-S03." + language + ".1080p.WEB-DL"]) {
+      full.description = label + "\n" + chapterName(2);
+      assert.deepEqual(myAudioRows("Harbour",chapter(2),[full]),[],label);
+      assert.deepEqual(recheck(first,[full]),[full],label);
+      assert.equal(recheck(first,[full,fallback,clean])?.[0],clean,label);
+      assert.equal(recheck(first,[full,fallback])?.[0],fallback,label);
+      full.description += "\nAudio: English";
+      assert.deepEqual(myAudioRows("Harbour",chapter(2),[full]),[full],label);
+    }
+  });
+}
+test("a bracketed team credit or an unknown badge is not an audio claim", () => {
+  for (const text of ["[ED]","[DB]","[PP]","[Crew]","[US]"]) {
+    const row = {...chapterFile(2),description:text + " Harbour S01 1080p WEB-DL"};
+    assert.deepEqual(myAudioRows("Harbour",chapter(2),[row]),[row],text);
+    assert.deepEqual(recheck(chapterFile(1),[row]),[row],text);
+  }
+});
+
+for (const text of ["S 12 L 3","💾 1.44 GB S 31","Includes extras","Preview available",
+  "Harbour S01 1080p Bonus Content","Harbour S01E02 + Extras","💾 1.4 GB 📦 12 GB (S01 + Extras)",
+  "S01-S03","Harbour (Season 1 - 4)","Harbour S1-4E1-35 of 35 [1080p]"]) {
+  test("a label beside a printed file is not a separate season or video (" + text + ")", () => {
+    const next = chapterFile(2), clean = chapterFile(2,chapterName(2),"b/" + chapterName(2));
+    const desc = text.startsWith("S 12") || /💾|Includes|available/.test(text) ? chapterName(2) + "\n" + text : text + "\n" + chapterName(2);
+    const offer = {...next,description:desc};
+    assert.deepEqual(recheck(chapterFile(1),[offer]),[offer]);
+    for (const contradiction of ["S02","S02-S04","Harbour S01E03","Bonus","Harbour S01E02 Trailer","Harbour S01E02 Sample","Harbour S01E02 Behind.the.Scenes"]) {
+      assert.deepEqual(recheck(chapterFile(1),[{...offer,description:desc + "\n" + contradiction},clean]),[clean],contradiction);
+    }
+  });
+}
+for (const decoration of ["Broadcast","Season 1","Kitchen Show","TV"]) {
+  test("a plain alternative from the same subtitling team wins over a repeated heading (" + decoration + ")", () => {
+    const make = (n, letter) => chapterFile(n,"[Crew] Harbour - 0" + n + " (1080p) [" + letter + "BCD1234].mkv");
+    const entry = make(2,"C"), plain = make(2,"A");
+    entry.description = decoration + "\n" + entry.behaviorHints.filename;
+    assert.deepEqual(recheck(make(1,"A"),[entry]),[entry]);
+    assert.equal(recheck(make(1,"A"),[entry,plain])?.[0],plain);
+  });
+}
+for (const marker of ["Interview","Inside.the.Episode"]) {
+  test("a small hyphenated supplement before the team ranks behind the full episode (" + marker + ")", () => {
+    const first = chapterFile(1), full = chapterFile(2);
+    const clip = chapterFile(2,chapterName(2).replace("-Crew","-" + marker + "-Crew"));
+    first.behaviorHints.videoSize = full.behaviorHints.videoSize = 1_400_000_000;
+    clip.behaviorHints.videoSize = 300_000_000;
+    assert.equal(recheck(first,[clip,full])?.[0],full);
+    const credited = n => chapterFile(n,chapterName(n).replace("-Crew","-Interview"));
+    const watch = credited(1), file = credited(2), other = chapterFile(2);
+    watch.behaviorHints.videoSize = other.behaviorHints.videoSize = 1_400_000_000;
+    file.behaviorHints.videoSize = 300_000_000;
+    assert.equal(recheck(watch,[file,other])?.[0],file);
+  });
+}
+test("catalogue title cannot turn its own matching episode into a low quality release", () => {
+  const first = chapterFile(1), file = releaseFile("Harbour","S01E02","Cam.");
+  const next = {...chapter(2),title:"Cam"};
+  assert.deepEqual(recheck(first,[file],{next}),[file]);
+  assert.deepEqual(recheck(first,[file]),[]);
+  for (const wrong of [{...file,name:"CAM 1080p"}, {...file,title:"480p"}, releaseFile("Harbour","S01E02","Cam.CAM.")]) {
+    assert.deepEqual(recheck(first,[wrong],{next}),[]);
+  }
+});
+test("compact cached service badges still require explicit instant evidence", () => {
+  const answer = (n,label) => ({...cachedTorbox(n),name:label + " 1080p"});
+  for (const mark of ["TB⚡","[TB⚡]"]) {
+    const first = answer(1,mark), right = answer(2,mark);
+    const wrong = ["TB","[TB]","notTB⚡","TB⚡ uncached","[RD+] TB⚡","⚡"].map(label => answer(2,label));
+    assert.deepEqual(recheck(first,[...wrong,right]),[right]);
+    assert.equal(preloadEpisodeFile(right,[]),false);
+  }
+});
+
+for (const heading of ["Harbour (Season 1 - 4)","Harbour S01-S09","Harbour S1-9E1-201 of 201",
+  "Порт / Harbour / S1-9E1-201 of 201 [WEB-DL 1080p]"]) {
+  test("a multi-season pack has to cover the selected intervening chapter (" + heading + ")", () => {
+    const make = (n,heading) => {
+      const file = chapterName(n).replace("S01","S03");
+      return {...chapterFile(n,file),description:heading + (heading.startsWith("Порт") ? "\n" + file : "")};
+    };
+    const first = make(1,heading), right = make(2,heading);
+    const check = (rows) => recheck(first,rows,{from:chapter(1,3),next:chapter(2,3),title:"Harbour"});
+    assert.deepEqual(check([right]),[right]);
+    for (const conflict of ["Harbour (Season 1 - 2)","Harbour S4-9E1-201","Harbour S1-9E4-201 of 201",
+      "Harbour S1-9E1-201 S04E02","Harbour S01-S09 S02E02","Harbour (Season 1 - 4) S04", "S01E01/S01E03"]) {
+      assert.deepEqual(check([make(2,conflict),right]),[right],conflict);
+    }
+  });
+}
+test("an absolute number cannot introduce an uncorroborated edition year", () => {
+  const file = (n,year="") => chapterFile(n,"[Crew] Harbour" + year + " - 0" + n + " (1080p) [ABCD1234].mkv");
+  const plain = file(2), dated = file(2," 2024");
+  assert.deepEqual(recheck(file(1),[dated]),[]);
+  assert.deepEqual(recheck(file(1),[dated,plain]),[plain]);
+  assert.deepEqual(recheck(file(1),[dated],{title:"Harbour (2024)"}),[dated]);
+  assert.deepEqual(recheck(file(1," 2024"),[dated]),[dated]);
+  assert.deepEqual(recheck(file(1," 2023"),[dated]),[dated]);
+  assert.deepEqual(recheck(file(1," 2022"),[dated]),[]);
+});
+test("a separate low quality source folder cannot inherit the picture label of its file", () => {
+  const first = chapterFile(1), clean = chapterFile(2);
+  for (const divider of ["/","\n"," → "]) {
+    const marked = {...clean,description:"CAM" + divider + chapterName(2)};
+    assert.deepEqual(recheck(first,[marked]),[],divider);
+    assert.deepEqual(recheck(first,[{...marked,description:"Cambridge" + divider + chapterName(2)}])?.length,1);
+  }
+});
+
+const spokenLabels = {
+  Dutch:"nl", Polish:"pl", Turkish:"tr", Swedish:"sv", Norwegian:"no", Finnish:"fi", Hebrew:"he",
+  Vietnamese:"vi", Indonesian:"id", Croatian:"hr", Serbian:"sr", Bulgarian:"bg", Slovak:"sk", Icelandic:"is",
+  Telugu:"te", Malayalam:"ml", Kannada:"kn", Bengali:"bn", Flemish:"nl", VF2:"fr"
+};
+for (const [label,language] of Object.entries(spokenLabels)) {
+  for (const position of ["before","after"]) {
+    test("a spoken label " + position + " the picture prioritizes the language heard (" + label + ")", () => {
+      const make = tag => chapterFile(2,chapterName(2).replace("1080p",position === "before" ? tag + ".1080p" : "1080p." + tag));
+      const first = chapterFile(1), plain = chapterFile(2), stated = make(label), mixed = make("MULTi." + label);
+      const foreign = make("French" === label || language === "fr" ? "Dutch" : "French");
+      const preferred = {...chapter(2),title:"Half Loop"};
+      const choose = (rows,code="en") => recheck(first,rows,{title:"Harbour",next:preferred,language:code});
+      const my = (rows,code) => applyStreamFilters([{transportUrl:"a",addonName:"A",streams:rows}],
+        {hideWords:"",requireWords:"",safetyFilter:"off",preferredAudioOnly:true,audioLang:code},
+        {},undefined,undefined,{video:preferred,series:"Harbour"})[0]?.streams ?? [];
+      assert.deepEqual(choose([stated,plain]),[plain,stated],"fallback");
+      assert.deepEqual(choose([stated]),[stated],"last copy");
+      assert.equal(choose([plain,stated],language)?.[0],stated,"heard");
+      assert.deepEqual(my([stated,mixed,plain],"en"),[mixed,plain],"My audio");
+      assert.deepEqual(my([foreign,mixed,stated,plain],language),[mixed,stated,plain],"own language");
+      for (const caption of ["Subs." + label,"Captions." + label,label + ".Subtitles"]) {
+        const item = make(caption);
+        assert.deepEqual(my([item],"en"),[item],caption);
+        assert.deepEqual(choose([item,stated]),[item,stated],caption);
+      }
+    });
+  }
+  test("the series, episode or credited team may spell a language (" + label + ")", () => {
+    const series = label + " Harbour", title = label + " Lake";
+    const next = {...chapter(2),title};
+    const stem = chapterName(2).replace("Harbour",label + ".Harbour").replace("1080p",label + ".Lake.1080p");
+    const named = chapterFile(2,stem);
+    assert.deepEqual(myAudioRows(series,next,[named]),[named],"catalogue");
+    const team = n => chapterFile(n,chapterName(n).replace("Crew",label));
+    const row = team(2);
+    assert.deepEqual(myAudioRows("Harbour",next,[row]),[row],"team");
+    const english = {...team(2),url:row.url.replace("invalid/","invalid/b/"),description:"Audio: English"};
+    assert.equal(recheck(team(1),[row,english],{language:"en"})?.[0],english,"actual dialogue");
+    const tagged = chapterFile(2,stem.replace("HEVC",label + ".HEVC"));
+    assert.deepEqual(myAudioRows(series,next,[tagged]),[],"separate real label");
+  });
+}
+for (const tag of ["VOSTFR","NORDiC"]) {
+  test("a subtitle or region alone cannot supply or defeat speech (" + tag + ")", () => {
+    const make = label => chapterFile(2,chapterName(2).replace("HEVC",label + ".HEVC"));
+    const item = make(tag), foreign = make("Dutch." + tag), french = make("French");
+    const next = chapter(2);
+    assert.deepEqual(myAudioRows("Harbour",next,[foreign,item]),[item]);
+    assert.deepEqual(recheck(chapterFile(1),[foreign,item]),[item,foreign]);
+    assert.equal(recheck(chapterFile(1),[item,french],{language:"fr"})?.[0],french);
+  });
+}
+
+for (const [word,code] of [["Dutch","nl"],["Hebrew","he"],["VF2","fr"]]) {
+  test("two strict filters distinguish a primary main track from captions and the team (" + word + ")", () => {
+    const make = tag => chapterFile(2,chapterName(2).replace("1080p",tag + ".1080p"));
+    const spoken = make(word), multi = make(word + ".MULTi");
+    const subs = make("Captions." + word), other = make("English"), clean = chapterFile(2);
+    const team = chapterFile(2,chapterName(2).replace("Crew",word));
+    const all = [spoken,multi,subs,other,team,clean];
+    const strict = language => applyStreamFilters([{transportUrl:"a",addonName:"A",streams:all}],
+      {hideWords:"",requireWords:"",safetyFilter:"off",preferredAudioOnly:true,audioLang:language},
+      {hideUnknownAudio:true},undefined,undefined,{video:chapter(2),series:"Harbour"})[0]?.streams ?? [];
+    assert.deepEqual(strict(code),[spoken,multi],"the stated language");
+    assert.deepEqual(strict("en"),[multi,other],"English or mixed");
+  });
+}
+for (const [label,code] of [["Dutch","nl"],["Hebrew","he"],["VF2","fr"]]) {
+  test("an episode credit does not mask dialogue in its filename (" + label + ")", () => {
+    const tech = word => chapterFile(2,chapterName(2).replace("HEVC",word + ".HEVC"));
+    const row = tech(label), mixed = tech(label + ".English");
+    const first = chapterFile(1), plain = chapterFile(2);
+    for (const where of ["name","description"]) {
+      const badge = {...row,[where]:where === "name" ? "[RD+] 1080p English" : "1080p English"};
+      const dual = {...mixed,[where]:badge[where]};
+      assert.deepEqual(myAudioRows("Harbour",chapter(2),[badge,dual]),[dual],where);
+      assert.deepEqual(recheck(first,[badge,plain]),[plain,badge],where);
+      assert.equal(recheck(first,[plain,badge],{language:code})?.[0],badge,where);
+    }
+  });
+}
+
+for (const [catalogue,fileTitle] of [["Money Heist","La Casa De Papel"],["Lupin","Les Aventures De Lupin"]]) {
+  test("a translated heading can repeat both verified names without supplying dialogue (" + catalogue + ")", () => {
+    const make = n => chapterFile(n,chapterName(n).replace("Harbour",fileTitle.replaceAll(" ",".")));
+    const first = make(1), next = chapter(2);
+    const check = (item,allow=false) => {
+      const watched = episodeSource([{transportUrl:"a",streams:[first]}],first,"en",chapter(1),next,
+        {width:1920,height:1080,language:"en"},null,"next",catalogue,"tt7",allow);
+      return episodeSiblings([group("a",item)],watched,next,0,[],EMPTY_RELEASES,"");
+    };
+    for (const heading of [fileTitle + " AKA " + catalogue,catalogue + " • " + fileTitle,
+      fileTitle + " (" + catalogue + ")",fileTitle + " aka " + catalogue]) {
+      const row = make(2);
+      row.description = heading + " S01\n" + row.behaviorHints.filename;
+      assert.deepEqual(myAudioRows(catalogue,next,[row]),[row],heading);
+      assert.deepEqual(check(row),[row],heading);
+      const foreign = {...row,description:row.description + "\nAudio: German"};
+      assert.deepEqual(myAudioRows(catalogue,next,[foreign]),[],heading);
+      assert.deepEqual(check(foreign),[],heading);
+      assert.deepEqual(check(foreign,true),[foreign],heading);
+      assert.deepEqual(check({...row,description:heading + " S02"}),[],heading);
+    }
+  });
+}
+
+for (const tag of ["DUAL","MULTi"]) {
+  test("a rotating named upload may add or remove a mixed-audio tag before the codec (" + tag + ")", () => {
+    const make = (n,audio,team="NTb",media="WEB-DL",codec="H.264") => {
+      const file = ["Example","S01E0" + n,"1080p",media,audio,codec + "-" + team,"mkv"].filter(Boolean).join(".");
+      const row = chapterFile(n,file,"dl/a" + n + "b/" + file);
+      row.name = "[TB⚡] Comet 1080p";
+      row.description = file;
+      row.behaviorHints.bingeGroup = "comet|torbox|" + String(n).repeat(40);
+      return row;
+    };
+    const first = make(1), mixed = make(2,tag), plain = make(2), english = make(2,"English");
+    const rejected = [make(3,tag),make(2,tag,"Other"),make(2,tag,"NTb","WEBRip"),
+      make(2,tag,"NTb","WEB-DL","H.265"),make(2,"Extended." + tag),
+      {...mixed,name:"[RD+] Comet 1080p"},{...mixed,behaviorHints:{...mixed.behaviorHints,bingeGroup:"comet|rd|" + "2".repeat(40)}}];
+    assert.deepEqual(recheck(first,[mixed],{title:"Example"}),[mixed]);
+    assert.deepEqual(recheck(first,[mixed],{title:"Example",language:""}),[mixed]);
+    assert.deepEqual(recheck(make(1,tag),[plain],{title:"Example"}),[plain]);
+    const french = make(2,"French");
+    assert.deepEqual(recheck(first,[french,mixed,english],{title:"Example"}),[english,mixed,french]);
+    for (const item of rejected) assert.deepEqual(recheck(first,[item],{title:"Example"}),[]);
+    assert.deepEqual(myAudioRows("Example",chapter(2),[mixed,french]),[mixed]);
+  });
+}
+
+for (const release of ["edition","torrentio|" + packHash]) {
+  test("cached TorBox cannot switch a single-file upload to another chapter (" + release.split("|")[0] + ")", () => {
+    const make = (n,index,digest=packHash) => cachedTorbox(n,{index,digest,
+      group:release === "edition" ? release : "torrentio|" + digest});
+    for (const prior of ["null","undefined","0","3"]) for (const index of ["null","undefined","0","7"]) {
+      const first = make(1,prior), same = make(2,index), other = make(2,index,"a".repeat(40));
+      const indexed = /^\d+$/.test(prior) && /^\d+$/.test(index);
+      assert.deepEqual(recheck(first,[same]),indexed ? [same] : [],prior + " to " + index);
+      if (!indexed) assert.deepEqual(recheck(first,[same,other]),[other]);
+      assert.deepEqual(recheck(first,[other]),[other]);
+    }
+    const episode = chapter(1), original = make(1,"null"), renewed = make(1,"undefined");
+    const source = episodeSource([{transportUrl:"a",streams:[original]}],original,"en",episode,episode,
+      {width:1920,height:1080,language:"en"},null,"retry","Harbour");
+    assert.deepEqual(episodeSiblings([group("a",renewed)],source,episode,0,[],EMPTY_RELEASES,""),[renewed]);
+  });
+}
+
+for (const store of ["AMZN","NF","WEB-DL","DDP5.1","AAC","10bit","SDR","DV","H.264","EAC3.5.1","HEVC.HDR10","HD","iNTERNAL","MAX"]) for (const asFile of [false,true]) {
+  test("a spoken language before a store and resolution is still explicit (" + store + ", file=" + asFile + ")", () => {
+    const make = tag => {
+      const tail = tag + "." + store + ".1080p";
+      const row = chapterFile(2,chapterName(2).replace("1080p",asFile ? tail : "1080p"));
+      if (!asFile) row.description = "Harbour S01E02 " + tail + " ┈➤ " + row.behaviorHints.filename;
+      return row;
+    };
+    const first = chapterFile(1), foreign = make("FRENCH"), unknown = chapterFile(2,chapterName(2),"other/" + chapterName(2));
+    const captions = make("Subtitles.French"), mixed = make("MULTi.FRENCH");
+    const choose = (rows,next=chapter(2)) => recheck(first,rows,{title:"Harbour",next});
+    assert.deepEqual(myAudioRows("Harbour",chapter(2),[foreign,mixed,captions,unknown]),[mixed,captions,unknown]);
+    assert.deepEqual(choose([foreign,unknown]),[unknown,foreign]);
+    assert.deepEqual(choose([foreign]),[foreign]);
+    const titled = {...chapter(2),title:"French"};
+    assert.deepEqual(myAudioRows("Harbour",titled,[foreign]),[foreign]);
+    assert.deepEqual(myAudioRows("Harbour",titled,[{...foreign,description:"Audio: French"}]),[]);
+  });
+}
+
+for (const phrase of ["Big.Ben","Uncle.Ben","Going.Dutch","Double.Dutch","Good.Dutch","My.Pol",
+  "Tel","Ben","Mar","Kan","Pan","Mal","French.Max","The.Spanish"]) {
+  test("a chapter phrase before the picture is not an isolated audio tag (" + phrase + ")", () => {
+    const named = chapterFile(2,chapterName(2).replace("1080p",phrase + ".1080p"));
+    const other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    const audio = {...named,description:"Audio: Dutch"}, next = chapter(2);
+    assert.deepEqual(myAudioRows("Harbour",next,[named,audio]),[named]);
+    assert.deepEqual(recheck(chapterFile(1),[other,named]),[named,other]);
+    assert.deepEqual(recheck(chapterFile(1),[audio,other]),[other,audio]);
+    const catalogued = {...next,title:phrase.replaceAll("."," ")};
+    assert.deepEqual(myAudioRows("Harbour",catalogued,[named]),[named]);
+    assert.deepEqual(myAudioRows("Harbour",catalogued,[chapterFile(2,named.behaviorHints.filename.replace("1080p","FRENCH.1080p"))]),[]);
+  });
+}
+for (const [tag,title] of [["Half.Loop.FRENCH",""],["Half.Loop.French","Half Loop"],["Dutch",""],
+  ["Half.Loop.Dutch","Half Loop"],["FRENCH.MAX",""],["ITA",""],["English.Dutch",""]]) {
+  test("verified or independently marked language after chapter words (" + tag + ")", () => {
+    const row = chapterFile(2,chapterName(2).replace("1080p",tag + ".1080p"));
+    const expected = tag === "English.Dutch" ? [row] : [];
+    assert.deepEqual(myAudioRows("Harbour",{...chapter(2),title},[row]),expected);
+  });
+}
+
+for (const position of ["before","after"]) {
+  test("GERMAN.DL marks two tracks without naming the second (" + position + ")", () => {
+    const make = tag => chapterFile(2,chapterName(2).replace("1080p",position === "before" ? tag + ".1080p" : "1080p." + tag));
+    const first = chapterFile(1), mixed = make("GERMAN.DL"), german = make("GERMAN.WEB-DL"), english = make("English");
+    const other = chapterFile(2,chapterName(2).replace("Crew","Other"));
+    assert.deepEqual(recheck(first,[other,mixed]),[mixed,other]);
+    assert.equal(recheck(first,[mixed,english])[0],english);
+    assert.equal(recheck(first,[mixed,german],{language:"de"})[0],german);
+    assert.deepEqual(myAudioRows("Harbour",chapter(2),[german,mixed,make("French.DL")]),[mixed]);
+    assert.deepEqual(myAudioRows("Harbour",chapter(2),[make("GERMAN.WEB.DL")]),[]);
+  });
+}
+
+const fixtureGroup = (streams, transportUrl = "a") => ({ transportUrl, addonName:"Provider", streams });
+function advanceChoice(first, rows, { from = chapter(1), next = chapter(2), title = "Harbour", previous = [fixtureGroup([first])],
+  original = [fixtureGroup(rows)], settings = {}, action = "next" } = {}) {
+  const source = episodeSource(previous, first, "en", from, next,
+    { width:1920, height:1080, language:"en" }, null, action, title, "tt7", !settings.preferredAudioOnly);
+  if (!source) return [];
+  const filtered = applyStreamFilters([fixtureGroup(rows)], { hideWords:"", requireWords:"", safetyFilter:"off", audioLang:"en", ...settings },
+    {},undefined,undefined,{video:next,series:title});
+  return episodeSiblings(filtered.map(g=>group(g.transportUrl,...g.streams)),source,next,0,[],EMPTY_RELEASES,"",original);
+}
+
+test("a terminal clip label survives release credit removal", () => {
+  const first = chapterFile(1), full = chapterFile(2,chapterName(2).replace("Crew","Other"));
+  for (const suffix of ["-sample","_sample","-trailer","-preview","-extras","-bonus"]) {
+    for (const size of [undefined,60_000_000]) {
+      const clip = chapterFile(2,chapterName(2).replace(".mkv",suffix + ".mkv"));
+      clip.behaviorHints.videoSize = size;
+      assert.deepEqual(advanceChoice(first,[clip]),[],suffix);
+      assert.deepEqual(advanceChoice(first,[clip,full]),[full],suffix);
+    }
+  }
+});
+
+test("special folders need a full matching S00 coordinate on the file", () => {
+  const special = (n,folder,filename = chapterName(n).replace("S01","S00")) =>
+    ({ ...chapterFile(n,filename),description:folder + "/" + filename });
+  const from = chapter(1,0), next = chapter(2,0);
+  for (const folder of ["Harbour/Specials","Specials","OVA","Harbour/OVA"]) {
+    const first = special(1,folder), right = special(2,folder);
+    assert.deepEqual(advanceChoice(first,[right],{from,next}),[right],folder);
+    assert.deepEqual(advanceChoice(chapterFile(1),[right],{next,action:"drawer"}),[right]);
+    for (const file of [chapterName(2),"[Crew] Harbour - 02 (1080p).mkv",chapterName(3).replace("S01","S00")]) {
+      assert.deepEqual(advanceChoice(first,[special(2,folder,file)],{from,next}),[],file);
+    }
+    assert.deepEqual(advanceChoice(chapterFile(1),[special(2,folder,chapterName(2))]),[]);
+  }
+});
+
+test("a duplicate address or matching named hash is one file across installations", () => {
+  for (const mirrored of [false,true]) for (const addon of [false,true]) {
+    const first = namedRoute(1,"playback"), next = namedRoute(2);
+    const copies = item => {
+      const other = structuredClone(item);
+      if (mirrored) {
+        other.url = item.url.replace("origin","mirror");
+        other.behaviorHints.videoHash = item.behaviorHints.videoHash = item === first ? "1234567890abcdef" : "fedcba0987654321";
+      }
+      return addon ? [fixtureGroup([item]),fixtureGroup([other],"b")] : [fixtureGroup([item,other])];
+    };
+    const previous = copies(first), original = copies(next);
+    assert.equal(advanceChoice(first,original[0].streams,{previous,original})[0],next);
+    for (const name of [namedRoute(3).behaviorHints.filename,next.behaviorHints.filename.replace("Crew","Rival")]) {
+      const conflict = { ...next, behaviorHints:{ ...next.behaviorHints,filename:name } };
+      assert.deepEqual(advanceChoice(first,[next],{original:[fixtureGroup([next]),fixtureGroup([conflict],"b")]}),[]);
+    }
+  }
+});
+
+test("a display abbreviation orders copies but cannot invent a country", () => {
+  const first = chapterFile(1), clean = chapterFile(2);
+  for (const tag of ["BD","CR","SD","MD","LA","IT","FR","DE","ES","JP","PT","AI","TO"]) {
+    const item = {...chapterFile(2,chapterName(2),"mirror/" + chapterName(2)),description:"Harbour [" + tag + "] S01 1080p"};
+    assert.deepEqual(advanceChoice(first,[item]),[item],tag);
+    assert.equal(advanceChoice(first,[item,clean])[0],clean,tag);
+  }
+  for (const tag of ["US","UK","AU","NZ","CA"]) {
+    assert.deepEqual(advanceChoice(first,[{...clean,description:"Harbour " + tag}]),[],tag);
+  }
+  assert.deepEqual(advanceChoice(first,[chapterFile(2,chapterName(2).replace("Harbour","Harbour.MD"))]),[]);
+});
+
+test("a catalogue premiere, its range and the air year of the requested season identify the edition", () => {
+  const from = {...chapter(1),released:"2022-04-03"}, next = {...chapter(1,2),released:"2025-11-06"};
+  const first = chapterFile(1), item = year => chapterFile(1,chapterName(1).replace("S01","S02").replace("Harbour.","Harbour." + year + "."));
+  noteEpisodeNumbers("tt7",[from,next],[from,next],"2022–2025");
+  for (const year of ["2021","2022","2023","2024","2025","2026","2020-2022","2024-2028"]) {
+    const candidate = item(year);
+    assert.deepEqual(advanceChoice(first,[candidate],{from,next}),[candidate],year);
+  }
+  for (const year of ["1999","2015-2018","2027"]) {
+    assert.deepEqual(advanceChoice(first,[item(year)],{from,next}),[],year);
+    const clean = chapterFile(1,chapterName(1).replace("S01","S02"));
+    assert.deepEqual(advanceChoice(first,[{...clean,description:"Harbour (" + year + ")"}],{from,next}),[],year);
+  }
+});
+
+test("a named delivery can change CDN or include a pack without hiding contradictory path selectors", () => {
+  const file = (n,folder,host = "origin") => ({...chapterFile(n),url:"https://" + host + ".invalid/" + folder + "/" + chapterName(n)});
+  const first = file(1,"dl/a1ZAbc");
+  for (const folder of ["dl/b2ZDef","dld/Key02","a%2Fb%2Fc/play/k2","strem/tt7:1:2/rd/Key-2",
+    "download/series/tt7:1:2/Key-2","api/v1/debrid/playback/user/-/code/" + encodeURIComponent("Harbour S01-S03 1080p WEB-DL")]) {
+    const item = file(2,folder,"mirror");
+    assert.deepEqual(advanceChoice(first,[item]),[item],folder);
+    assert.equal(preloadEpisodeFile(item,[]),false,folder);
+    assert.deepEqual(advanceChoice(first,[{...item,url:item.url.replace(chapterName(2),chapterName(3))}]),[]);
+  }
+  for (const prefix of ["dl/a3Key/1/3","strem/tt7:1:3/rd/k","download/series/tt9:1:2/Key-2",
+    "files/tt7:1:3-mirror/other","files/pack-tt7:1:3/other","files/1/2/3/other",
+    "dl/a3Key/S01E03","dl/a3Key/E03/next","dl/a3Key/2x08/next","dl/a3Key/" + chapterName(3),"dl/a3Key%2F1%2F3","delete","download/to/account"]) {
+    assert.deepEqual(advanceChoice(first,[file(2,prefix)]),[],prefix);
+  }
+});
+
+test("opaque provider slots never supply chapters, but readable names and full ids still do", () => {
+  for (const middle of ["-e5-","_E05_","-ep3-","-3x88-","-S02E07-"]) {
+    const code = "jYcfqFgarc89Lk5" + middle + "erT5Fpr7SbyR";
+    for (const folder of ["api/v1/proxy/e." + code + ".zY79Lq","api/v1/debrid/playback/" + code + "/-/cfg"]) {
+      const item = n => chapterFile(n,chapterName(n),folder + "/" + chapterName(n));
+      const next = item(2);
+      assert.deepEqual(advanceChoice(item(1),[next]),[next],middle);
+      assert.deepEqual(advanceChoice(item(1),[item(3)]),[]);
+    }
+  }
+});
+
+test("P2P release credits and ready downloads do not override the actual transport or a pending badge", () => {
+  for (const description of ["P2P","Group: P2P","Not P2P","Harbour S01 1080p WEB-DL-P2P","Download ready","Ready to download","Direct download"]) {
+    const next = {...chapterFile(2),description};
+    assert.deepEqual(advanceChoice(chapterFile(1),[next]),[next],description);
+  }
+  for (const extra of [{name:"[P2P] 1080p"},{name:"[RD U] 1080p"},{description:"Ready to download ⏳"},
+    {description:"Not ready to download"},{description:"Download ready\n[RD download]"},
+    {description:"Download ready\nUncached"},{description:"Direct download to service"},{description:"Downloading"},
+    {sources:["dht:tracker"],infoHash:packHash}]) {
+    assert.deepEqual(advanceChoice(chapterFile(1),[{...chapterFile(2),...extra}]),[]);
+  }
+});
+
+test("per-upload groups may continue an independently named style only with matching service, picture and language", () => {
+  for (const name of [n=>"Harbour.S01E0" + n + ".mkv",n=>"Harbour.S01E0" + n + ".1080p.WEB-DL.mkv",
+    n=>"[Crew] Harbour - 0" + n + ".mkv", n=>"Harbour - 1x0" + n + " - " + (n===1?"One":"Two") + ".mkv"]) {
+    const item = n => {
+      const row = chapterFile(n,name(n),"dl/a" + n + "b/" + encodeURIComponent(name(n)));
+      row.behaviorHints.bingeGroup = "comet|realdebrid|" + String(n).repeat(40);
+      return row;
+    };
+    const first = item(1), next = item(2);
+    assert.deepEqual(advanceChoice(first,[next]),[next],name(2));
+    for (const bad of [{...next,name:"[TB+] 1080p"},{...next,name:"[RD+] 720p"},{...next,description:"Audio: French"},item(3)]) {
+      assert.deepEqual(advanceChoice(first,[bad]),[],name(2));
+    }
+    assert.deepEqual(advanceChoice(first,[next],{settings:{hideWords:"harbour"}}),[]);
+  }
+});
+
+test("a separate running count orders the listing, while another media filename remains a veto", () => {
+  const from = chapter(1,2), next = chapter(2,2);
+  const file = n => chapterFile(n,chapterName(n).replace("S01","S02"));
+  for (const caption of ["E14","Episode 14","Harbour - 14","Harbour S01","Harbour Part 2"]) {
+    const first = {...file(1),description:"E13"}, item = {...file(2),description:caption};
+    assert.deepEqual(advanceChoice(first,[item],{from,next}),[item],caption);
+    assert.deepEqual(advanceChoice(first,[{...item,description:"S02E03.mkv"}],{from,next}),[]);
+    assert.deepEqual(advanceChoice(first,[{...item,description:caption + "\nAudio: French"}],
+      {from,next,settings:{preferredAudioOnly:true}}),[]);
+  }
+});
+
+test("an explicit episode leads a verified running count, never a guessed season-local number", () => {
+  const videos = [1,2].flatMap(s=>Array.from({length:12},(_,i)=>chapter(i+1,s)));
+  noteEpisodeNumbers("tt7",videos,videos);
+  const from = videos[12], next = videos[13];
+  const file = id => chapterFile(1,"[Crew] Harbour - " + id + " (1080p).mkv");
+  const first = file("S02E01"), full = file("S02E02"), local = file("02"), running = file("14");
+  assert.deepEqual(advanceChoice(first,[local],{from,next}),[]);
+  assert.deepEqual(advanceChoice(first,[local,running],{from,next}),[running]);
+  assert.deepEqual(advanceChoice(first,[running,local,full],{from,next}),[full,running]);
+  assert.deepEqual(advanceChoice(file("13"),[local,full],{from,next}),[full]);
+  assert.deepEqual(advanceChoice(file("01"),[local],{from,next}),[local]);
+  assert.deepEqual(advanceChoice(first,[file("S2 - 02")],{from,next}).length,1);
+});
+
+test("a ready named HTTPS member retains its file identity without enabling a peer or preload", () => {
+  const item = n => {
+    const row = chapterFile(n,chapterName(n),"api/v1/debrid/playback/key/-/code/" + chapterName(n));
+    row.name = "1080p";
+    return {...row,infoHash:String(n).repeat(40),fileIdx:0};
+  };
+  const first = item(1), next = item(2);
+  assert.deepEqual(advanceChoice(first,[next]),[next]);
+  assert.equal(preloadEpisodeFile(next,[]),false);
+  const bad = [{...next,name:"[P2P] 1080p"},{...next,sources:["dht:"+next.infoHash]},
+    {...next,url:undefined},{...next,description:"Uncached"},{...next,fileIdx:-1},
+    {...next,url:next.url.replace("E02","E03")},{...next,url:next.url.replace("https:","http:")}];
+  for (const row of bad) assert.deepEqual(advanceChoice(first,[row]),[]);
+});
+
+test("opaque delivery exceptions do not apply to a standalone chapter or a readable folder", () => {
+  const row = (n,code) => chapterFile(n,chapterName(n),"api/v1/debrid/playback/key/-/" + code + "/" + chapterName(n));
+  const first = row(1,"code");
+  for (const code of ["2x08","S02E07","Harbour-Lights-2x08-Release-Pack","OtherShow-S02E07-1080p-WEB-DL","E03",
+    "HarbourLights2-2x08-OtherShow7","AnotherShow1-S02E07-NewRelease2"]) {
+    assert.deepEqual(advanceChoice(first,[row(2,code)]),[],code);
+  }
+});
+
+test("contradictory episode or service claims on another copy invalidate an address before filtering", () => {
+  const first = namedRoute(1,"playback"), next = namedRoute(2);
+  for (const extra of [{description:"S01E03.mkv"},{title:"Harbour S01E03"},{description:"Audio: French"}]) {
+    const original = [fixtureGroup([next]),fixtureGroup([{...next,...extra}],"b")];
+    assert.deepEqual(advanceChoice(first,[next],{original,settings:{preferredAudioOnly:true}}),[]);
+  }
+});
+
+test("a TorBox pack folder preserves the selected name, index and named season", () => {
+  const item = (n,folder = "Harbour S01",index = String(n)) => {
+    const hint = cachedTorbox(n).behaviorHints.filename;
+    const inner = encodeURIComponent(folder + "/" + hint);
+    return {...cachedTorbox(n,{index,inner,group:"torrentio|" + packHash,digest:packHash}),name:"1080p"};
+  };
+  const first = item(1), next = item(2);
+  assert.deepEqual(advanceChoice(first,[next]),[next]);
+  for (const bad of [item(2,"Harbour S02"),item(2,"Harbour S01E03"),item(2,"Harbour S01","null"),
+    {...next,url:next.url.replace("E02","E03")},{...next,url:next.url.replace("fixture","2x08")}]) {
+    assert.deepEqual(advanceChoice(first,[bad]),[]);
+  }
+});
+
+test("the selected coordinate stays authoritative over duplicate display names in a Comet address", () => {
+  const item = n => chapterFile(n,chapterName(n),"config/playback/" + packHash + "/0/1/1/" + n +
+    "/" + chapterName(n) + "?name=Harbour&torrent_name=" + chapterName(n));
+  const first = item(1), next = item(2);
+  assert.deepEqual(advanceChoice(first,[next]),[next]);
+  for (const url of [next.url.replace("/1/2/","/1/3/"),next.url.replace("torrent_name=Harbour","torrent_name=Another"),
+    next.url.replace("name=Harbour","name=Another"),next.url + "&torrent_name=" + chapterName(3)]) {
+    assert.deepEqual(advanceChoice(first,[{...next,url}]),[]);
+  }
+});
+
+test("an invalid absolute count cannot drop independent catalogue year evidence", () => {
+  const from = {...chapter(1),absoluteNumber:1}, next = {...chapter(2),absoluteNumber:1};
+  noteEpisodeNumbers("tt7",[from,next],[from,next],"2022");
+  const first = chapterFile(1), right = chapterFile(2);
+  const other = chapterFile(2,chapterName(2).replace("Harbour.","Harbour.1999."));
+  assert.deepEqual(advanceChoice(first,[other],{from,next}),[]);
+  assert.deepEqual(advanceChoice(first,[other,right],{from,next}),[right]);
+});
+
+function serviceRoute(n, route, service) {
+  const file = chapterName(n);
+  const [host,path] = {
+    direct:["static.invalid","files/"],
+    playback:["aggregate.invalid","api/v1/debrid/playback/key/-/code/"],
+    worker:["worker.invalid","dl/a" + n + "b/"],
+    unknown:["edge.invalid","dl/Blc" + n + "a/"],
+    returnedAD:["ab1c.debrid.it","dl/cdA" + n + "abc/"],
+    returnedPM:["cdn2.energycdn.com","dl/key" + n + "/999/0/code.01/"],
+    returnedPMRoot:["premiumize.me","dl/key" + n + "/999/0/code.01/"],
+    returnedNews:["members.easynews.com","dl/auto/auto/" + packHash + n + ".mkv/"],
+    returnedRD:["fusion.invalid","streaming_provider/cfg/playback/realdebrid/" + packHash + "/1/" + n + "/"],
+  }[route];
+  const name = service === "none" ? "1080p" : service === "cached" ? "⚡ 1080p" : "[" + service.toUpperCase() + "+] 1080p";
+  return { ...chapterFile(n),url:"https://" + host + "/" + path + file,name };
+}
+
+test("changing worker requires consistent provider and delivery tier in both directions", () => {
+  for (const [before,after] of [["playback","worker"],["worker","playback"],["worker","unknown"],["worker","worker"]]) {
+    for (const name of ["ad","rd","none","cached"]) {
+      const first = serviceRoute(1,before,name), next = serviceRoute(2,after,name);
+      assert.deepEqual(advanceChoice(first,[next]),[next],before + " to " + after + " " + name);
+      for (const other of ["ad","rd","none","cached"].filter(value=>value!==name)) {
+        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,other)]),[],name + " to " + other);
+      }
+    }
+  }
+});
+
+test("a returned provider must match the service and cannot lend its identity to another route", () => {
+  for (const route of ["returnedAD","returnedRD"]) {
+    const service = route==="returnedAD" ? "ad" : "rd", other = service==="ad" ? "rd" : "ad";
+    for (const [before,after] of [["playback",route],[route,"playback"],[route,route]]) {
+      for (const name of [service,"none"]) {
+        const first = serviceRoute(1,before,name), next = serviceRoute(2,after,name);
+        assert.deepEqual(advanceChoice(first,[next]),[next]);
+        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,other)]),[]);
+        assert.deepEqual(advanceChoice(first,[serviceRoute(2,after,name==="none"?service:"none")]),[]);
+      }
+      assert.deepEqual(advanceChoice(serviceRoute(1,before,other),[serviceRoute(2,after,other)]),[]);
+    }
+    for (const after of ["worker", "direct",route==="returnedAD"?"returnedRD":"returnedAD"]) {
+      assert.deepEqual(advanceChoice(serviceRoute(1,route,"none"),[serviceRoute(2,after,"none")]),[]);
+    }
+  }
+  assert.deepEqual(advanceChoice(serviceRoute(1,"playback","rd"),[serviceRoute(2,"playback","ad")]),[]);
+  const plain = serviceRoute(1,"direct","rd"), original = serviceRoute(2,"direct","rd");
+  const other = { ...serviceRoute(2,"direct","ad"), url:original.url.replace("/files/","/mirror/") };
+  assert.deepEqual(advanceChoice(plain,[other,original]),[original,other]);
+});
+
+test("a verified unbadged TorBox resolver can follow the add-on, never a conflicting badge", () => {
+  const item = n => ({...cachedTorbox(n,{group:"edition"}),name:"1080p"});
+  const direct = item(1), right = item(2);
+  const first = {...direct,url:"https://aggregate.invalid/api/v1/debrid/playback/key/-/code/" + direct.behaviorHints.filename};
+  assert.deepEqual(advanceChoice(first,[right]),[right]);
+  assert.deepEqual(advanceChoice({...first,name:"[RD+] 1080p"},[right]),[]);
+  assert.deepEqual(advanceChoice(first,[{...right,name:"[RD+] 1080p"}]),[]);
+  assert.deepEqual(advanceChoice(first,[{...right,name:"[TB+] 1080p"}]),[]);
+});
+
+for (const route of ["returnedAD","returnedPM","returnedPMRoot","returnedNews"]) {
+  test("a conflicting provider for the watched team cannot promote a different team (" + route + ")", () => {
+    const first = serviceRoute(1,"playback","rd"), right = serviceRoute(2,"playback","rd");
+    const conflict = serviceRoute(2,route,"rd");
+    const rename = (item,word,replacement) => JSON.parse(JSON.stringify(item).replaceAll(word,replacement));
+    const alternate = rename(right,"Crew","Other");
+    for (const action of ["next","drawer"]) for (const preferredAudioOnly of [false,true]) {
+      const select = rows => advanceChoice(first,rows,{action,settings:{preferredAudioOnly}});
+      assert.deepEqual(select([alternate,conflict]),[]);
+      assert.deepEqual(select([conflict,alternate]),[]);
+      assert.deepEqual(select([conflict]),[]);
+      assert.deepEqual(select([alternate]),[alternate]);
+      assert.deepEqual(select([alternate,conflict,right]),[right,alternate]);
+      for (const unrelated of [rename(conflict,"Crew","Third"),rename(conflict,"Harbour","Other"),
+        rename(conflict,"E02","E03"),rename(conflict,"1080p","720p"),rename(conflict,"edition","another")]) {
+        assert.deepEqual(select([alternate,unrelated]),[alternate]);
+      }
+    }
+    assert.deepEqual(advanceChoice(first,[alternate,conflict],{settings:{hideWords:"crew"}}),[alternate]);
+    const original = [fixtureGroup([alternate]),fixtureGroup([conflict],"another")];
+    assert.deepEqual(advanceChoice(first,[alternate],{original}),[alternate]);
+  });
+}

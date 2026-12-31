@@ -2678,6 +2678,7 @@ struct PlayerScreen: View {
     var downloadedPlayback: AppleDownloadedPlayback? = nil
     var ownsDownloadedPresentation: (() -> Bool)? = nil
     var onDownloadedAdvance: ((AppleDownloadedPlayback, @escaping @MainActor () -> Void) -> Void)? = nil
+    var onTrailerStartFailure: (() -> Void)? = nil
     let onClose: () -> Void
 
     // CoreBridge / account are read for in-player source switching (alternate loaded streams) and add-on
@@ -8368,6 +8369,11 @@ struct PlayerScreen: View {
             },
             publish: {
                 subtitleTiming.closeTool(.ear)
+                if isTrailer, !playbackExited, !hasStartedPlaying, currentTime < 1,
+                   let onTrailerStartFailure, FullscreenPlaybackGate.shared.ownsOnlyPlayer(playbackGateToken) {
+                    onTrailerStartFailure()
+                    return
+                }
                 withAnimation { loadFailed = true }
             }
         )
@@ -9434,7 +9440,10 @@ struct PlayerScreen: View {
         }
         let playing = curURL ?? url
         let sound = trailerAudio(for: playing)
-        let giveUp: @MainActor () -> Void = { YouTubeDirectResolver.playbackFailed(video: playing, audio: sound) }
+        let giveUp: @MainActor () -> Void = {
+            YouTubeDirectResolver.playbackFailed(video: playing, audio: sound)
+            Task { await DirectTrailerSource.shared.forget(playing) }
+        }
         if !slow { giveUp() }
         let alternate = YouTubeDirectResolver.alternateRendition(for: playing)
         if let retry = trailerRecovery.take(current: playing, alternate: alternate, position: position) {

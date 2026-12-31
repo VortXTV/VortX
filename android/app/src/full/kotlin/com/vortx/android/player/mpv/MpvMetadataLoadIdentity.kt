@@ -1,5 +1,7 @@
 package com.vortx.android.player.mpv
 
+import java.util.Locale
+
 /** Caller owns subtitleGenerationGate. Native events arrive in FIFO order. */
 internal class MpvMetadataLoadIdentity {
     @ConsistentCopyVisibility
@@ -12,15 +14,22 @@ internal class MpvMetadataLoadIdentity {
     private var loaded: Long? = null
     private var uncertain = false
     private var clockUncertain = false
+    private var readThrough = false
+    private var discontinuity = false
+    private var inputSeekRevision: Long? = null
 
     fun begin(generation: Long) {
         this.generation = generation
+        readThrough = false
+        discontinuity = false
+        inputSeekRevision = null
         expected = null; expectClock(null); started = null; loaded = null; uncertain = false
         clockUncertain = false
     }
 
     fun commandReturned(generation: Long, entryID: Long?, clockFallback: Long? = null) {
         if (this.generation != generation) return
+        readThrough = false
         expected = entryID?.takeIf { it >= 0L }
         expectClock(expected ?: clockFallback?.takeIf { it >= 0L })
     }
@@ -47,6 +56,7 @@ internal class MpvMetadataLoadIdentity {
     }
 
     fun started(entryID: Long) {
+        readThrough = false
         started = entryID.takeIf { generation != null && it >= 0L }
         loaded = null
         if (started != null && started == pendingClockStart) {
@@ -74,7 +84,41 @@ internal class MpvMetadataLoadIdentity {
         clockUncertain = needsNativeCheck
     }
 
-    fun ended() {
+    // Read only scalar properties on the clock's own entry. A demuxer cursor
+    // cannot establish an HTTP range, playlist completion or an unknown size.
+    fun observeFileEnd(generation: Long, playing: () -> Long?, property: (String) -> String?) {
+        if (readThrough || discontinuity) return
+        val read = capture(generation, playing()) ?: return
+        val size = property("file-size")?.toLongOrNull() ?: return
+        val position = property("stream-pos")?.toLongOrNull() ?: return
+        if (size <= 0L || position !in 0L..size || size - position > size / 1_000L) return
+        val time = property("time-pos")?.toDoubleOrNull() ?: return
+        val readAhead = property("demuxer-cache-time")?.toDoubleOrNull() ?: return
+        if (!time.isFinite() || !readAhead.isFinite() || time < 0.0 || readAhead < 0.0 ||
+            kotlin.math.abs(time - readAhead) > MAX_READ_AHEAD_SKEW) return
+        val format = property("file-format")?.substringBefore(',')?.trim()?.lowercase(Locale.ROOT) ?: return
+        if (format !in SUPPORTED_FORMATS) return
+        readThrough = accepts(read, generation, playing())
+    }
+
+    fun readToEnd(generation: Long, revision: Long? = null) =
+        this.generation == generation && !uncertain && readThrough && inputSeekRevision == revision
+
+    fun seek(revision: Long? = null) {
+        if (loaded != null) {
+            discontinuity = true
+            inputSeekRevision = revision
+        }
+        readThrough = false
+    }
+
+    // Only the receipt for this commanded seek can open a fresh sampling window.
+    fun settledSeek(generation: Long, revision: Long) {
+        if (inputSeekRevision == revision && ownsLoadedEvent(generation)) discontinuity = false
+    }
+
+    fun ended(eof: Boolean = false) {
+        readThrough = eof && readThrough && !uncertain && expected != null && started == expected && loaded == expected
         if (clockUncertain || (started != null && started == clockEntryID)) {
             clockEntryID = null
             expected = null
@@ -85,6 +129,7 @@ internal class MpvMetadataLoadIdentity {
     }
 
     fun queueOverflow() {
+        readThrough = false
         uncertain = true
         clockUncertain = true
         started = null
@@ -105,4 +150,9 @@ internal class MpvMetadataLoadIdentity {
 
     fun accepts(read: Read, generation: Long, playingEntryID: Long?): Boolean =
         capture(generation, playingEntryID) == read
+
+    companion object {
+        private const val MAX_READ_AHEAD_SKEW = 2.0
+        private val SUPPORTED_FORMATS = setOf("matroska", "mkv", "webm", "mov", "mp4", "avi")
+    }
 }

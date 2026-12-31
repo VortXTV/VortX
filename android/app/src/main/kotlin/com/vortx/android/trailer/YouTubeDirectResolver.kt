@@ -1,6 +1,7 @@
 package com.vortx.android.trailer
 
 import android.media.MediaCodecList
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -57,6 +58,10 @@ object YouTubeDirectResolver {
         val hlsManifestUrl: String? = null,
         val hlsHeightCap: Int = 0,
         internal val deferredCacheKey: String? = null,
+        internal val incompleteFile: Boolean = false,
+        internal val manualFile: Resolved? = null,
+        internal val hostDateMs: Long = 0L,
+        internal val receivedElapsedMs: Long = 0L,
     )
 
     /// Resolve [videoId] by walking the client ladder, returning on the first client that yields a usable
@@ -68,10 +73,11 @@ object YouTubeDirectResolver {
         videoId: String,
         preferredAudioLanguages: List<String>,
         maxHeight: Int = 1080,
+        manual: Boolean = false,
     ): Resolved? {
         val prefLangs = preferredAudioLanguages.ifEmpty { listOf("en") }
         val cacheKey = "$videoId|$maxHeight|${prefLangs.joinToString("-")}"
-        cacheGet(cacheKey)?.let { return it }
+        cacheGet(cacheKey, manual)?.let { return it }
 
         // Two passes at most: a normal pass, then ONE forced-refresh pass if every rung said LOGIN_REQUIRED
         // (a stale watch-page config is the usual cause). A non-login miss does not trigger the refresh.
@@ -88,7 +94,8 @@ object YouTubeDirectResolver {
                     is FetchResult.Miss, null -> { allLoginRequired = false; continue }
                     is FetchResult.Data -> {
                         allLoginRequired = false
-                        val resolved = pick(streaming.streaming, maxHeight, prefLangs, client.ua)
+                        val resolved = pick(streaming.streaming, maxHeight, prefLangs, client.ua, streaming.seconds)
+                            ?.receivedAt(streaming.date, streaming.received)
                         if (resolved != null) {
                             // An HLS-only offer is metadata until the player validates its master.
                             if (resolved.videoUrl == resolved.hlsManifestUrl) return resolved.copy(deferredCacheKey = cacheKey)
@@ -197,7 +204,7 @@ object YouTubeDirectResolver {
     /// The outcome of one `/player` POST: the streamingData, a login gate (feeds the forced-refresh retry), or
     /// a plain miss.
     private sealed interface FetchResult {
-        data class Data(val streaming: JSONObject) : FetchResult
+        data class Data(val streaming: JSONObject, val seconds: Long?, val date: Long, val received: Long) : FetchResult
         data object LoginRequired : FetchResult
         data object Miss : FetchResult
     }
@@ -228,13 +235,15 @@ object YouTubeDirectResolver {
             }
             connection.outputStream.use { it.write(requestBody(videoId, client, config).toByteArray(Charsets.UTF_8)) }
             if (connection.responseCode != 200) return@withContext FetchResult.Miss
+            val received = SystemClock.elapsedRealtime()
+            val date = connection.date
             val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
             val obj = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext FetchResult.Miss
             val status = obj.optJSONObject("playabilityStatus")?.optString("status")
             if (status == "LOGIN_REQUIRED") return@withContext FetchResult.LoginRequired
             if (status != "OK") return@withContext FetchResult.Miss
             val streaming = obj.optJSONObject("streamingData") ?: return@withContext FetchResult.Miss
-            FetchResult.Data(streaming)
+            FetchResult.Data(streaming, obj.optJSONObject("videoDetails")?.optLong("lengthSeconds"), date, received)
         } catch (_: IOException) {
             FetchResult.Miss
         } finally {
@@ -358,24 +367,54 @@ object YouTubeDirectResolver {
         maxHeight: Int,
         preferredLanguages: List<String>,
         userAgent: String,
+        expectedSeconds: Long? = null,
     ): Resolved? {
         val adaptive = streaming.optJSONArray("adaptiveFormats").toList()
         val audio = pickAudio(adaptive, preferredLanguages)
         val languages = distinctAudioLanguages(adaptive)
         val matchedDub = audio?.matchedPreferred == true && languages.size > 1
-        val muxed = pickMuxed(streaming.optJSONArray("formats").toList(), maxHeight)
+        val formats = streaming.optJSONArray("formats").toList()
+        val muxed = pickMuxed(formats, maxHeight)
         val pair = if ((matchedDub || muxed == null) && audio != null) pickAdaptiveVideo(adaptive, maxHeight) else null
         val master = (streaming.opt("hlsManifestUrl") as? String)?.takeIf {
             !matchedDub && maxHeight > 0 && trailerMasterUrl(it)
         }
         val video = pair ?: muxed ?: master?.let { it to 0 } ?: return null
-        return Resolved(
-            videoUrl = video.first, audioUrl = if (pair != null) audio?.url else null, height = video.second,
+        val sidecar = if (pair != null) audio?.url else null
+        val offered = Resolved(
+            videoUrl = video.first, audioUrl = sidecar, height = video.second,
+            incompleteFile = video.first != master && partialTrailer(video.first, sidecar, formats + adaptive, expectedSeconds),
             isMuxed = pair == null && muxed != null, userAgent = userAgent,
             selectedAudioLanguage = audio?.language, availableAudioLanguages = languages,
             hlsManifestUrl = master,
             hlsHeightCap = if (master == null) 0 else minOf(maxHeight, DeviceDecoders.caps().avcMaxHeight),
         )
+        if (!offered.incompleteFile) {
+            // A refused master must not hide a complete progressive delivery in the same answer.
+            if (master == null || video.first == master || !listOfNotNull(video.first, sidecar).all {
+                    !isTrailerPlaylist(it) && runCatching { java.net.URI(it).providerMedia() }.getOrDefault(false)
+                }) return offered
+            return offered.copy(manualFile = offered.copy(hlsManifestUrl = null, hlsHeightCap = 0))
+        }
+        if (expectedSeconds == null || expectedSeconds !in 1..86_400L) return offered
+
+        // Preserve the original preview. A manual tap may prefer another complete file from
+        // this same response, never another dub or a second lookup after a refusal.
+        fun complete(row: JSONObject): Boolean {
+            val url = plainUrl(row) ?: return false
+            if (!runCatching { java.net.URI(url).providerMedia() }.getOrDefault(false)) return false
+            return !partialTrailer(url, null, listOf(row), expectedSeconds)
+        }
+        val combined = if (!matchedDub) pickMuxed(formats.filter(::complete), maxHeight) else null
+        val full = adaptive.filter(::complete)
+        val sound = if (combined == null) pickAudio(full, preferredLanguages)?.takeIf {
+            it.language == audio?.language
+        } else null
+        val picture = combined ?: sound?.let { pickAdaptiveVideo(full, maxHeight) } ?: return offered
+        if (partialTrailer(picture.first, sound?.url, full + formats, expectedSeconds)) return offered
+        return offered.copy(manualFile = offered.copy(videoUrl = picture.first, audioUrl = sound?.url,
+            height = picture.second, isMuxed = combined != null, incompleteFile = false,
+            hlsManifestUrl = null, hlsHeightCap = 0))
     }
 
     /// Best muxed progressive format: itag 22 (720p) then 18 (360p), plain url only. Mirrors Apple `pickMuxed`.
@@ -508,13 +547,13 @@ object YouTubeDirectResolver {
     private val cacheLock = Any()
     private val cache = HashMap<String, Pair<Resolved, Long>>()
 
-    private fun cacheGet(key: String): Resolved? = synchronized(cacheLock) {
+    private fun cacheGet(key: String, manual: Boolean): Resolved? = synchronized(cacheLock) {
         val e = cache[key] ?: return null
-        if (System.currentTimeMillis() - e.second >= CACHE_TTL_MS) {
-            cache.remove(key)
-            return null
-        }
-        e.first
+        val now = SystemClock.elapsedRealtime()
+        val current = if (now < e.second || now - e.second >= CACHE_TTL_MS) null
+            else e.first.cachedTrailer(e.first.trailerTime(now), manual)
+        if (current == null) cache.remove(key)
+        current
     }
 
     /** Remember a confirmed offer or its refusal so reconnects don't repeat the provider lookup.
@@ -524,12 +563,12 @@ object YouTubeDirectResolver {
         synchronized(cacheLock) {
             if (!remember) {
                 if (cache[key]?.first === offer) cache.remove(key)
-            } else if (key !in cache) cache[key] = offer to System.currentTimeMillis()
+            } else if (key !in cache) cache[key] = offer to SystemClock.elapsedRealtime()
         }
     }
 
     private fun cacheSet(key: String, value: Resolved) = synchronized(cacheLock) {
-        cache[key] = value to System.currentTimeMillis()
+        cache[key] = value to SystemClock.elapsedRealtime()
     }
 }
 

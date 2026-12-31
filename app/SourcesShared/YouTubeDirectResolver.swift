@@ -67,6 +67,9 @@ enum YouTubeDirectResolver {
 
         var isTagged: Bool { audioURL != nil && soundTrack != nil }
 
+        /// The length its address names, or 0. For the log only.
+        var seconds: Double { YouTubeDirectResolver.length(of: videoURL) ?? 0 }
+
         init(videoURL: URL, audioURL: URL?, height: Int, isMuxed: Bool,
              requiredUserAgent: String = YouTubeDirectResolver.googlevideoUserAgent,
              isManifest: Bool = false, alternate: URL? = nil, offer: Offer = Offer(), soundTrack: String? = nil) {
@@ -268,15 +271,13 @@ enum YouTubeDirectResolver {
 
     // MARK: - Replacing a pair that stops early
 
-    private static let replacementAttempts = 6
-    private static let replacementSpacing: Duration = .seconds(1)
-
     /// For a trailer the viewer started, never for an automatic preview. Call it once playback is under way, or
     /// after `playbackFailed`, and cancel it with the player.
     ///
-    /// Reads the end of both legs. When it is refused, asks the same client again for the same clip, height and
-    /// dub, a bounded number of times. The result holds both legs of ONE answer, so replace video and audio
-    /// together. nil means keep what is playing: it is whole, its end could not be read, or nothing better came.
+    /// Reads the end of both legs. When it is refused, asks the same client once more for the same clip, height and
+    /// dub. It mostly answers the same, so further questions would only keep the viewer waiting. The result holds
+    /// both legs of ONE answer, so replace video and audio together. nil means keep what is playing: it is whole,
+    /// its end could not be read, or nothing better came.
     /// `stalled` asks for the same as after a failure, while the clip may still play on from its address.
     static func replacement(for video: URL, stalled: Bool = false) async -> Resolved? {
         guard let ((request, current), gaveUp) = uaRegistry.issue(for: video) else { return nil }
@@ -290,27 +291,40 @@ enum YouTubeDirectResolver {
         let client = v2Clients.first { $0.ua == current.requiredUserAgent } ?? clients[0]
         // A master cannot be told which dub to play, so a listed track is only replaced by that same track.
         let dub = current.soundTrack
-        var found: Resolved?
-        var answers = 0
-        var next = ContinuousClock.now
-        while tail == .failed || tail == .limited, found == nil, answers < replacementAttempts {
-            do { try await Task.sleep(until: next, clock: .continuous) } catch { return nil }
-            next = .now + replacementSpacing
-            answers += 1
-            guard var streaming = await fetchStreamingData(videoID: request.videoID, client: client) else { continue }
+        func another() async -> Resolved? {
+            guard var streaming = await fetchStreamingData(videoID: request.videoID, client: client) else { return nil }
             if dub != nil { streaming.hlsManifestUrl = nil }
             guard let fresh = delivery(from: streaming, maxHeight: request.maxHeight, wantMuxedOnly: request.muxedOnly,
                                        preferredLanguages: request.languages, userAgent: client.ua),
-                  fresh.videoURL != video, fresh.soundTrack == dub else { continue }
+                  fresh.videoURL != video, fresh.soundTrack == dub else { return nil }
             if fresh.needsTailCheck {
-                guard await readTail(of: fresh) == .proven else { continue }
+                guard await readTail(of: fresh) == .proven else { return nil }
             }
-            found = keep(fresh, for: request)
+            return keep(fresh, for: request)
         }
+        let isRefused = tail == .failed || tail == .limited
+        let found = isRefused ? await another() : nil
         guard !Task.isCancelled else { return nil }
-        DiagnosticsLog.log("trailer", "replacement tail=\(tail.rawValue) answers=\(answers) found=\(found == nil ? "no" : "yes")"
+        DiagnosticsLog.log("trailer", "replacement tail=\(tail.rawValue) answers=\(isRefused ? 1 : 0) found=\(found == nil ? "no" : "yes")"
             + " ms=\(milliseconds(since: started))")
         return found
+    }
+
+    private static let openingCheckLimit: Duration = .seconds(2)
+
+    /// For a trailer the viewer starts where another app can play all of it. Reads the end before the player opens.
+    /// Only a refusal counts, so a slow or odd answer keeps the clip here.
+    static func stopsEarly(_ video: URL) async -> Bool {
+        guard let ((request, current), gaveUp) = uaRegistry.issue(for: video), !gaveUp, current.needsTailCheck else { return false }
+        let tail = await withTaskGroup(of: Tail.self) { group in
+            group.addTask { await readTail(of: current) }
+            group.addTask { try? await Task.sleep(for: openingCheckLimit); return .unknown }
+            let first = await group.next() ?? .unknown
+            group.cancelAll()
+            return first
+        }
+        if tail == .proven { _ = keep(current, for: request) }
+        return tail == .limited
     }
 
     /// Remember an answer that is whole. Only a pair that needed the check had its end read. Nil when the
@@ -331,11 +345,18 @@ enum YouTubeDirectResolver {
 
     /// A refusal is the only proof of a limit. A slow or odd answer must not cost the viewer a good trailer.
     private static func readTail(of pair: Resolved) async -> Tail {
-        async let video = tail(of: pair.videoURL, userAgent: pair.requiredUserAgent)
-        async let audio = tail(of: pair.audioURL, userAgent: pair.requiredUserAgent)
-        let ends = await [video, audio]
-        if ends.contains(.limited) { return .limited }
-        return ends.allSatisfy { $0 == .proven } ? .proven : .unknown
+        await withTaskGroup(of: Tail.self) { group in
+            for track in [pair.videoURL, pair.audioURL] {
+                group.addTask { await tail(of: track, userAgent: pair.requiredUserAgent) }
+            }
+            var isProven = true
+            for await end in group {
+                // The other track may never answer, and could not change this.
+                if end == .limited { group.cancelAll(); return .limited }
+                if end != .proven { isProven = false }
+            }
+            return isProven ? .proven : .unknown
+        }
     }
 
     /// Proven only by the exact last bytes of this track, judged the way the player's proxy judges them.

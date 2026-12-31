@@ -138,6 +138,7 @@ fun TvPosterCard(
     val edition = com.vortx.android.ui.search.searchEditionLine(item)
     val cardMenu = if (menu == PosterCardMenu.NONE && canOfferCardTrailer(item)) PosterCardMenu.TRAILER_ONLY else menu
     var menuOpen by remember(item, releaseDay) { mutableStateOf(false) }
+    val trailerTrigger = focusRequester ?: remember(item) { FocusRequester() }
     Column(
         modifier = modifier.then(
             when {
@@ -153,6 +154,7 @@ fun TvPosterCard(
                 menu = cardMenu,
                 expanded = menuOpen,
                 onDismiss = { menuOpen = false },
+                trailerTrigger = trailerTrigger,
                 onDetails = onDetails,
                 onRemoveFromContinueWatching = onRemoveFromContinueWatching,
                 repository = { (appContext as? VortXApplication)?.catalogRepository },
@@ -169,7 +171,7 @@ fun TvPosterCard(
                     focused = it.isFocused
                     if (it.isFocused) onFocused()
                 }
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+                .focusRequester(trailerTrigger),
             shape = ClickableSurfaceDefaults.shape(shape = cardShape),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = colors.control,

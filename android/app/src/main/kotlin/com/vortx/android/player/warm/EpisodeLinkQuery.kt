@@ -89,10 +89,14 @@ private val numberInTitle = Regex(
 
 // A second ordinal may be separated from the first by punctuation instead of
 // a range dash. Require a standalone number and leave picture tags and title prose alone.
+private val extraNumberedMember = Regex("""(?i)s[0-9]+e[0-9]+[ ._]+(?:[0-9]{1,4}[ ._-]+e[0-9]+|e[0-9]+e[0-9]+)""")
 private val additionalOrdinal = Regex(
     """(?i)s[0-9]+e([0-9]+)(?:[ ._]+([0-9]{2})(?=[ ._]+(?:[0-9]{3,4}[pi]|4k|uhd|web|blu|hevc|[xh]26[45]|mkv|mp4))|[ ._]*[,~(][ ._]*e(?:p(?:isode)?)?[ ._]*([0-9]{1,4})(?![a-z0-9]))""",
 )
 
+// "S02E04 - Episode 4" is a title. Only strip the immediate, identical ordinal.
+// Leave a range, another coordinate or a different number for the strict parser.
+private val repeatedTitle = Regex("""(?i)(s[0-9]+e([0-9]+))[ ._\p{Pd}]+ep(?:isode)?[ ._]*([0-9]{1,4})(?=e[0-9]|[^a-z0-9]|$)""")
 private val shortEpisode = Regex("""(?i)(?<![a-z0-9])ep(?:isode)?[ ._-]*([0-9]{1,4})(?![a-z0-9])""")
 
 // Older add-ons put an episode ordinal immediately before a release tag or at the
@@ -100,11 +104,18 @@ private val shortEpisode = Regex("""(?i)(?<![a-z0-9])ep(?:isode)?[ ._-]*([0-9]{1
 private val ordinalBeforeFormat = Regex(
     """(?i)(?:^|[ ._\[\]-])(?:(s[0-9]{1,3}|cap|folge|part)[ ._-]+)?([0-9]{1,3})(?:v[0-9]{1,2}|of[0-9]{1,3})?(?=[ ._\[\](-]+(?:[0-9]{3,4}[pi]|4k|uhd|web|bluray)(?![a-z0-9]))""",
 )
+private val leadingOrdinal = Regex("""(?i)^([0-9]{1,3}) +[-–] +\p{L}.*""")
+private val spacedOrdinal = Regex("""(?i)^(?:.*?[ _]+)?(?:(?:s|season[ _]+)([0-9]{1,3})[ _]+)?-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?(?:[ _]+(?:\[.*]|\(.*\)))?$""")
 private val trailingOrdinal = Regex("""(?i)^[a-z][a-z0-9 ._]{1,95}[-_ ]([0-9]{1,3})$""")
 
 private fun String.ordinalDisagrees(target: DebridResolver.Episode): Boolean {
     if (target.episode < 1 || substringAfterLast('.', "").lowercase() !in mediaExtensions) return false
     val stem = substringBeforeLast('.')
+    leadingOrdinal.matchEntire(stem)?.let { return it.groupValues[1].toInt() != target.episode }
+    spacedOrdinal.matchEntire(stem)?.let {
+        val season = it.groups[1]?.value?.toInt()
+        return season != null && season != target.season || it.groupValues[2].toInt() != target.episode
+    }
     val numbered = ordinalBeforeFormat.find(stem)
     if (numbered == null)
         return trailingOrdinal.matchEntire(stem)?.groupValues?.get(1)?.toInt()?.let { it != target.episode } == true
@@ -117,12 +128,22 @@ private fun String.ordinalDisagrees(target: DebridResolver.Episode): Boolean {
 }
 
 internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? {
-    val normalized = numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2")
+    val coordinates = numberedFile.replace(storageDirectory.replace(name, "/"), "S$1E$2")
+    if (repeatedTitle.findAll(coordinates).any { it.groupValues[2].toIntOrNull() != it.groupValues[3].toInt() })
+        return false
+    val normalized = repeatedTitle.replace(coordinates, "$1")
     // A metadata-only “S01E02 (E12)” can report an absolute number. A second
     // coordinate in the selected media filename is a conflicting member claim.
-    if (name.substringAfterLast('.', "").lowercase() in mediaExtensions && additionalOrdinal.findAll(normalized).any {
-            it.groupValues[1].toIntOrNull() != (it.groups[2] ?: it.groups[3])?.value?.toIntOrNull()
-        }) return false
+    if (name.substringAfterLast('.', "").lowercase() in mediaExtensions) {
+        if (extraNumberedMember.containsMatchIn(normalized)) return false
+        if (additionalOrdinal.findAll(normalized).any {
+                val first = it.groupValues[1].toIntOrNull() ?: return@any true
+                val second = (it.groups[2] ?: it.groups[3])?.value?.toIntOrNull() ?: return@any true
+                // A non-adjacent bare number can be the title ("99"). An explicit
+                // second episode code or a consecutive double file still contradicts.
+                if (it.groups[3] != null) second != first else kotlin.math.abs(second - first) == 1
+            }) return false
+    }
     if (target.episode > 0 && shortEpisode.findAll(normalized).any { it.groupValues[1].toInt() != target.episode })
         return false
     val standard = DebridFileSelection.episodeClaim(numberInTitle.replace(normalized, "$1 "), target)
@@ -173,7 +194,24 @@ internal fun String.episodeRouteLabel(): String = if (length < 20) this else del
     }
 }
 
-internal fun HttpUrl.episodePathLabels(): List<String> = pathSegments.map { it.episodeRouteLabel() }
+internal fun HttpUrl.episodePathLabels(): List<String> {
+    val leaf = pathSegments.last()
+    // Only the known opaque fields of a named playback/proxy route can contain
+    // arbitrary labels, including a complete SxxEyy between two separators.
+    val start = when {
+        leaf.substringAfterLast('.', "").lowercase() !in mediaExtensions || !numberedFile.containsMatchIn(leaf) -> -1
+        pathSegments.take(4) == listOf("api", "v1", "debrid", "playback") -> 4
+        pathSegments.take(3) == listOf("api", "v1", "proxy") && pathSegments.size == 5 &&
+            pathSegments[3].startsWith("e.") -> 3
+        else -> -1
+    }
+    return pathSegments.mapIndexed { index, part ->
+        if (start < 0 || index < start || index == pathSegments.lastIndex) part.episodeRouteLabel()
+        else part.split('.').joinToString(".") { field ->
+            if (deliveryCode.matches(field)) "q" else field.episodeRouteLabel()
+        }
+    }
+}
 
 // Check isolated episode components as well as combined SxxEyy names. The last numeric
 // component can be an episode, while earlier numbers can be pack indexes and longer IDs opaque.
@@ -195,6 +233,19 @@ private fun List<String>.hasPlaybackPair(end: Int): Boolean {
             StreamRanking.provider(this[end - 3].lowercase()) != StreamRanking.ServiceProvider.UNKNOWN ||
         end >= 5 && this[end - 5].equals("playback", true) && playbackHash.matches(this[end - 4]) &&
             playbackNumber.matches(this[end - 3]) && playbackNumber.matches(this[end - 2])
+}
+
+private val deliveryId = Regex("""(?i)[0-9]{1,4}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}""")
+
+// Only inspect a resolver-issued account link this way, never the published row.
+// Keep named files (including 06.mkv), query fields and structured coordinates.
+internal fun HttpUrl.episodeDeliveryLabels(): HttpUrl {
+    val last = pathSegments.lastIndex
+    if (!deliveryId.matches(pathSegments.last()) || pathSegments.hasPlaybackPair(last)) return this
+    val prior = pathSegments.getOrNull(last - 1)
+    if (prior != null && (standaloneSeason.matches(prior) || prior.lowercase() in setOf("episode", "ep", "e")))
+        return this
+    return newBuilder().setPathSegment(last, "delivery").build()
 }
 
 private fun String.episodeOrdinal() = standaloneEpisode.matchEntire(this)?.groupValues?.get(1)?.toInt()
