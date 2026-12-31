@@ -738,7 +738,12 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     // the newly requested path can use this three-number form as proof.
     const indexed = /\/playback\/[a-f0-9]{40}\/\d+\/(\d+)\/(\d+)(?:\/[^/]+)?$/i.exec(path);
     if (!coordinates && indexed && incoming && (+indexed[1] !== episode.season || +indexed[2] !== episode.episode)) return;
-    if (!coordinates && !indexed && !selectorPair && returned !== "pm") for (const pair of directory.matchAll(/\/(\d{1,3})(?=\/(\d{1,5})\/)/g)) {
+    // /v/{episode}/{copy}/master.m3u8 names a rendition, not a season.
+    // The file must independently identify the series, season and episode.
+    const rendition = /^\/v\/([1-9]\d{0,4})\/[1-9]\d{0,4}\/master\.m3u8$/.exec(path);
+    if (rendition && (!namedHint || fullHint !== file || !named?.explicit || !named.seasonal || +rendition[1] !== episode.episode ||
+        !publicMediaHost(url) || url.port || url.pathname !== path || proxy || headers)) return;
+    if (!rendition && !coordinates && !indexed && !selectorPair && returned !== "pm") for (const pair of directory.matchAll(/\/(\d{1,3})(?=\/(\d{1,5})\/)/g)) {
       if (+pair[1] !== episode.season || +pair[2] !== episode.episode) return;
     }
     if (returned !== "tb" && /^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
@@ -846,7 +851,7 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     if (headers && (!publicMediaHost(url) || !named?.series || proxy || endpoint)) return;
     const indexedTorbox = !!(namedTorbox && torbox && /^\d+$/.test(torbox[6]));
     return { file, path, namedFile, namedTorbox, indexedTorbox, returned, linked, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
-      playlist, hashIndex:hashRoute || url.searchParams.has("idx"), route: url.origin + path + (selector && !namedFile ? "?" + selector : "") };
+      playlist, rendition:!!rendition, hashIndex:hashRoute || url.searchParams.has("idx"), route: url.origin + path + (selector && !namedFile ? "?" + selector : "") };
   } catch { return; }
 }
 
@@ -1772,6 +1777,8 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
         (!a.indexedTorbox || !b.indexedTorbox)) return false;
   }
   const provider = (m: EpisodeMember) => !!m.delivery && /^\/api\/v1\/(?:proxy|debrid\/playback)\//.test(m.path);
+  if ((a.rendition || b.rendition) && (!fixed || !a.team || a.team !== b.team || !grade || grade !== nextGrade ||
+      a.service !== b.service || a.tier !== b.tier || a.origin !== b.origin)) return false;
   const sameRoute = a.delivery === b.delivery && a.playlist === b.playlist && a.returned === b.returned;
   if (a.service !== b.service || a.tier !== b.tier) {
     // Preserve the existing direct-copy order and a formatter badge

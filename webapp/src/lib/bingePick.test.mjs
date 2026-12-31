@@ -333,6 +333,39 @@ test("choice review keeps direct playback and a witnessed HLS rendition on the s
   assert.deepEqual(recheck(chapterFile(1),[other,right]),[right]);
   assert.deepEqual(recheck(chapterFile(1),[other]),[]);
 });
+test("an HLS master can address a numbered episode and copy with independent file proof", () => {
+  const first = chapterFile(1);
+  const target = chapterFile(2,chapterName(2),"v/2/1/master.m3u8");
+  assert.deepEqual(recheck(first,[target]),[target]);
+  assert.equal(preloadEpisodeFile(target,[]),false);
+  const third = chapterFile(3,chapterName(3),"v/3/2/master.m3u8");
+  assert.deepEqual(recheck(target,[third],{from:chapter(2),next:chapter(3)}),[third]);
+});
+test("an HLS copy number never excuses a mismatched episode or an unrelated selector", () => {
+  const first = chapterFile(1);
+  const file = chapterName(2);
+  const path = "v/2/1/master.m3u8";
+  for (const label of [chapterName(3),file.replace("S01","S02"),file.replace("S01",""),
+    file.replace("Harbour","Other"),"S01E02.1080p.WEB-DL.HEVC-Crew.mkv"]) {
+    assert.deepEqual(recheck(first,[chapterFile(2,label,path)]),[],label);
+  }
+  for (const other of ["v/1/2/master.m3u8","v/3/1/master.m3u8","v/2/0/master.m3u8","v/2/1/index.m3u8",
+    "v/2/1/" + file,"v/2/1/master.m3u8?episode=3","tt7/2/1/master.m3u8","other/2/1/master.m3u8"]) {
+    assert.deepEqual(recheck(first,[chapterFile(2,file,other)]),[],other);
+  }
+  const target = chapterFile(2,file,path);
+  const fromHLS = chapterFile(1,chapterName(1),"v/1/1/master.m3u8");
+  for (const row of [chapterFile(2,file.replace("-Crew","-Other"),path),
+    { ...target, name:"[TB+] 1080p" }, { ...target, name:"1080p" },
+    { ...target, url:target.url.replace("media.invalid","other.invalid") },
+    { ...target, url:target.url.replace("media.invalid","media.invalid:9876") },
+    { ...target, url:target.url.replace("media.invalid","127.0.0.1") }]) {
+    assert.deepEqual(recheck(fromHLS,[row]),[],row.url);
+  }
+  const unknown = chapterFile(2,file,path);
+  delete unknown.behaviorHints.filename;
+  assert.deepEqual(recheck(first,[unknown]),[]);
+});
 function cachedTorbox(n, changes = {}) {
   const hash = String(n).repeat(40);
   const file = chapterName(n).replace(".mkv",".mp4").replace("Harbour.","Harbour ");
