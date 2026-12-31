@@ -1871,16 +1871,21 @@ extension WatchedRelease {
         var otherLanguage: [CoreStream] = []
         for candidate in candidates {
             let name = Self.memberLeaf(candidate.row)
-            guard seen.insert(name).inserted, let copies = names[name],
-                  copies.allSatisfy({ copy in
+            guard seen.insert(name).inserted, let all = names[name],
+                  all.allSatisfy({ copy in
                       guard let url = copy.row.playableURL, let raw = paths[Self.mediaPath(url)],
                             raw.count == admittedPaths[Self.mediaPath(url)]?.count,
                             raw.allSatisfy({ Self.memberLeaf($0) == name }) else { return false }
                       return copy.delivery.directMember || raw.filter({ $0 == copy.row }).count == 1
                   }) else { continue }
-            let hashes = Set(copies.compactMap { $0.row.behaviorHints?.videoHash?.lowercased() })
+            // Two distinct deliveries of the same named file can carry
+            // different tracks. Compare sizes and servers within the best
+            // audio tier only, after checking claims on each address.
+            let heard = name == nil ? [] : all.filter { !$0.delivery.otherAudio }
+            let copies = heard.isEmpty ? all : heard
+            let hashes = Set(all.compactMap { $0.row.behaviorHints?.videoHash?.lowercased() })
             let sizes = Set(copies.compactMap { $0.row.behaviorHints?.videoSize }.filter { $0 > 0 })
-            let services = Set(copies.compactMap { copy -> String? in
+            let services = Set(all.compactMap { copy -> String? in
                 if case .identified(let id) = StreamRanking.perFileService(copy.row, addon: "") { return id }
                 return nil
             })

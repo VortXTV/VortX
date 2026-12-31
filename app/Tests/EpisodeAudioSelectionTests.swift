@@ -1102,6 +1102,17 @@ extension EpisodeAudioSelectionTests {
             check(select([nearest, row(2, path: "one", size: 3_100_000_000)], watching: previous,
                          prepared: preparing).isEmpty, "conflicting sizes on one file path are ambiguous")
         }
+        do {
+            let ordinary = row(2, path: "play", leaf: "fileOne")
+            for (host, count) in [(standard, 3_020_000_000), ("https://second.example.org", 3_000_000_000)] {
+                let dub = row(2, server: host, path: "play", leaf: "fileTwo", size: count, extra: ["description": "French"])
+                for pair in [[ordinary, dub], [dub, ordinary]] {
+                    let ticket = live(pair[0], watching: previous, siblings: [pair[1]])
+                    check(picked(ticket) == [ordinary] && opens(ordinary, ticket),
+                          "a different dub cannot make an admitted named member ambiguous \(host)")
+                }
+            }
+        }
         let previousHTTP = row(1, server: "http://a.example.org")
         let otherHTTP = row(2, server: "http://b.example.org")
         let longID = row(2, path: "movie/lookup", leaf: "19403859")
