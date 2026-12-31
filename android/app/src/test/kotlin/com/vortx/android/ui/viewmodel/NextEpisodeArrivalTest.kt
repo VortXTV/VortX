@@ -76,20 +76,21 @@ class NextEpisodeArrivalTest {
             assertTrue(tag, WatchedRelease.observeEpisodeAudio(row))
             for (claim in listOf("MULTI", "Dual Audio", "Audio: und", "Audio: EN/FR"))
                 assertTrue(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
-            for (claim in listOf("DV", "Audio: dv")) {
-                assertFalse(claim, WatchedRelease.observeEpisodeAudio(row.copy(description = claim)))
-            }
+            assertTrue(WatchedRelease.observeEpisodeAudio(row.copy(description = "DV")))
+            assertFalse(WatchedRelease.observeEpisodeAudio(row.copy(description = "Audio: dv")))
             val french = row.copy(description = "Audio: fr")
             val video = Playable(french.url!!, "First", watchPartyVideoId = "one", mountIdentity = Any())
-            // A foreign file can report what actually played. It cannot claim an English handoff.
+            // A confirmed English track can contradict this label. It still needs decoder admission.
             assertTrue(WatchedRelease.observeEpisodeAudio(french))
-            assertNull(WatchedRelease.capture(french, video, 2160, "en", 2L))
+            val heard = requireNotNull(WatchedRelease.capture(french, video, 2160, "en", 2L))
+            assertEquals("en", heard.language)
+            assertTrue(heard.observedOnly)
             assertNotNull(WatchedRelease.capture(french, video, 2160, "fr", 2L))
         }
-        for (tag in listOf("DV+ENG", "MULTI.DV")) {
+        for (tag in listOf("DV+ENG", "MULTI.DV", "EN.DV", "DV.EN")) {
             assertTrue(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))
         }
-        for (tag in listOf("EN.DV", "DV.EN", "DV.FR", "Audio.DV", "FR")) {
+        for (tag in listOf("DV.FR", "Audio.DV", "FR")) {
             assertFalse(tag, WatchedRelease.observeEpisodeAudio(direct(1, range = tag)))
         }
     }

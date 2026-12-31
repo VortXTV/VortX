@@ -138,4 +138,95 @@ class EpisodeReleaseContinuityTest {
             assertTrue(proof.namedEpisode(other(exact.filename), next))
         }
     }
+
+    @Test fun aLabelOnTheMountedFileCannotReplaceTheActualDialogue() {
+        val missing = mutableSetOf<String>()
+        for ((label, heard) in listOf("English" to "ja", "Italian" to "en", "French" to "ko", "Korean" to "en")) {
+            for (shape in listOf("line", "field", "group", "file", "mixed")) {
+                fun file(n: Int): StreamSource {
+                    val base = delivered(n, proxy = true)
+                    return when (shape) {
+                        "line" -> base.copy(description = label)
+                        "field" -> base.copy(description = "Audio: $label")
+                        "group" -> base.copy(bingeGroup = base.bingeGroup + "|" + label)
+                        else -> {
+                            val tag = if (shape == "mixed") ".$label.DUAL." else ".$label."
+                            base.copy(filename = base.filename!!.replace(".DDP", tag + "DDP"),
+                                url = base.url!!.replace(".DDP", tag + "DDP"))
+                        }
+                    }
+                }
+                for (manual in listOf(null, pick)) {
+                    val offered = file(2)
+                    if (!WatchedRelease.observeEpisodeAudio(file(1))) missing += "clock $label $shape"
+                    if (select(file(1), offered, hearing = heard, manual = manual) != listOf(offered)) missing += "$label $shape"
+                    val locked = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf(heard))
+                    if (shape != "mixed" && select(file(1), offered, hearing = heard, manual = manual, reading = locked).isNotEmpty())
+                        missing += "locked $label $shape"
+                    if (shape != "mixed" && select(file(1), offered, hearing = heard, prepare = true).isNotEmpty())
+                        missing += "warm $label $shape"
+                }
+            }
+        }
+        for (tag in listOf("Italian", "🇮🇹", "DD+ 5.1 🇮🇹", "filename")) {
+            fun member(n: Int) = if (tag == "filename") row(n, row(n).filename!!.replace(".1080p", ".ITALIAN.1080p"))
+                else row(n).copy(description = tag)
+            if (!WatchedRelease.observeEpisodeAudio(member(1)) ||
+                select(member(1), member(2), hearing = "it") != listOf(member(2))) missing += "selected $tag"
+        }
+        assertTrue(missing.toString(), missing.isEmpty())
+    }
+
+    @Test fun technicalFieldsAndCaptionListsAreNotAudioLocks() {
+        val missed = mutableSetOf<String>()
+        for (manual in listOf(null, pick)) for (only in listOf(false, true)) {
+            val settings = prefs.copy(preferredAudioOnly = only)
+            for (label in listOf("🎧 DD+ 🔊 5.1 🗣 🇬🇧", "DDP5.1 | 🇬🇧", "Atmos 🇺🇸", "DD+ 5.1 🇬🇧 / 🇮🇹",
+                "🇬🇧 English | 🇫🇷 French", "4K HDR | DV", "DV | HDR10+", "DV", "DoVi", "DV HDR", "CR", "WEB-DL | CR",
+                "VO", "iT", "ITA ENG", "English Subs", "ENG SUB", "Subs", "[Subs]", "No subs", "Subs: 🇫🇷",
+                "Subtitles: French, Spanish", "CC", "SDH", "Dubbed", "Original audio", "Only in 1080p")) {
+                val name = label.replace("4K", "1080p")
+                val from = row(1).copy(description = name)
+                val offered = row(2).copy(description = name)
+                if (select(from, offered, manual = manual, reading = settings) != listOf(offered)) missed += "$label $only"
+            }
+            for (tag in listOf("DV", "IT", "iT", "DUBBED")) {
+                fun file(n: Int) = row(n, row(n).filename!!.replace("WEB-DL", "$tag.WEB-DL"))
+                if (select(file(1), file(2), manual = manual, reading = settings) != listOf(file(2))) missed += "$tag.file $only"
+            }
+            for (text in listOf("DD+ 5.1 🇮🇹", "Audio: French | Subs: 🇬🇧", "Audio: Italian\nEnglish Subs")) {
+                val offered = row(2).copy(description = text)
+                if (select(row(1), offered, manual = manual, reading = settings).isEmpty() != only) missed += "$text $only"
+            }
+            for (text in listOf("Audio: DV", "Audio: CR", "No English"))
+                if (select(row(1), row(2).copy(description = text), manual = manual, reading = settings).isNotEmpty())
+                    missed += "ambiguous $text"
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun rotatingTorrentioFilesKeepTheReleaseForNextPicksAndPrevious() {
+        val missed = mutableSetOf<String>()
+        for (kind in listOf("4K HDR | DV", "4K DV", "🇮🇹", "DUBBED", "Italian", "🇯🇵")) {
+            fun file(n: Int): StreamSource {
+                val tag = if (kind == "DUBBED") "DUBBED." else ""
+                val file = "Test.Series.S01E0$n.2160p.WEB-DL." + tag + "DDP5.1.H.265-NTb.mkv"
+                return row(n, file, label = "[TB+] Torrentio 4K", group = "torrentio|" + n.toString().repeat(40))
+                    .copy(description = kind.takeUnless { it == "DUBBED" })
+            }
+            val a = file(1)
+            val b = file(2)
+            if (!WatchedRelease.observeEpisodeAudio(a)) missed += "clock $kind"
+            val heard = when (kind) { "🇯🇵" -> "ja"; "Italian" -> "it"; else -> "en" }
+            for (manual in listOf(null, pick)) {
+                if (select(a, b, manual = manual, height = 2160, hearing = heard) != listOf(b)) missed += kind
+                assertTrue(select(a, b.copy(sourceInstallation = SourceInstallation()), manual = manual,
+                    height = 2160, hearing = heard).isEmpty())
+            }
+            if (select(b, a, origin = next, selected = first, manual = ManualEpisodeTarget(first) { true },
+                    height = 2160, hearing = heard) != listOf(a)) missed += "previous $kind"
+            if (kind == "🇮🇹") assertTrue(select(a, b, reading = prefs.copy(preferredAudioOnly = true), height = 2160).isEmpty())
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
+    }
 }

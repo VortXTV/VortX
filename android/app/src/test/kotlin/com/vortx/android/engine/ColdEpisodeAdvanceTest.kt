@@ -222,6 +222,8 @@ class ColdEpisodeAdvanceTest {
         val otherTeam = row.copy(filename = file.replace("FLUX", "OTHER"), url = "https://media.invalid/other",
             nativePlaybackToken = "other")
         assertEquals(listOf(row), match(row, otherTeam))
+        val caption = row.copy(title = "Easynews 2160p English Subs")
+        assertEquals(listOf(caption), match(caption))
         val labelled = origin.copy(title = origin.title + "\nAudio: ENG")
         assertEquals(listOf(row), match(row, source = labelled))
         assertEquals(listOf(row), match(row, source = labelled, heard = false))
@@ -254,7 +256,7 @@ class ColdEpisodeAdvanceTest {
             row.copy(title = "Real Debrid 2160p"), row.copy(url = "https://127.0.0.1/next"),
             row.copy(title = "Easynews 2160p BluRay"), row.copy(title = "Easynews 1080p"),
             row.copy(title = "Easynews 2160p French"),
-            row.copy(title = "Easynews 2160p English Subs"), row.copy(url = "https://other.invalid/next"),
+            row.copy(title = "Easynews 2160p English Subs | Audio: French"), row.copy(url = "https://other.invalid/next"),
             row.copy(url = "https://media.invalid/next?file=other"), row.copy(url = "https://media.invalid/next?exp=1"),
             row.copy(url = "https://media.invalid/Test.Series.S01E02.French.2160p.WEB-DL.x265-FLUX.mkv"),
             row.copy(url = "https://user@media.invalid/next"), row.copy(requestHeaders = mapOf("Referer" to "invalid")),
@@ -429,7 +431,7 @@ class ColdEpisodeAdvanceTest {
             fun link(number: Int) = direct(number).let { it.copy(url = "https://media.invalid/$folder/" + it.filename) }
             check(link(1), link(2), folder)
         }
-        for (bad in listOf("Audio: dv", "Audio: FR", "DV", "Audio: CR", "Audio: AE", "Audio: HR"))
+        for (bad in listOf("Audio: dv", "Audio: FR", "Audio: CR", "Audio: AE", "Audio: HR"))
             assertTrue(bad, fresh(direct(2).copy(description = bad), source = direct(1)).isEmpty())
         assertTrue(missed.toString(), missed.isEmpty())
     }
