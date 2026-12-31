@@ -2353,11 +2353,11 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     func invalidateLoadToken() {
+        native.retireContributionLoad()
+        retireSubtitleAlignment()
         #if os(tvOS)
         if displayHold.invalidate() == false { restoreDisplayPlayOnLoad = true }
         #endif
-        native.retireContributionLoad()
-        retireSubtitleAlignment()
         #if os(iOS)
         setPictureZoom(1)
         #endif
