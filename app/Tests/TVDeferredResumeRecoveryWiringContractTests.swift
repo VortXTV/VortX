@@ -63,8 +63,8 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
                          && client.contains("episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)"),
                          "Next and Previous retain distinct starts across both inventory and preload waits")
         }
-        precondition(tv.contains("resumeEpisode ? localPreparedResumeOffset(for: newMeta) : 0")
-                     && tv.contains("if resumeEpisode {")
+        precondition(tv.contains("pendingAdvance?.resumeEpisode == true ? localPreparedResumeOffset(for: newMeta) : 0")
+                     && tv.contains("if pendingAdvance?.resumeEpisode == true {")
                      && tv.components(separatedBy: "resumeSeconds = resolvedResume").count == 3,
                      "prepared and freshly resolved episodes use the selected start")
         let seekability = body("case MPVProperty.seekable:", "case MPVProperty.videoParamsSigPeak:")
@@ -198,7 +198,9 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               && !accepted.contains("cancelEmptySourceRecovery()\n            initialResumeLookup = nil"),
               "retrying the initial route preserves its lookup until another episode or address is admitted")
         check(tv.contains("else if startFromZero || isCurrentLiveStream")
-              && tv.contains("!loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream")
+              && tv.contains("!loadFailed, !isCurrentLiveStream,")
+              && tv.contains("session == playbackSessionID, curURL == route, curMeta == m,")
+              && !tv.contains("!loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream")
               && tv.contains("resumeSeconds == 0 && hasStartedPlaying && step != 0")
               && tv.contains("issueSeek(to: target, reason: \"relative\")"),
               "a running title without a saved spot applies the accumulated taps to the playhead")

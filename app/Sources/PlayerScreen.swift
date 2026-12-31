@@ -3411,9 +3411,10 @@ struct PlayerScreen: View {
         let title: String
         let binge: String?
         let generation: Int
-        let resumeEpisode: Bool
-        /// This episode's own requested start (0, or its saved progress), never the launch resume.
-        let requestedResume: Double
+        var resumeEpisode: Bool
+        let savedResume: Double
+        /// The original Next can start at zero without throwing away this episode's saved spot.
+        var requestedResume: Double { resumeEpisode ? savedResume : 0 }
         var debridRef: DebridPlaybackRef?
         var url: URL? = nil
         var issued = false
@@ -13089,6 +13090,27 @@ struct PlayerScreen: View {
         return true
     }
 
+    /// The resolving task is already finished. Reuse the accepted file and require
+    /// its exact player token so a retired Next cannot replace a newer selection.
+    private func resumePendingPick(_ pending: PendingEpisodeAdvance) -> Bool {
+        guard !playbackExited, !hasStartedPlaying, let u = pending.url, curURL == u,
+              pending.selectionReceipt?.owner.isCurrent == true, SeriesSourceSticky.admits(incomingEpisodeChoice),
+              playbackMutationTarget.stillOwnsCurrentContext(core: core),
+              let token = pending.loadToken, token == coordinator.player?.activeLoadToken else { return false }
+        let saved = pending.savedResume
+        if !isLive, saved.isFinite, saved > 0 {
+            guard let replacement = loadRetryIntoPlayer(u, headers: curHeaders, live: isLive,
+                                                        resumeTarget: saved) else { return false }
+            pendingAdvance?.loadToken = replacement
+            pendingAdvance?.deferredSeekable = nil
+            buffering = true
+            startLoadTimeout()
+        }
+        pendingAdvance?.resumeEpisode = true
+        episodeStart.restore(pending.meta.videoId, resume: true)
+        return true
+    }
+
     /// Switch to another episode in place: flush the current position, resolve the episode through the
     /// caller, then hot-swap the source and record against the new episode. No cover teardown - the
     /// chrome stays put and only the video reloads, the same feel as an in-player source switch.
@@ -13103,7 +13125,7 @@ struct PlayerScreen: View {
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
         // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
         let pickingStart = episodeStart.promotesPick(videoId, origin: origin ?? (autoAdvance ? .automatic : .manual), nextButton: nextButton)
-        if !pickingStart, origin != .retry, origin != .languageRecovery, origin != .sourceRecovery, !loadFailed,
+        if origin != .retry, origin != .languageRecovery, origin != .sourceRecovery, !loadFailed,
            let owner = episodeResolutionOwner, owner.videoID == videoId,
            episodeResolveGeneration == owner.episodeGeneration,
            episodeResolutionTask?.isCancelled == false,
@@ -13112,6 +13134,7 @@ struct PlayerScreen: View {
                deadlineScheduled: episodeResolutionDeadlineTask?.isCancelled == false,
                owner: owner, currentOwner: currentEpisodeResolutionOwner,
                admitted: episodeResolutionAdmitted, exited: playbackExited) {
+            if pickingStart { episodeStart.restore(videoId, resume: true) }
             DiagnosticsLog.log("binge", "episode reentry joined before player admission")
             return true
         }
@@ -13136,7 +13159,7 @@ struct PlayerScreen: View {
             return false
         }
         loadFailed = false
-        if !pickingStart, let pending = pendingAdvance,
+        if let pending = pendingAdvance,
            PreparedEpisodeRetentionPolicy.isPendingReentry(
             requestedEpisodeID: videoId,
             pendingEpisodeID: pending.meta.videoId,
@@ -13147,6 +13170,7 @@ struct PlayerScreen: View {
                 activeToken: coordinator.player?.activeLoadToken
             )
            ) {
+            if pickingStart { return resumePendingPick(pending) }
             DiagnosticsLog.log(
                 "binge",
                 "episode reentry ignored target=\(VXProbeRedaction.identityToken(videoId)); retained preparation preserved"
@@ -13155,7 +13179,8 @@ struct PlayerScreen: View {
         }
         let resolutionBudget = inheritedBudget ?? EpisodeResolutionBudget(episodeID: videoId,
             origin: origin ?? (autoAdvance ? .automatic : .manual), now: ProcessInfo.processInfo.systemUptime)
-        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
+        let previousStart = episodeStart
+        _ = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if inheritedBudget == nil, watchPartyScenePhase == .active,
            resolutionBudget.origin == .manual || resolutionBudget.origin == .automatic,
            let flight = nextSourceJoin,
@@ -13171,9 +13196,6 @@ struct PlayerScreen: View {
            }) {
             return true
         }
-        // Keep this through nil results, duplicate outgoing files and rejected player commands.
-        // Only an accepted replacement (or a restored healthy pending owner) may clear it.
-        failedEpisodeResolutionID = videoId
         if languageRejectedEpisodeID != videoId || (!autoAdvance && openingRetry == nil) {
             languageRejectedEpisodeID = videoId
             languageRejectedStreams = []
@@ -13208,11 +13230,18 @@ struct PlayerScreen: View {
             videoId, after: curMeta?.videoId, route: automaticEpisodeRoute,
             releaseDate: automaticReleaseDate(videoId)
         ) else {
+            episodeStart = previousStart
+            if let activeID = episodeResolutionTargetVideoID ?? pendingAdvance?.meta.videoId,
+               activeID != videoId, pendingAdvance?.terminal != true { return false }
+            failedEpisodeResolutionID = videoId
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))
             loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
             return false
         }
+        // Keep this through nil results, duplicate outgoing files and rejected player commands.
+        // Only an accepted replacement (or a restored healthy pending owner) may clear it.
+        failedEpisodeResolutionID = videoId
         let heldGeneration = nextEpisodePreparationGeneration
         let conflictingURLs = nextVideo.beginAdvance(episode: videoId, generation: heldGeneration)
         let rejectedStreams = languageRejectedStreams
@@ -13447,13 +13476,13 @@ struct PlayerScreen: View {
                     pending: pending, source: currentEpisodeSourceSnapshot()
                 )
             }
-            let requestedResume = resumeEpisode ? es.resume : 0
-            pendingAdvance = PendingEpisodeAdvance(meta: es.meta, title: es.title,
-                                                   binge: es.stream.behaviorHints?.bingeGroup,
-                                                   generation: episodeGeneration, resumeEpisode: resumeEpisode,
-                                                   requestedResume: requestedResume,
-                                                   debridRef: es.debridRef,
-                                                   url: es.url, issued: false)
+            let incoming = PendingEpisodeAdvance(meta: es.meta, title: es.title,
+                                                 binge: es.stream.behaviorHints?.bingeGroup,
+                                                 generation: episodeGeneration,
+                                                 resumeEpisode: episodeStart.resumesPending(videoId),
+                                                 savedResume: es.resume, debridRef: es.debridRef,
+                                                 url: es.url, issued: false)
+            pendingAdvance = incoming
             pendingAdvance?.selectionReceipt = sourceReceipt
             incomingEpisodeChoice = choice
             // External sync starts only after the target's first frame commits its identity. The commit point
@@ -13502,7 +13531,7 @@ struct PlayerScreen: View {
             }
             let issued = switchStream(
                 to: es.stream, url: es.url, userInitiated: true,
-                resumeOverride: requestedResume, debridRef: es.debridRef,
+                resumeOverride: incoming.requestedResume, debridRef: es.debridRef,
                 engineAlreadyBound: false,
                 engineAddonBaseOverride: es.engineAddonBase,
                 mediaGenerationAlreadyClaimed: true,

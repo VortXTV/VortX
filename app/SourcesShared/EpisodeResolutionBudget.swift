@@ -21,13 +21,16 @@ struct EpisodeStartPosition: Equatable {
         fromBeginning = resume || resumesOnNext(id) ? nil : id
     }
 
+    /// Read again at admission. A list pick can promote the existing search while it is suspended.
+    func resumesPending(_ id: String) -> Bool { fromBeginning != id }
+
     mutating func shouldResume(_ budget: EpisodeResolutionBudget, nextButton: Bool) -> Bool {
         switch budget.origin {
         case .automatic: restore(budget.episodeID, resume: false)
         case .manual: restore(budget.episodeID, resume: !nextButton)
         case .languageRecovery, .sourceRecovery, .retry: break
         }
-        return fromBeginning != budget.episodeID
+        return resumesPending(budget.episodeID)
     }
 }
 
