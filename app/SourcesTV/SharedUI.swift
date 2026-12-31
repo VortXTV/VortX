@@ -80,8 +80,9 @@ struct PosterArt: View {
     private func load() async {
         // A recycled cell may still carry the previous title's art in `image`/`failed` (both @State outlive the
         // poster change), so clear them first: a changed URL that fails then shows the placeholder instead of the
-        // stale image, and a warm poster repaints instantly from the synchronous cache in `body`.
-        image = nil
+        // stale image, and a warm poster repaints instantly from the synchronous cache in `body`. The look comes before
+        // the clear, because after the caches were emptied this card can be the only one still holding its picture.
+        image = synchronousCache
         failed = false
         guard let raw = poster, !raw.isEmpty else { failed = true; return }   // no poster → film placeholder
         // Shared loader: dedicated large URLCache, bounded concurrency, OFF-MAIN ImageIO decode. Same fix as
@@ -994,6 +995,8 @@ struct LandscapeArt: View {
     @State private var logo: UIImage?
     @State private var usedBackdrop = false
     @State private var failed = false
+    /// What `image` belongs to. A card that comes back keeps its picture while it looks again.
+    @State private var shown: Request?
 
     private var height: CGFloat { (width * 9 / 16).rounded() }
 
@@ -1048,7 +1051,8 @@ struct LandscapeArt: View {
     }
 
     private func load(_ request: Request) async {
-        image = nil; logo = nil; usedBackdrop = false; failed = false
+        if shown != request { image = nil; logo = nil; usedBackdrop = false; shown = request }
+        failed = false
         guard await rendering.readyForArtwork() else { return }
         // Clean TMDB textless 16:9 backdrop (cached by id). Only a real backdrop fills the cell.
         if let id = request.id, let bd = await LandscapeBackdropCache.backdrop(id: id, type: request.type),
@@ -1060,14 +1064,15 @@ struct LandscapeArt: View {
                !Task.isCancelled {
                 let loadedLogo = await fetch(lg)
                 guard !Task.isCancelled else { return }
-                logo = loadedLogo
+                logo = loadedLogo ?? logo
             }
             return
         }
+        if usedBackdrop { return }
         let loaded = await ArtworkFallbackPolicy.firstAvailable(request.posters) { await fetch($0) }
         guard !Task.isCancelled else { return }
-        image = loaded
-        failed = loaded == nil
+        image = loaded ?? image
+        failed = image == nil
     }
 
     private func fetch(_ raw: String?) async -> UIImage? {

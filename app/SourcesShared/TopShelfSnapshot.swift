@@ -1075,6 +1075,24 @@ enum TopShelfSnapshot {
         }
     }
 
+    /// Move the wide folder of one container into another with only the files named in `urls`, and say whether it
+    /// arrived. What the destination held is removed first. The move is one rename, so no picture is read or
+    /// decoded. The two containers can be on different volumes, where a rename fails: then, as after any other
+    /// failure, the folder is deleted. Whatever the answer, the source folder is gone.
+    static func moveWideArtwork(keeping urls: Set<URL>, from source: URL, to destination: URL) -> Bool {
+        clearWideArtworkCache(inContainer: destination)
+        pruneWideArtwork(keeping: urls, inContainer: source)
+        let old = wideArtworkDirectoryURL(inContainer: source)
+        let new = wideArtworkDirectoryURL(inContainer: destination)
+        let parent = storageDirectoryURL(inContainer: destination)
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        guard isRealDirectory(old), isRealDirectory(parent), rename(old.path, new.path) == 0 else {
+            clearWideArtworkCache(inContainer: source)
+            return false
+        }
+        return true
+    }
+
     /// The wide files `content` names: the `wide` value of every row of both parts that is a file address. A folder
     /// pruned to these keeps exactly the files that content can show, so on a group other apps can read no backdrop
     /// outlives the titles it was stored for. A value that is not a file address names nothing. Nothing is read.

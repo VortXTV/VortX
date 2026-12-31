@@ -229,6 +229,25 @@ enum TopShelfPlan {
         }
     }
 
+    /// Whether the pictures of a wiped signer folder may wait in the app's own storage instead of being made again.
+    /// Only while the selection is momentarily not current. Every other reason empties that storage as well.
+    static func sheltersWideArt(onEmpty reason: EmptyReason, group: TopShelfSnapshot.AppGroupSource) -> Bool {
+        group == .signer && reason == .staleIntent
+    }
+
+    /// Whose titles the stored pictures were published for. `account` names one stay of one account on the device,
+    /// because the owner profile has the same id on every account. The whole gate input is part of it, so a PIN, a
+    /// Kids choice or a hidden part that changed meanwhile makes a different holder.
+    struct WideHolder: Equatable, Sendable {
+        let profileID, account: String
+        let gate: GateInput
+    }
+
+    /// Whether pictures kept for `kept` may be shown for `current`: the same holder, under an open gate.
+    static func returnsWideArt(keptFor kept: WideHolder?, to current: WideHolder) -> Bool {
+        kept == current && !gate(current.gate).isClosed
+    }
+
     // MARK: Recommended titles
 
     /// Where the recommended titles of a publication came from. A closed vocabulary, safe to print in a log
@@ -582,6 +601,21 @@ enum TopShelfPlan {
         if ignoreCooldown { return true }
         guard let waited = secondsSinceLastPassEnded else { return true }
         return !(0..<widePassRetryCooldown).contains(waited)
+    }
+
+    /// What a wide-art pass waits for. A closed vocabulary, safe to print in a log line.
+    enum WidePassWait: String, Sendable { case player, preview, merge }
+
+    /// Why the pass may not run now, or nil when it may.
+    ///
+    /// A full player and a moving preview each hold hundreds of megabytes, and an account merge ends with a new
+    /// selection. A player or preview that is still mounted while the app is in the background shows nothing, so it
+    /// does not count there: a viewer who leaves from the player after hours of episodes gets the pictures then.
+    static func widePassWait(playerOpen: Bool, previewMoving: Bool, inBackground: Bool,
+                             mergePending: Bool) -> WidePassWait? {
+        if playerOpen && !inBackground { return .player }
+        if previewMoving && !inBackground { return .preview }
+        return mergePending ? .merge : nil
     }
 
     // MARK: Layout

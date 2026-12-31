@@ -246,7 +246,7 @@ struct DetailView: View {
     var body: some View {
         if LiveStationPrivacy.permitsDetail(type: type, id: id, page: liveChannelPage,
             metadata: fencedMeta, from: core.metaDetails?.selectedEpisodeProvider) {
-            TVDetailLayer { admittedDetail }
+            TVDetailLayer { admittedDetail }.modifier(TopShelfPreviewWatch())
         } else {
             Text("The channel list has changed. Open Live TV to choose a channel.")
         }
@@ -3430,7 +3430,7 @@ private struct EpisodeThumbImage: View {
 
     /// 600 px for a 300 pt-wide still: covers the 2x render scale with room to spare while keeping roughly
     /// half the decoded bytes of the raw asset. Only what is drawn stays resident.
-    private static let maxPixel: CGFloat = 600
+    private static let maxPixel = CGFloat(HeroArtworkQualityPolicy.episodeStillLongEdge)
 
     private var warmCache: VXPosterImage? {
         for candidate in candidates {
@@ -3711,6 +3711,7 @@ struct CoreEpisodeStreams: View {
         .observeDetailTrailerCovers()
         .trailerExpandControl()
         .trailerIdleScope()
+        .modifier(TopShelfPreviewWatch())
         .environment(\.tvDetailEntry, entryFocus)
         .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
         .onAppear {

@@ -351,8 +351,9 @@ private struct iOSTileImage<Placeholder: View>: View {
     }
 
     private func load() async {
-        image = nil   // clear so a recycled tile with a changed URL never shows stale art; warm cells repaint from synchronousCache
-        if let cached = synchronousCache { image = cached; return }
+        // Never the old art of a recycled tile with a changed URL; a warm cell keeps its picture.
+        image = synchronousCache
+        if image != nil { return }
         guard await rendering.readyForArtwork() else { return }
         let maxPixel = min(self.maxPixel, CGFloat(rendering.posterPixels))
         if let img = await PosterImageLoader.load(url, maxPixel: maxPixel), !Task.isCancelled { image = img }
