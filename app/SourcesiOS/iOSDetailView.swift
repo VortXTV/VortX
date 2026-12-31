@@ -8531,7 +8531,7 @@ struct iOSEpisodeStreams: View {
                 input: url,
                 headers: best.requestHeaders,
                 mode: preparedMode,
-                startAtSeconds: resolvedResume,
+                startAtSeconds: request.resumeOnNext ? resolvedResume : 0,
                 ownerIdentity: owner,
                 initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(pm, episodeAudio: choice.audioLanguage)
             ) {

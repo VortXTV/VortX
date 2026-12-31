@@ -3411,6 +3411,7 @@ struct PlayerScreen: View {
         let title: String
         let binge: String?
         let generation: Int
+        let resumeEpisode: Bool
         /// This episode's own requested start (0, or its saved progress), never the launch resume.
         let requestedResume: Double
         var debridRef: DebridPlaybackRef?
@@ -5280,6 +5281,11 @@ struct PlayerScreen: View {
         // Delayed acceptance must also reveal; keep this before the existing one-shot effects latch.
         if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,
            assetSanityAttempt.isAccepted(owner: loadToken) {
+            if !playbackExited, privatePlayback == nil, !isTrailer, !effectivelyLive, !castOwnsPlayback,
+               coordinator.player?.activeLoadToken == loadToken, playbackMutationTarget.stillOwnsCurrentContext(core: core),
+               let id = curMeta?.videoId, !episodeStart.resumesOnNext(id) {
+                episodeStart.firstFrame(id)
+            }
             let firstStart = firstFrameCover.revealedMedia != firstFrameCoverMedia
             if firstFrameCover.acceptStart(callbackOwner: loadToken,
                 activeOwner: coordinator.player?.activeLoadToken,
@@ -11487,6 +11493,7 @@ struct PlayerScreen: View {
                 if let priorPending, priorPending.issued, !priorPending.terminal,
                    priorPending.loadToken == coordinator.player?.activeLoadToken {
                     pendingAdvance = priorPending
+                    episodeStart.restore(priorPending.meta.videoId, resume: priorPending.resumeEpisode)
                     switchingEpisode = true; reconnecting = true
                     return false
                 }
@@ -11501,6 +11508,7 @@ struct PlayerScreen: View {
                 ) {
                     previous.terminal = true
                     pendingAdvance = previous
+                    episodeStart.restore(previous.meta.videoId, resume: previous.resumeEpisode)
                 } else if let priorPending {
                     failedEpisodeResolutionID = priorPending.meta.videoId
                 }
@@ -12587,6 +12595,7 @@ struct PlayerScreen: View {
         let request = attempt.preparationRequest(
             protectedTorrentHash: currentTorrentHash,
             preparedRemuxGeneration: UInt64(max(0, generation)),
+            resumeOnNext: episodeStart.resumesOnNext(nextID),
             prepareLocalAVPlayerRemux: coordinator.player is AVPlayerEngineController
                 && mountIsOnDevice,
             // A refresh that ranks the same raw torrent again must not let its own cleanup remove the
@@ -13073,6 +13082,7 @@ struct PlayerScreen: View {
             return false
         }
         pendingAdvance = superseded.pending
+        episodeStart.restore(superseded.pending.meta.videoId, resume: superseded.pending.resumeEpisode)
         restoreEpisodeSourceSnapshot(superseded.source, for: superseded.pending)
         supersededAdvance = nil
         failedEpisodeResolutionID = nil
@@ -13095,7 +13105,8 @@ struct PlayerScreen: View {
         guard downloadedPlayback == nil else { return false }
         // Between taking the preload and issuing the load there is no pendingAdvance yet.
         // Play Now and EOF can both arrive in that window. Keep the original task and deadline.
-        if origin != .retry, origin != .languageRecovery, origin != .sourceRecovery, !loadFailed,
+        let pickingStart = episodeStart.promotesPick(videoId, origin: origin ?? (autoAdvance ? .automatic : .manual), nextButton: nextButton)
+        if !pickingStart, origin != .retry, origin != .languageRecovery, origin != .sourceRecovery, !loadFailed,
            let owner = episodeResolutionOwner, owner.videoID == videoId,
            episodeResolveGeneration == owner.episodeGeneration,
            episodeResolutionTask?.isCancelled == false,
@@ -13128,7 +13139,7 @@ struct PlayerScreen: View {
             return false
         }
         loadFailed = false
-        if let pending = pendingAdvance,
+        if !pickingStart, let pending = pendingAdvance,
            PreparedEpisodeRetentionPolicy.isPendingReentry(
             requestedEpisodeID: videoId,
             pendingEpisodeID: pending.meta.videoId,
@@ -13147,13 +13158,14 @@ struct PlayerScreen: View {
         }
         let resolutionBudget = inheritedBudget ?? EpisodeResolutionBudget(episodeID: videoId,
             origin: origin ?? (autoAdvance ? .automatic : .manual), now: ProcessInfo.processInfo.systemUptime)
+        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         if inheritedBudget == nil, watchPartyScenePhase == .active,
            resolutionBudget.origin == .manual || resolutionBudget.origin == .automatic,
            let flight = nextSourceJoin,
            flight.isWaiting || (!preparedLinkStillValid && preparingEpisodeID == videoId && nextEpisodePreparationTask?.isCancelled == false),
            flight.join(episodeID: videoId, generation: nextEpisodePreparationGeneration,
                        startedAt: resolutionBudget.startedAt, admissionDeadline: resolutionBudget.admissionDeadline,
-                       resume: { [weak flight] in
+                       replaceWaiting: pickingStart, resume: { [weak flight] in
                guard let flight, nextSourceJoin === flight,
                      loadedSeriesVideoMetadata.first(where: { $0.id == videoId }) == refreshedMetadata,
                      resolutionBudget.canAdmit(at: ProcessInfo.processInfo.systemUptime) else { return }
@@ -13204,7 +13216,6 @@ struct PlayerScreen: View {
             presentTerminalLoadFailure()
             return false
         }
-        let resumeEpisode = episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)
         let heldGeneration = nextEpisodePreparationGeneration
         let conflictingURLs = nextVideo.beginAdvance(episode: videoId, generation: heldGeneration)
         let rejectedStreams = languageRejectedStreams
@@ -13442,7 +13453,7 @@ struct PlayerScreen: View {
             let requestedResume = resumeEpisode ? es.resume : 0
             pendingAdvance = PendingEpisodeAdvance(meta: es.meta, title: es.title,
                                                    binge: es.stream.behaviorHints?.bingeGroup,
-                                                   generation: episodeGeneration,
+                                                   generation: episodeGeneration, resumeEpisode: resumeEpisode,
                                                    requestedResume: requestedResume,
                                                    debridRef: es.debridRef,
                                                    url: es.url, issued: false)

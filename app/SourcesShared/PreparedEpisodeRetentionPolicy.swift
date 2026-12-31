@@ -220,6 +220,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
         func preparationRequest(
             protectedTorrentHash: String?,
             preparedRemuxGeneration: UInt64 = 0,
+            resumeOnNext: Bool = false,
             prepareLocalAVPlayerRemux: Bool = false,
             retainedTorrentLease: PreparedTorrentEngineLease? = nil
         ) -> NextEpisodePreparationRequest {
@@ -230,6 +231,7 @@ struct PreparedEpisodeAttemptPolicy: Equatable {
                 nearCredits: nearCredits,
                 protectedTorrentHash: protectedTorrentHash,
                 preparedRemuxGeneration: preparedRemuxGeneration,
+                resumeOnNext: resumeOnNext,
                 prepareLocalAVPlayerRemux: prepareLocalAVPlayerRemux,
                 retainedTorrentLease: refreshesReadyValue ? retainedTorrentLease : nil
             )

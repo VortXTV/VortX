@@ -235,8 +235,11 @@ private enum ExternalPlayerHandoffContractTests {
                        "ExternalPlayer.routeToDefaultIfSet("], in: defaultRoute))
         check("tvOS automatic handoff waits for the initial position and matching load only once",
               ordered(["pendingDefaultRoute = externalRouteGeneration", "resumeSeconds = 0; maybeResume()",
-                       "let resumeSeconds = await account.resumeOffset", "source == sourceSwitchGeneration",
-                       "self.resumeSeconds = resumeSeconds", "maybeRouteToDefaultExternalPlayer()",
+                       "initialResumeLookup = (lookup, 0)", "let resumeSeconds = await account.resumeOffset",
+                       "initialResumeLookup?.id == lookup, awaitingAccountResume", "session == playbackSessionID",
+                       "curURL == route, curMeta == m", "viewer.stillOwnsCurrentContext",
+                       "let requested = resumeSeconds + (initialResumeLookup?.step ?? 0)",
+                       "self.resumeSeconds = requested.isFinite ? max(0, requested) : 0", "maybeRouteToDefaultExternalPlayer()",
                        "maybeRouteToDefaultExternalPlayer()", "if pendingDefaultRoute != nil",
                        "guard let pendingDefaultRoute, let resumeSeconds", "self.pendingDefaultRoute = nil",
                        "pendingDefaultRoute == externalRouteGeneration", "sourceSwitchGeneration == 0",

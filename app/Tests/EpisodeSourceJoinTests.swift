@@ -30,6 +30,15 @@ struct EpisodeSourceJoinTests {
         precondition(EpisodeSourceJoin.cutoff(startedAt: 1, sourceDeadline: 10, admissionDeadline: 9) == 1.35)
         precondition(EpisodeSourceJoin.cutoff(startedAt: 1, sourceDeadline: 1.1, admissionDeadline: 9) == 1.1)
         precondition(EpisodeSourceJoin.cutoff(startedAt: 1, sourceDeadline: 10, admissionDeadline: 1.2) == 1.2)
+        let promoted = make()
+        precondition(join(promoted))
+        var picked = false
+        precondition(promoted.join(episodeID: "s1e2", generation: 7, startedAt: now,
+                                    admissionDeadline: now + 5, replaceWaiting: true) { picked = true })
+        precondition(join(promoted), "a late EOF may join, but never overwrite an explicit pick")
+        promoted.finish()
+        await settle(promoted)
+        precondition(picked && owner.calls == 0 && !promoted.isWaiting)
         let ready = make()
         ready.finish()
         precondition(!join(ready) && !join(make(now - 1)) && !join(make(), start: now - 1))

@@ -28,10 +28,14 @@ import Foundation
     }
 
     func join(episodeID: String, generation: Int, startedAt: TimeInterval, admissionDeadline: TimeInterval,
-              resume: @escaping @MainActor () -> Void) -> Bool {
+              replaceWaiting: Bool = false, resume: @escaping @MainActor () -> Void) -> Bool {
         guard self.episodeID == episodeID, self.generation == generation,
               !Task.isCancelled, isCurrent?() == true else { return false }
-        if isWaiting { return true } // Play Now and EOF share one press and one deadline.
+        if isWaiting {
+            // A deliberate list pick can replace Next without extending the original wait.
+            if replaceWaiting { self.resume = resume }
+            return true
+        }
         let end = Self.cutoff(startedAt: startedAt, sourceDeadline: sourceDeadline,
                               admissionDeadline: admissionDeadline)
         guard !finished, end > ProcessInfo.processInfo.systemUptime else { return false }

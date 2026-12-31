@@ -806,6 +806,11 @@ enum DebridResolve {
                 if let tag = suffix.range(of: #"(?i)^[ ._]+x26[45](?![a-z0-9])"#, options: .regularExpression) {
                     suffix.removeSubrange(tag)
                 }
+                // Many series name an episode after its own number, as in S02E04.Episode.4. Any other number stays a claim.
+                if let title = suffix.range(of: #"(?i)^[ ._\p{Pd}]+ep(?:isode)?[ ._]*0*\#(expected.episode)(?:[ ._]+x26[45])?(?=[ex][0-9]|[^a-z0-9]|$)"#,
+                                            options: .regularExpression) {
+                    suffix.removeSubrange(title)
+                }
                 if let first = suffix.utf8.first,
                    (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
                     return false
