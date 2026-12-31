@@ -1284,8 +1284,9 @@ enum StreamRanking {
         return result
     }
 
-    private static let supplementLabel = #"behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?"#
-    private static let competingLabel = #"interviews?|inside[ ._-]+the[ ._-]+episode|previously[ ._-]+on"#
+    private static let episodeExtra = #"(?:inside|behind|about|after|beyond|making[ ._-]+of)[ ._-]+(?:the[ ._-]+)?episode"#
+    private static let supplementLabel = episodeExtra + #"|behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?"#
+    private static let competingLabel = #"interviews?|previously[ ._-]+on"#
     private static let shortLabel = #"recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?"#
 
     // A short label needs a size comparison, or a competing full episode
@@ -1304,9 +1305,10 @@ enum StreamRanking {
               let end = file.range(of: marker)?.upperBound else { return false }
         let tags = String(file[end...])
         let extraTitle = #"(?:[\[(]\s*)?(?:bonus[ ._-]+)?(?:the[ ._-]+)?(?:\#(labels))(?![a-z0-9])"#
-        if matches(tags, #"^[ ._-]+\#(extraTitle)"#) {
+        let title = String(tags[..<(technicalTagsStart(tags) ?? tags.endIndex)])
+        // This label also follows the episode's own title or REPACK.
+        if matches(tags, #"^[ ._-]+\#(extraTitle)"#) || boundedMatch(title, episodeExtra) {
             guard let episodeTitle else { return true }
-            let title = String(tags[..<(technicalTagsStart(tags) ?? tags.endIndex)])
             return SourceTitleMatch.normalized(episodeTitle) != SourceTitleMatch.normalized(title)
         }
         // A provider can put the label after the height. Ignore captions
@@ -1347,7 +1349,9 @@ enum StreamRanking {
         guard allowRevisedEdition, let team = episodeFile(watched).teamKey, team == episodeFile(stream).teamKey else { return false }
         // A real episode title precedes the height. A clip label among
         // the technical tags cannot justify the season-pack size allowance.
-        let labels = supplementLabel + "|" + shortLabel + "|" + competingLabel + "|sample|bonus|extras?"
+        let labels = supplementLabel + "|" + shortLabel + "|" + competingLabel
+            + "|sample|bonus|extras?|clips?|(?:audio[ ._-]+|cast[ ._-]+)?commentary|gag[ ._-]+reel"
+            + "|outtakes?|bts|after[ ._-]?show|table[ ._-]+read|webisodes?|minisodes?|podcast"
         let suffix = withoutSubtitleLabels(String(next.technical), pattern: episodeSubtitleLabelPattern)
         if matches(suffix, #"[ ._]+(?:[\[(]\s*)?(?:\#(labels))(?![a-z0-9])"#) { return false }
         if named { return true }
@@ -1459,7 +1463,7 @@ enum StreamRanking {
                     patterns.append(re)
                 }
             }
-            let position = #"(?i)(?:(?m:^(?:[^\p{L}\p{N}\n]*+title[ \t]*+:)?)|"# + episodeMarker + #")[^\p{L}\p{N}\n]*+\z"#
+            let position = #"(?i)(?:(?:^|(?<=[\r\n\u2028\u2029\u0085]))(?:[^\p{L}\p{N}\n]*+title[ \t]*+:)?|"# + episodeMarker + #")[^\p{L}\p{N}\n]*+\z"#
             guard !patterns.isEmpty, let prefix = regex(position) else { return nil }
             func read(_ field: String?) -> String? {
                 guard var text = field, text.utf8.count <= 8192 else { return field }

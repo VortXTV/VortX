@@ -5,6 +5,7 @@ import Foundation
     static func run(_ check: (Bool, String) -> Void) {
         exerciseMissingAudio(check)
         exerciseReleaseEvidence(check)
+        exerciseNextFileEvidence(check)
         let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
         let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
@@ -1284,6 +1285,187 @@ extension EpisodeContinuationTests {
         }
         let another = row("Example.S01E02.TrueHD" + tags, text: "🇬🇧", release: "different")
         check(order([another, blank]).first == blank, "a language annotation cannot replace the watched release")
+    }
+
+    private static func exerciseNextFileEvidence(_ check: (Bool, String) -> Void) {
+        func row(_ file: String, release: String? = "watched", size: Int64? = 1_500_000_000,
+                 path: String? = "media", query: String = "", name: String? = "1080p", description: String? = nil,
+                 extra: [String: Any] = [:]) -> CoreStream {
+            var hints: [String: Any] = ["filename": file]
+            hints["bingeGroup"] = release
+            hints["videoSize"] = size
+            var data: [String: Any] = ["behaviorHints": hints]
+            if let path { data["url"] = "https://cdn.example.org/\(path)/\(file)\(query)" }
+            if let name { data["name"] = "[RD+] " + name }
+            if let description { data["description"] = description }
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject:
+                data.merging(extra) { _, value in value }))
+        }
+
+        // A title on a later line must be removed before its language word is
+        // interpreted. Both line endings are seen in provider descriptions.
+        for newline in ["\n", "\r\n"] {
+            let item = row("The.Office.S02E02.1080p.WEB-DL.HEVC-NTb.mkv",
+                description: "WEB-DL 1080p\(newline)Japanese Steakhouse\(newline)2.1 GB")
+            let text = StreamRanking.EpisodeAudioText(item, series: "The Office", episode: "Japanese Steakhouse")
+            check(StreamRanking.episodeAudioPriority(item, desired: "en", text: text) == 0,
+                  "later-line episode title is neutral for \(newline == "\n" ? "LF" : "CRLF")")
+        }
+
+        // Ranking must demote a named extra, including one after the height,
+        // when a full same-release episode is available.
+        func ranked(_ rows: [CoreStream]) -> [CoreStream] {
+            StreamRanking.rankedCandidates([.init(id: "clips", addon: "Provider", streams: rows)],
+                continuity: nil, binge: "watched", sticky: ("Provider", "watched"),
+                stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: "en",
+                qualityFloor: 1080, keepInstantSource: true, strictEpisode: true)
+        }
+        for label in ["Inside.the.Episode.1080p", "1080p.After.The.Episode", "REPACK.About.The.Episode.1080p"] {
+            let full = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv")
+            let clip = row("Example.S01E02.\(label).WEB-DL.HEVC-NTb.mkv", size: 120_000_000)
+            check(ranked([clip, full]).first == full, "\(label) clip loses to the full episode")
+        }
+
+        let base = "https://provider.example.org/configuration", addon = "Provider"
+        let profile = UUID().uuidString
+        let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        func choice(_ current: CoreStream, release: String?) -> SeriesSourceSticky.Snapshot {
+            let file = StreamRanking.episodeFile(current)
+            return .init(seriesKey: "series", profile: profile, addon: addon, bingeGroup: release,
+                audioLanguage: "en", resolution: 1080, watchedClass: .instant,
+                installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 1080,
+                displayedHeight: 1080, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+        }
+        let origin = PlaybackMeta(libraryId: "series", videoId: "first", type: "series", name: "Example",
+                                  poster: nil, season: 1, episode: 1)
+        let navigation = [AppleManualEpisodeNavigationCandidate(id: "first", season: 1, episode: 1),
+                          AppleManualEpisodeNavigationCandidate(id: "next", season: 1, episode: 2)]
+        func receipt(_ current: CoreStream, _ rows: [CoreStream]) -> EpisodeSourceReceipt {
+            let r = EpisodeSourceReceipt(videoID: "next", owner: owner)
+            r.expectDirectNext(from: origin, route: .init(after: 0, rows: navigation), rows: navigation,
+                current: current, url: current.playableURL, exhausted: [], audio: "en")
+            r.acceptWatched(.init(id: base, addon: addon, streams: rows), seriesID: "series",
+                provider: .init(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
+                                metadataID: nil, matchesWatchedInstallation: true), deadline: .infinity)
+            return r
+        }
+
+        // A provider uploader tail must not make the full episode look
+        // like a different credit from its Recap/Interview sibling.
+        let fixedCurrent = row("Example.S01E01.1080p.WEB-DL.HEVC-NTb.mkv")
+        let clip = row("Example.S01E02.Recap.1080p.WEB-DL.HEVC-NTb.mkv", size: nil)
+        let fullWithUploader = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb-postbot.mkv", size: nil)
+        let fixedPick = owner.automaticGroups([.init(id: base, addon: addon, streams: [clip, fullWithUploader])],
+            choice: choice(fixedCurrent, release: "watched"), season: 1, episode: 2, directOnly: true,
+            watching: fixedCurrent, checkingAudioFor: "Example").flatMap(\.streams)
+        check(fixedPick == [fullWithUploader], "uploader tail keeps the full episode over Recap")
+        let clipNoLink = row("Example.S01E02.Recap.1080p.WEB-DL.HEVC-NTb.mkv", size: nil, path: nil,
+                             extra: ["infoHash": String(repeating: "b", count: 40)])
+        let noLinkPick = owner.automaticGroups([.init(id: base, addon: addon, streams: [clipNoLink, fullWithUploader])],
+            choice: choice(fixedCurrent, release: "watched"), season: 1, episode: 2,
+            cachedHashes: [String(repeating: "b", count: 40)], directOnly: false, watching: fixedCurrent,
+            checkingAudioFor: "Example").flatMap(\.streams)
+        check(noLinkPick == [fullWithUploader], "cached no-link clip yields to the full episode")
+
+        // A non-playable notice must not turn on per-file proof. The same
+        // exact row is otherwise prepared by the instant preload.
+        let currentGroup = "comet|torbox|" + String(repeating: "1", count: 40)
+        let nextGroup = "comet|torbox|" + String(repeating: "2", count: 40)
+        let perFileCurrent = row("Example.S01E01.1080p.WEB-DL.HEVC-NTb.mkv", release: currentGroup)
+        let perFileNext = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv", release: currentGroup)
+        let notice = row("Stream.statistics.txt", release: nil, size: nil, path: nil,
+                         name: "Stream statistics", extra: ["externalUrl": "https://provider.example.org/reasons"])
+        let prepared = owner.automaticGroups([.init(id: base, addon: addon, streams: [perFileNext, notice])],
+            choice: choice(perFileCurrent, release: currentGroup), season: 1, episode: 2, directOnly: true,
+            watching: perFileCurrent, preparingFrom: origin, checkingAudioFor: "Example").flatMap(\.streams)
+        check(prepared == [perFileNext], "notice row does not disable a per-file preload")
+
+        // A group-less German/REPACK copy must not beat the same-team
+        // English file carrying the watched per-file group.
+        let right = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv", release: nextGroup)
+        let wrongCopy = row("Example.S01E02.GERMAN.2160p.REPACK.WEB-DL.HEVC-NTb.mkv", release: nil)
+        let cold = receipt(perFileCurrent, [right, wrongCopy])
+        let selected = owner.automaticGroups(cold.groups ?? [], choice: choice(perFileCurrent, release: currentGroup),
+            season: 1, episode: 2, directOnly: false, cold: cold, watching: perFileCurrent,
+            checkingAudioFor: "Example").flatMap(\.streams)
+        let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
+        let recovered = cold.recoverDirectNext(video, choice: choice(perFileCurrent, release: currentGroup),
+                                               rank: { $0.flatMap(\.streams) })?.candidates
+        check(selected.isEmpty && recovered == [right], "per-file group keeps the verified English copy")
+
+        let backup = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv", release: nil, path: "other")
+        let high = row("Example.S01E02.2160p.WEB-DL.HEVC-NTb.mkv", release: nextGroup, name: "2160p")
+        let meta = PlaybackMeta(libraryId: "series", videoId: "next", type: "series", name: "Example",
+                                poster: nil, season: 1, episode: 2)
+        let chosen = choice(perFileCurrent, release: currentGroup)
+        let rejected = row("Example.S01E02.German.1080p.WEB-DL.HEVC-NTb.mkv", release: nil, path: "blocked")
+        for (otherInputs, rows) in [(false, [high, backup]), (true, [high, backup]), (true, [high, backup, rejected])] {
+            let r = receipt(perFileCurrent, rows)
+            var groups = r.groups ?? []
+            if otherInputs { groups.append(.init(id: base + "/other", addon: "Other", streams: [notice])) }
+            let selected = owner.automaticGroups(groups, choice: chosen, season: 1, episode: 2,
+                cachedHashes: otherInputs ? [String(repeating: "b", count: 40)] : [], directOnly: false, cold: r,
+                watching: perFileCurrent, checkingAudioFor: "Example", allowing: { $0 == backup }).flatMap(\.streams)
+            check(selected == [backup], "a filtered file does not suppress the ungrouped episode")
+            func issue() -> Bool {
+                r.admitsMemberForPlayback(backup, url: backup.playableURL!, base: base, meta: meta, choice: chosen,
+                                         resolved: false, prepared: false)
+            }
+            check(issue() && !issue(), "the ungrouped file can be opened once after the grouped file was rejected")
+        }
+        // The filter cannot erase a conflicting claim on the very same delivery address.
+        let contradiction = row("Example.S01E03.1080p.WEB-DL.HEVC-NTb.mkv", release: nil,
+                                extra: ["url": backup.url!])
+        let conflicted = receipt(perFileCurrent, [high, backup, contradiction])
+        let offered = owner.automaticGroups(conflicted.groups ?? [], choice: chosen, season: 1, episode: 2,
+            directOnly: false, cold: conflicted, checkingAudioFor: "Example", allowing: { $0 == backup })
+        check(offered.isEmpty && !conflicted.admitsMemberForPlayback(backup, url: backup.playableURL!, base: base,
+            meta: meta, choice: chosen, resolved: false, prepared: false),
+            "hiding a conflicting episode cannot authorize the same address")
+        var limited = StubPrefs()
+        limited.noFiltersActive = false
+        limited.maxResolution = 1080
+        SourcePreferences.$stub.withValue(limited) {
+            let r = receipt(perFileCurrent, [high, backup])
+            let selected = owner.automaticGroups(r.groups ?? [], choice: chosen, season: 1, episode: 2,
+                directOnly: false, cold: r, checkingAudioFor: "Example")
+            check(selected.flatMap(\.streams) == [backup] && r.admitsMemberForPlayback(backup, url: backup.playableURL!,
+                base: base, meta: meta, choice: chosen, resolved: false, prepared: false),
+                "a resolution cap leaves the in-range episode available")
+        }
+        let named = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv", release: nextGroup,
+                        description: "1080p WEB-DL\nJapanese Steakhouse")
+        let episodeTitle = "Japanese Steakhouse"
+        let namedReceipt = receipt(perFileCurrent, [named, wrongCopy])
+        let advertised = owner.automaticGroups(namedReceipt.groups ?? [], choice: chosen,
+            season: 1, episode: 2, episodeTitle: episodeTitle, directOnly: false, cold: namedReceipt,
+            checkingAudioFor: "Example")
+        check(advertised.isEmpty && namedReceipt.recoverDirectNext(video, choice: chosen,
+            rank: { $0.flatMap(\.streams) })?.candidates == [named],
+            "a title on a separate line does not make the watched language foreign")
+
+        // Hiding torrent rows and expiry of the previous link do not change the target file.
+        let noGroupCurrent = row("Example.S01E01.1080p.WEB-DL.HEVC-NTb.mkv", release: nil)
+        let direct = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv", release: nil)
+        let torrent = row("Example.S01E02.1080p.WEB-DL.HEVC-NTb.mkv", release: nil, path: nil,
+                          extra: ["infoHash": String(repeating: "a", count: 40)])
+        PlaybackSettings.$directLinksOnly.withValue(true) {
+            let directReceipt = receipt(noGroupCurrent, [direct, torrent])
+            let displayed = EpisodeSourceCollection.displayGroups(directReceipt.groups ?? [])
+            check(displayed.flatMap(\.streams) == [direct], "the direct-only reply is the displayed subset")
+            let directPick = owner.automaticGroups(displayed, choice: choice(noGroupCurrent, release: nil),
+                season: 1, episode: 2, directOnly: false, cold: directReceipt, watching: noGroupCurrent,
+                checkingAudioFor: "Example").flatMap(\.streams)
+            check(directPick == [direct], "direct-only projection keeps the playable row beside a torrent")
+        }
+
+        let expiredCurrent = row("Example.S01E01.1080p.WEB-DL.HEVC-NTb.mkv", release: nil,
+                                 query: "?exp=1")
+        let renewedReceipt = receipt(expiredCurrent, [direct])
+        let renewedPick = owner.automaticGroups(renewedReceipt.groups ?? [], choice: choice(expiredCurrent, release: nil),
+            season: 1, episode: 2, directOnly: false, cold: renewedReceipt, watching: expiredCurrent,
+            checkingAudioFor: "Example").flatMap(\.streams)
+        check(renewedPick == [direct], "expired outgoing URL does not block next-file proof")
     }
 
     /// Aggregate replies only. No provider payload, delivery address or title was retained.
