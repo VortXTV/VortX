@@ -42,8 +42,8 @@ private enum VortxNativeSyncExportPolicy {
     var hasAppliedAccountDoc = true
     var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
     var activeSyncDown: (id: UUID, capture: CredentialScopeRegistry.Capture)?
-    let nativeUnsupportedSettings: [String] = []
-    let dirtySettings: [String: Double] = [:]
+    var nativeUnsupportedSettings: [String] = []
+    var dirtySettings: [String: Double] = [:]
     let nativePreferenceIntentStatus = "idle"
     var pendingAddonOrderIntent: Int?
     func requestSyncSoon() {}
@@ -338,6 +338,18 @@ private enum VortxNativeSyncExportPolicy {
         _ = await forbidden.syncUp()
         forbidden.reload()
         expect(!forbidden.accountSignInAgainRequired, "a 403 does not create a rejected-session receipt")
+        let pending = UploadHarness()
+        for key in ["stremiox.library.removedAt", "stremiox.library.addedAt", "stremiox.library.deleted",
+                    "stremiox.autoAddedLibrary.native.account.synthetic.profile"] {
+            pending.dirtySettings[key] = 1
+            pending.nativeUnsupportedSettings.append(key)
+            expect(pending.pendingSettingsMessage == nil, "library bookkeeping is not a pending viewer preference")
+        }
+        pending.dirtySettings["stremiox.seekStep"] = 2
+        expect(pending.pendingSettingsMessage != nil, "unsent viewer choices stay visible")
+        pending.dirtySettings.removeValue(forKey: "stremiox.seekStep")
+        pending.nativeUnsupportedSettings.append("stremiox.library.deleted.other")
+        expect(pending.pendingSettingsMessage != nil, "an unrelated pending record is not a library stamp")
         let healthy = UploadHarness()
         expect(!healthy.shouldPresentSyncSignInNotice, "a healthy session cannot consume the launch notice")
         healthy.account = refusedSession.account

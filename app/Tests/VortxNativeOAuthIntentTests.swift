@@ -14,6 +14,7 @@ struct VortxNativeOAuthIntentTests {
         let initial = manager.prepareNativeProviderMutation(live, capture: capture)!
         check(await auth.adoptTokens(access: "fixture-initial", expiryUnix: 0, ownerCapture: capture) == .success)
         precondition(manager.finishNativeProviderMutation(initial, capture: capture))
+        check(manager.committedCapture == capture)
         let firstSession = await auth.sessionID
 
         // Failed preflight never touches the real OAuth tuple.

@@ -141,6 +141,7 @@ enum Keychain {
         snapshots["native_state"] = try JSONEncoder().encode(state)
         snapshots["native_host_preferences"] = try JSONEncoder().encode(host)
         // MERGE PROBE START
+        if !hostEdits.isEmpty { ManagerHarness.shared.nativeMutationDidCommit(credentialCapture: capture) }
         completedMerges += 1
         if completedMerges == 1 { afterFirstMerge?() }
         // MERGE PROBE END
@@ -610,7 +611,11 @@ enum Keychain {
             // MERGE PROBE START
             // The first native receipt is already frozen. Change exactly one input
             // before the manager decides whether it needs another native merge.
-            if scenario.hasPrefix("merge-") {
+            if scenario == "merge-generation-only" {
+                // A real host edit emits its own commit. Leave the settings empty
+                // here to prove an unrelated generation alone forces a fresh read.
+                CoreBridge.shared.afterFirstMerge = { [unowned self] in nativePushQueue.request() }
+            } else if scenario.hasPrefix("merge-") {
                 let key = "stremiox.autoSkip"
                 UserDefaults.standard.set(false, forKey: key)
                 dirtySettings[key] = 11
@@ -825,7 +830,7 @@ enum Keychain {
                 }
                 await cancelDebouncedSyncForProcessExit()
                 result["accepted"] = .bool(await syncUp())
-            case "retained-flush", "retained-plus-global", "retained-plus-roster":
+            case "retained-flush", "retained-plus-global", "retained-plus-roster", "retained-bad-value", "retained-unattributed":
                 let retained = "stremiox.autoAddedLibrary.native.account.synthetic.profile"
                 dirtySettings[retained] = 7
                 if preferenceCommand == "retained-plus-global" {
@@ -833,6 +838,15 @@ enum Keychain {
                     dirtySettings["stremiox.autoSkip"] = 8
                 } else if preferenceCommand == "retained-plus-roster" {
                     dirtySettings["stremiox.profiles.modified"] = 8
+                    dirtySettings["stremiox.profiles"] = 9
+                } else if preferenceCommand == "retained-bad-value" {
+                    UserDefaults.standard.set("malformed-bool", forKey: "stremiox.autoSkip")
+                    dirtySettings["stremiox.autoSkip"] = 8
+                } else if preferenceCommand == "retained-unattributed" {
+                    let keys = ["stremiox.theme.accent", "vortx.home.showCollectionsHub", "vortx.discover.showCollectionsHub"]
+                    for key in keys { dirtySettings[key] = 8 }
+                    UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: keys.map { ($0, 8.0) }),
+                                              forKey: "vortx.sync.unattributedPreferenceStamps." + (account?.id ?? ""))
                 }
                 let edits = try nativeGlobalEdits()
                 result["retainedUnsent"] = .bool(nativeUnsupportedSettings.contains(retained)
@@ -1022,7 +1036,9 @@ enum Keychain {
         // RECEIPT FIXTURE GRAPH END
         case "edit": try await edit(command.actions ?? [], edits: command.edits ?? [])
         case "push": result["accepted"] = .bool(await syncUp())
-        case "auto":
+        case "auto", "foreground-auto":
+            // Only a foreground worker drains the commit queued by its first request.
+            realtimeActive = command.mode == "foreground-auto"
             requestSyncSoon()
             await pendingSync?.value
             result["accepted"] = .bool(stamped > 0)

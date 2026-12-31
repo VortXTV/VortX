@@ -159,7 +159,16 @@ final class VortXSyncManager: ObservableObject {
     var pendingSettingsMessage: String? {
         guard isSignedIn else { return nil }
         if let syncWarningMessage { return syncWarningMessage }
-        return !nativeUnsupportedSettings.isEmpty || !dirtySettings.isEmpty || nativePreferenceIntentStatus != "idle"
+        // The library travels in the native document. Local removal and auto-add
+        // records survive a successful push. Keep every other unsupported key visible.
+        func needsSync(_ key: String) -> Bool {
+            switch key {
+            case "stremiox.library.removedAt", "stremiox.library.addedAt", "stremiox.library.deleted": return false
+            default: return !key.hasPrefix("stremiox.autoAddedLibrary.native.")
+            }
+        }
+        return nativeUnsupportedSettings.contains(where: needsSync) || dirtySettings.keys.contains(where: needsSync)
+            || nativePreferenceIntentStatus != "idle"
             ? "Some changes still need to sync." : nil
     }
     var synchronizationIsComplete: Bool { isSignedIn && lastSyncAt != nil && !hasPendingPush && pendingSettingsMessage == nil }
@@ -614,7 +623,8 @@ final class VortXSyncManager: ObservableObject {
         do {
             var state = try nativeProviderState(capture: capture)
             try state.finishPrepared(events); try saveNativeProviderState(state, capture: capture)
-            requestSyncSoon(); return true
+            nativeMutationDidCommit(credentialCapture: capture)
+            return true
         } catch { return false } // prepared secure intent remains; no remote hydration/export may pass it
     }
     /// Only an auth actor that has not attempted its tuple mutation may abort this exact event.
@@ -2835,9 +2845,14 @@ final class VortXSyncManager: ObservableObject {
     // for that client, without waking this one after every pull. Roster edits travel
     // separately and a profile projection may become ready during preference replay.
     private func nativeSettingCanAdvance(_ key: String) -> Bool {
-        if key == "stremiox.profiles" || key == "stremiox.profiles.modified" { return true }
-        return VortxNativeSyncExportPolicy.acknowledgesSetting(key, syncable: SettingsBackup.isSyncable(key),
-            profileProjection: Self.nativePreferenceProjectionKeys.contains(key), projectionAcknowledged: true)
+        if key == "stremiox.profiles" || key == "stremiox.profiles.modified" { return false }
+        let syncable = SettingsBackup.isSyncable(key)
+        // Some discovery preferences are also legacy globals. As in nativeGlobalEdits,
+        // their current profile owns them, so a quarantined value cannot start a push.
+        if Self.nativePreferenceProjectionKeys.contains(key) { return nativePreferenceStampIsAttributed(key) }
+        if VortxNativeHostPreferences.knownGlobals.contains(key) { return syncable && nativeGlobalValue(key) != nil }
+        return VortxNativeSyncExportPolicy.acknowledgesSetting(key, syncable: syncable,
+            profileProjection: false, projectionAcknowledged: false)
     }
 
     /// After a startup pull, a still-dirty transferable key (a change made in a previous session whose debounced push

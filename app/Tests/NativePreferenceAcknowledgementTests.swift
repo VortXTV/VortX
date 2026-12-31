@@ -15,7 +15,9 @@ private struct PlaybackMutationTarget: Equatable {
 }
 private enum TabBarPrefs { static let hideLive = "hideLive", hideDiscover = "hideDiscover", hideLibrary = "hideLibrary", hideSearch = "hideSearch" }
 private enum ContinueWatchingPreferences { static let sourceKey = "source", windowKey = "window" }
-private enum ProfileDiscoveryPreferencesStore { static let activeProjectionKeys: Set<String> = ["stremiox.catalog.order"] }
+private enum ProfileDiscoveryPreferencesStore {
+    static let activeProjectionKeys: Set<String> = ["stremiox.catalog.order", "vortx.home.showCollectionsHub", "vortx.discover.showCollectionsHub"]
+}
 private enum TraktAuth { static let storedSessionID: String? = nil }
 private struct NativePlaybackProjectionSource: Equatable {
     let playback: UserProfile.PlaybackPrefs?

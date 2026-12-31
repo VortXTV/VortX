@@ -85,7 +85,9 @@ private enum UploadFailure { case upgradeRequired }
     var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
     var nativeLegacyWatchlistPending = Set<String>()
     var nativeUnsupportedSettings: [String] = []
-    func nativeSettingCanAdvance(_ key: String) -> Bool { !key.hasPrefix("stremiox.autoAddedLibrary.") }
+    func nativeSettingCanAdvance(_ key: String) -> Bool {
+        !key.hasPrefix("stremiox.autoAddedLibrary.") && key != "stremiox.profiles" && key != "stremiox.profiles.modified"
+    }
     func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
     func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
 
@@ -164,7 +166,9 @@ private typealias VortXSyncManager = Manager
     var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
     var nativeLegacyWatchlistPending = Set<String>()
     var nativeUnsupportedSettings: [String] = []
-    func nativeSettingCanAdvance(_ key: String) -> Bool { !key.hasPrefix("stremiox.autoAddedLibrary.") }
+    func nativeSettingCanAdvance(_ key: String) -> Bool {
+        !key.hasPrefix("stremiox.autoAddedLibrary.") && key != "stremiox.profiles" && key != "stremiox.profiles.modified"
+    }
     func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
     func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
     private var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
@@ -302,7 +306,10 @@ private typealias VortXSyncManager = Manager
             }
             let operation = server.occupyUpload()
             let generation = server.nativePushQueue.generation
-            if scenario == "different before tap" { server.nativePushQueue.request() }
+            if scenario == "different before tap" {
+                server.pendingSyncCapture = server.credentialAuthority.capture()
+                server.nativePushQueue.request()
+            }
             let tap = Task { @MainActor in
                 await server.pushThisDeviceForSyncNow(reserveAddonUploadTime: scenario == "import")
             }
@@ -329,7 +336,7 @@ private typealias VortXSyncManager = Manager
             default: break
             }
             let result = await tap.value
-            let reuse = ["clean", "already queued", "delayed worker", "retained"].contains(scenario)
+            let reuse = ["clean", "already queued", "delayed worker", "retained", "retained and roster"].contains(scenario)
             if scenario == "retained" {
                 expect(server.dirtySettings[retained] == 1 && server.nativeUnsupportedSettings == [retained],
                        "an unchanged local entry remains intact and is never acknowledged as sent")

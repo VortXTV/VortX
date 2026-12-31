@@ -464,9 +464,9 @@ try {
       preferenceCommand: 'prepare-theme', preferenceValue: 'violet'
     });
     check(interruptedAdmission.pendingPreferenceIntentCount === 1, 'startup wake case persists the intent before simulated process exit');
-    for (const command of ['retained-flush', 'retained-plus-global', 'retained-plus-roster']) {
+    for (const command of ['retained-flush', 'retained-plus-global', 'retained-plus-roster', 'retained-bad-value', 'retained-unattributed']) {
       const snapshot = await peer(command, 'inspect', { preferenceCommand: command });
-      check(snapshot.retainedUnsent && snapshot.retainedDirty && snapshot.startupFlushQueuedPush === (command !== 'retained-flush'),
+      check(snapshot.retainedUnsent && snapshot.retainedDirty && snapshot.startupFlushQueuedPush === (command === 'retained-plus-global'),
         command + ': keep device library history, wake only when the pending changes can be delivered');
     }
     const startupFlush = await peer('intent-startup-wake', 'inspect', { preferenceCommand: 'startup-flush' });
@@ -667,7 +667,7 @@ try {
     if (process.env.VORTX_SYNC_TEST_BASELINE !== '1') {
     check(preferences.completedMerges === 2 && preferences.putVersions.length === 1,
       'real preference replay refreshes the native receipt exactly once before upload');
-    for (const [scenario, count] of [['merge-unchanged', 1], ['scalar', 1], ['merge-value', 2], ['merge-stamp', 2], ['merge-generation', 2]]) {
+    for (const [scenario, count] of [['merge-unchanged', 2], ['scalar', 1], ['merge-value', 2], ['merge-stamp', 2], ['merge-generation', 2]]) {
       stored = null; replyMode = 'normal';
       const result = await peer(scenario, 'push', { globalScenario: scenario });
       const key = 'stremiox.autoSkip';
@@ -677,6 +677,11 @@ try {
           : !(key in result.globalDirtyStamps) && result.host.globals.fields[key]?.value === (scenario === 'merge-value')),
         `${scenario} performs ${count} native merge(s) and acknowledges exactly the exported global`);
     }
+    stored = null; replyMode = 'normal';
+    const generationOnly = await peer('merge-generation-only', 'push', { globalScenario: 'merge-generation-only' });
+    check(generationOnly.accepted && generationOnly.completedMerges === 2 && generationOnly.putVersions.length === 1
+      && !Object.keys(generationOnly.globalDirtyStamps).length,
+      'a generation change alone refreshes the snapshot even without a host edit');
     stored = null; replyMode = 'normal';
     const receiptSeed = await peer('playlist-receipt-seed', 'playlist-receipt', { playlistReceiptCase: 'accepted' });
     check(receiptSeed.receiptUploadAccepted && receiptSeed.receiptFirstSaved && receiptSeed.lastVersion === 0,
