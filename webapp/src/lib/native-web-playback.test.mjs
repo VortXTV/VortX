@@ -629,6 +629,69 @@ for (const mode of ["crosses end", "new sample", "reversed", "failed seek", "sto
   });
 }
 
+for (const [mode, advances] of [
+  ["three quick steps", true], ["two settled steps", true], ["plays the last three seconds", true],
+  ["step back and forward", true], ["reversed during burst", false], ["failed middle step", false],
+  ["premature end", false], ["lost status", false], ["paused time", false], ["resumed through end", true],
+]) {
+  test("desktop episode EOF between progress samples, " + mode, async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const skip = (action = "fwd10") => f.player.onclick({ target: f.player.querySelector('[data-native-action="' + action + '"]') });
+    const sample = seconds => f.progress({ payload: { sessionId: "1", positionMs: seconds * 1000, durationMs: 185000 } });
+    if (mode === "failed middle step") {
+      const invoke = globalThis.__TAURI__.core.invoke;
+      let step = 0;
+      globalThis.__TAURI__.core.invoke = async (command, args) => {
+        if (command === "mpv_seek_relative" && ++step === 2) throw new Error("fixture");
+        return invoke(command, args);
+      };
+    }
+    switch (mode) {
+      case "three quick steps":
+      case "failed middle step":
+        sample(160); skip(); skip(); skip();
+        break;
+      case "two settled steps":
+        sample(170); skip(); await flush(); now += 400; skip();
+        break;
+      case "plays the last three seconds":
+        sample(172); skip(); await flush(); now += 3000;
+        break;
+      case "step back and forward":
+        sample(175); skip("back10"); await flush(); skip(); skip();
+        break;
+      case "reversed during burst":
+        sample(170); skip(); skip(); skip("back10");
+        break;
+      case "premature end":
+        sample(140); skip(); await flush(); now += 10000;
+        break;
+      case "lost status":
+        sample(175); skip(); await flush();
+        f.readStatus = () => { throw new Error("fixture"); };
+        await pollStatus();
+        break;
+      case "paused time":
+      case "resumed through end":
+        sample(172); skip(); await flush(); skip("pause"); await flush();
+        now += mode === "paused time" ? 3000 : 20000;
+        skip("pause"); await flush();
+        if (mode === "resumed through end") now += 3000;
+        break;
+    }
+    await flush();
+    const written = [...f.recorded];
+    f.readStatus = () => eof("1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, advances ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written);
+  });
+}
+
 test("a pre-seek end response cannot close the new playback position", async () => {
   const f = await setup();
   await press();

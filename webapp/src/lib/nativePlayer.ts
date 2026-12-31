@@ -113,6 +113,9 @@ const TIME_TEXT_STYLE = "align-self:center;padding:0 0.5rem;font-variant-numeric
 let session = 0;
 let retireWindow: (() => void) | undefined;
 let paused = false;
+let pausedAt: number | undefined;
+let totalPaused = 0;
+const playingTime = () => (pausedAt ?? performance.now()) - totalPaused;
 let pauseRevision = 0;
 let unlisten: (() => void) | null = null;
 let statusTimer: ReturnType<typeof setInterval> | null = null;
@@ -437,6 +440,8 @@ function teardown(keepProblem = false): void {
   autoHide = false;
   position = null;
   paused = false;
+  pausedAt = undefined;
+  totalPaused = 0;
 }
 
 /** End the native session without touching the overlay, for the in-page player taking over the same host.
@@ -474,6 +479,11 @@ async function togglePause(host: HTMLElement, current: () => boolean): Promise<v
 }
 
 function setPauseState(hold: boolean) {
+  if (hold && !paused) pausedAt = performance.now();
+  if (!hold && pausedAt !== undefined) {
+    totalPaused += performance.now() - pausedAt;
+    pausedAt = undefined;
+  }
   paused = hold;
   upcoming?.refresh();
   if (!paused) sound?.refresh();
@@ -767,12 +777,13 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   // Back must remain available during startup or when the bridge disappears, never for a replacement file.
   const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
   let nearEnd: { at: number; duration: number } | null = null;
-  let seekEndAt: number | undefined;
   const coverage = admitted.movieEnd ? desktopMovieCoverage() : null;
   let seekRevision = 0;
   let seeksPending = 0;
   let previousSample: number | undefined;
-  let episodeClock: { seconds: number; duration: number; at: number } | null = null;
+  type EpisodeTime = { seconds: number; duration: number; at: number };
+  let episodeClock: EpisodeTime | null = null;
+  let seekLanding: EpisodeTime | null = null;
   let stayHere = false;
   let atEnd = false;
   const ownsEnd = () => session === nextGeneration && el("player") === host && host.isConnected &&
@@ -789,9 +800,18 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let misses = 0;
   let readInfo = nativeInfoReader();
   let failedMount: (() => boolean) | undefined;
-  const move = async <T>(action: () => Promise<T>) => {
+  const move = async (action: () => Promise<boolean>, step?: number) => {
+    // Relative commands can overlap before the next five-second report. Accumulate
+    // them in input order. No estimate is usable until every command succeeds.
+    const clock = seekLanding ?? episodeClock;
+    const now = playingTime();
+    const age = clock ? now - clock.at : 0;
+    if (clock && step !== undefined && options.onNextEpisode && !options.live && !misses &&
+        age >= 0 && age < MAX_PROGRESS_AGE_MS) {
+      const from = Math.min(clock.duration, clock.seconds + (seeksPending ? 0 : age / 1000));
+      seekLanding = { seconds: Math.max(0, Math.min(clock.duration, from + step)), duration: clock.duration, at: now };
+    } else seekLanding = null;
     nearEnd = null;
-    seekEndAt = undefined;
     coverage?.interrupt();
     seekRevision++;
     intro?.clear();
@@ -803,13 +823,16 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     seeksPending++;
     seasonFiles?.setSeeking(true);
     problem?.sample();
+    let moved = false;
     try {
-      const moved = await action();
-      if (moved === true) awaitingResume = false;
+      moved = await action();
+      if (moved) awaitingResume = false;
       return moved;
     } finally {
+      if (!moved) seekLanding = null;
       seeksPending--;
       if (!seeksPending && canControl()) {
+        if (seekLanding) seekLanding.at = playingTime();
         seasonFiles?.setSeeking(false);
         void intro?.sample();
       }
@@ -820,18 +843,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     together?.interrupt();
     const tools = replay;
     const settled = tools?.seek();
-    // mpv may emit EOF before the next five-second sample. Only an acknowledged
-    // forward step across the measured end can bridge that gap for Next.
-    const crossesEnd = options.onNextEpisode && !options.live && !paused && !seeksPending && !misses &&
-      episodeClock && seconds > 0 && episodeClock.seconds + seconds >= episodeClock.duration &&
-      performance.now() - episodeClock.at < MAX_PROGRESS_AGE_MS;
-    const revision = seekRevision + 1;
     const transport = () => canControl() ? seekNative(seconds) : Promise.resolve(false);
-    return move(() => tools ? tools.manualSeek(seconds, transport) : transport()).then(moved => {
-      if (crossesEnd && moved === true && revision === seekRevision && !episodeClock && canControl()) seekEndAt = performance.now();
-      settled?.();
-      return moved;
-    });
+    return move(() => tools ? tools.manualSeek(seconds, transport) : transport(), seconds).finally(() => settled?.());
   };
   let refresh: (() => void) | undefined;
   const showInfo = (from?: HTMLElement) => {
@@ -1145,10 +1158,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
-    seekEndAt = undefined;
+    seekLanding = null;
     if (awaitingResume && position.seconds < initialTime - 0.25) return;
     awaitingResume = false;
-    episodeClock = { ...position, at: performance.now() };
+    episodeClock = { ...position, at: playingTime() };
     intro?.progress({ ...progress, paused });
     upcoming?.refresh();
     // A launch or saved position alone says nothing about actual progress.
@@ -1194,7 +1207,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let pending: { expired: boolean } | null = null;
   const missed = () => {
     nearEnd = null;
-    seekEndAt = undefined;
+    seekLanding = null;
     coverage?.interrupt();
     if (++misses === 2) {
       retireWindow?.();
@@ -1265,7 +1278,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       !document.hidden && !browser?.panel() && !controlsMenu?.active() && !info && !problem?.panel();
     // A seek alone never earns completion credit. nativeStatus verifies the
     // EOF belongs to the active session before it reaches this handler.
-    const seekEnd = status.reason === "eof" && seekEndAt !== undefined && performance.now() - seekEndAt < 2 * STATUS_POLL_MS;
+    const elapsed = seekLanding ? playingTime() - seekLanding.at : 0;
+    const remaining = seekLanding ? (seekLanding.duration - seekLanding.seconds) * 1000 - elapsed : 0;
+    const seekEnd = status.reason === "eof" && seekLanding !== null && elapsed >= 0 && elapsed < MAX_PROGRESS_AGE_MS &&
+      remaining <= STATUS_POLL_MS && remaining > -2 * STATUS_POLL_MS;
     const automatic = (finished || seekEnd) && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
       (options.upNext?.automatic() ?? true);
     const hide = (restore: boolean) => {
