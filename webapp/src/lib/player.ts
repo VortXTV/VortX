@@ -656,7 +656,7 @@ async function mountAndLoad(
     }
     if ((guard.language || guard.allowUnknownAudio) && playing && checkAudio) {
       const matches = matchesAudio(vid, guard.language ?? "", guard.allowUnknownAudio);
-      const policy = episode && measured && requiredHeight !== null && guard.language && !guard.requireMainEnglish &&
+      const policy = (episode || guard.copies) && measured && requiredHeight !== null && guard.language && !guard.requireMainEnglish &&
         guard.audioFallback?.(url);
       const actual = policy ? episodeAudio(vid) : undefined;
       // The listing already preferred the wanted language. Keep a working

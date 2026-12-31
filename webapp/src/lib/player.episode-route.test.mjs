@@ -1829,11 +1829,11 @@ function listedCopy(n, version, kind = "direct mp4") {
   file.behaviorHints.filename = file.behaviorHints.filename.replace(".V1.",".V"+version+".");
   return file;
 }
-async function startCopies(t, n, files, action = "Watch", others = [], name = "Harbour") {
+async function startCopies(t, n, files, action = "Watch", others = [], name = "Harbour", settings = {}) {
   route.quality = "";
   route.opens = [];
   resetBingeStreak();
-  updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false });
+  updateSettings({ audioLang:"en", preferredAudioOnly:true, onlineSkipSuggestions:false, stillWatchingPrompt:false, ...settings });
   route.providers = [{transportUrl:"a",manifest:{id:"a",name:"A",resources:["stream"]}}];
   const id = n ? "tt7" : "tt9", type = n ? "series" : "movie";
   route.meta = {id,type,name,releaseInfo:"2026",...(n && {videos:[1,2].map(i =>
@@ -1926,7 +1926,7 @@ for (const n of [0,1,2]) for (const kind of ["direct mp4","proxy mp4"]) {
   });
 }
 
-for (const n of [0,1]) for (const reason of ["team","edition","title","year","heading","episode","different audio",
+for (const n of [0,1]) for (const reason of ["team","edition","title","year","stated year","episode","different audio",
     "other add-on","denied","expired","listing","withdrawn","access","sample","torrent","wrong address","lower label",
     "profile rules","retry disabled","before picture","pause","other owner","changed mount","decoder resolution","active audio"]) {
   test("release retry guards (" + n + ", " + reason + ")", async t => {
@@ -1938,7 +1938,7 @@ for (const n of [0,1]) for (const reason of ["team","edition","title","year","he
     if (reason === "title") change("Harbour","Foreign");
     if (reason === "year") change(n ? "Harbour" : "2026",n ? "Harbour.1999" : "1999");
     if (reason === "episode") change(n ? "S01E01" : "2026","S01E02");
-    if (reason === "heading") other.title = "Foreign (1999)\n"+other.behaviorHints.filename;
+    if (reason === "stated year") other.title = "Harbour (1999)\n"+other.behaviorHints.filename;
     if (reason === "sample") change("-Crew","-Crew-sample");
     if (reason === "edition") other.behaviorHints.bingeGroup = "different";
     if (reason === "team") change("-Crew","-Other");
@@ -2384,6 +2384,70 @@ for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
         video().dispatchEvent(new FakeEvent("loadedmetadata"));
         assert.equal(playing().currentTime,300);
       } else assert.deepEqual(route.opens,opened);
+    });
+  }
+}
+
+for (const n of [0,1]) for (const kind of ["direct mp4","proxy mp4"]) {
+  for (const [title,stem] of [["L'été d'Amy","Lete.dAmy"],["Bill & Ted","Bill.and.Ted"],["Space: 1999","Space.1999"]]) {
+    for (const action of ["row","Watch","Resume"]) test("release display (" + [n,kind,title,action] + ")", async t => {
+      const files = [1,2].map(i => {
+        const file = listedCopy(n,i,kind);
+        const label = n ? stem + ".2026" : stem;
+        file.behaviorHints.filename = file.behaviorHints.filename.replace("Harbour",label);
+        file.url = file.url.replace("Harbour",label);
+        file.title = "2160p WEB-DL x264\n" + file.behaviorHints.filename;
+        file.description = "📦 1.4 GB\nSource: WEB-DL\nAudio: English";
+        return file;
+      });
+      await startCopies(t,n,files,action,[],title);
+      await interrupt(300,3);
+      assert.equal(video()?.src,files[1].url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      assert.equal(playing().currentTime,300);
+    });
+  }
+  for (const heading of ["Foreign (1999)","Harbour UK (2026)","Harbour (1999)","S02E04","Trailer","Foreign.2026.2160p-Crew.mp4",
+      "[TB+]","P2P","Audio: commentary only","rank","host","replacement host","name","year"]) {
+    test("release evidence (" + [n,kind,heading] + ")", async t => {
+      const [first,other,last] = [1,2,3].map(i => listedCopy(n,i,kind));
+      if (heading === "host") other.url = other.url.replace("media.invalid","other.invalid");
+      else if (heading === "replacement host") other.url = other.url.replace("https://","http://");
+      else if (heading === "year") for (const row of [first,other]) {
+        const initial = n ? "Harbour" : "Harbour.2026";
+        row.url = row.url.replace(initial,"Harbour.1998");
+        row.behaviorHints.filename = row.behaviorHints.filename.replace(initial,"Harbour.1998");
+      }
+      else other.title = (heading === "rank" ? "Foreign (1999)" : heading) + "\n" + other.behaviorHints.filename;
+      const files = heading === "rank" ? [first,other,last] : [first,other];
+      await startCopies(t,n,files,"row",[],heading === "name" ? "Different" : "Harbour");
+      await interrupt(300,3);
+      if (heading === "rank") assert.equal(video()?.src,last.url);
+      else if (heading === "Foreign (1999)") assert.equal(video()?.src,other.url);
+      else assert.deepEqual(route.opens,[first.url]);
+    });
+  }
+  for (const variant of ["only","unknown first","mixed first","strict","commentary"]) {
+    test("release last audio (" + [n,kind,variant] + ")", async t => {
+      const [first,other,last] = [1,2,3].map(i => listedCopy(n,i,kind));
+      first.description = "Audio: English";
+      other.description = "Audio: French";
+      if (variant === "mixed first") last.description = "Audio: MULTi";
+      const files = variant.endsWith("first") ? [first,other,last] : [first,other];
+      const { useAddonOrder } = getSettings();
+      t.after(() => updateSettings({ useAddonOrder }));
+      await startCopies(t,n,files,"row",[],"Harbour",{preferredAudioOnly:variant === "strict",useAddonOrder:true});
+      await interrupt(300,3);
+      if (variant === "strict") return assert.deepEqual(route.opens,[first.url]);
+      if (files.length === 3) {
+        assert.equal(video()?.src,last.url);
+        await interrupt(0,3);
+      }
+      assert.equal(video()?.src,other.url);
+      video().dispatchEvent(new FakeEvent("loadedmetadata"));
+      video().audioTracks = [{enabled:true,language:"fr",kind:variant === "commentary" ? "commentary" : "main"}];
+      assert.equal(playing().currentTime,300);
+      assert.equal(player.isPlayerOpen(),variant !== "commentary");
     });
   }
 }

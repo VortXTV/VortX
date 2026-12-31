@@ -88,23 +88,41 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   if (!path || typeof file !== "string" || !file || !path.endsWith("/" + file) || row.infoHash || row.fileIdx !== undefined ||
       !fileKey("", row, episode, Date.now(), "mounted") || releaseClassScore({ name: file }) <= 0 ||
       !resolutionOf({ name: file }) || !/-(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45])\.)[a-z0-9][a-z0-9_]{1,39}\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file)) return;
-  const words = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const words = (text: string) => text.normalize("NFKD").replace(/[\u0300-\u036f'\u2019]/g, "").replace(/&/g, " and ")
+    .toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const name = words(title), leaf = words(file);
   if (!name || !leaf.startsWith(name + " ")) return;
-  // Read the year after the complete catalogue title (which may itself end in a year).
-  const marker = leaf.slice(name.length + 1).split(" ", 1)[0];
+  // Read a year only after the complete title (including e.g. Space: 1999).
+  const catalogue = typeof year === "string" && year.match(/(?:19|20)\d\d/)?.[0];
+  const rest = leaf.slice(name.length + 1);
+  const dated = /^(?:19|20)\d\d(?= )/.exec(rest)?.[0];
+  if (dated && catalogue && dated !== catalogue) return;
+  const marker = dated ? rest.slice(5) : rest;
   if (episode) {
-    const number = /^s(\d+)e(\d+)$/.exec(marker);
+    const number = /^s(\d+)e(\d+)\b/.exec(marker);
     if (!number || +number[1] !== episode.season || +number[2] !== episode.episode) return;
-  } else {
-    const catalogue = typeof year === "string" && year.match(/(?:19|20)\d\d/)?.[0];
-    if (!/^(?:19|20)\d\d$/.test(marker) || (catalogue && marker !== catalogue)) return;
-  }
-  const headings = new Set([name, name + " " + marker, leaf]);
+  } else if (!dated) return;
+  const headings = new Set([name, leaf]);
+  if (dated) headings.add(name + " " + dated);
+  if (episode) headings.add(name + " " + rest.split(" ", dated ? 2 : 1).join(" "));
+  let unusual = false;
   for (const field of [row.title, row.description]) {
     if (field != null && typeof field !== "string") return;
-    for (const line of field?.split(/[\r\n]/) ?? []) {
-      if (line.trim() && !headings.has(words(line)) && !/^audio\s*[:=]/i.test(line.trim())) return;
+    for (const text of field?.split(/[\r\n]/) ?? []) {
+      const line = text.replace(file, " ");
+      const said = words(line);
+      if (!said || headings.has(said) || said === words(row.name ?? "")) continue;
+      // A provider can add size, quality, source and audio lines to an exact
+      // named file. A second member, transport or edition is not decoration.
+      if (/\.(?:mp4|m4v|webm|mov|mkv|avi)\b|\b(?:p2p|torrent|magnet|uncached|download|commentary)\b/i.test(line) ||
+          /\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)[+⚡]?\]/i.test(line) ||
+          /\b(?:audio descriptions?|descriptive audio) only\b/.test(said)) return;
+      const suffix = (" " + said + " ").split(" " + name + " ")[1]?.trim();
+      const claim = /^(?:19|20)\d\d\b/.exec(suffix ?? "")?.[0];
+      if ((claim && (dated || catalogue) && claim !== (dated || catalogue)) ||
+          /^(?:uk|us|usa|au|ca|nz|in|jp|kr|fr|de|es|br|it)\b/.test(suffix ?? "")) return;
+      if (suffix === undefined && !/^(?:audio|size|quality|source)\s*[:=]/i.test(line.trim()) &&
+          /^.*\p{L}.* (?:19|20)\d\d\b/u.test(said)) unusual = true;
     }
   }
   const link = new URL(row.url!);
@@ -118,7 +136,7 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   if (group !== undefined && typeof group !== "string") return;
   const release = group?.trim() ? file.replace(/([._])v\d+(?=[._](?:[hx]\.?26[45]|hevc|av1)\b)/i, "$1v") : file;
   const key = JSON.stringify([link.origin, route, group, release.toLowerCase(), row.name, linkAvailability(row)]);
-  return { key, languages: statedAudio(row) };
+  return { key, languages: statedAudio(row, true), unusual };
 }
 
 export function canonicalAddress(address: string) {

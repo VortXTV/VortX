@@ -4706,7 +4706,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         if (!release) return [];
         const language = heard || (release.languages.size === 1 ? [...release.languages][0] : audio);
         const proof = episode && episodeSource(groupsAtPlay, stream, audio, episode, episode,
-          { width, height, language }, null, "retry", title, meta.id, false);
+          { width, height, language }, null, "retry", title, meta.id, allowDifferentAudio());
         if (episode && !proof?.member) return [];
         const settings = getSettings(), memory = releases();
         // Check all declarations before the saved filters can hide a conflict.
@@ -4734,21 +4734,33 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
         const rows = settings.useAddonOrder ? eligible.flatMap(group => group.streams).filter(isPlayable) :
           playbackFallbacks(eligible, settings.sourceOrder, memory, settings.preferKeywords);
         if (!rows.includes(stream)) return [];
-        const urls: string[] = [];
+        const candidates: { row: Stream; last: boolean; unusual: boolean }[] = [];
         for (const row of rows) {
-          if (urls.length === 8) break;
           const address = row.url && canonicalAddress(row.url);
           if (!row.url || !address || used.has(address) || !declared.get(address) || !allowedForQueue(row) || !renewable(row) ||
-              (fromHome && !resumeSource(row, episode ?? null, memory)) || (episode && !proof?.member?.(row, episode))) continue;
-          if (exceedsCopySizeLimit(row, settings.maxFileSizeGB)) continue;
+              (fromHome && !resumeSource(row, episode ?? null, memory)) || exceedsCopySizeLimit(row, settings.maxFileSizeGB)) continue;
           const candidate = directRelease(row, episode ?? null, title, year);
-          if (candidate?.key !== release.key || (language && candidate.languages.size && !candidate.languages.has(language))) continue;
-          enroll(row.url, row);
-          if (!repairs.has(row.url)) continue;
+          if (candidate?.key !== release.key) continue;
+          const member = episode && proof?.member?.(row, episode);
+          if (episode && !member) continue;
+          const last = member?.audio === "last" || !!(language && candidate.languages.size && !candidate.languages.has(language));
+          if (last && (!allowDifferentAudio() || (episode && !member?.audio))) continue;
           used.add(address);
-          acceptRenewal(row, row.url);
+          candidates.push({ row, last, unusual: candidate.unusual });
+        }
+        // Keep the viewer's ordering within each tier. A strange heading is
+        // secondary evidence only when the complete named file agrees.
+        candidates.sort((a,b) => Number(a.last) - Number(b.last) || Number(a.unusual) - Number(b.unusual));
+        const urls: string[] = [];
+        for (const {row, last} of candidates) {
+          if (urls.length === 8) break;
+          const url = row.url!;
+          enroll(url, row);
+          if (!repairs.has(url)) continue;
+          acceptRenewal(row, url);
           recorded.set(row, member(row));
-          urls.push(row.url);
+          if (allowDifferentAudio()) audioFallbacks.set(row, last ? "last" : "eligible");
+          urls.push(url);
         }
         if (urls.length) {
           // Another installation can revise its declaration while a copy
@@ -5064,7 +5076,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           anchor?.language ?? (choice === "cold" ? minimum?.language : undefined));
       },
       get allowUnknownAudio() { return !!minimum?.member || !!episodeChecks || !!copiesCurrent && !sourcePreferences().hideUnknownAudio; },
-      audioFallback: audioFallbacks.size ? url => {
+      audioFallback: audioFallbacks.size || copies ? url => {
         const row = repairs.get(url)?.selected ?? byUrl.get(url);
         return row && allowDifferentAudio() ? audioFallbacks.get(row) : undefined;
       } : undefined,
