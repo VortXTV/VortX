@@ -85,6 +85,7 @@ private enum UploadFailure { case upgradeRequired }
     var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
     var nativeLegacyWatchlistPending = Set<String>()
     var nativeUnsupportedSettings: [String] = []
+    func nativeSettingCanAdvance(_ key: String) -> Bool { !key.hasPrefix("stremiox.autoAddedLibrary.") }
     func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
     func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
 
@@ -163,6 +164,7 @@ private typealias VortXSyncManager = Manager
     var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
     var nativeLegacyWatchlistPending = Set<String>()
     var nativeUnsupportedSettings: [String] = []
+    func nativeSettingCanAdvance(_ key: String) -> Bool { !key.hasPrefix("stremiox.autoAddedLibrary.") }
     func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
     func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
     private var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
@@ -282,8 +284,16 @@ private typealias VortXSyncManager = Manager
         DiagnosticsLog.lines = []
         for scenario in ["clean", "already queued", "late", "after", "dirty", "intent", "order", "import",
                          "durable", "earlier id", "pending apply", "unsupported", "failed", "different before tap",
-                         "delayed worker", "late worker edit", "owner changed", "unsupported key", "watchlist", "roster"] {
+                         "delayed worker", "late worker edit", "owner changed", "unsupported key", "watchlist", "roster",
+                         "retained", "edited retained", "retained and eligible", "retained and roster"] {
             let server = Manager()
+            let retained = "stremiox.autoAddedLibrary.native.account.synthetic.profile"
+            if scenario.contains("retained") {
+                server.nativeUnsupportedSettings = [retained]
+                server.dirtySettings[retained] = 1
+                if scenario == "retained and eligible" { server.dirtySettings["stremiox.autoSkip"] = 2 }
+                if scenario == "retained and roster" { server.dirtySettings["stremiox.profiles.modified"] = 2 }
+            }
             let delayed = ["delayed worker", "late worker edit", "owner changed"].contains(scenario)
             if scenario == "already queued" || delayed {
                 server.pendingSyncCapture = server.credentialAuthority.capture()
@@ -304,6 +314,7 @@ private typealias VortXSyncManager = Manager
             server.releaseUpload(operation)
             // Interleave after completion but before the waiting task gets the main actor.
             switch scenario {
+            case "edited retained": server.dirtySettings[retained] = 2
             case "owner changed": server.pendingSyncCapture = nil
             case "unsupported key": server.nativeUnsupportedSettings = ["legacy"]
             case "watchlist": server.nativeLegacyWatchlistPending = ["profile"]
@@ -318,7 +329,11 @@ private typealias VortXSyncManager = Manager
             default: break
             }
             let result = await tap.value
-            let reuse = ["clean", "already queued", "delayed worker"].contains(scenario)
+            let reuse = ["clean", "already queued", "delayed worker", "retained"].contains(scenario)
+            if scenario == "retained" {
+                expect(server.dirtySettings[retained] == 1 && server.nativeUnsupportedSettings == [retained],
+                       "an unchanged local entry remains intact and is never acknowledged as sent")
+            }
             if scenario == "delayed worker" {
                 expect(!server.nativePushQueue.hasPendingPush && !server.nativeDurablePushPending,
                        "manual waiter acknowledges the same accepted generation before its worker runs")

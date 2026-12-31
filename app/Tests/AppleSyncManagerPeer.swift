@@ -825,6 +825,22 @@ enum Keychain {
                 }
                 await cancelDebouncedSyncForProcessExit()
                 result["accepted"] = .bool(await syncUp())
+            case "retained-flush", "retained-plus-global", "retained-plus-roster":
+                let retained = "stremiox.autoAddedLibrary.native.account.synthetic.profile"
+                dirtySettings[retained] = 7
+                if preferenceCommand == "retained-plus-global" {
+                    UserDefaults.standard.set(true, forKey: "stremiox.autoSkip")
+                    dirtySettings["stremiox.autoSkip"] = 8
+                } else if preferenceCommand == "retained-plus-roster" {
+                    dirtySettings["stremiox.profiles.modified"] = 8
+                }
+                let edits = try nativeGlobalEdits()
+                result["retainedUnsent"] = .bool(nativeUnsupportedSettings.contains(retained)
+                    && nativeDirtySettingsForExport(edits, snapshot: dirtySettings)[retained] == nil)
+                flushDirtySettingsIfNeeded()
+                result["retainedDirty"] = .bool(dirtySettings[retained] == 7)
+                result["startupFlushQueuedPush"] = .bool(hasPendingPush)
+                await cancelDebouncedSyncForProcessExit()
             case "startup-flush":
                 result["startupHadDirtySettings"] = .bool(!dirtySettings.isEmpty)
                 result["startupHadQueuedPush"] = .bool(hasPendingPush)

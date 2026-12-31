@@ -39,7 +39,7 @@ if (process.argv[2] === '--extract') {
   const hasCompletePull = source.includes('case doc(doc: [String: Any], version: Int, plaintext: Data, observation: UUID?');
   const hasPreparedRead = source.includes('prepared: VortxNativeOwnerHistoryIngress.Legacy?');
   const reconnectMembers = ['accountReconnectRequired', 'clearAccountReconnectFailure', 'backupUploadReconnectRequired',
-    'finishSyncWaiters', 'recoverInitialBackupWinner', 'activeSyncOperation', 'rememberAcceptedUpload']
+    'finishSyncWaiters', 'recoverInitialBackupWinner', 'activeSyncOperation', 'rememberAcceptedUpload', 'nativeSettingCanAdvance']
     .filter(name => source.includes(`${name}(`));
   const activeMembers = [...members, ...(hasCompleteReceiptFeature ? [...receiptMembers, ...receiptDependencies] : []), ...reconnectMembers];
   const selected = activeMembers.flatMap(name => {
@@ -464,6 +464,11 @@ try {
       preferenceCommand: 'prepare-theme', preferenceValue: 'violet'
     });
     check(interruptedAdmission.pendingPreferenceIntentCount === 1, 'startup wake case persists the intent before simulated process exit');
+    for (const command of ['retained-flush', 'retained-plus-global', 'retained-plus-roster']) {
+      const snapshot = await peer(command, 'inspect', { preferenceCommand: command });
+      check(snapshot.retainedUnsent && snapshot.retainedDirty && snapshot.startupFlushQueuedPush === (command !== 'retained-flush'),
+        command + ': keep device library history, wake only when the pending changes can be delivered');
+    }
     const startupFlush = await peer('intent-startup-wake', 'inspect', { preferenceCommand: 'startup-flush' });
     check(!startupFlush.startupHadDirtySettings && !startupFlush.startupHadQueuedPush && startupFlush.startupFlushQueuedPush,
       'new process flushes a reopened durable intent even with no dirty settings or preexisting queued push');

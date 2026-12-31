@@ -2830,12 +2830,22 @@ final class VortXSyncManager: ObservableObject {
             dirtySettings = dirty
         }
     }
-    /// After a startup pull, a still-dirty settings key (a change made in a previous session whose debounced push
+    // A legacy dirty stamp can outlive the client that knew how to send it. Keep it
+    // for that client, without waking this one after every pull. Roster edits travel
+    // separately and a profile projection may become ready during preference replay.
+    private func nativeSettingCanAdvance(_ key: String) -> Bool {
+        if key == "stremiox.profiles" || key == "stremiox.profiles.modified" { return true }
+        return VortxNativeSyncExportPolicy.acknowledgesSetting(key, syncable: SettingsBackup.isSyncable(key),
+            profileProjection: Self.nativePreferenceProjectionKeys.contains(key), projectionAcknowledged: true)
+    }
+
+    /// After a startup pull, a still-dirty transferable key (a change made in a previous session whose debounced push
     /// never landed) needs a push so the account and the rest of the fleet heal. syncUp reads local, so the dirty
     /// value (local wins) rides up and the confirmed push clears the dirty mark. Debounced via requestSyncSoon so
     /// it coalesces with any other pending change. No-op when there is nothing unpushed.
     private func flushDirtySettingsIfNeeded() {
-        guard isSignedIn, hasPendingPush || !dirtySettings.isEmpty || pendingAddonOrderIntent != nil || nativePreferenceIntentsNeedReplay() else { return }
+        guard isSignedIn, hasPendingPush || dirtySettings.keys.contains(where: { nativeSettingCanAdvance($0) })
+                || pendingAddonOrderIntent != nil || nativePreferenceIntentsNeedReplay() else { return }
         requestSyncSoon()
     }
     private var pendingAddonOrderIntent: AddonOrderIntent? {
@@ -7472,6 +7482,7 @@ final class VortXSyncManager: ObservableObject {
                     DiagnosticsLog.log("sync", "upload result=deferred reason=\(reason)")
                 }
                 deferralLogged = false
+                let stampsAtTap = dirtySettings
                 let queuedAtTap = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
                     ? nativePushQueue.generation : nil
                 let waitStarted = clock.now
@@ -7483,6 +7494,7 @@ final class VortXSyncManager: ObservableObject {
                 if finished {
                     // A waiter can resume before its worker acknowledges this exact generation.
                     // Only finish that same acknowledgement. An import always publishes its own add-ons.
+                    let remainingStamps = dirtySettings
                     let workerPending = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
                         && queuedAtTap == nativePushQueue.generation
                     if !reserveAddonUploadTime, !requestQueued, isSignedIn, let accepted = acceptedSyncUp,
@@ -7490,10 +7502,12 @@ final class VortXSyncManager: ObservableObject {
                        activeSyncOperation(for: capture) == nil,
                        workerPending || (!nativePushQueue.hasPendingPush && !nativeDurablePushPending),
                        pendingNativeMutationPush != capture, pendingLocalRosterPush != capture,
-                       nativeUnsupportedSettings.isEmpty, nativeLegacyWatchlistPending.isEmpty,
+                       nativeLegacyWatchlistPending.isEmpty,
+                       nativeUnsupportedSettings.allSatisfy({ remainingStamps[$0] != nil }),
+                       remainingStamps.allSatisfy({ stampsAtTap[$0.key] == $0.value && !nativeSettingCanAdvance($0.key) }),
                        !isApplyingRemote, !accountFileRestoreBusy,
                        !hasPendingAccountDocApply(for: capture), !backupUploadReconnectRequired(for: capture),
-                       dirtySettings.isEmpty, pendingAddonOrderIntent == nil,
+                       pendingAddonOrderIntent == nil,
                        !nativePreferenceIntentsNeedReplay(), nativePreferenceIntentStatus == "idle" {
                         if workerPending {
                             nativePushQueue.acknowledge(accepted.generation, accepted: true)
@@ -9110,7 +9124,7 @@ extension VortXSyncManager {
             _ = await ProfileStore.shared.retryNativePreferenceProjection(
                 keys: Set(dirtySettings.keys.filter { nativePreferenceStampIsAttributed($0) }))
             guard cloudAuthority.isCurrent, isCurrent(capture), dataKey == key else { throw VortxNativeError.superseded }
-            if replayed || !dirtySettings.isEmpty {
+            if replayed || dirtySettings.keys.contains(where: { nativeSettingCanAdvance($0) }) {
                 edits = try nativeGlobalEdits()
                 dirty = nativeDirtySettingsForExport(edits, snapshot: dirtySettings)
                 accepted = try await commitOwnerHistoryPulled(plaintext: plaintext, version: version,
