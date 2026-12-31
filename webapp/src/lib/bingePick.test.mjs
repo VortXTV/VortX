@@ -453,6 +453,40 @@ test("uncredited upload needs the same service, namespace, file and route", () =
   assert.deepEqual(recheck(bare(first),[bare(right)]),[]);
 });
 
+for (const shape of ["short hex","32 hex","40 hex","bare","filename"]) {
+  test("a per-file group uses verified release and numbering (" + shape + ")", () => {
+    const file = (n, name = chapterName(n), provider = "service") => {
+      const row = chapterFile(n,name);
+      const width = shape === "short hex" ? 4 : shape === "32 hex" ? 32 : 40;
+      const id = shape === "filename" ? name : String(n).repeat(width);
+      row.behaviorHints.bingeGroup = shape === "bare" ? id : provider + "|" + id;
+      return row;
+    };
+    const first = file(1), right = file(2);
+    const wrong = [file(3), ...["Other","Crew"].flatMap(team => ["AV1","HEVC.Extended","HEVC.DV"].map(
+      variant => file(2,chapterName(2).replace("HEVC-Crew",variant + "-" + team))))];
+    wrong.push(file(2,chapterName(2).replace("Crew","Other")),file(2,chapterName(2).replace("HEVC-Crew.mkv","HEVC.Atmos-Crew.mp4")));
+    if (shape !== "bare") wrong.push(file(2,chapterName(2).replace("HEVC","HEVC.Atmos"),"other"));
+    assert.deepEqual(recheck(first,wrong,{title:"Harbour"}),[]);
+    assert.deepEqual(recheck(first,[right],{title:"Harbour"}),[right]);
+    const atmos = file(2,chapterName(2).replace("HEVC","HEVC.Atmos"));
+    assert.deepEqual(recheck(first,[atmos],{title:"Harbour"}),[atmos]);
+    const replayed = file(2);
+    replayed.url = first.url;
+    assert.deepEqual(recheck(first,[replayed],{title:"Harbour"}),[]);
+  });
+}
+test("a name or group-like word is not an upload identifier", () => {
+  const pair = [chapterFile(1),chapterFile(2)];
+  for (const [first,other] of [["service|main","service|free"],["service|four","service|1234"],
+      ["service|1111","other|2222"],["service|1111","service|22222"],
+      ["service|Harbour.mp4","service|Harbour2.mp4"]]) {
+    pair[0].behaviorHints.bingeGroup = first;
+    pair[1].behaviorHints.bingeGroup = other;
+    assert.deepEqual(recheck(pair[0],[pair[1]],{title:"Harbour"}),[]);
+  }
+});
+
 test("uncredited upload prefers an unchanged technical ending before an added language", () => {
   const file = (n,token,tag) => {
     const name = "Harbour.S01E0" + n + ".1080p.WEB-DL." + tag + "HEVC.mkv";
@@ -3494,4 +3528,104 @@ test("a contradictory label cannot supply a new resolver's cache evidence", () =
   for (const name of ["[TB] [RD+] 1080p","(Instant RD) 1080p"]) {
     assert.deepEqual(advanceChoice(first,[{...bare,name}]),[],name);
   }
+});
+
+test("per-file groups compare the codec family, picture and cut on the measured Next handoff", () => {
+  const upload = (n, tags, suffix = "mp4") => {
+    const file = "Harbour.S01E0" + n + ".1080p.WEB-DL." + tags + "-Crew." + suffix;
+    const row = chapterFile(n,file);
+    row.behaviorHints.bingeGroup = "provider|" + String(n).repeat(40);
+    return row;
+  };
+  for (const [before, after] of [["H.264","x264"],["H264","AVC"],["HEVC","x265"],["H.265","HEVC"],
+    ["H.264","H.264.8bit"],["10bit.HEVC","HEVC"],["DV.HDR.HEVC","x265.HDR.DV"]]) {
+    const first = upload(1,before), right = upload(2,after);
+    assert.deepEqual(advanceChoice(first,[right]),[right],before + " to " + after);
+  }
+  const measured = upload(1,"H.264","mkv"), next = upload(2,"AVC");
+  assert.deepEqual(advanceChoice(measured,[next]),[],"a new container is a separate upload");
+  assert.deepEqual(advanceChoice(measured,[next],{settings:{hideWords:"AVC"}}),[]);
+  for (const other of [upload(2,"AVC","mkv"),upload(2,"HEVC"),upload(2,"AV1"),upload(2,"AVC.DV"),
+    upload(2,"AVC.Extended"),upload(2,"x264.Commentary"),upload(2,"AVC.Trailer"),upload(3,"AVC")]) {
+    assert.deepEqual(advanceChoice(upload(1,"H.264"),[other]),[],other.behaviorHints.filename);
+  }
+  assert.deepEqual(advanceChoice(upload(1,"8bit.HEVC"),[upload(2,"10bit.x265")]),[]);
+});
+
+test("short provider IDs and exact file groups still need the same installation, team, source and numbered file", () => {
+  for (const tag of [(n)=>"provider|x9GfR17" + n, (n)=>"provider|" + (41978+n), (n)=>"provider|" + n,
+    (n)=>"provider|1fb0050e-b402-4920-ab38-205c2002ae6" + n, (n)=>"prov-" + String(n).repeat(40), (_,file)=>file]) {
+    const upload = (n, file = chapterName(n)) => {
+      const row = chapterFile(n,file);
+      row.behaviorHints.bingeGroup = tag(n,file);
+      return row;
+    };
+    const first = upload(1), right = upload(2);
+    assert.deepEqual(advanceChoice(first,[right]),[right]);
+    assert.deepEqual(advanceChoice(first,[right],{previous:[fixtureGroup([first],"other")]}),[]);
+    assert.deepEqual(advanceChoice(first,[right],{settings:{hideWords:"Crew"}}),[]);
+    for (const bad of [upload(3), {...right,name:"[TB+] 1080p"}, {...right,description:"Audio: French"},
+      ...["Other.S01E02.1080p.WEB-DL.HEVC-Crew.mkv","Harbour.2024.S01E02.1080p.WEB-DL.HEVC-Crew.mkv",
+        ...[["Crew","Other"],["-Crew",""],["1080p","720p"],["WEB-DL","WEBRip"],["HEVC","AV1"],
+          ["HEVC","HEVC.SAMPLE"]].map(change => chapterName(2).replace(...change))].map(file => upload(2,file))]) {
+      assert.deepEqual(advanceChoice(first,[bad],{settings:{preferredAudioOnly:true}}),[],bad.behaviorHints.filename);
+    }
+  }
+});
+
+test("generic episode addresses retain the complete file, coordinate, extension and explicit filters", () => {
+  const row = (n, leaf, file = chapterName(n).replace("HEVC-Crew.mkv","H.264-Crew.mp4")) =>
+    chapterFile(n,file,leaf.replace("N",String(n)));
+  for (const leaf of ["stream-S01E0N","video.S01E0N.mp4","watch-S01E0N","file-S01E0N",
+    "movie.S01E0N.mp4","play-S01E0N","media-S01E0N","episode-S01E0N"]) {
+    const first = row(1,leaf), right = row(2,leaf);
+    assert.deepEqual(advanceChoice(first,[right]),[right],leaf);
+    assert.deepEqual(advanceChoice(first,[right],{settings:{hideWords:"Crew"}}),[]);
+    for (const bad of ["stream-S01E03","video.S02E02.mp4","watch-S01E02-E03","Other-S01E02","video.S01E02.mkv",
+      "Harbour.US.S01E02.mp4","stream-S01E02-Trailer","Season%202/stream-S01E02","watch-S01E02?id=S01E03"]) {
+      assert.deepEqual(advanceChoice(first,[row(2,bad)]),[],bad);
+    }
+    assert.deepEqual(advanceChoice(first,[row(3,"stream-S01E02")]),[]);
+    assert.deepEqual(advanceChoice(first,[{...right,description:"Audio: French"}],{settings:{preferredAudioOnly:true}}),[]);
+  }
+});
+
+for (const shape of ["32 hex", "short", "bare", "filename", "different badge"]) {
+  test("a second Next carries only the admitted rotating upload before its first picture (" + shape + ")", () => {
+    const file = n => {
+      const label = shape === "different badge" && n === 2 ? "HEVC.Atmos" : "HEVC";
+      const name = chapterName(n).replace("HEVC",label);
+      const row = chapterFile(n,name);
+      const width = shape === "short" ? 4 : shape === "32 hex" ? 32 : 40;
+      const id = shape === "filename" ? name : String(n).repeat(width);
+      row.behaviorHints.bingeGroup = shape === "bare" ? id : "provider|" + id;
+      return row;
+    };
+    const [one,two,three,four] = [1,2,3,4].map(file);
+    const [from,here,next,later] = [1,2,3,4].map(n=>chapter(n));
+    const measured = episodeSource([fixtureGroup([one])],one,"en",from,here,
+      {width:1920,height:1080,language:"en"}, null,"next","Harbour");
+    assert.ok(measured?.member(two,here,undefined,"advance"));
+    const carry = (row = two, destination = next, action = "next", group = fixtureGroup([row])) =>
+      episodeSource([group],row,"en",here,destination,null,measured,action,"Harbour");
+    const source = carry();
+    assert.ok(source?.member(three,next,undefined,"advance"));
+    assert.equal(source.floor,measured.floor);
+    assert.ok(carry(two,later,"drawer")?.member(four,later,undefined,"advance"));
+    assert.equal(carry(two,next,"next",fixtureGroup([two],"other")),null);
+    assert.equal(carry(three),null);
+    const conflict = {...two,behaviorHints:{...two.behaviorHints,filename:chapterName(4)}};
+    assert.equal(carry(two,next,"next",fixtureGroup([two,conflict])),null);
+    assert.equal(carry(two,here,"retry"),null);
+    assert.equal(source.member(four,next,undefined,"advance"),undefined);
+    assert.equal(source.member({...three,name:"[TB+] 1080p"},next,undefined,"advance"),undefined);
+  });
+}
+
+test("a transliterated catalogue title retains the measured upload without losing its series check", () => {
+  const first = chapterFile(1), next = chapterFile(2,chapterName(2).replace("HEVC","HEVC.Atmos"));
+  first.behaviorHints.bingeGroup = "provider|" + "a".repeat(32);
+  next.behaviorHints.bingeGroup = "provider|" + "b".repeat(32);
+  assert.deepEqual(advanceChoice(first,[next],{title:"Harbøur"}),[next]);
+  assert.deepEqual(advanceChoice(first,[next],{title:"Harbøur County"}),[]);
 });

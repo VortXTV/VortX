@@ -770,7 +770,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   };
   const advance = () => {
     if (!options.onNextEpisode || (!canAdvance() && !changingEpisode()) ||
-        options.browse?.acceptNextPress?.(false) === false) return false;
+        options.browse?.acceptNextPress?.() === false) return false;
     advanceTo(options.onNextEpisode, true);
     return true;
   };

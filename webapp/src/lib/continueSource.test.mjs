@@ -14,7 +14,7 @@ registerHooks({ resolve(name, context, next) {
   }
   return next(name, context);
 } });
-const { directFileRecovery, playedFile } = await import("./continueSource.ts");
+const { directFileRecovery, directRelease, listedResumeFiles, playedFile, sameCopy } = await import("./continueSource.ts");
 const base = "https://addon.invalid/manifest.json";
 const episode = { id: "show:1:2", season: 1, episode: 2 };
 const file = (signature, name = "[RD+]") => ({
@@ -33,6 +33,56 @@ function listing(selected, ...replies) {
   return { recovery, accepted, reads: () => reads, retire: () => { valid = false; },
     next: (floor = 2160) => recovery.next(floor, new AbortController().signal, () => true) };
 }
+
+test("a pack heading may describe one verified episode without authorising other members", () => {
+  const selected = file("signed","[RD+] 1080p");
+  const group = [{transportUrl:base,streams:[selected]}];
+  for (const heading of ["Season 1 pack","Season 1-2 Complete","Season pack","S01-S03 + Extras"]) {
+    selected.title = heading;
+    assert.ok(playedFile(group,selected,episode),heading);
+  }
+  for (const heading of ["Season 2 pack","Season 2-3 Complete","Season 1 S01E02-E04","Disc 2","3 of 5",
+      "Complete • bonus feature","Season pack S01E05"]) {
+    selected.title = heading;
+    assert.equal(playedFile(group,selected,episode),undefined,heading);
+  }
+  selected.title = "Season 1 pack";
+  assert.equal(playedFile(group,selected,null),undefined);
+  selected.url = selected.url.replace(".invalid/",".invalid/Disc-1/");
+  selected.title = "Volume 1";
+  assert.equal(playedFile(group,selected,episode),undefined);
+});
+
+test("a resolver may renew only a proven member of its own service, never replay from CW", async () => {
+  const member = (service = "torbox", key = "a") => {
+    const row = file("one","2160p");
+    const name = row.behaviorHints.filename = "Show.S01E02.2160p.WEB-DL.HEVC-Group.mp4";
+    row.url = "https://media.invalid/resolve/" + service + "/cfg/" + key.repeat(40) + "/null/0/" + name;
+    return row;
+  };
+  const initial = member(), rotated = member("torbox","b");
+  const fresh = {...initial,url:initial.url + "?sig=renewed"};
+  assert.equal(playedFile([{transportUrl:base,streams:[initial]}], initial, episode),undefined);
+  assert.equal(await listing(initial,[fresh]).next(),fresh.url);
+  const key = row => directRelease(row,episode,"Show")?.key;
+  assert.ok(key(initial));
+  for (const invalid of [member("other","b"),member("torbox/resolve/other","b"),
+      {...fresh,url:fresh.url.replace("/cfg/","/")},{...fresh,url:fresh.url.replace(".mp4",".mkv")},
+      {...fresh,url:fresh.url.replace("S01E02","S01E03")}, {...fresh,url:fresh.url.replace("/null/0/","/null/1/")},
+      {...fresh,url:fresh.url.replace("/cfg/","/other/")}, {...fresh,url:fresh.url.replace("/null/0/","/1/0/")}, rotated]) {
+    assert.equal(await listing(initial,[invalid]).next(),null);
+    assert.notEqual(key(invalid),key(initial));
+  }
+  // A changed pack needs independent proof of the same media file.
+  initial.behaviorHints.videoHash = rotated.behaviorHints.videoHash = "ab".repeat(8);
+  assert.equal(await listing(initial,[rotated]).next(),rotated.url);
+  for (const invalid of [{...rotated,url:rotated.url.replace("/null/0/","/null/1/")},
+      {...rotated,url:rotated.url.replace("/cfg/","/other/")},
+      {...rotated,behaviorHints:{...rotated.behaviorHints,videoHash:"cd".repeat(8)}},
+      {...rotated,behaviorHints:{...rotated.behaviorHints,videoSize:111111111}}]) {
+    assert.equal(await listing(initial,[invalid]).next(),null);
+  }
+});
 
 test("an active proxy or MKV renewal never relaxes the Continue Watching key", async () => {
   for (const route of ["api/v1/proxy/e.auth.old/","original/"]) {
@@ -82,6 +132,27 @@ test("an unlabelled measured episode can renew its exact signed file, never a co
   const unknown = listing(first, [next]);
   assert.equal(await unknown.next(0), null);
   assert.equal(unknown.reads(), 0);
+});
+
+test("a final opening spends the running renewal and retires the earlier signature", async () => {
+  const first = file("first","2160p"), next = file("second","2160p");
+  let reads = 0;
+  const repair = directFileRecovery({
+    selected:first, episode, refreshOpening:true, groups:[{transportUrl:base,streams:[first]}],
+    current:()=>true, allowed:()=>true, accept:()=>{},
+    refresh:async () => { reads++; return [{transportUrl:base,streams:[first,next]}]; },
+  });
+  const signal = new AbortController().signal;
+  assert.equal(await repair.refreshOpening(first.url,2160,signal,()=>true),next.url);
+  assert.equal(repair.opening(first.url),false);
+  assert.equal(repair.opening(next.url),true);
+  assert.equal(await repair.refreshOpening(next.url,2160,signal,()=>true),null);
+  repair.rearm(first.url);
+  assert.equal(await repair.next(2160,signal,()=>true),null);
+  assert.equal(reads,1);
+  repair.rearm(next.url);
+  assert.equal(await repair.next(2160,signal,()=>true),null,"used signatures stay spent");
+  assert.equal(reads,2);
 });
 
 test("renewal requires a fresh playback confirmation from the current file before another listing", async () => {
@@ -154,3 +225,176 @@ for (const shape of ["duplicate address","duplicate key","different address","di
     assert.equal(playedFile(groups,selected,episode),undefined);
   });
 }
+
+for (const shape of ["duplicate", "same address", "missing bytes", "reported bytes", "one byte", "own upload",
+    "wrong bytes", "wrong member", "wrong service", "wrong origin", "inconsistent", "expired"]) {
+  test("a retained file is retried in place without accepting a new address (" + shape + ")", async () => {
+    const original = file("old", "[RD+] 2160p");
+    const fresh = file(shape === "same address" ? "old" : "fresh",original.name);
+    if (shape === "same address" || shape === "missing bytes") delete fresh.behaviorHints.videoSize;
+    if (shape === "reported bytes") delete original.behaviorHints.videoSize;
+    if (shape === "one byte") fresh.behaviorHints.videoSize++;
+    if (shape === "wrong bytes") fresh.behaviorHints.videoSize /= 2;
+    if (shape === "wrong member") fresh.behaviorHints.filename = "show.S01E04.mp4";
+    if (shape === "own upload" || shape === "wrong service") {
+      original.behaviorHints.bingeGroup = "service|" + "a".repeat(40);
+      fresh.behaviorHints.bingeGroup = (shape === "wrong service" ? "other" : "service") + "|" + "b".repeat(40);
+    }
+    if (shape === "wrong origin") fresh.url = fresh.url.replace("media.invalid","other.invalid");
+    if (shape === "expired") fresh.url += "&expires=1000000000";
+    const repeated = structuredClone(fresh);
+    if (shape === "inconsistent") repeated.behaviorHints.videoSize = 1;
+    const job = listing(original, [fresh,repeated]);
+    assert.equal(await job.next(),null);
+    assert.deepEqual(job.accepted,[]);
+    assert.equal(job.recovery.reopen(fresh.url + "#x"),false);
+    assert.equal(job.recovery.reopen(original.url),!shape.startsWith("wrong") && !["inconsistent","expired"].includes(shape));
+    assert.equal(job.recovery.reopen(original.url),false);
+  });
+}
+
+test("a release fallback requires one installation and no conflicting unfiltered address", () => {
+  const provider = address => address === base;
+  const rows = Array.from({length:16}, (_,n) => {
+    const row = file("token" + n, "2160p");
+    const name = "show.S01E02.2160p.WEB-DL.x264-Team.mp4";
+    row.url = row.url.replace(row.behaviorHints.filename,name);
+    row.behaviorHints.filename = name;
+    return row;
+  });
+  const groups = [{transportUrl:base,streams:rows}];
+  const allowed = listedResumeFiles(groups, episode, provider);
+  assert.equal(allowed.size,rows.length);
+  assert.ok(rows.every(row => allowed.has(row) === !!playedFile(groups,row,episode)));
+  assert.equal(listedResumeFiles([...groups,{transportUrl:base,streams:[]}], episode, provider).size,0);
+  assert.equal(listedResumeFiles([{...groups[0],incompleteIdentity:true}], episode, provider).size,0);
+  const conflict = {transportUrl:"second",streams:[{...rows[0],title:"another episode"}]};
+  assert.equal(listedResumeFiles([...groups,conflict], episode, provider).has(rows[0]),false);
+  rows[0].url += "&token=abc";
+  conflict.streams[0].url = rows[0].url.replace("sig=token0&token=abc","token=abc&sig=token0");
+  assert.equal(listedResumeFiles([...groups,conflict], episode, provider).has(rows[0]),false);
+});
+
+test("a resolver without bytes binds the same pack, service, account and both selectors even with a video hash", async () => {
+  const original = file("old","2160p"), hints = original.behaviorHints;
+  hints.filename = "Show.S01E02.2160p.WEB-DL.H264-Crew.mp4";
+  hints.videoHash = "ab".repeat(8);
+  delete hints.videoSize;
+  original.url = "https://media.invalid/resolve/realdebrid/cfg/" + "a".repeat(40) + "/null/0/" + hints.filename;
+  const fresh = {...original,url:original.url + "?sig=new"};
+  const groups = [{transportUrl:base,streams:[original]}];
+  assert.equal(playedFile(groups,original,episode),undefined);
+  assert.match(playedFile(groups,original,episode,Date.now(),"resume"),/^[a-f0-9]{64}$/);
+  assert.equal(await listing(original,[fresh]).next(),fresh.url);
+  for (const [old,change] of [["realdebrid","torbox"],["/cfg/","/other/"],["a".repeat(40),"b".repeat(40)],
+      ["/null/0/","/1/0/"],["/null/0/","/null/1/"],["S01E02","S01E04"],["media.invalid","mirror.invalid"]]) {
+    const job = listing(original,[{...fresh,url:fresh.url.replace(old,change)}]);
+    assert.equal(await job.next(),null,change);
+    assert.equal(job.recovery.reopen(original.url),false,change);
+  }
+});
+
+test("ambiguous rows after a confirmed rotation can only reopen the latest mounted signature", async () => {
+  const first = file("old"), second = file("new");
+  const job = listing(first,[second],[file("a"),file("b")]);
+  assert.equal(await job.next(),second.url);
+  job.recovery.rearm(second.url);
+  assert.equal(await job.next(),null);
+  assert.equal(job.recovery.reopen(first.url),false);
+  assert.equal(job.recovery.reopen(second.url),true);
+  assert.equal(job.recovery.reopen(second.url),false);
+  assert.deepEqual(job.accepted,[[second,second.url]]);
+});
+
+test("an uncredited same-list copy needs exact spelling and agreeing rounded bytes", () => {
+  const release = (size,stem = "River.2024",year = "2024") => {
+    const filename = stem + ".1080p.WEB-DL.mp4";
+    const row = {name:"1080p",url:"https://media.invalid/" + filename,behaviorHints:{filename,videoSize:size}};
+    return directRelease(row,null,"River",year,true);
+  };
+  const before = release(100000000);
+  assert.ok(before);
+  assert.ok(sameCopy(before,release(100999999)));
+  assert.ok(!sameCopy(before,release(102000000)));
+  assert.ok(!sameCopy(before,release(100000000,"RIVER.2024")));
+  assert.equal(release(undefined),undefined);
+  assert.ok(release(100000000,"River.2025"));
+  assert.equal(release(100000000,"River.1999"),undefined);
+});
+
+test("release matching folds common catalogue letters but still checks the complete title", () => {
+  for (const [title,latin] of [["Børgen","Borgen"],["Łuna","Luna"],["Straße","Strasse"],["Kır","Kir"],
+    ["Æther","Aether"],["Cœur","Coeur"]]) {
+    const filename = latin + ".2024.1080p.WEB-DL.H264-Crew.mp4";
+    const row = {name:"1080p",url:"https://media.invalid/" + filename,behaviorHints:{filename}};
+    assert.ok(directRelease(row,null,title,"2024"),title);
+    assert.equal(directRelease(row,null,title + " II","2024"),undefined);
+  }
+});
+
+test("only a transient provider refusal can reopen an unchanged mounted file", async () => {
+  for (const code of [401,403,404,408,429,503]) {
+    const selected = file("current","2160p");
+    const recovery = directFileRecovery({selected,episode,groups:[{transportUrl:base,streams:[selected]}],
+      current:()=>true,allowed:()=>true,accept:()=>assert.fail("a refusal is not a replacement"),
+      refresh:async()=>[{transportUrl:base,streams:[],issue:"HTTP " + code}]});
+    assert.equal(await recovery.next(2160,new AbortController().signal,()=>true),null);
+    assert.equal(recovery.unavailable(),[408,429,503].includes(code),String(code));
+    assert.equal(recovery.reopen(selected.url),[408,429,503].includes(code),String(code));
+    assert.equal(recovery.reopen(selected.url),false);
+  }
+});
+
+test("a reordered duplicate cannot disguise a different member at the same address", async () => {
+  const selected = file("current","2160p");
+  selected.url += "&token=abc";
+  const other = {...selected,url:selected.url.replace("sig=current&token=abc","token=abc&sig=current"),
+    behaviorHints:{...selected.behaviorHints,filename:"Show.S01E03.mp4"}};
+  assert.equal(playedFile([{transportUrl:base,streams:[selected,other]}],selected,episode),undefined);
+  const job = listing(selected,[selected,other]);
+  assert.equal(await job.next(),null);
+  assert.equal(job.recovery.reopen(selected.url),false);
+});
+
+test("a size-line service badge must agree on both named copies", () => {
+  const filename = "Show.S01E02.2160p.WEB-DL.H264-Crew.mp4";
+  const release = (badge,heading = "") => directRelease({
+    name:"2160p",url:"https://media.invalid/" + filename,
+    description:heading + "\n" + filename + "\n[" + badge + "] 2.9 GB",
+    behaviorHints:{filename,videoSize:3000000000}},episode,"Show",undefined,true);
+  const before = release("RD+");
+  assert.ok(before);
+  assert.equal(sameCopy(before,release("RD+")),true);
+  assert.equal(sameCopy(before,release("TB+")),false);
+  assert.equal(release("RD"),undefined);
+  assert.equal(release("RD+","Show 12").unusual,true);
+  assert.equal(release("RD+","Show 02").unusual,false);
+});
+
+test("different resolver packs may number an identical named copy differently, never override their own index", () => {
+  const filename = "Show.S01E02.2160p.WEB-DL.H264-Crew.mp4";
+  const release = (hash,index,bytes = 3000000000,account = "cfg") => directRelease({
+    name:"[RD+] 2160p",url:"https://media.invalid/resolve/realdebrid/" + account + "/" +
+      hash.repeat(40) + "/null/" + index + "/" + filename,
+    behaviorHints:{filename,videoSize:bytes,bingeGroup:"provider|" + hash.repeat(40)}},episode,"Show",undefined,true);
+  const before = release("a",0), mirror = release("b",3);
+  assert.notEqual(before.key,mirror.key);
+  assert.ok(sameCopy(before,mirror));
+  assert.ok(!sameCopy(before,release("a",3)));
+  assert.ok(!sameCopy(before,release("b",3,3000000001)));
+  assert.ok(!sameCopy(before,release("b",3,3000000000,"other")));
+});
+
+test("legacy named preferences still rank the original provider without authorizing a different one", async () => {
+  const {resumeTier,rememberProvider} = await import("./continueSource.ts");
+  const {canonicalJSONHashSync} = await import("./nativeProfileEvents.ts");
+  const filename = "Show.S01E02.1080p.WEB-DL.H264-Crew.mp4";
+  const row = {name:"1080p",url:"https://media.invalid/" + filename,description:"Audio: English",
+    behaviorHints:{filename,videoSize:1234567890}};
+  const release = directRelease(row,episode,"Show");
+  const mark = (kind,value) => canonicalJSONHashSync([base,value],"continue-source-" + kind + "-v2");
+  const key = rememberProvider("a".repeat(64),base,[mark("edition",filename),mark("audio","en"),
+    mark("credit","crew"),mark("title",release.subject)].join(":"));
+  assert.equal(resumeTier(key,base,row,episode,"Show"),0);
+  assert.equal(resumeTier(key,"other",row,episode,"Show",undefined,true,true),undefined);
+});

@@ -272,6 +272,114 @@ test("a first playing event queued during the required seek is credited only on 
   } finally { player.close(); }
 });
 
+for (const mode of ["zero","latest seek","partial","already playing","start zero","link","provider","retired profile","changed mount","retired title"]) {
+  test("a refused direct start respects player intent (" + mode + ")", async t => {
+    const url = "https://media.test/start.mp4";
+    state.saved = 150;
+    state.allowed = true;
+    state.progress = [];
+    t.after(() => { state.allowed = true; player.close(); });
+    const item = {...ITEM};
+    await player.play(url,"Film",{
+      item,
+      providerBound: mode === "provider",
+      startSeconds: mode === "start zero" ? 0 : mode === "link" ? 78 : undefined,
+      badSourceAutoRetry: () => true,
+      continuity: {current:() => true,automatic:() => true,minimumHeight:null,minimumFloor:0,
+        measured() {}, audioChanged() {}, choose() {}},
+      directRecovery: {current:() => true,expired:() => false,opening:address => address === url,
+        next: async () => assert.fail("no provider refresh before a first picture")},
+    });
+    t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.now()});
+    const first = current();
+    Object.assign(first,{currentSrc:url,readyState:1});
+    loaded(first);
+    const target = mode === "provider" || mode === "start zero" ? 0 : mode === "link" ? 78 : 150;
+    assert.equal(first.currentTime,target);
+    if (mode === "latest seek" || mode === "zero") {
+      first.seeking = true;
+      first.dispatchEvent(new Event("seeking"));
+      for (const to of [215,mode === "zero" ? 0 : 321]) {
+        first.currentTime = to;
+        state.controls.at(-1).ctx.onViewerSeek(to);
+      }
+    }
+    if (mode === "already playing") {
+      first.currentTime = 180;
+      first.dispatchEvent(new Event("timeupdate"));
+    } else if (mode === "partial" || mode === "link") {
+      first.currentTime = 0;
+      first.dispatchEvent(new Event("timeupdate"));
+      assert.deepEqual(state.progress,[],"an unconfirmed clock cannot replace the requested time");
+    }
+    first.currentTime = mode === "partial" ? 12 : 0;
+    first.error = {code:2,message:"HTTP 503"};
+    failed(first);
+    if (mode === "retired profile") state.allowed = false;
+    if (mode === "retired title") item.id = "other";
+    if (mode === "changed mount") first.currentSrc = "https://other.invalid/start.mp4";
+    t.mock.timers.tick(1500);
+    if (mode === "retired profile" || mode === "changed mount" || mode === "retired title") {
+      assert.equal(current(),first);
+      first.dispatchEvent(new Event("timeupdate"));
+      assert.deepEqual(state.progress,[]);
+      return;
+    }
+    const second = current();
+    assert.notEqual(second,first);
+    Object.assign(second,{currentSrc:url,readyState:4,videoWidth:1920,videoHeight:1080});
+    loaded(second);
+    const expected = mode === "latest seek" ? 321 : mode === "zero" ? 0 : mode === "already playing" ? 180 : target;
+    assert.equal(second.currentTime,expected);
+    second.dispatchEvent(new Event("playing"));
+    second.currentTime += 10;
+    second.dispatchEvent(new Event("timeupdate"));
+    assert.equal(state.progress.at(-1),mode === "provider" ? undefined : expected + 10);
+  });
+}
+
+for (const mode of ["landed","zero","latest","unsettled","clamped","error","credits","stale viewer","changed mount","changed episode"]) {
+  test("Back immediately after a viewer seek saves only a confirmed position (" + mode + ")", async t => {
+    state.saved = 0;
+    state.allowed = true;
+    state.progress = [];
+    t.after(() => { state.allowed = true; player.close(); });
+    const item = {id:"show",resumeId:"show:1:2",type:"series",name:"Show"};
+    const url = "https://media.test/episode.mp4";
+    let advanced = 0;
+    await player.play(url,item.name,{item,onNextEpisode() { advanced++; }});
+    t.mock.timers.enable({apis:["Date"],now:Date.now()});
+    const v = current();
+    Object.assign(v,{readyState:4,currentSrc:url,videoWidth:1920,videoHeight:1080});
+    loaded(v);
+    v.dispatchEvent(new Event("playing"));
+    v.currentTime = 120;
+    v.dispatchEvent(new Event("timeupdate"));
+    assert.deepEqual(state.progress,[120]);
+    const seek = to => {
+      v.currentTime = to;
+      v.seeking = true;
+      state.controls.at(-1).ctx.onViewerSeek?.(to);
+      v.dispatchEvent(new Event("seeking"));
+    };
+    seek(mode === "credits" ? 3580 : mode === "zero" ? 0 : 250);
+    if (mode === "latest") seek(42);
+    if (mode === "clamped") v.currentTime = 239;
+    if (mode === "error") v.error = {code:2};
+    if (mode === "stale viewer") state.allowed = false;
+    if (mode === "changed mount") v.currentSrc = "https://other.invalid/episode.mp4";
+    if (mode === "changed episode") item.resumeId = "show:1:3";
+    if (mode !== "unsettled") {
+      v.seeking = false;
+      v.dispatchEvent(new Event("seeked"));
+      v.dispatchEvent(new Event("timeupdate"));
+    }
+    player.close();
+    assert.deepEqual(state.progress,mode === "landed" ? [120,250] : mode === "zero" ? [120,0] : mode === "latest" ? [120,42] : [120]);
+    assert.equal(advanced,0);
+  });
+}
+
 test("provider-bound playback retains explicit seeks but cannot resume or update an ID-only title", async () => {
   state.saved = 600;
   state.progress = [];

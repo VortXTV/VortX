@@ -168,6 +168,8 @@ export interface PlayerControlsCtx {
   onShowSources?: () => boolean;
   onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
+  onPauseFailedSource?: () => void;
+  reconnectPaused?: () => boolean | undefined;
   onReconnectSkip?: (delta: number) => boolean;
   onViewerSeek?: (position: number) => void;
   onAutomaticSeek?: (position: number) => void;
@@ -248,6 +250,7 @@ export interface PlayerController {
   isPrompting(): boolean;
   retirePicture(): void;
   problemFailed(): void;
+  refreshRecovery?(): void;
   reviewFailure(leave: () => void): boolean;
   holdKey(event: KeyboardEvent): boolean;
   stepSpeed(direction: 1 | -1): boolean;
@@ -510,20 +513,51 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const togglePlay = () => {
     if (!ownsVideo()) return;
-    if (video.paused || video.ended) resume();
+    const waiting = ctx.reconnectPaused?.();
+    if (waiting !== undefined) {
+      if (waiting) ctx.onResumeFailedSource?.();
+      else ctx.onPauseFailedSource?.();
+      if (mounted()) renderPlay();
+    } else if (video.paused || video.ended) resume();
     else video.pause();
   };
+  // A failed element is already paused by the browser. During recovery the
+  // transport reflects the viewer's intent, including explicit media keys.
+  const recoveryKeys = new Map<"play" | "pause", MediaSession>();
+  const releaseRecoveryKeys = () => {
+    for (const [action, session] of recoveryKeys) {
+      try { session.setActionHandler(action, null); } catch { /* Unsupported action. */ }
+    }
+    recoveryKeys.clear();
+  };
+  const canUseRecoveryKeys = () => ownsVideo() && !ctx.privatePlayback && !ctx.protectedPlayback &&
+    !ctx.live && !video.mediaKeys && !video.srcObject && !remoteSound(video) && ctx.shortcutsAllowed?.() !== false;
   const renderPlay = () => {
-    const m = video.paused ? PLAY : PAUSE;
-    const label = video.paused ? "Play" : "Pause";
+    const waiting = ctx.reconnectPaused?.();
+    if (waiting === undefined) releaseRecoveryKeys();
+    else if (!recoveryKeys.size && canUseRecoveryKeys()) {
+      for (const action of ["play", "pause"] as const) {
+        try {
+          const session = globalThis.navigator?.mediaSession;
+          if (!session?.setActionHandler) break;
+          session.setActionHandler(action, () => {
+            if (canUseRecoveryKeys() && ctx.reconnectPaused?.() === (action === "play")) togglePlay();
+          });
+          recoveryKeys.set(action, session);
+        } catch { /* Some browsers reject individual transport actions. */ }
+      }
+    }
+    const paused = waiting ?? video.paused;
+    const m = paused ? PLAY : PAUSE;
+    const label = paused ? "Play" : "Pause";
     const playButton = $("pl-play")!;
     const bigPlayButton = $("pl-bigplay")!;
     playButton.innerHTML = m;
-    bigPlayButton.innerHTML = video.paused ? PLAY : PAUSE;
+    bigPlayButton.innerHTML = m;
     const hint = playButton.getAttribute("data-shortcut-hint") ?? " (Space/K)";
     playButton.setAttribute("aria-label", label + hint);
     bigPlayButton.setAttribute("aria-label", label + hint);
-    stage.classList.toggle("is-paused", video.paused);
+    stage.classList.toggle("is-paused", paused);
   };
   $("pl-play")!.addEventListener("click", togglePlay);
   $("pl-bigplay")!.addEventListener("click", togglePlay);
@@ -3231,6 +3265,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       return true;
     }
     if (seek && canSeek() && ctx.onReconnectSkip?.((action === "seekForward" ? 1 : -1) * ctx.skipStep * multiplier)) return true;
+    // A file that failed or is still opening has no length yet.
+    if (!ctx.live && canSeek() && (video.error || !(video.duration > 0))) {
+      if (action === "previous") return previousEpisode();
+      if (action === "next" && ctx.hasNextEpisode && ctx.onNextEpisode) { requestNextEpisode(); return true; }
+    }
     if (!onDemand() || !canSeek() || !Number.isFinite(video.currentTime)) return false;
     if (seek) {
       const delta = ctx.skipStep * multiplier;
@@ -3384,6 +3423,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (stations) renderChannels();
     },
     problemFailed() { problem?.mediaFailed(); },
+    refreshRecovery: renderPlay,
     reviewFailure(leave) { return problem?.reviewFailure(leave) ?? false; },
     setHls(next: Hls | null) {
       if (next !== hls) {
@@ -3481,6 +3521,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     dispose() {
       disposed = true;
       stopSystemNext?.();
+      releaseRecoveryKeys();
       dropPreview();
       document.removeEventListener("visibilitychange", hidePreview);
       mini?.dispose();

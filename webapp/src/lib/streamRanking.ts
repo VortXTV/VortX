@@ -1236,10 +1236,28 @@ export function sourceExpired(url: URL, now = Date.now(), episode?: Video | null
 
 // A long signed code changes letter case and digit runs much more often than
 // a readable title. An initial capital followed by lowercase is not a change.
+function codeTransitions(value: string) {
+  return value.match(/[a-z](?=[A-Z0-9])|[A-Z](?=\d)|\d(?=[a-zA-Z])/g)?.length ?? 0;
+}
+
 function opaqueSeasonCode(value: string) {
-  if (value.length < 20) return false;
-  const changes = value.match(/[a-z](?=[A-Z0-9])|[A-Z](?=\d)|\d(?=[a-zA-Z])/g)?.length ?? 0;
-  return changes * 100 >= (value.length - 1) * 28;
+  return value.length >= 20 && codeTransitions(value) * 100 >= (value.length - 1) * 28;
+}
+
+// A fixed-width download key, or one of the three provider playback
+// fields, can contain a stray E4, S4 or 3x07. Keep complete coordinates,
+// readable folders and labels. Never use the masked path as a locator.
+function addressCodeLabels(directory: string) {
+  if (!/^\/api\/v1\/debrid\/playback\/[\w-]{43}\/-\/[\w-]{43}\/[\w-]{22}\/$/.test(directory) &&
+      !/^\/(?:(?:d|dl|dld|download)\/)?(?:[\w-]{13}|[\w-]{16}|[\w-]{22}|[\w-]{32}|[\w-]{43}|[\w-]{120})\/$/.test(directory)) return directory;
+  return directory.replace(/[\w-]{13,}/g, code => {
+    if (!/[a-z]/.test(code) || !/[A-Z]/.test(code) ||
+        /^(?:ep?\d+|\d+x\d+)[_-]|[_-](?:ep?\d+|\d+x\d+)$/i.test(code) ||
+        /s\d+[_-]*e(?:p(?:isode)?)?[_-]*\d+|(?:^|[_-])(?:season|episode|complete|web|sample|trailer|pack|bonus|extras?)(?:[_-]|$)/i.test(code)) return code;
+    const changes = codeTransitions(code);
+    if (changes < 3 || changes * 5 < code.length - 1) return code;
+    return code.replace(/(?<![a-z0-9])(?:e[_-]?\d+|\d{1,3}x\d+|s\d+(?![a-z0-9]))/gi, marker => "_".repeat(marker.length));
+  });
 }
 
 // Interpret only the labels. Keep the returned URL and every independent
@@ -1280,7 +1298,7 @@ export function providerEpisodeFile(row: Stream, url: URL, episode: Video, renew
   // provider formats also have short mixed-case fields and sample-like keys.
   const prefix = engine ? url.pathname : decodeURIComponent(directory);
   let sample = false;
-  const labels = prefix.replace(/[\w-]+/g, code => {
+  const labels = addressCodeLabels(prefix).replace(/[\w-]+/g, code => {
     if (!labelled && proxy && code === "sample") { sample = true; return "______"; }
     if (!/(?:s\d{1,4}|sample)(?:[_-]|$)/i.test(code)) return code;
     const compact = (proxy || playback) && /(?:^|[_-])(?:[a-z]\d*[A-Z]|[A-Z]\d+[a-z])[a-zA-Z0-9]?(?=[_-]|$)/.test(code);
@@ -1304,27 +1322,132 @@ export function providerEpisodeFile(row: Stream, url: URL, episode: Video, renew
 
 /** A deliberate resume names the video but not a release. Refuse contradictory file labels
  *  without requiring an add-on to supply language or binge metadata for a first selection. */
-export function matchesResumeFile(row: Stream, episode: Video | null): boolean {
-  return matchesDirectFile(row, episode, "incoming");
+export function matchesResumeFile(row: Stream, episode: Video | null, title?: string): boolean {
+  return matchesDirectFile(row, episode, "incoming", undefined, title);
+}
+
+// Random codes are not labels. Keep every readable folder and the file name.
+function withoutAddressCodes(path: string) {
+  const end = path.lastIndexOf("/") + 1;
+  const folders = path.slice(0, end).replace(/^(\/api\/v1\/proxy\/)[eu]\.[\w-]+={0,2}\.[\w-]+={0,2}\//, "$1_/")
+    .replace(/\/(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?=\/)/gi, "/_");
+  return folders + path.slice(end);
+}
+
+// Exempt only the catalogue name in this exact, independently numbered
+// or dated file. Keep all folders, suffixes and other members visible.
+export function catalogueLabels(row: Stream, episode?: Video | null, title?: string) {
+  const keep = (value: string) => value;
+  const file = row.behaviorHints?.filename;
+  if (typeof title !== "string" || !title || typeof file !== "string" || !file || file.length > 1024 ||
+      !/\b(?:samples?|trailers?|preview|extras?|bonus|packs?|complete)\b/i.test(catalogueWords(title)) ||
+      !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file) || /[\\/\p{Cc}]/u.test(file)) return keep;
+  const member = episode ? /^(.+?)[ ._-]+(?:s(\d{1,3})e(\d{1,4})|(\d{1,3})x(\d{1,4}))(?=[ ._])/i.exec(file) :
+    /^(.+?)[ ._-]+(?:19|20)\d\d(?=[ ._])/.exec(file);
+  if (!member || catalogueWords(member[1]) !== catalogueWords(title) ||
+      (episode && (+(member[2] ?? member[4]) !== episode.season || +(member[3] ?? member[5]) !== episode.episode))) return keep;
+  try {
+    if (!row.url || decodeURIComponent(new URL(row.url).pathname.split("/").pop()!) !== file) return keep;
+  } catch { return keep; }
+  const lower = file.toLowerCase(), rest = file.slice(member[1].length).toLowerCase();
+  return (value: string) => value.toLowerCase().replaceAll(lower, () => rest);
+}
+
+// Only a separate heading above the printed, independently named file can
+// describe its collection. Keep paths, file names and all other labels intact.
+export function withoutCollectionHeadings(row: Stream, episode: Video | null): Stream {
+  const file = row.behaviorHints?.filename;
+  const fields = [row.title, row.description];
+  if (!row.url || typeof file !== "string" || file.length > 1024 || /[\\/\p{Cc}]/u.test(file) ||
+      fields.some(field => field != null && typeof field !== "string") || !fields.some(field => field?.includes(file)) ||
+      !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file) || releaseClassScore({name:file}) <= 0) return row;
+  const height = resolutionOf({name:file});
+  if (!height) return row;
+  const marker = episode ? /^(.+?)[ ._-]s(\d{1,3})e(\d{1,4})(?=[ ._])/i.exec(file) :
+    /^(.+)[ ._-](?:19|20)\d\d(?=[ ._])/.exec(file);
+  if (!marker || (episode ? +marker[2] !== episode.season || +marker[3] !== episode.episode ||
+      conflictingEpisode(file, episode) : EPISODE_LABEL.test(file))) return row;
+  try {
+    const url = new URL(row.url);
+    if (url.protocol !== "https:" || url.username || url.password || url.hash ||
+        /%(?:25|2f|5c|23|3f)/i.test(url.pathname) || decodeURIComponent(url.pathname.split("/").pop()!) !== file ||
+        !matchesFileQuery(url, episode, "signed")) return row;
+  } catch { return row; }
+  const words = (value: string) => value.toLowerCase().replace(/[ ._-]+/g, " ").trim();
+  const title = words(marker[1]);
+  const heading = (line: string) => {
+    let text = line.trim().replace(/^📦\s*/u, "").toLowerCase();
+    const quality = /[ ._]+(\d{3,4}p)$/i.exec(text);
+    if (quality) {
+      if (resolutionOf({name:quality[1]}) !== height) return false;
+      text = text.slice(0,quality.index);
+    }
+    const prefix = /^(.+?)[ ._-]+(?=s\d|trilogy |complete |collection )/.exec(text);
+    if (prefix && words(prefix[1]) === title) text = text.slice(prefix[0].length);
+    if (!episode) return /^(?:trilogy pack|complete (?:collection|trilogy)|collection \+ extras)$/.test(text);
+    if (/^s\d{1,3}(?:\s+s\d{1,3})+$/.test(text)) {
+      return text.split(/\s+/).some(part => +part.slice(1) === episode.season);
+    }
+    const span = /^s(\d{1,3})e(\d{1,4})\s*-\s*e?(\d{1,4})$/.exec(text);
+    if (span) return +span[1] === episode.season && +span[2] > 0 && +span[2] < +span[3] &&
+      +span[2] <= episode.episode! && episode.episode! <= +span[3];
+    const disc = /^s(\d{1,3})\s+disc\s+[1-9]\d?$/.exec(text);
+    if (disc) return +disc[1] === episode.season;
+    const count = /^(\d{1,4})\s+of\s+(\d{1,4})$/.exec(text);
+    return !!count && +count[1] > 0 && +count[1] === episode.episode && +count[1] <= +count[2];
+  };
+  const printed = (line: string) => line.trim().replace(/^(?:📄|file:|name:)\s*/iu,"") === file;
+  const lines = fields.map(field => field?.split(/(?<=\n)/) ?? []);
+  const all = lines.flat();
+  if (all.some(line => /\.(?:mp4|m4v|webm|mov|mkv|avi)\b/i.test(line) && !printed(line))) return row;
+  const member = all.findIndex(printed);
+  if (member < 1) return row;
+  let index = 0;
+  const [cleanTitle, description] = lines.map((field, i) => fields[i] == null ? fields[i] :
+    field.filter(line => index++ >= member || !heading(line)).join(""));
+  return cleanTitle === row.title && description === row.description ? row : { ...row, title:cleanTitle, description };
+}
+
+function collectionHeading(line: string, season: number) {
+  const range = /(?<![a-z0-9])(?:seasons?|s)[ ._]*0*(\d{1,2})[ ._]*(?:-|to|\+|&|,)[ ._]*(?:seasons?|s)?[ ._]*0*(\d{1,2})(?![a-z0-9])/gi;
+  const kept = line.replace(range, (match, from, to) => +from <= season && season <= +to ? " " : match);
+  const numbered = kept !== line || new RegExp("(?<![a-z0-9])(?:season|s)[ ._-]*0*" + season + "(?![a-z0-9])").test(line) || /(?<![a-z0-9])complete(?![a-z0-9])/.test(line);
+  return numbered ? kept.replace(/(?<![a-z0-9])(?:season[ ._]+)?pack(?![a-z0-9])/g, " ").replace(/(?:\+|&|with|incl(?:uding)?\.?)[ ._]*(?:extras?|bonus)(?![a-z0-9])/g, " ") :
+    /^[^\p{L}\p{N}]*season[ ._]+pack[^\p{L}\p{N}]*$/u.test(line) ? " " : kept;
 }
 
 // A played link supplies file identity only. It is never reopened after the episode ends.
 export function matchesDirectFile(row: Stream, episode: Video | null, use: "played" | "incoming" | "renewal",
-  action?: "advance"): boolean {
+  action?: "advance", title?: string): boolean {
   if ("archive" in row || !linkAvailability(row) || row.behaviorHints?.notWebReady ||
       (use !== "renewal" && !isWebReady(row))) return false;
   try {
     const url = new URL(row.url!);
     if (url.username || url.password || !matchesFileQuery(url, episode) ||
         (use !== "played" && sourceExpired(url, Date.now(), episode))) return false;
-    const member = episode && providerEpisodeFile(row, url, episode, use === "renewal");
+    // A signed label needs the same query and container proof as a renewal.
+    const member = episode && providerEpisodeFile(row, url, episode, use === "renewal" || !!url.search);
     const members = [member?.path ?? decodeURIComponent(url.pathname)];
     for (const [name, value] of url.searchParams) {
       if (/^(?:file(?:name)?|name|path)$/i.test(name)) members.push(value);
     }
-    const text = reportedText(row, "\n") + "\n" + members.join("\n").toLowerCase();
+    const hints = row.behaviorHints;
+    if (!episode && typeof hints?.filename === "string" && /[ ._-](?:19|20)\d\d[ ._]/.test(hints.filename) &&
+        typeof hints.bingeGroup === "string" && hints.bingeGroup.trim() && Number.isSafeInteger(hints.videoSize) &&
+        (hints.videoSize ?? 0) > 0 && members[0].endsWith("/" + hints.filename)) {
+      const start = members[0].lastIndexOf("/") + 1;
+      members[0] = addressCodeLabels(members[0].slice(0, start)) + members[0].slice(start);
+    }
+    members[0] = withoutAddressCodes(members[0]);
+    const listed = row.behaviorHints?.filename;
+    const own = episode && typeof listed === "string" && new RegExp("[ ._-]s0*" + episode.season + "e0*" + episode.episode + "(?=[ ._])", "i").test(listed);
+    // A heading may describe the collection that holds this exactly named
+    // episode. Drop only a season range that includes it and a pack label.
+    const headings = (value: string) => !own ? value : value.split("\n").map(line => line.includes(listed.toLowerCase()) || /e\d/.test(line) ? line :
+      collectionHeading(line, episode.season!)).join("\n");
+    const text = headings(reportedText(withoutCollectionHeadings(row, episode), "\n")) + "\n" + members.join("\n").toLowerCase();
     if (members.some(member => /\.(?:torrent|nzb|rar|zip|7z|tar|tgz)$/i.test(member.trim())) ||
-        bounded(text, "sample|trailer|preview|extras?|bonus|pack")) return false;
+        bounded(catalogueLabels(row, episode, title)(text), "sample|trailer|preview|extras?|bonus|pack")) return false;
     for (const match of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
       if (Number(match[1]) !== episode?.season) return false;
     }
@@ -1430,6 +1553,12 @@ export function headingLines(field: string | undefined, file?: string) {
 }
 
 const foldTitle = (text: string) => text.normalize("NFD").replace(/\p{M}/gu, "").replace(/['’]/g,"").replace(/&/g," and ");
+export function catalogueWords(value: string) {
+  return foldTitle(value.normalize("NFKD").toLowerCase()).replace(/ø/g, "o").replace(/ł/g, "l")
+    .replace(/ß/g, "ss").replace(/ı/g, "i").replace(/æ/g, "ae").replace(/œ/g, "oe")
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
 function titleWords(title?: string, episode = false): RegExp | undefined {
   if (!title) return;
   const name = episode ? title.replace(/\s+(?:\(\d+\)|part\s+\d+)$/i, "") : title;

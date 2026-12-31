@@ -14,7 +14,8 @@ const mocks = {
       static Events = { MEDIA_ATTACHED: "attached", ERROR: "error" };
       static isSupported() { return true; }
       constructor() { this.handlers = new Map(); globalThis.__playerStallHop.hls.push(this); }
-      loadSource(url) { this.url = url; } attachMedia(video) { this.video = video; }
+      loadSource(url) { this.url = url; } attachMedia(video) { this.media = this.video = video; }
+      levels = [];
       on(event, handler) { this.handlers.set(event, handler); } startLoad() {} recoverMediaError() {} destroy() {}
     }`,
   "./dom": "export const el = () => globalThis.__playerStallHop.host;",
@@ -680,6 +681,108 @@ test("retry off still lets a viewer review and confirm a lower resolution after 
   button("Play 720p").click();
   assert.deepEqual(run.played, [63]);
 }));
+
+async function openingPlaylist(mode = "Next") {
+  const run = { current:true, enabled:true, automatic:true, choices:0, reads:[], outcomes:[] };
+  const url = "https://media.test/episode.m3u8";
+  const movie = mode === "movie";
+  await player.play(url, "Episode", {
+    item: {type:movie ? "movie" : "series", id:"show", name:"Episode", resumeId:movie ? "show" : "show:1:2"},
+    episodeStart:movie ? undefined : "next", live:mode === "live",
+    fallbacks:[url, CHAIN[1]], sourceFacts:facts([[url,1080],[CHAIN[1],720]]),
+    onSourceOutcome:(_,outcome) => run.outcomes.push(outcome),
+    badSourceAutoRetry:() => run.enabled,
+    continuity:{minimumHeight:null, minimumFloor:null, language:"en", current:()=>run.current,
+      automatic:()=>run.automatic, measured() {}, audioChanged() {}, choose() { run.choices++; }},
+  });
+  const video = current(), engine = state.hls.at(-1);
+  engine.loadSource = address => run.reads.push(address);
+  engine.startLoad = () => run.reads.push("level");
+  const fail = (code, details = "manifestLoadError", extra = {}) =>
+    engine.handlers.get("error")("error",{fatal:true,type:"network",details,response:{code},...extra});
+  return {run,url,video,engine,fail};
+}
+
+for (const kind of ["movie","Next"]) for (const part of ["manifest","level"]) {
+  test("HLS opening waits for the same playlist within a fixed budget (" + kind + ", " + part + ")", withClock(async () => {
+    const {run,url,video,engine,fail} = await openingPlaylist(kind);
+    if (part === "level") engine.levels = [{}];
+    const expected = [];
+    for (const [code,delay] of [[503,1500],[429,5000],[0,10000]]) {
+      for (let i=0; i<12; i++) fail(code,part + (code ? "LoadError" : "LoadTimeOut"));
+      mock.timers.tick(delay-1);
+      assert.deepEqual(run.reads,expected);
+      assert.deepEqual(run.outcomes,[]);
+      assert.equal(run.choices,0);
+      mock.timers.tick(1);
+      expected.push(part === "level" ? "level" : url);
+      assert.deepEqual(run.reads,expected);
+      assert.equal(current(),video);
+    }
+    fail(503,part+"LoadError");
+    fail(503,part+"LoadError");
+    mock.timers.tick(30000);
+    assert.deepEqual(run.reads,expected);
+    assert.equal(run.choices,1,"do not switch to a lower file");
+    assert.deepEqual(run.outcomes,[{kind:"failed",code:2,hls:true}]);
+  }));
+}
+
+test("HLS Next can start after two playlist refusals without reporting a failure", withClock(async () => {
+  const {run,url,video,fail} = await openingPlaylist();
+  for (const delay of [1500,5000]) { fail(503); mock.timers.tick(delay); }
+  Object.assign(video,{videoWidth:1920,videoHeight:1080,readyState:4});
+  video.dispatchEvent(new Event("playing"));
+  playFor(20);
+  assert.equal(current(),video);
+  assert.deepEqual(run.reads,[url,url]);
+  assert.equal(run.choices,0);
+  assert.deepEqual(run.outcomes,[{kind:"played"}]);
+}));
+
+for (const reason of [400,401,403,404,407,410,451,"xhr refusal","credential error","key","parse","fragment","live","live level","disabled"]) {
+  test("HLS opening refuses an ineligible retry (" + reason + ")", withClock(async () => {
+    const {run,engine,fail} = await openingPlaylist(reason);
+    if (reason === "disabled") run.enabled = false;
+    if (reason === "live level") engine.latestLevelDetails = {live:true};
+    const details = {key:"keyLoadError",parse:"manifestParsingError",fragment:"fragLoadError"}[reason];
+    fail(typeof reason === "number" ? reason : 503,details,reason === "xhr refusal" ? {networkDetails:{status:403}} :
+      reason === "credential error" ? {response:{code:0},error:new Error("Authentication required")} : {});
+    mock.timers.tick(30000);
+    assert.deepEqual(run.reads,[]);
+    assert.equal(run.choices,1);
+  }));
+}
+
+for (const action of ["pause","hidden","offline","Back","replacement","viewer","disabled","manual","denied","other URL","other media","played"]) {
+  test("a delayed HLS opening belongs to the current viewer and mount (" + action + ")", withClock(async () => {
+    const {run,url,video,engine,fail} = await openingPlaylist();
+    fail(408);
+    if (action === "pause") video.pause();
+    if (action === "hidden") document.hidden = true;
+    if (action === "offline") navigator.onLine = false;
+    if (action === "Back") player.close();
+    if (action === "replacement") await player.play(CHAIN[0],"Different film");
+    if (action === "viewer") run.current = false;
+    if (action === "disabled") run.enabled = false;
+    if (action === "manual") run.automatic = false;
+    if (action === "denied") fail(403);
+    if (action === "other URL") engine.url = "https://other.test/playlist.m3u8";
+    if (action === "other media") engine.media = {};
+    if (action === "played") {
+      Object.assign(video,{videoWidth:1920,videoHeight:1080,readyState:4});
+      video.dispatchEvent(new Event("playing"));
+    }
+    mock.timers.tick(1600);
+    assert.deepEqual(run.reads,[]);
+    if (action === "pause") { await video.play(); video.dispatchEvent(new Event("play")); }
+    if (action === "hidden") { document.hidden = false; document.dispatchEvent(new Event("visibilitychange")); }
+    if (action === "offline") { navigator.onLine = true; window.dispatchEvent(new Event("online")); }
+    mock.timers.tick(3000);
+    assert.deepEqual(run.reads,["pause","hidden","offline"].includes(action) ? [url] : []);
+    assert.equal(run.choices,["disabled","manual","denied"].includes(action) ? 1 : 0);
+  }));
+}
 
 for (const kind of ["network", "media", "alternating", "disabled", "no frame"]) {
   test("fatal HLS bursts have a single bounded recovery path for " + kind, withClock(async () => {
@@ -1520,7 +1623,7 @@ for (const japaneseDefault of [true, false]) {
 }
 
 for (const type of ["series","movie"]) for (const background of [false,true]) {
-  test("measured " + type + " playback restores a direct renewal after a minute (background=" + background + ")", withClock(async () => {
+  test("measured " + type + " playback restores a direct renewal after forward progress (background=" + background + ")", withClock(async () => {
     const { options, choices } = newsSession(undefined, {usenetRecovery:undefined});
     options.item.type = type;
     const renewed = [CHAIN[1],CHAIN[2]], rearmed = [];
@@ -1541,7 +1644,7 @@ for (const type of ["series","movie"]) for (const background of [false,true]) {
     loadedNews(current());
     document.hidden = background;
     try {
-      playFor(45);
+      playFor(9);
       current().currentTime += 200;
       current().dispatchEvent(new Event("seeking"));
       current().dispatchEvent(new Event("seeked"));
@@ -1802,7 +1905,8 @@ for (const direct of [true, false]) {
       assert.equal(current().currentTime, 600);
       assert.deepEqual(current().audioTracks.map(t => t.enabled), [false, true]);
     }
-    assert.deepEqual(calls, ["original", "original", "sibling"]);
+    // A direct renewal that immediately failed has already used this source's request.
+    assert.deepEqual(calls, direct ? ["original", "sibling"] : ["original", "original", "sibling"]);
     assert.deepEqual(choices, []);
   }));
 }

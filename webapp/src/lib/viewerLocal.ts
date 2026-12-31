@@ -4,6 +4,96 @@ import { captionStyleProfile } from "./store";
 import { seriesLocalKey } from "./profiles";
 import { canDisplaySavedPosters, captureSessionOwnership, sessionOwner } from "./vault";
 
+// A sync can redraw a different row or confirm the current viewer for the first
+// time. Compare the selection at dispatch, so a later return cannot revive it.
+type Selection = Omit<NonNullable<ReturnType<typeof captionStyleProfile>>, "slot">;
+
+function syncIdentity(profile: Selection, revision: number, account?: string, event?: Event) {
+  try {
+    // Reuse the caller's verified selection. activeProfile() would read the active
+    // key again and populate a fallback roster even for a read-only guest.
+    let slot: string | null, badge: string | undefined;
+    if (account && !profile.nativeScope) {
+      const rows = JSON.parse(localStorage.getItem("vortx.web.profiles.v1") ?? "null");
+      if (!Array.isArray(rows)) return;
+      const matching = rows.filter(row => row?.id === profile.id);
+      if (matching.length !== 1 || matching[0].kids || matching[0].restricted ||
+          (rows[0]?.id === profile.id) !== profile.owner) return;
+      badge = rows[0]?.badgeAccount;
+      slot = matching[0].recommendationSlot ?? "";
+      // The first account confirmation can grant an existing slot. Library
+      // updates alone never change the rights of an already ungranted viewer.
+      if (event && !(slot === "retired" && event.type === "vortx:addons-changed" &&
+          (event as CustomEvent).detail.libraryOnly === true) && localRecommendationSlot(profile.id) !== slot) return;
+    } else {
+      slot = localRecommendationSlot(profile.id);
+      if (slot === null) return;
+    }
+    return JSON.stringify([revision, account, profile.nativeScope, profile.id,
+      profile.owner, profile.binding, badge, slot]);
+  } catch { return; }
+}
+
+export function viewerRefresh(retire: () => void, installations?: (search: boolean) => string[], reordered?: () => void) {
+  let original: string | undefined;
+  // Hold only opaque identities here. Each captured reader can use only
+  // the transports it started with. Removing and re-adding one rotates its
+  // identity without invalidating older readers that never admitted it.
+  type Roster = Map<string, object>;
+  const grants = new Map<boolean, Roster>();
+  const digest = (urls: string[]) => [...new Set(urls)].map(url => canonicalJSONHashSync(url, "installed-refresh-v1"));
+  const same = (a: Roster, b: string[]) => a.size === b.length && [...a.keys()].every((id, i) => id === b[i]);
+  const issue = (ids: string[], before?: Roster): Roster => new Map(ids.map(id => [id, before?.get(id) ?? {}]));
+  function revalidate() {
+    if (installations) for (const [search, before] of grants) {
+      const now = digest(installations(search));
+      if (same(before, now)) continue;
+      if (!reordered) return false;
+      reordered();
+      grants.set(search, issue(now, before));
+    }
+    return true;
+  }
+  const revoke = () => {
+    original = undefined;
+    grants.clear();
+    retire();
+  };
+  return {
+    capture(profile: Selection, revision: number, account?: string, urls?: string[], search = false) {
+      const now = syncIdentity(profile, revision, account);
+      const stamp = urls && digest(urls);
+      if ((original !== undefined && original !== now) ||
+          (stamp && grants.has(search) && !same(grants.get(search)!, stamp))) revoke();
+      original = now;
+      if (!stamp) return;
+      const held = grants.get(search) ?? issue(stamp);
+      grants.set(search, held);
+      return () => {
+        const active = grants.get(search);
+        return active === held || !!active && [...held].every(([id, token]) => active.get(id) === token);
+      };
+    },
+    changed(event: Event) {
+      try {
+        if (original && typeof CustomEvent !== "undefined" && event instanceof CustomEvent) {
+          const detail = event.detail;
+          const sync = detail && Object.keys(detail).length === 1 &&
+            (event.type === "vortx:profile-changed" ? detail.fromSync === true :
+              event.type === "vortx:addons-changed" && typeof detail.libraryOnly === "boolean");
+          if (sync) {
+            const { session, revision } = sessionOwner();
+            const profile = captionStyleProfile(session?.account.id);
+            if (profile && syncIdentity(profile, revision, session?.account.id, event) === original &&
+                canDisplaySavedPosters(revision) && revalidate()) return;
+          }
+        }
+      } catch { /* A failed read also retires the original grant. */ }
+      revoke();
+    },
+  };
+}
+
 // A visible A → B → A change must retire A's old controls even before a storage event arrives.
 let profileGeneration = 0;
 let observed: string | null = null;
@@ -13,10 +103,11 @@ export function viewerStorageChanged(event: StorageEvent): boolean {
     key?.startsWith("vortx.web.activeProfile.v1.");
 }
 
+const refresh = viewerRefresh(() => profileGeneration++);
 if (typeof window !== "undefined") {
-  window.addEventListener("vortx:profile-changed", () => { profileGeneration++; });
+  window.addEventListener?.("vortx:profile-changed", refresh.changed);
   // Events can arrive after the selection already switched back. Retire before mounted views refresh.
-  window.addEventListener("storage", event => { if (viewerStorageChanged(event)) profileGeneration++; });
+  window.addEventListener?.("storage", event => { if (viewerStorageChanged(event)) profileGeneration++; });
 }
 
 function observe(identity: string | null) {
@@ -48,6 +139,7 @@ export function viewerLocal(namespace: "music" | "player-display" | "view-layout
   }
   const profile = selection();
   if (!profile) return null;
+  refresh.capture(profile, revision, accountId);
   const generation = profileGeneration;
   const generationBound = namespace === "caption-presets" || namespace === "night-sound";
   if ((namespace === "detail-view" || namespace === "episode-choices" || generationBound) && session && !session.dataKey?.length) return null;

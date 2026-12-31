@@ -19,6 +19,26 @@ export function networkOffline(): boolean {
   return globalThis.navigator?.onLine === false || connection()?.type === "none";
 }
 
+// An explicitly requested episode may span both browser and radio events.
+// Only the mounted player may own that wait, and each request wakes once.
+export function whenOnline(signal: AbortSignal, resume: () => void) {
+  const link = connection();
+  const stop = () => {
+    window.removeEventListener("online", check);
+    link?.removeEventListener("change", check);
+    signal.removeEventListener("abort", stop);
+  };
+  const check = () => {
+    if (signal.aborted || networkOffline()) return;
+    stop();
+    resume();
+  };
+  if (signal.aborted) return;
+  window.addEventListener("online", check);
+  link?.addEventListener("change", check);
+  signal.addEventListener("abort", stop, { once:true });
+}
+
 export function watchOffline(stop: () => void) {
   const link = connection();
   const check = () => { if (networkOffline()) stop(); };

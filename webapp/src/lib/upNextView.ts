@@ -71,8 +71,8 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
   function refresh(confirm = false): boolean {
     const clock = !disposed && !dismissed && root.isConnected && actions.clock(confirm);
     if (!clock || !Number.isFinite(clock.position) || !Number.isFinite(clock.duration) || clock.duration <= 0 ||
-        clock.position <= 0 || clock.position > clock.duration + 0.25 ||
-        (!clock.ended && !clock.credits && !nearCredits(clock.position, clock.duration))) return clear();
+        clock.position < 0 || (!clock.interrupted && clock.position === 0) || clock.position > clock.duration + 0.25 ||
+        (!clock.interrupted && !clock.ended && !clock.credits && !nearCredits(clock.position, clock.duration))) return clear();
     const early = clock.interrupted || (clock.ended && clock.position + 0.25 < clock.duration);
     const card = model.read();
     if (!card || (clock.ended && !early && card.autoplay && !held)) return clear();
