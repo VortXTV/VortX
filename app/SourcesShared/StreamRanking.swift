@@ -1258,7 +1258,9 @@ enum StreamRanking {
         }
         var positions: [Copies: [Int]] = [:]
         for (index, row) in ordered.enumerated() {
-            guard let release = row.stream.behaviorHints?.bingeGroup, !release.isEmpty else { continue }
+            // Without a group, the same named team tells equal copies apart from other releases.
+            let group = row.stream.behaviorHints?.bingeGroup ?? ""
+            guard let release = group.isEmpty ? episodeFile(row.stream).teamKey.map({ "team " + $0 }) : group else { continue }
             let pair = pairs[row.offset]
             let key = Copies(source: pair.groupID, addon: pair.addon, release: release,
                              resolution: resolutionRank(row.stream), instant: row.instant, pinned: row.pinned,
@@ -1273,10 +1275,12 @@ enum StreamRanking {
                 // With no previous size, only an explicit clip label can
                 // affect ordering. All the original rows remain selectable.
                 let extra = isEpisodeSupplement(stream, watched: largest)
-                return (index: index, extra: extra, audio: episodeAudioPriority(stream, desired: desiredAudioLanguage))
+                return (index: index, extra: extra, audio: episodeAudioPriority(stream, desired: desiredAudioLanguage),
+                        picture: pictureChange(qualityText(stream), from: hint))
             }.sorted {
                 if $0.extra != $1.extra { return !$0.extra }
                 if $0.audio != $1.audio { return $0.audio > $1.audio }
+                if $0.picture != $1.picture { return $0.picture < $1.picture }
                 return $0.index < $1.index
             }
             for (slot, copy) in zip(slots, copies) { result[slot] = ordered[copy.index].stream }
@@ -3581,6 +3585,18 @@ enum StreamRanking {
         if boundedMatch(text, #"hdr10(?:\+|plus|p)"#) { return "HDR10+" }
         if boundedMatch(text, "hdr10") { return "HDR10" }
         return boundedMatch(text, "(?:dv|dovi)?hdr") ? "HDR" : nil
+    }
+
+    /// How far a copy is from the kind of picture being watched. One team often posts an episode with and without
+    /// HDR or Dolby Vision, and a switch between them makes the screen change mode in the middle of a series.
+    static func pictureChange(_ text: String, from watched: String?) -> Int {
+        guard let watched, !watched.isEmpty else { return 0 }
+        func kind(_ value: String) -> (vision: Bool, range: Bool) {
+            let value = value.lowercased()
+            return (isDolbyVisionDisplay(value), hdrTag(value) != nil || boundedMatch(positiveRangeEvidence(value), "hlg"))
+        }
+        let before = kind(watched), after = kind(text)
+        return (before.vision == after.vision ? 0 : 1) + (before.range == after.range ? 0 : 1)
     }
 
     private static func advertisedHDR(_ text: String) -> Bool {
