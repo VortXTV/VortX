@@ -124,7 +124,8 @@ enum SeriesSubtitleContinuity {
                                            episodeAudioLanguage: String? = nil) -> [String]? {
         // Evaluate the existing audio policy without treating a signs-only track as dialogue.
         var policy = preferences
-        if let episodeAudioLanguage { policy.audioLanguages = [episodeAudioLanguage] }
+        // Preferences that name the viewer's own languages already hold the one heard in this series.
+        if policy.viewerAudioLanguages == nil, let episodeAudioLanguage { policy.audioLanguages = [episodeAudioLanguage] }
         guard fallback == .policy,
               TrackSelector.wantsExternalSubtitle(audio: audio, subtitles: [], preferences: policy) else { return nil }
         let matches = subtitles.filter { track in

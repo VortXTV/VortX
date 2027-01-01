@@ -18,6 +18,7 @@ struct TrackPreferences {
     let rejectTerms: [String]
     var hearing: TrackHearingPreference = .auto
     var originalAudio = false
+    var viewerAudioLanguages: [String]? = nil
 
     static let subtitlesOnlyPreferred = false
     static let current = TrackPreferences(
@@ -114,6 +115,11 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                       subtitles: signs, preferences: foreign, episodeAudioLanguage: "en") == nil &&
                   SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
                       subtitles: signsOnly, preferences: prefs(policy), episodeAudioLanguage: "tr") == ["en"])
+            var listed = prefs(policy, audio: ["tr", "en"])
+            listed.viewerAudioLanguages = ["en"]
+            check("preferences that name the viewer's own languages decide about dialogue themselves",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signsOnly, preferences: listed, episodeAudioLanguage: "tr") == (policy == .always ? ["en"] : nil))
         }
 
         let offers = [sub(1, "zh-Hans", "First"), sub(2, "zh-Hant", "Part.Forced"),

@@ -162,6 +162,28 @@ enum AppleCWSourceChoiceTests {
             check(best([list("C", [uhd, ntb])]) == ntb, "the watched height before a higher one under other names")
             check(best([list("C", [uhd, flux])]) == uhd, "a higher picture of the team before another team")
 
+            // The heard language counts more than the height, and only inside the team or its group.
+            for (team, other) in [("NTb", "NTb"), ("FLUX", "MeM")] {
+                let spoken = file("Example.S01E02.2160p.WEB-DL.ENGLISH.H.264-\(team).mkv", group: "a|1080p", label: "[RD+] 2160p")
+                let silent = file("Example.S01E02.1080p.WEB-DL.H.264-\(other).mkv", group: "a|1080p")
+                check(best([list("B", [spoken, silent])]) == spoken && best([list("B", [silent, spoken])]) == spoken,
+                      "a higher file in the heard language before one without a label: " + team)
+            }
+
+            // Another show with the same numbers, from the watched team.
+            for (name, watched) in [("Example.UK.S01E02", "Example.S01E01"), ("Other.Show.S01E02", "Example.S01E01"), ("Example.1996.S01E02", "Example.2021.S01E01")] {
+                let stranger = file(name + ".1080p.WEB-DL.H.264-NTb.mkv", group: "a|1080p")
+                let right = file((watched.contains("2021") ? "Example.2021" : "Example") + ".S01E02.1080p.WEB-DL.H.264-FLUX.mkv", group: "b|1080p")
+                let last = Last(file: watched + ".1080p.WEB-DL.H.264-NTb.mkv")
+                check(best([list("C", [stranger]), list("B", [right])], last) == right, "the right show before the watched team: " + name)
+                check(best([list("C", [stranger])], last) == (state == .waiting ? nil : stranger), "a name that may be a translation plays at the end: " + name)
+            }
+            let casa = file("La.Casa.de.Papel.S01E02.1080p.WEB-DL.H.264-NTb.mkv", group: "a|1080p")
+            let heist = file("Money.Heist.S01E02.1080p.WEB-DL.H.264-FLUX.mkv", group: "b|1080p")
+            check(best([list("B", [heist]), list("C", [casa])],
+                       Last(file: "La.Casa.de.Papel.S01E01.1080p.WEB-DL.H.264-NTb.mkv", titles: ["Money Heist", "The Great Escape"])) == casa,
+                  "a file named like the watched one belongs to the show, whatever the catalogue calls it")
+
             // One address from two add-ons.
             let plain = "Example.S01E02.1080p.WEB-DL.AAC2.0.mkv"
             let twin = file(plain, group: "b|1080p", path: "twin"), own = file(plain, group: "a|1080p", path: "twin")
@@ -191,10 +213,41 @@ enum AppleCWSourceChoiceTests {
             check(best([flux, german], Last(file: "Example.S01E01.1080p.WEB-DL.GERMAN.mkv", release: "x|1080p", heard: nil)) == german,
                   "also without a team in its name")
 
+            // The watched file had no such label, so one in another language comes after the viewer's own.
+            let english = file("Example.S01E02.1080p.WEB-DL.ENGLISH.H.264-FLUX.mkv", group: "x|1080p")
+            let plain = Last(release: "x|1080p", heard: nil)
+            check(best([german, english], plain, change: first(english)) == english && best([german, flux], plain, change: first(flux)) == flux,
+                  "nothing recorded, and a label in another language comes last")
+            check(best([german], plain) == (state == .waiting ? nil : german), "it still plays when nothing else is there")
+            let germanTeam = file("Example.S01E02.1080p.WEB-DL.GERMAN.H.264-NTb.mkv", group: "q"), strangers = file("Example.S01E02.1080p.WEB-DL.GERMAN.H.264-MeM.mkv", group: "q")
+            check(best([strangers, german, germanTeam], plain, change: first(strangers)) == (state == .waiting ? nil : germanTeam),
+                  "the watched team also goes first among files in another language")
+            let film = file("Example.2020.1080p.WEB-DL.ENGLISH.H.264-FLUX.mkv", group: "x|1080p")
+            let dubbedFilm = file("Example.2020.1080p.WEB-DL.GERMAN.H.264.mkv", group: "x|1080p")
+            check(pick([list("B", [film, dubbedFilm])], after: Last(file: "Example.2020.1080p.WEB-DL.H.264-NTb.mkv", release: "x|1080p", heard: nil, titles: ["Example"]),
+                       state: state, movie: true, resumes: true, change: first(film)) == film, "a film never has a recorded language")
+            let frenchTeam = file("Example.2020.VFF.1080p.WEB-DL.H.264-NTb.mkv", group: "x|1080p"), silentFilm = file("Example.2020.1080p.WEB-DL.H.264-MeM.mkv", group: "q")
+            check(pick([list("B", [frenchTeam, silentFilm])], after: Last(file: "Example.2020.1080p.WEB-DL.H.264-NTb.mkv", release: "x|1080p", heard: nil, titles: ["Example"]),
+                       state: state, movie: true, resumes: true, change: first(frenchTeam)) == silentFilm, "VFF is French there as well")
+
+            // Rows are read in blocks, and the wanted one can stand anywhere.
+            let crowd = (0..<50).map { file("Example.S01E03.1080p.WEB-DL.H.264-FLUX.mkv", group: "y", path: "crowd\($0)") }
+            let wanted = file("Example.S01E02.1080p.WEB-DL.H.264-FLUX.mkv", group: "y")
+            for place in [0, 15, 16, 17, 47, 48, 49, 50] {
+                check(best(Array(crowd[..<place]) + [wanted] + crowd[place...], Last()) == wanted, "the only fitting file at place \(place)")
+            }
+
             // A language in the name of the show is no language of the file.
             let doll = file("Russian.Doll.S01E02.1080p.WEB-DL.H.264-FLUX.mkv", group: "y")
             let dolls = Last(file: "Russian.Doll.S01E01.1080p.WEB-DL.H.264-NTb.mkv", heard: nil, titles: ["Russian Doll", "The Great Escape"])
             check(best([doll], dolls) == doll, "Russian Doll in the viewer's language")
+            for (show, text) in [("The French Dispatch", "The French Dispatch S01E02 1080p"), ("The Italian Job", "The Italian Job\nS01E02 1080p")] {
+                let dotted = show.replacingOccurrences(of: " ", with: ".")
+                let row = file(dotted + ".S01E02." + dotted + ".1080p.WEB-DL.H.264-FLUX.mkv", group: "y", text: text)
+                let before = Last(file: dotted + ".S01E01.1080p.WEB-DL.H.264-NTb.mkv", heard: nil, titles: [show, "The Great Escape"])
+                check(AppleCWCard.namesOnlyOtherLanguages(row), "without the name this file seems to be foreign: " + show)
+                check(best([row], before) == row, "the name of the show is taken out first: " + show)
+            }
 
             // The heard language, then several languages, then none.
             let italian = file("Example.S01E02.1080p.WEB-DL.iTALiAN.H.264-MeM.mkv", group: "z")
@@ -258,6 +311,19 @@ enum AppleCWSourceChoiceTests {
             let running = Last(file: "[SubsPlease] Example - 13 (1080p).mkv", season: 2, release: "s", heard: nil)
             let next = file("[SubsPlease] Example - 14 (1080p).mkv", group: "s")
             check(best([file("[SubsPlease] Example - 02 (1080p).mkv", group: "s"), next], running, season: 2) == next, "a count over all seasons goes on")
+            // A word behind the number does not hide it.
+            for tail in ["ITA", "SUB ITA", "DUAL", "MULTi", "ITA (1080p)", "1080p ITA", "SUB ITA 1080p"] {
+                let before = Last(file: "[MeM] Example - 01 \(tail).mkv", release: "s", heard: nil)
+                let third = file("[MeM] Example - 03 \(tail).mkv", group: "s"), second = file("[MeM] Example - 02 \(tail).mkv", group: "s")
+                check(best([third, second], before) == second && best([third], before) == nil, "the number in front of " + tail)
+            }
+            check(CWInstalledSource.runningNumber("Example - 24 Hours.mkv") == nil && CWInstalledSource.runningNumber("Example - 2 English Men.mkv") == nil,
+                  "a number that starts a title is none")
+            // Such names often say no source. The same team in another language is still the last choice.
+            let italianTeam = Last(file: "[FLUX] Example - 01 (1080p) ITA.mkv", release: "owner", heard: "it")
+            let inEnglish = file("[FLUX] Example - 02 (1080p) ENGLISH.mkv", group: "b"), strange = file("[MeM] Example - 02 (1080p) ENGLISH.mkv", group: "b")
+            check(best([inEnglish], italianTeam) == (state == .waiting ? nil : inEnglish) && best([strange], italianTeam) == nil,
+                  "a numbered file of the watched team in another language plays at the end")
             let open = file("[EMBER] Example - 02 (1080p).mkv", group: "e")
             check(best([open], nil, season: 2) == (state == .waiting ? nil : open) && best([open, wanted], nil, season: 2) == wanted,
                   "a number that leaves the season open comes last")
@@ -298,7 +364,11 @@ enum AppleCWSourceChoiceTests {
                   "a torrent is its hash, its file and the account that is asked")
             check(best([held]) == nil, "a torrent no service is known to hold does not start")
             check(best([held]) { $0.cached = [hash] } == held, "one the service holds does, also with something remembered")
-            check(best([held, ntb]) { $0.cached = [hash] } == ntb, "a link opens sooner")
+            // And it is the same team in another group too.
+            let numbered = Last(file: "[MeM] Example - 01 (1080p).mkv", release: "a|1080p", heard: nil)
+            let sameTeam = file("[MeM] Example - 02 (2160p).mkv", group: "b"), otherTeam = file("[FLUX] Example - 02 (1080p).mkv", group: "a|1080p")
+            check(best([otherTeam, sameTeam], numbered) == sameTeam, "a numbered file of the watched team before another team in its group")
+            check(best([held, ntb]) { $0.cached = [hash] } == ntb && best([held, ntb], nil) { $0.cached = [hash] } == ntb, "a link opens sooner")
             check(best([held]) { $0.cached = [hash]; $0.opensTorrents = false } == nil, "after two that did not open only links are tried")
             for opens in [true, false] {
                 func tired(_ offer: inout AppleCWSourceChoice.Offer) {
@@ -318,10 +388,27 @@ enum AppleCWSourceChoiceTests {
                 check(best([asks, flux], last) { $0.winner = asks } == flux, "a ready link before it")
             }
 
+            // The list's winner does not fit. The links it came with may ask the service instead, others may not.
+            let elsewhere = file("Example.S01E02.1080p.WEB-DL.H.264-MeM.mkv", group: "other", label: "[RD download] 1080p")
+            for label in ["[RD download] 2160p", "Beta 2160p"] {
+                let late = label.contains("download")
+                let third = file("Example.S01E03.2160p.WEB-DL.H.264-FLUX.mkv", group: "d", label: label, hash: late ? nil : hash)
+                let second = late ? asks : file("Example.S01E02.1080p.WEB-DL.ENGLISH.H.264-FLUX.mkv", group: "d", label: "Beta 1080p", hash: hash)
+                check(best([third, second]) { $0.winner = third } == (state == .complete ? second : nil), "the right episode beside the winner: " + label)
+                check(best([third, second]) { $0.winner = third; $0.refused = [AppleCWSourceChoice.request(second)] } == nil, "not when it failed: " + label)
+                check(best([third, elsewhere]) { $0.winner = third } == nil, "nor a file the list did not put first: " + label)
+            }
+
+            // Neither a team nor a group is known. The same ending alone is no proof.
+            let bare = Last(file: "Example.S01E01.1080p.WEB-DL.H.264.mkv", release: nil)
+            let unmarked = file("Example.S01E02.1080p.WEB-DL.H.264.mkv", group: "q", label: "Beta 1080p", hash: hash)
+            check(best([unmarked, flux], bare) == flux, "a ready file before a link that may have to load first")
+
             let marked = file("Example.S01E02.1080p.WEB-DL.H.264-NTb.mkv", group: "a|1080p", label: "Beta 1080p", hash: hash)
             let stranger = file("Example.S01E02.1080p.WEB-DL.H.264-FLUX.mkv", group: "y", label: "Beta 1080p", hash: hash)
             check(best([marked]) == marked, "the watched release plays without a cache mark")
             check(best([stranger]) == nil, "another team without one waits for a better file")
+            check(best([stranger], nil) { $0.winner = stranger } == (state == .waiting ? nil : stranger), "with nothing remembered it plays at the end")
 
             // The list's winner belongs to another episode. The right one from any add-on is better than none.
             let wrong = file("Example.S01E03.2160p.WEB-DL.H.265-FLUX.mkv", group: "w", label: "[RD+] 2160p")

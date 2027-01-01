@@ -2443,6 +2443,26 @@ extension WatchedRelease {
         if let name = Self.memberLeaf(row), Self.bareFilename(name) { return false }
         return !requiresFileProof(row) && admitsPrepared(row, url: url, base: base)
     }
+
+    /// The answer kept for an episode also names the other files of the watched format: another team, or the same
+    /// team under another language list. A plain lasting link to one of them opens from it too.
+    func admitsRetainedSibling(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
+                               season: Int?, episode: Int?, title: String?) -> Bool {
+        guard Self.admitsDirectURL(url), !requiresFileProof(row),
+              let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
+              Self.confirmsEpisode(row, season: target.season, episode: target.episode),
+              let delivery = witnessedDelivery(row, url: url, base: base, watching: current,
+                                               season: season, episode: episode, title: title) else { return false }
+        return delivery == .formatSibling || row.behaviorHints?.bingeGroup != release
+    }
+
+    /// A file of another team, or one that its name or the format's language list gives in another language.
+    func isLastResort(_ row: CoreStream, watching current: CoreStream) -> Bool {
+        if let teamKey, let team = StreamRanking.episodeFile(row).teamKey, team != teamKey { return true }
+        if let confirmedLanguage, StreamRanking.continuityLanguageMismatch(row, desired: confirmedLanguage) { return true }
+        var otherAudio = false
+        return changesOnlyAudio(row, watching: current, otherAudio: &otherAudio) && otherAudio
+    }
 }
 
 extension EpisodeSourceReceipt {
@@ -2583,6 +2603,8 @@ extension EpisodeSourceReceipt {
               let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true) else { return false }
         return proof.admitsRetainedMember(row, url: url, base: reply.id, watching: target.current,
                                           season: target.season, episode: target.episode, title: target.title)
+            || proof.admitsRetainedSibling(row, url: url, base: reply.id, watching: target.current,
+                                           season: target.season, episode: target.episode, title: target.title)
     }
 
     // Shared last check immediately before handing a chosen row to either
@@ -2855,12 +2877,13 @@ extension EpisodeSourceOwner {
         return [provider]
     }
 
+    /// `heard` stands in for the remembered language when the file that plays only has another one.
     func watchedRelease(_ choice: SeriesSourceSticky.Snapshot?, watching current: CoreStream? = nil,
-                        seriesTitle: String? = nil, episodeTitle: String? = nil) -> WatchedRelease? {
+                        seriesTitle: String? = nil, episodeTitle: String? = nil, heard: String? = nil) -> WatchedRelease? {
         guard let choice, isCurrent, SeriesSourceSticky.admits(choice),
               (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return nil }
         return WatchedRelease(installed: installed, profile: choice.profile, installation: choice.installation,
-                              addon: choice.addon, release: choice.bingeGroup, language: choice.audioLanguage,
+                              addon: choice.addon, release: choice.bingeGroup, language: heard ?? choice.audioLanguage,
                               resolution: choice.resolution, measured: choice.measuredResolution,
                               instant: choice.watchedClass.map { $0 == .instant },
                               sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey,
@@ -3140,9 +3163,10 @@ extension EpisodeSourceOwner {
         if selected.isEmpty && !directOnly { return ordinary }
         // Only a file without a group that wins itself may change the choice for the others.
         if settled, selected.first?.streams.contains(where: proof.requiresFileProof) != true { return ordinary }
-        // A file named in another language is a last resort. Ask the add-on before taking one from the kept rows.
-        if cold?.keptWithoutAsking == true, let language = proof.confirmedLanguage,
-           selected.allSatisfy({ $0.streams.allSatisfy { StreamRanking.continuityLanguageMismatch($0, desired: language) } }) { return [] }
+        // A file named in another language or of another team is a last resort. Ask the add-on before taking one
+        // from the kept rows.
+        if cold?.keptWithoutAsking == true,
+           selected.allSatisfy({ $0.streams.allSatisfy { proof.isLastResort($0, watching: current) } }) { return [] }
         // Reuse only the full, unfiltered reply's duplicate and ordering work.
         // Issue still proves ownership, deadline, file, URL, filters and pin.
         if let cold, let choice, let fresh, let rows = selected.first?.streams, !rows.isEmpty {

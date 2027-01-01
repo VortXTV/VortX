@@ -406,7 +406,7 @@ struct CWInstalledSource: Sendable {
     /// watched resolution or better.
     struct Continuity: Sendable {
         let release: String?
-        let language: String?
+        var language: String?
         /// Team and source of the watched file, for an add-on whose release name also says the language.
         var team: String? = nil
         var grade: String? = nil
@@ -624,6 +624,8 @@ struct CWInstalledSource: Sendable {
         guard let filename, !namesEpisode(filename) else { return nil }
         if let field = seasonNumber(filename) { return field.number }
         for form in [#"[ _]\p{Pd}[ _]+[0-9]{1,4}(?=v[0-9]|$|\.(?![0-9])|[ _]*[\[(]|[ _]+(?:[0-9]{3,4}[pi]|4k))"#,
+                     // "Example - 04 SUB ITA.mkv"
+                     #"(?i)[ _]\p{Pd}[ _]+[0-9]{1,4}(?=[ _]+(?:(?:multi|dual|dub(?:bed)?|sub(?:bed|s)?|audio|ita|eng?|jap|jpn?|ger|deu|fre?|fra|vff|vostfr|spa|esp?|lat|por|pt|rus?|kor|hin|ara|pol|tur|italian|english|japanese|german|french|spanish|portuguese|russian|korean|hindi|arabic|polish|turkish)[ _+&.-]*)+(?:$|[\[(]|(?:mkv|mp4|avi|m4v|webm|ts)$|[0-9]{3,4}[pi]|4k))"#,
                      #"[ _]\p{Pd}[ _]+[0-9]{1,3}(?=[ _]+\p{Pd}[ _])"#] {
             if let field = filename.range(of: form, options: .regularExpression) { return Int(filename[field].filter(\.isNumber)) }
         }
@@ -1401,7 +1403,9 @@ enum AppleCWSourceResolver {
                 let files = Set(offered.flatMap(\.streams).flatMap { row -> [String] in
                     row.isUsenet ? row.usenetURLs : row.isTorrent ? [row.infoHash?.lowercased()].compactMap { $0 } : []
                 })
-                if !files.isSubset(of: checkedFiles) {
+                // One question can take eight seconds. Near the end the files that are known already have to do.
+                if !files.isSubset(of: checkedFiles),
+                   checkedFiles.isEmpty || ContinuousClock.now < deadline - .milliseconds(3_500) {
                     checkedFiles.formUnion(files)
                     await cache.refreshForContinueWatching(from: offered)
                     guard stillCurrent(), owns(), admitted(), exactFrame() else { return nil }
@@ -1500,7 +1504,8 @@ enum AppleCWSourceResolver {
             // The chooser has read the episode and the height of its own file, also when a server picked another edition.
             guard AppleCWCard.acceptsMedia(stream, episode: target.episode),
                   AppleCWCard.meetsHistoryFloor(stream, floor: floor, remembered: firstOffer == nil
-                      && (selectedOrigin != nil || watched.release != nil && stream.behaviorHints?.bingeGroup == watched.release))
+                      && (selectedOrigin != nil || chooser.isSameFile(stream)
+                          || watched.release != nil && stream.behaviorHints?.bingeGroup == watched.release))
             else {
                 if goesOn(without: proposed) { continue }
                 return nil
@@ -1547,6 +1552,11 @@ enum AppleCWSourceResolver {
                                            filename: stream.behaviorHints?.filename),
                   servers.admits(stream, for: serverTarget, url: url) else {
                 ref?.nativeUsenetLease?.close()
+                // The service made the link and only the list moved meanwhile. The newer list chooses again.
+                if ref != nil, !publicationIsCurrent(), stillCurrent(), owns(), admitted(), exactFrame() {
+                    list.selectionUpdates.published()
+                    continue
+                }
                 if goesOn(without: proposed) { continue }
                 return nil
             }

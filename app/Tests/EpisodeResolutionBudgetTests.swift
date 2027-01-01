@@ -79,7 +79,7 @@ import Foundation
             precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
             precondition(source.components(separatedBy: "ifExhausted: {").count - 1 == expected)
             precondition(source.components(separatedBy: "recoverDirectNext(v, choice: choice, rank: rank)").count - 1 == expected)
-            precondition(source.components(separatedBy: "answeredFromPreparation: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "reusesAnswer: {").count - 1 == expected)
             precondition(source.components(separatedBy: "keptWithoutAsking: {").count - 1 == expected)
             precondition(source.components(separatedBy: "returnToPrepared: {").count - 1 == expected)
             precondition(source.components(separatedBy: "isUnanswered: {").count - 1 == expected)
@@ -156,21 +156,21 @@ import Foundation
         let opening = EpisodeResolutionBudget(episodeID: "episode2", origin: .sourceRecovery, now: 100)
         let sibling = await recovery(opening, audioRetry: true)
         precondition(sibling?.candidates == ["direct"] && recoveredListings == [1])
-        // Rows kept from preparation spent no question. Without a usable one the add-on is asked.
+        // Rows an earlier answer left spent no question. Without a usable one the add-on is asked.
         for (kept, usable, listings) in [(true, 2, 2), (false, 2, 1), (true, 1, 1)] {
             var listing = 0
             let result: Pick? = await opening.collectRanked(firstDeadline: 125, refindEnabled: { false },
                 isCurrent: { true }, now: { 120 }, verifiedMemberRetry: true,
-                answeredFromPreparation: { kept && listing == 1 }) { deadline, refind in
+                reusesAnswer: { kept && listing == 1 }) { deadline, refind in
                 listing += 1
                 precondition(refind == (listing == 2) && deadline == (refind ? 155 : 125),
-                             "40 seconds for a slow add-on, within the time that is left to open a file")
+                             "the time a slow add-on needs, within what is left to open a file")
                 return (listing, listing == usable ? ["copy"] : [])
             }
             precondition(listing == listings && result?.candidates == (usable == listings ? ["copy"] : []))
         }
         // The watched add-on alone may be slow from the first question on, a list of many add-ons settles as before.
-        precondition(opening.firstDeadline(window: 25, asksWatchedAlone: true) == 140 && opening.firstDeadline(window: 25, asksWatchedAlone: false) == 125)
+        precondition(opening.firstDeadline(window: 25, asksWatchedAlone: true) == 150 && opening.firstDeadline(window: 25, asksWatchedAlone: false) == 125)
         for origin in [EpisodeResolutionBudget.Origin.automatic, .sourceRecovery] {
             let budget = EpisodeResolutionBudget(episodeID: "episode2", origin: origin, now: 100)
             var clock = 100.0, asked: [TimeInterval] = []
@@ -182,7 +182,7 @@ import Foundation
                 clock = min(clock + 32, deadline)
                 return (asked.count, found ? ["copy"] : [])
             }
-            precondition(asked == [140] && slow?.candidates == ["copy"] && clock == 132, "an add-on that needs 32 seconds is waited for")
+            precondition(asked == [150] && slow?.candidates == ["copy"] && clock == 132, "an add-on that needs 32 seconds is waited for")
         }
         // A silent add-on gets one more question while there is time, whatever was kept before. An answer ends it.
         for (kept, silent, clock, limits) in [(false, [1], 120.0, [125, 155]), (false, [1, 2], 120, [125, 155]), (false, [], 120, [125]),
@@ -191,7 +191,7 @@ import Foundation
             var asked: [TimeInterval] = []
             let result: Pick? = await opening.collectRanked(firstDeadline: 125, refindEnabled: { false },
                 isCurrent: { true }, now: { clock }, verifiedMemberRetry: true,
-                answeredFromPreparation: { kept && asked.count == 1 }, isUnanswered: { silent.contains(asked.count) }) { deadline, _ in
+                reusesAnswer: { kept && asked.count == 1 }, isUnanswered: { silent.contains(asked.count) }) { deadline, _ in
                 asked.append(deadline)
                 return (asked.count, [])
             }

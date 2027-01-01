@@ -41,8 +41,9 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
     static let preferredUsenetSeconds: TimeInterval = 35
     static let fallbackSeconds: TimeInterval = 8
     static let admissionSeconds: TimeInterval = 2
-    /// A large add-on was seen to need 32 seconds for one episode.
-    static let slowAnswerSeconds: TimeInterval = 40
+    /// A large add-on was seen to need 32 seconds for one episode. When its first question got lost, the second one
+    /// starts after 25 seconds and gets as long.
+    static let slowAnswerSeconds: TimeInterval = 50
     static let maximumDuration = SourceSettlementPolicy.maximumWait
         + preferredUsenetSeconds + fallbackSeconds + admissionSeconds
     @TaskLocal static var current: EpisodeResolutionBudget?
@@ -84,7 +85,7 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         verifiedMemberRetry: Bool = false,
         verifiedSelection: Bool = false,
-        answeredFromPreparation: () -> Bool = { false },
+        reusesAnswer: () -> Bool = { false },
         keptWithoutAsking: () -> Bool = { false },
         returnToPrepared: () -> Bool = { false },
         isUnanswered: () -> Bool = { false },
@@ -106,9 +107,9 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
                 guard let kept = await collect(candidateDeadline, false), !Task.isCancelled, isCurrent() else { return nil }
                 return kept.candidates.isEmpty ? ifExhausted() ?? answer : kept
             }
-            // Ask the add-on when nothing of the kept answer fits, and once more when it was silent: it often goes on
+            // Ask the add-on when nothing of an earlier answer fits, and once more when it was silent: it often goes on
             // with its search and answers the second question at once. It gets the time it needs.
-            var answer = first, questions = isUnanswered() || !answeredFromPreparation() ? 1 : 0
+            var answer = first, questions = isUnanswered() || !reusesAnswer() ? 1 : 0
             while questions < 2, questions == 0 || isUnanswered() {
                 let current = now()
                 let deadline = min(current + max(firstDeadline - startedAt, Self.slowAnswerSeconds),

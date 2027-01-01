@@ -39,9 +39,12 @@ struct AppleCWSourceChoice: Sendable {
     private enum Tier: CaseIterable { case pinned, sure, unsure }
 
     private enum Step: CaseIterable {
-        case sameFile, ownServer, teamInGroupAtHeight, teamInGroup, teamAtHeight, team, release, groupAtHeight, group, any
+        case sameFile, ownServer, teamInGroup, team, release, group, any
 
-        var namesTeam: Bool { [.teamInGroupAtHeight, .teamInGroup, .teamAtHeight, .team].contains(self) }
+        var namesTeam: Bool { self == .teamInGroup || self == .team }
+
+        /// Whether files at the watched height go before higher ones. The language counts more than the height.
+        var heights: [Bool] { namesTeam || self == .group ? [true, false] : [false] }
 
         /// The languages to try, best first. Two stands for a file in the heard language alone, one for a file that has
         /// it among several, zero for every file.
@@ -65,6 +68,12 @@ struct AppleCWSourceChoice: Sendable {
     private let size: Int64
     private let count: CWInstalledSource.EpisodeCount
     private let namedLikeClip: Bool
+    private let show: String?
+    private let watchedWords: [String]?
+    private let saved: LastStreamStore.Entry?
+    private let viewerLanguages: [String]
+    /// The watched file is labelled with another language than the viewer's own, or nothing is known of its name.
+    private let watchedInOtherLanguage: Bool
     // Reading the episode and the languages of every row of a long list takes seconds, so each answer is kept for the
     // whole press. An add-on that answers late only brings its own rows.
     private var teams: [String: Bool] = [:]
@@ -86,6 +95,14 @@ struct AppleCWSourceChoice: Sendable {
         namedLikeClip = watched.titles.contains {
             $0.range(of: CWInstalledSource.clipWords, options: .regularExpression) != nil
         }
+        show = episode == nil ? nil : watched.titles.first
+        watchedWords = CWPlayedRelease.seriesWords(in: saved?.sourceRow?.filename)
+        self.saved = saved
+        let languages = TrackPreferences.current.audioLanguages
+        viewerLanguages = languages
+        watchedInOtherLanguage = saved?.sourceRow?.stream(["url": "https://watched.invalid/"]).map {
+            Self.namesOnlyOther(than: languages, $0, watched)
+        } ?? true
     }
 
     /// Answers away from the main actor, so that a long list never holds the screen.
@@ -125,32 +142,61 @@ struct AppleCWSourceChoice: Sendable {
                 group.streams.lazy.filter { SourcePinStore.matches($0, addon: group.addon, groupID: group.id, pin: pin) }.map(Self.key)
             })
         } ?? []
+        if let row = await best(of: rows, pinned: pinned, waits: offer.waits) { return row }
+        // Nothing else is left and nobody else answers. The list's winner may ask a service for the file. When it is
+        // another episode or did not open, the other links it came with may do the same. With nothing remembered, no
+        // add-on is worth more waiting, but what only asks the service to fetch the file still is.
+        guard let winner = offer.winner, offer.isComplete || (!remembers && !offer.waits) else { return nil }
+        let asking = [winner].filter { offer.permits($0) && meetsFloor($0, twins: twins) }
+        for found in [asking, links(beside: winner, in: offer, twins: twins)] {
+            let rows = (offer.isComplete ? found : found.filter {
+                $0.url != nil && !$0.isTorrent && !$0.isUsenet && !StreamRanking.deniesInstant($0, StreamRanking.signature($0))
+            }).map { Entry(row: $0, key: Self.key($0), isInGroup: isInGroup($0, twins: twins)) }
+            if let row = await best(of: rows, pinned: pinned, waits: offer.waits) { return row }
+        }
+        return nil
+    }
+
+    private mutating func best(of rows: [Entry], pinned: Set<String>, waits: Bool) async -> CoreStream? {
         let largest = rows.map { $0.row.behaviorHints?.videoSize ?? 0 }.max() ?? 0
         let sortsLanguages = watched.language != nil && pin == nil && !SourcePreferences.reading.useAddonOrder
-
-        for tier in Tier.allCases where !(tier == .pinned && pinned.isEmpty) && !(tier == .unsure && offer.waits) {
+        for tier in Tier.allCases where !(tier == .pinned && pinned.isEmpty) && !(tier == .unsure && waits) {
             let rows = tier == .pinned ? rows.filter { pinned.contains($0.key) } : rows
             let wanted = tier == .unsure ? Standing.unsure : .sure
             for step in Step.allCases {
                 for language in step.languages where language == 0 || sortsLanguages {
-                    let row = await first(in: rows, step, language: language) { choice, entry in
-                        choice.standing(of: entry.row, largest: largest) == wanted
-                            && (step == .sameFile || !choice.isForeign(entry.row))
+                    for atHeight in step.heights where !atHeight || floor > 0 {
+                        let rows = atHeight ? rows.filter { StreamRanking.episodeFile($0.row).height == floor } : rows
+                        let row = await first(in: rows, step, language: language) { choice, entry in
+                            choice.standing(of: entry.row, largest: largest) == wanted
+                                && (step == .sameFile || !choice.isForeign(entry.row))
+                        }
+                        if let row { return row }
                     }
-                    if let row { return row }
                 }
             }
-            guard tier != .pinned, !offer.waits else { continue }
-            let last = await first(in: rows.filter { permitsForeign($0.row) }, .any, language: 0) { choice, entry in
-                choice.standing(of: entry.row, largest: largest) == wanted
+            guard tier != .pinned, !waits else { continue }
+            let foreign = rows.filter { permitsForeign($0.row) }
+            for step in Step.allCases {
+                let last = await first(in: foreign, step, language: 0) { choice, entry in
+                    choice.standing(of: entry.row, largest: largest) == wanted
+                }
+                if let last { return last }
             }
-            if let last { return last }
         }
-        // Nothing else is left and nobody else answers. The list's winner may ask a service for the file.
-        guard offer.isComplete, let winner = offer.winner, offer.permits(winner),
-              meetsFloor(winner, twins: twins), standing(of: winner, largest: largest) != .wrong,
-              !isForeign(winner) || permitsForeign(winner) else { return nil }
-        return winner
+        return nil
+    }
+
+    /// The links that the list's winner came with, from the same add-on and group, best first.
+    private func links(beside winner: CoreStream, in offer: Offer, twins: Set<String>) -> [CoreStream] {
+        let key = Self.key(winner), release = winner.behaviorHints?.bingeGroup
+        return StreamRanking.rankedCandidates(offer.groups.compactMap { group in
+            guard group.streams.contains(where: { Self.key($0) == key }) else { return nil }
+            return CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
+                $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.behaviorHints?.bingeGroup == release
+                    && offer.permits($0) && meetsFloor($0, twins: twins)
+            })
+        }, continuity: quality, pin: pin, debridCachedHashes: offer.cached)
     }
 
     /// Whatever opens at once, best first: the winner, then links and server files, then torrents a service holds.
@@ -166,8 +212,10 @@ struct AppleCWSourceChoice: Sendable {
                 return row.infoHash.map { offer.cached.contains($0.lowercased()) } == true
             }
             guard row.url != nil, !row.isUsenet else { return false }
+            // Without a team and a group the ending of a name alone is no proof.
             return StreamRanking.isCachedSource(row)
-                || (isOwn(row) && !StreamRanking.deniesInstant(row, StreamRanking.signature(row)))
+                || (watched.team != nil || isInGroup(row, twins: twins)) && isOwn(row)
+                    && !StreamRanking.deniesInstant(row, StreamRanking.signature(row))
         }
         let ranked = StreamRanking.rankedCandidates(offer.groups.map { group in
             CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
@@ -185,7 +233,7 @@ struct AppleCWSourceChoice: Sendable {
         AppleCWCard.meetsHistoryFloor(row, floor: floor, remembered: isInGroup(row, twins: twins) || isSameFile(row))
     }
 
-    private func isSameFile(_ row: CoreStream) -> Bool {
+    func isSameFile(_ row: CoreStream) -> Bool {
         sameFile.map { $0 == row.behaviorHints?.filename?.lowercased() } ?? false
     }
 
@@ -235,7 +283,14 @@ struct AppleCWSourceChoice: Sendable {
     }
 
     private func isTeam(_ row: CoreStream) -> Bool {
-        remembers && (teams[Self.key(row)] ?? watched.isWatchedTeam(row, after: watchedFile))
+        remembers && (teams[Self.key(row)] ?? (watched.isWatchedTeam(row, after: watchedFile) || isTeamWithoutGrade(row)))
+    }
+
+    /// Files with a running number often say no source, so the same team has to do.
+    private func isTeamWithoutGrade(_ row: CoreStream) -> Bool {
+        guard let team = watched.team, watched.grade == nil else { return false }
+        let file = StreamRanking.episodeFile(row)
+        return file.teamKey == team && file.grade == nil
     }
 
     private func isOwn(_ row: CoreStream) -> Bool {
@@ -243,16 +298,12 @@ struct AppleCWSourceChoice: Sendable {
     }
 
     private func belongs(_ entry: Entry, to step: Step) -> Bool {
-        func isAtHeight() -> Bool { floor > 0 && StreamRanking.episodeFile(entry.row).height == floor }
         switch step {
         case .sameFile: return isSameFile(entry.row)
         case .ownServer: return entry.row.mediaServerSelectionID != nil && entry.isInGroup
-        case .teamInGroupAtHeight: return entry.isInGroup && isTeam(entry.row) && isAtHeight()
         case .teamInGroup: return entry.isInGroup && isTeam(entry.row)
-        case .teamAtHeight: return isTeam(entry.row) && isAtHeight()
         case .team: return isTeam(entry.row)
         case .release: return remembers && watched.isWatchedRelease(entry.row)
-        case .groupAtHeight: return entry.isInGroup && isAtHeight()
         case .group: return entry.isInGroup
         case .any: return true
         }
@@ -270,17 +321,39 @@ struct AppleCWSourceChoice: Sendable {
         return Verdict(standing: standing, isForeign: standing != .wrong && namesAnotherLanguage(row))
     }
 
-    /// What was watched is measured by the language that was heard. An unknown one refuses nothing of it.
+    /// What was watched is measured by the language that was heard. When that is unknown, a label in another language
+    /// than the viewer's own counts against a file unless the watched file had one too.
     private func namesAnotherLanguage(_ row: CoreStream) -> Bool {
         watched.language != nil ? watched.namesAnotherLanguage(row)
-            : !isOwn(row) && AppleCWCard.namesOnlyOtherLanguages(row, named: watched)
+            : !(watchedInOtherLanguage && isOwn(row)) && Self.namesOnlyOther(than: viewerLanguages, row, watched)
+    }
+
+    private static func namesOnlyOther(than languages: [String], _ row: CoreStream, _ watched: CWInstalledSource.Continuity) -> Bool {
+        !languages.isEmpty && languages.allSatisfy {
+            var heard = watched
+            heard.language = $0
+            return heard.namesAnotherLanguage(row)
+        }
     }
 
     func isForeign(_ row: CoreStream) -> Bool { verdict(on: row).isForeign }
 
     /// Another team in another language stays refused as long as the heard language is known.
     private func permitsForeign(_ row: CoreStream) -> Bool {
-        !remembers || watched.language == nil || watched.isWatchedRelease(row)
+        !remembers || watched.language == nil || watched.isWatchedRelease(row) || isTeamWithoutGrade(row)
+    }
+
+    /// Whether the file is named like the show or like the file that was watched. Another show, or a remake from another
+    /// year, can come from the same team with the same episode number. A name without a label for the episode says nothing.
+    private func namesShow(_ row: CoreStream) -> Bool {
+        guard let show, let words = CWPlayedRelease.seriesWords(in: row.behaviorHints?.filename),
+              words != watchedWords, !isSameFile(row) else { return true }
+        var text = LastStreamStore.Entry.SourceRow(row)
+        text.name = nil
+        text.description = nil
+        return text.stream(["url": "https://name.invalid/"]).map {
+            StreamRanking.perFileSeries($0, title: show, required: false, watchedYear: CWInstalledSource.seriesYear(watchedFile))
+        } != false || CWInstalledSource.spellsSeries(row, as: saved, installation: "")
     }
 
     private func standing(of row: CoreStream, largest: Int64) -> Standing {
@@ -301,6 +374,6 @@ struct AppleCWSourceChoice: Sendable {
         let filed = CWInstalledSource.isFiled(row, underSeason: episode.season)
         if !filed, count.dropsSeason(row), isTeam(row) { return .wrong }
         return !filed && (count.dropsSeason(row) || count.leavesSeasonOpen(row)) || count.isInOtherSeason(row)
-            || count.isUnclear(row) || count.isGuess(row) ? .unsure : .sure
+            || count.isUnclear(row) || count.isGuess(row) || !namesShow(row) ? .unsure : .sure
     }
 }

@@ -126,7 +126,7 @@ struct NextEpisodePreloadPolicyTests {
             expect(advance.components(separatedBy: "nextVideo.take(").first?.contains("nextVideo.beginAdvance(") == true
                    && advance.contains(path.contains("SourcesTV") ? "guard !conflictingURLs.contains(url)" : "!conflictingURLs.contains(es.url)"),
                    "cold advance snapshots the conflict before take and rejects the final matching URL")
-            let retry = source.components(separatedBy: "private func nextUntriedStream()").last?
+            let retry = source.components(separatedBy: "private func nextUntriedStream(heard: String?)").last?
                 .components(separatedBy: "\n    }").first ?? ""
             expect(retry.contains("nextVideo.rejectedSources(") && retry.contains("!conflictingURLs.contains(url)"),
                    "ordinary hops check the same episode refusal on fresh listings")

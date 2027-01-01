@@ -382,6 +382,8 @@ struct TVPlayerView: View {
     @State private var incomingAudioInventoryWaitTask: Task<Void, Never>?
     @State private var incomingAudioHold = EpisodeAudioHold()
     @State private var committedEpisodeAudio: EpisodeSourceOwner.AudioAdmission?
+    /// Set while a copy goes on in the language of the file it replaces instead of the remembered one.
+    @State private var copyAudio: (videoID: String?, language: String)?
     @State private var languageRejectedEpisodeID: String?
     @State private var languageRejectedStreams: Set<String> = []
     @State private var resumeAfterLanguageRetry = false
@@ -396,6 +398,7 @@ struct TVPlayerView: View {
               explicit || (observedAudioLanguage == nil && pendingAdvance == nil &&
                            incomingEpisodeChoice?.audioLanguage == nil) else { return }
         observedAudioLanguage = language
+        if explicit { copyAudio = nil }
         let old = continuityChoice
         SeriesSourceSticky.recordAudio(seriesKey: key, language: language)
         if old != continuityChoice {
@@ -583,7 +586,8 @@ struct TVPlayerView: View {
         guard let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice),
               choice.installation == mountedInstallation,
               let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current,
-                                                       episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle) else {
+                                                       episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle,
+                                                       heard: copyLanguage) else {
             coordinator.player?.pause()
             incomingAudioHold.finish()
             retireSceneCare()
@@ -7767,6 +7771,25 @@ struct TVPlayerView: View {
 
     private func nextUntriedStream() -> CoreStream? {
         guard BadSourceAutoRetrySetting.isEnabled() else { return nil }
+        return nextUntriedStream(heard: nil) ?? playedOtherLanguage.flatMap { nextUntriedStream(heard: $0) }
+    }
+
+    /// The file that plays may only have another language than the remembered one. A copy of it goes on in that
+    /// language, and the remembered one stays for the next episode.
+    private var playedOtherLanguage: String? {
+        guard pendingAdvance == nil, seriesItemAnchored, !SourcePreferences.reading.preferredAudioOnly,
+              let playing = captureSelectedAudioChoice().flatMap({ BingeAudioContinuityPolicy.canonical($0.language) }),
+              let key = seriesStickyKey, let remembered = SeriesSourceSticky.currentSnapshot(for: key).audioLanguage,
+              BingeAudioContinuityPolicy.canonical(remembered) != playing else { return nil }
+        return playing
+    }
+
+    /// The language that copy is opened for.
+    private var copyLanguage: String? {
+        pendingAdvance == nil && copyAudio?.videoID == (curMeta ?? meta)?.videoId ? copyAudio?.language : nil
+    }
+
+    private func nextUntriedStream(heard: String?) -> CoreStream? {
         // This synchronous recovery path never resolves a debrid hash. A cached hash's fallback
         // URL would open the local torrent engine, even if the same row just played over HTTPS.
         let mountedInstant = currentTorrentHash == nil && (currentStream?.isTorrent != true || curIsTorrent == false)
@@ -7774,7 +7797,7 @@ struct TVPlayerView: View {
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return nil }
         let choice = SeriesSourceSticky.currentSnapshot(for: key)
         guard origin.installation == choice.installation, currentStream?.behaviorHints?.bingeGroup == choice.bingeGroup,
-              let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice) else { return nil }
+              let proof = EpisodeSourceOwner(core: core, account: account).watchedRelease(choice, heard: heard) else { return nil }
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
         let conflictingURLs = nextVideo.rejectedSources(episode: target?.videoId)
@@ -7786,7 +7809,7 @@ struct TVPlayerView: View {
                                     matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
-                  !StreamRanking.continuityLanguageMismatch(s, desired: choice.audioLanguage),
+                  !StreamRanking.continuityLanguageMismatch(s, desired: heard ?? choice.audioLanguage),
                   let url = playableURL(for: s) else { return false }
             return url != curURL && !exhaustedURLs.contains(url) && !conflictingURLs.contains(url)
                 && EpisodeRedirectVeto.permits(s.url, excluding: conflictingURLs)
@@ -7806,18 +7829,18 @@ struct TVPlayerView: View {
                     StreamRanking.resolutionTierStep(StreamRanking.resolutionRank(s)) >= floorStep
                 })
             }
-            if let hit = failoverPick(capped, choice: choice, keepInstant: keepInstant) { return hit }
+            if let hit = failoverPick(capped, choice: choice, heard: heard, keepInstant: keepInstant) { return hit }
         }
-        return failoverPick(remaining, choice: choice, keepInstant: keepInstant)
+        return failoverPick(remaining, choice: choice, heard: heard, keepInstant: keepInstant)
     }
 
     /// Rank only the same-installation, same-release rows admitted by the current mount.
-    private func failoverPick(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot,
+    private func failoverPick(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Snapshot, heard: String?,
                               keepInstant: Bool) -> CoreStream? {
         return StreamRanking.rankedCandidates(
             groups, continuity: curHint, binge: curBinge, pin: sourcePin,
             sticky: choice.source, stickyAuthoritative: false, preserveChosenRelease: true,
-            desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
+            desiredAudioLanguage: heard ?? choice.audioLanguage, qualityFloor: choice.resolution,
             keepInstantSource: keepInstant, strictEpisode: true,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
             debridCachedHashes: debridCachedHashes
@@ -8027,6 +8050,7 @@ struct TVPlayerView: View {
         )
         guard let key = seriesStickyKey else { return false }
         let recoveryChoice = SeriesSourceSticky.currentSnapshot(for: key)
+        let otherLanguage = nextUntriedStream(heard: nil) == nil ? playedOtherLanguage : nil
         guard let selectedBase = WatchedRelease.engineBase(
             for: stream, groups: currentSourceGroups, profile: recoveryChoice.profile,
             selectedInstallation: recoveryChoice.installation
@@ -8044,6 +8068,7 @@ struct TVPlayerView: View {
             return false
         }
         incomingEpisodeChoice = recoveryChoice
+        copyAudio = otherLanguage.map { ((curMeta ?? meta)?.videoId, $0) }
         exhaustedURLs = tried
         sourceHops = hops
         resumeSeconds = resume
@@ -17117,7 +17142,7 @@ struct TVPlayerView: View {
                 refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
                 isCurrent: admitted, verifiedMemberRetry: handoff.directNext?.rejected.isEmpty == false,
                 verifiedSelection: handoff.directNext?.selectedByViewer == true,
-                answeredFromPreparation: { handoff.answeredFromPreparation },
+                reusesAnswer: { handoff.reusesAnswer },
                 keptWithoutAsking: { handoff.keptWithoutAsking }, returnToPrepared: { handoff.returnToPrepared() },
                 isUnanswered: { handoff.isUnanswered },
                 ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },

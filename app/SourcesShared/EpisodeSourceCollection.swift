@@ -217,6 +217,8 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     private(set) var keptWithoutAsking = false
     /// The add-on was asked for this opening and sent nothing in time.
     private(set) var isUnanswered = false
+    /// The rows now offered are what an earlier answer left. The add-on was not asked for this opening yet.
+    private(set) var reusesAnswer = false
 
     /// Never fills the panel and never counts as this advance's own reply until a retry takes it.
     func keepPrepared(_ group: CoreStreamSourceGroup?, seriesID: String) {
@@ -237,6 +239,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         prepared?.retries += 1
         if unanswered { prepared?.unanswered = true }
         answeredFromPreparation = true
+        reusesAnswer = true
         keptWithoutAsking = !unanswered && !kept.unanswered
         return kept.group
     }
@@ -290,6 +293,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
               provider.videoID == videoID, provider.source.base == reply.group.id,
               ProcessInfo.processInfo.systemUptime < reply.deadline else { return nil }
         acceptWatched(reply.group, seriesID: seriesID, provider: provider, deadline: reply.deadline)
+        reusesAnswer = true
         return reply.group
     }
     fileprivate var panelReads: EpisodeSourceCollection.PanelReads?
@@ -304,6 +308,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         answeredFromPreparation = false
         keptWithoutAsking = false
         isUnanswered = false
+        reusesAnswer = false
         self.groups = groups
         panelReads = nil
         pending = nil
@@ -319,6 +324,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         answeredFromPreparation = false
         keptWithoutAsking = false
         isUnanswered = false
+        reusesAnswer = false
         panelReads = nil
         groups = EpisodeSourceCollection.displayGroups([group])
         pending = (seriesID, provider, group, deadline)
@@ -460,6 +466,7 @@ enum EpisodeSourceCollection {
                         indexSeasonFallback: Int? = nil, defaultVideoID: String? = nil,
                         providers: [EpisodeSourceProvider], wantedAddon: String?,
                         deadline: TimeInterval, isSignedIn: Bool, purpose: Purpose = .all, refind: Bool = false,
+                        patience: TimeInterval = NextEpisodePreparationBudget.foregroundWantedAddonFetchBudget,
                         fetch: Fetch? = nil,
                         fetchMetadata: MetadataFetch? = nil,
                         isCurrent: () -> Bool) async -> [CoreStreamSourceGroup]? {
@@ -491,7 +498,7 @@ enum EpisodeSourceCollection {
                 }
                 async let selection = rawGroups(providers: [watched], episodeID: videoID, wantedAddon: wantedAddon,
                     deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
-                    wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
+                    wantedAddonReserve: 0, prior: nil, owner: handoff?.owner, patience: patience, fetch: fetch, fetchMetadata: fetchMetadata)
                 // Only a demanded advance with an owned picker can use spare native slots.
                 // Keep auxiliary sources and any subsequent wave behind the player's normal
                 // presentation fence. These replies never participate in automatic selection.
@@ -525,7 +532,9 @@ enum EpisodeSourceCollection {
         }
         let prior: CoreStreamSourceGroup?
         let reads: PanelReads?
+        let owner: EpisodeSourceOwner?
         if case .remaining(let handoff) = purpose {
+            owner = handoff?.owner
             let started = handoff?.panelReads
             let reply = handoff?.takeWatched(seriesID: seriesID, videoID: videoID, providers: exactProviders)
             prior = refind ? nil : reply
@@ -537,6 +546,7 @@ enum EpisodeSourceCollection {
                 reads = nil
             }
         } else {
+            owner = nil
             prior = nil
             reads = nil
         }
@@ -553,7 +563,8 @@ enum EpisodeSourceCollection {
         let auxiliaryDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait)
         async let raw = rawGroups(providers: exactProviders, episodeID: videoID, wantedAddon: wantedAddon,
                                  deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
-                                 wantedAddonReserve: 0, prior: prior, reads: reads, fetch: fetch, fetchMetadata: fetchMetadata)
+                                 wantedAddonReserve: 0, prior: prior, reads: reads, owner: owner, patience: patience,
+                                 fetch: fetch, fetchMetadata: fetchMetadata)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
@@ -694,16 +705,19 @@ enum EpisodeSourceCollection {
                           attemptSequence: Int = 1,
                           fetchBudget: TimeInterval = NextEpisodePreparationBudget.addonFetchBudget,
                           wantedAddonReserve: TimeInterval? = NextEpisodePreparationBudget.wantedAddonResolutionReserve,
+                          patience: TimeInterval = NextEpisodePreparationBudget.foregroundWantedAddonFetchBudget,
                           fetch: Fetch? = nil,
                           fetchMetadata: MetadataFetch? = nil) async -> [CoreStreamSourceGroup] {
         await rawGroups(providers: providers, episodeID: episodeID, wantedAddon: wantedAddon, deadline: deadline,
                         attemptSequence: attemptSequence, fetchBudget: fetchBudget, wantedAddonReserve: wantedAddonReserve,
-                        prior: nil, fetch: fetch, fetchMetadata: fetchMetadata)
+                        prior: nil, patience: patience, fetch: fetch, fetchMetadata: fetchMetadata)
     }
 
     private static func rawGroups(providers: [EpisodeSourceProvider], episodeID: String, wantedAddon: String?,
                                   deadline: TimeInterval, attemptSequence: Int, fetchBudget: TimeInterval,
                                   wantedAddonReserve: TimeInterval?, prior: CoreStreamSourceGroup?, reads: PanelReads? = nil,
+                                  owner: EpisodeSourceOwner? = nil,
+                                  patience: TimeInterval = NextEpisodePreparationBudget.foregroundWantedAddonFetchBudget,
                                   fetch: Fetch?, fetchMetadata: MetadataFetch?) async -> [CoreStreamSourceGroup] {
         let started = ProcessInfo.processInfo.systemUptime
         let untilDeadline = deadline - ProcessInfo.processInfo.systemUptime
@@ -744,21 +758,33 @@ enum EpisodeSourceCollection {
         for request in work {
             if window != nil && request.providerIndex == wantedIndex { windowWork.append(request) } else { batchWork.append(request) }
         }
-        let perform: @Sendable (ResourceWork, TimeInterval) async -> Reply = { (request: ResourceWork, timeout: TimeInterval) async -> Reply in
-            if let reads {
+        let perform: @Sendable (ResourceWork, TimeInterval, Bool) async -> Reply = { request, timeout, again in
+            // Somebody else may be watching by now.
+            if again, await owner?.isCurrent == false { return .failed }
+            if let reads, !again {
                 guard await reads.owner.isCurrent else { return .failed }
                 if let result = await reads.result(for: request) { return result }
             }
-            return await request.perform(episodeID: episodeID, timeout: timeout, refind: attemptSequence > 1,
+            return await request.perform(episodeID: episodeID, timeout: timeout, refind: again || attemptSequence > 1,
                                          fetch: fetch, fetchMetadata: fetchMetadata)
         }
         let ownWindow = window ?? 0
+        // Somebody waits for this answer. The details of the series may not hold back a listing that is already there,
+        // and a listing that says nothing for this long is asked for once more.
+        let isPatient = wantedAddonReserve != 0 || ownWindow <= patience
+        let listsStreams = windowWork.contains { $0.metadataID == nil }
+        let ownTimeout: @Sendable (ResourceWork) -> TimeInterval = { request in
+            isPatient || request.metadataID == nil || !listsStreams ? ownWindow : patience
+        }
         async let windowReplies: [Reply?] = BoundedPreloadWorkPool.map(windowWork,
             limit: windowWork.count,
             timeoutNanoseconds: UInt64(ownWindow * 1_000_000_000),
-            operationTimeoutNanoseconds: UInt64(ownWindow * 1_000_000_000)
+            operationTimeoutFor: { UInt64(ownTimeout($0) * 1_000_000_000) }
         ) { (request: ResourceWork) async -> Reply? in
-            await perform(request, ownWindow)
+            guard !isPatient, request.metadataID == nil else { return await perform(request, ownTimeout(request), false) }
+            return await BoundedPreloadWorkPool.askingAgain(after: patience, isUseful: { $0.group != nil }) { again in
+                await perform(request, again ? ownWindow - patience : ownWindow, again)
+            }
         }
         let batchReplies: [Reply?] = await BoundedPreloadWorkPool.map(batchWork,
             limit: max(1, NextEpisodePreparationBudget.addonConcurrencyLimit - windowWork.count),
@@ -767,7 +793,7 @@ enum EpisodeSourceCollection {
                 UInt64(requestCap(request) * 1_000_000_000)
             }
         ) { (request: ResourceWork) async -> Reply? in
-            await perform(request, requestCap(request))
+            await perform(request, requestCap(request), false)
         }
         let answered = Array(zip(batchWork, batchReplies)) + Array(zip(windowWork, await windowReplies))
         var groups = Array<CoreStreamSourceGroup?>(repeating: nil, count: providers.count)
