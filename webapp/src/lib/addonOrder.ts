@@ -123,7 +123,7 @@ function streamRoles(key: string, addons: Addon[], identity: (addon: Addon) => s
 
 /** A saved preference can only rearrange supplied, enabled installations. Neither the list nor
  *  an installation's address is written to account settings, profiles or portable backups. */
-export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover" | "home") {
+export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover" | "home" | "title") {
   const denied = { backups: null, search: null, addons: [] as Addon[], custom: false, editable: false, bound: false,
     current: () => false, save: (_next: Addon[] | null) => false };
   try {
@@ -159,6 +159,20 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
       const guest = !session && !hasNativeAccountProjection() && temporaryGuestProfile();
       if (guest) {
         const current = guard(() => !hasNativeAccountProjection() && temporaryGuestProfile() === guest);
+        return current() ? { ...denied, addons, current } : denied;
+      }
+      // Only an explicitly opened title can request streams for a local Kids
+      // viewer. Use enabled providers in their original order, with no editor,
+      // stored preferences, search, speculative fetch or backup privileges.
+      if (surface === "title" && task === "stream" && !hasNativeAccountProjection()) {
+        const selected = selectedStorageProfile(false, "playback");
+        if (!selected?.kids || selected.nativeScope) return denied;
+        const admitted = captureProgressAdmission();
+        const current = guard(() => {
+          const active = selectedStorageProfile(false, "playback");
+          return !hasNativeAccountProjection() && admitted() && !!active?.kids &&
+            !active.nativeScope && active.id === selected.id;
+        });
         return current() ? { ...denied, addons, current } : denied;
       }
       // Home may show enabled posters to the selected local Kids profile. It never

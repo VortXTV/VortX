@@ -6,7 +6,9 @@ import { tick, movie, series, setup, rememberPlay, refreshFile, namedRow } from 
 for (const meta of [series, movie]) for (const shape of [
   "same", "no group", "no bytes", "no label", "per file", "square team", "no team", "no file hint", "size badge",
   "alternate", "mismatched title", "bonus", "wrong address", "raw torrent", "other duration",
+  "opaque play code", "opaque mixed case", "opaque hidden bonus", "opaque embedded year", "opaque leading episode",
   "opaque token", "opaque hex", "opaque uuid", "opaque number", "opaque wrong address", "opaque no size",
+  "opaque hash", "opaque hash with extension", "opaque id", "opaque label", "opaque folder",
   "opaque different member", "opaque wrong size", ...(meta === series ? ["opaque numbered"] : []),
 ]) {
   test("only the named installed edition can repair a failed first source (" + meta.type + ", " + shape + ")", async t => {
@@ -25,6 +27,16 @@ for (const meta of [series, movie]) for (const shape of [
           shape === "opaque numbered" ? "stream-S01E02" : "token" + slot;
         row.url = "https://media.invalid/dl/" + (shape === "opaque numbered" ? slot + "/" : "") + end;
         if (slot === 2 && shape === "opaque wrong address") row.url += meta === series ? "/stream-S01E03" : "/River.2010.mp4";
+        if (slot === 2 && shape === "opaque hash") row.url = "https://media.invalid/dl/e3" + "a".repeat(30);
+        if (slot === 2 && shape === "opaque hash with extension") row.url = "https://media.invalid/dl/e3" + "a".repeat(38) + ".mp4";
+        if (slot === 2 && shape === "opaque id") row.url = "https://media.invalid/dl/6f1b2c3d-e509-4a6b-8c7d-9e0f1a2b3c4d";
+        if (slot === 2 && shape === "opaque label") row.url = "https://media.invalid/dl/E03-" + "a".repeat(28);
+        if (slot === 2 && shape === "opaque folder") row.url = "https://media.invalid/E03/e3" + "a".repeat(30);
+        if (shape === "opaque play code") row.url = "https://media.invalid/serve/play-j5Xg4tyZO8jJlToK-" + slot;
+        if (shape === "opaque mixed case") row.url = "https://media.invalid/serve/RTg5jd8qQjsLjEp3y-X" + slot;
+        if (slot === 2 && shape === "opaque hidden bonus") row.url = "https://media.invalid/serve/bonus-V14fN4eUs7las5s2";
+        if (slot === 2 && shape === "opaque embedded year") row.url = "https://media.invalid/serve/play-1991-RBX47wU1p6";
+        if (slot === 2 && shape === "opaque leading episode") row.url = "https://media.invalid/serve/S01E07-9eSk4g6o2Gh8l";
         if (slot === 2 && shape === "opaque no size") delete row.behaviorHints.videoSize;
         if (slot === 2 && shape === "opaque wrong size") row.behaviorHints.videoSize *= 2;
         if (slot === 2 && shape === "opaque different member") {
@@ -47,10 +59,39 @@ for (const meta of [series, movie]) for (const shape of [
     assert.equal(f.plays.length, 1);
     const { url, options } = f.plays[0];
     const refused = ["mismatched title", "bonus", "wrong address", "raw torrent", "other duration",
+      "opaque hidden bonus", "opaque embedded year", "opaque leading episode", "opaque label", "opaque folder",
       "opaque wrong address", "opaque no size", "opaque different member", "opaque wrong size"].includes(shape);
     const other = rows.find(row => row.url !== url);
     if (refused) assert.equal(url, rows[0].url);
     assert.deepEqual(options.continuity.copies?.(0, 0, "en") ?? [], refused ? [] : [other.url]);
+  });
+}
+
+for (const meta of [series, movie]) for (const key of ["fixed", "download", "different", "conflict", "moved", "repeated", "path", "expired", "unknown", "without bytes"]) {
+  test("pinned delivery fields on a first-list mirror (" + meta.type + ", " + key + ")", async t => {
+    const f = await setup(t, meta);
+    const episode = meta === series, number = episode ? "02" : "00";
+    const rows = [1, 2].map(slot => {
+      const row = namedRow(episode, slot);
+      let field = "n=" + (slot === 2 && key === "different" ? "OTHER" : "CREW") + "E" + (key === "conflict" ? "03" : number);
+      if (key === "download") field = "dl=1";
+      if (key === "moved" && slot === 2) field += "&file=3";
+      if (key === "repeated") field += "&n=CREWE" + number;
+      if (key === "path") field += "&path=Other.S01E04.mp4";
+      if (key === "expired" && slot === 2) field += "&expires=1000000000";
+      if (key === "unknown") field += "&go=1";
+      if (key === "without bytes") delete row.behaviorHints.videoSize;
+      row.url = "https://media.invalid/a" + slot + "x1/0123456789abcdef0123456789abcdef/play-9f3b7c21d4e8a65" + number + "?" + field;
+      return row;
+    });
+    f.streams = rows;
+    await f.click();
+    const play = f.plays[0];
+    const permitted = key === "fixed" || key === "download";
+    if (permitted) assert.ok(play);
+    const backups = play?.options.continuity.copies?.(0, 0, "en") ?? [];
+    assert.deepEqual(backups, permitted ? [rows.find(row => row.url !== play.url).url] : []);
+    if (permitted) assert.equal(play.options.continueSource(play.url), undefined, "same-list proof cannot persist a link");
   });
 }
 
@@ -346,6 +387,35 @@ for (const claim of ["WEB-DL.H.264", "HDTV.x264", "DVDRip.x264", "480p.WEB-DL", 
   });
 }
 
+for (const change of ["icon", "reverse", "size", "service", "unmarked", "several", "group", "episode", "copy", "duplicate"]) {
+  test("a cache icon may change on exactly the same played file (" + change + ")", async t => {
+    const original = namedRow(true,1);
+    if (change === "reverse") original.name = original.name.replace("+","⚡");
+    const before = await rememberPlay(t,series,original);
+    const {url,options} = before.plays[0];
+    options.onSourceOutcome(url,{kind:"played",width:1920,height:1080});
+    const key = options.continueSource(url);
+    assert.match(key,/:h1080$/);
+    before.store.recordProgress(options.item,44,120,options.continuity.current,key);
+    const row = namedRow(true,1,change === "episode" ? "Seaside.S01E03" : undefined);
+    row.url = row.url.replace("/copy/1/","/copy/2/");
+    row.name = change === "reverse" ? row.name : row.name.replace("+","⚡");
+    if (change === "size") row.behaviorHints.videoSize++;
+    if (change === "service") row.name = row.name.replace("RD","TB");
+    if (change === "unmarked") row.name = row.name.replace("⚡","");
+    if (change === "several") row.name += " [RD+]";
+    if (change === "group") row.behaviorHints.bingeGroup = "different";
+    const f = await setup(t,series,undefined,false,null,null,before.local,
+      change === "copy" ? "https://replacement.invalid/manifest.json" : undefined);
+    f.streams = change === "duplicate" ? [row,{...row,url:row.url.replace("/copy/2/","/copy/3/")}] : [row];
+    await f.click();
+    if (change === "icon" || change === "reverse") {
+      assert.equal(f.plays[0]?.url,row.url);
+      assert.equal(f.plays[0].options.startSeconds,44);
+    } else assert.equal(f.plays.length,0);
+  });
+}
+
 for (const change of ["same provider", "cross provider", "torrent", "measured floor"]) {
   test("an automatic resume keeps the watched picture and link transport (" + change + ")", async t => {
     const original = namedRow(true,1);
@@ -416,6 +486,139 @@ for (const mode of ["repeat", "conflict", "translated", "short heading"]) {
       assert.equal(f.plays[0]?.url,renewed.url);
       assert.equal(f.plays[0]?.options.startSeconds,43);
     }
+  });
+}
+
+for (const meta of [series, movie]) for (const mode of ["recovers", "times out twice", "cancel"]) {
+  test("the watched add-on gets a second listing after a timeout (" + meta.type + ", " + mode + ")", async t => {
+    const prior = namedRow(meta === series, 1);
+    const before = await rememberPlay(t, meta, prior);
+    const other = namedRow(meta === series, 3, undefined, "another", "-Else");
+    const f = await setup(t, meta, undefined, false, null, null, before.local, undefined, [], [[other]]);
+    const replacement = namedRow(meta === series, 2);
+    f.streams = [replacement];
+    const read = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = (url, options) => {
+      const {hostname, pathname} = new URL(url);
+      if (hostname === "fixture.invalid" && pathname.includes("/stream/") &&
+          (++calls === 1 || mode !== "recovers")) return Promise.reject(new DOMException("Timeout", "AbortError"));
+      return read(url, options);
+    };
+    t.mock.timers.enable({apis:["setTimeout"]});
+    await f.click();
+    assert.equal(calls, 1);
+    assert.deepEqual(f.plays, []);
+    if (mode === "cancel") f.host.querySelector("[data-cancel-resume]").click();
+    for (const wait of [1500, 5000, 10000]) {
+      t.mock.timers.tick(wait);
+      await tick();
+    }
+    assert.equal(calls, mode === "cancel" ? 1 : 2);
+    assert.equal(f.plays.length, mode === "cancel" ? 0 : 1);
+    if (f.plays.length) {
+      assert.equal(f.plays[0].url, mode === "recovers" ? replacement.url : other.url);
+      assert.equal(f.plays[0].options.startSeconds, 43);
+    }
+  });
+}
+
+for (const meta of [series, movie]) {
+  test("a watched file with no language prefers the plain release over a foreign repack " + meta.type, async t => {
+    const row = (n, edition, lang) => {
+      const stem = meta === series ? "Seaside.S01E02" : "River.2024";
+      const item = namedRow(meta === series, n, stem + edition);
+      item.description = item.behaviorHints.filename + (lang ? "\nAudio: " + lang : "");
+      return item;
+    };
+    const before = await rememberPlay(t, meta, row(1, "", ""));
+    const f = await setup(t, meta, undefined, false, null, null, before.local);
+    const plain = row(3, ".PROPER", "");
+    f.streams = [row(2, ".REPACK", "Italian"), plain];
+    await f.click();
+    assert.equal(f.plays[0]?.url, plain.url);
+    assert.equal(f.plays[0].options.startSeconds, 43);
+  });
+}
+
+for (const entry of ["first", "returning", "later season", "near year"]) {
+  test("a file from before the series cannot replace it (" + entry + ")", async t => {
+    const meta = { ...series, releaseInfo: "2004–2009" };
+    const old = entry === "returning" ? await rememberPlay(t, meta, namedRow(true, 1, "Seaside.2003.S01E02")) : null;
+    const f = await setup(t, meta, undefined, false, null, null, old?.local);
+    const year = entry === "later season" ? "2007" : entry === "near year" ? "2003" : "1978";
+    const row = namedRow(true, 2, "Seaside." + year + ".S01E02", "pack", "-Other");
+    f.streams = [row];
+    await f.click();
+    assert.deepEqual(f.plays.map(play => play.url), year === "1978" ? [] : [row.url]);
+  });
+}
+
+for (const meta of [series, movie]) for (const ending of ["dl", "hex"]) {
+  for (const lost of [true, false]) {
+    test("rotating code keeps a watched release without a byte count (" + meta.type + ", " + ending + ", lost=" + lost + ")", async t => {
+      const row = slot => {
+        const file = namedRow(meta === series, slot);
+        file.url = "https://media.invalid/dl/" + (ending === "dl" ? "n2Qz4Ac8HsWtXgZ5-" + slot : String(slot).repeat(32) + ".mp4");
+        if (!lost || slot !== 1) delete file.behaviorHints.videoSize;
+        if (!lost) file.description = "Audio: English";
+        return file;
+      };
+      const before = await rememberPlay(t, meta, row(1));
+      const f = await setup(t, meta, undefined, false, null, null, before.local);
+      const match = row(2), other = namedRow(meta === series, 3, undefined, "pack", "-Other");
+      f.streams = [other, match];
+      await f.click();
+      assert.equal(f.plays[0]?.url, match.url);
+      assert.equal(f.plays[0].options.startSeconds, 43);
+    });
+  }
+}
+
+for (const type of ["episode", "film"]) for (const variant of [
+  "preferred", "unknown", "only foreign", "exact", "no compatible height", "no language", "other profile language",
+]) {
+  test("a measured, file-only resume checks the current viewer after a changed link (" + type + ", " + variant + ")", async t => {
+    const meta = type === "film" ? movie : series;
+    const watched = namedRow(meta === series, 1);
+    const before = await rememberPlay(t, meta, watched);
+    const { url, options } = before.plays[0];
+    const key = options.continueSource(url).split(":").slice(0, 2).join(":") + ":h720";
+    before.store.recordProgress(options.item, 44, 120, options.continuity.current, key);
+    const f = await setup(t, meta, undefined, false, null, null, before.local);
+    document.documentElement.style = { setProperty() {}, removeProperty() {} };
+    const { updateSettings } = await import("./settings.ts" + f.query);
+    updateSettings({ audioLang: variant === "other profile language" ? "it" : "en" });
+    const foreign = namedRow(meta === series, 2, undefined, "group", "-Different");
+    foreign.description = foreign.behaviorHints.filename + (variant === "no language" ? "" : "\nAudio: Italian");
+    const fresh = namedRow(meta === series, 3);
+    if (variant === "unknown") fresh.description = fresh.behaviorHints.filename;
+    if (variant === "no compatible height") {
+      fresh.url = fresh.url.replace("720p", "480p");
+      fresh.name = "480p";
+      fresh.behaviorHints.filename = fresh.behaviorHints.filename.replace("720p", "480p");
+      fresh.description = fresh.behaviorHints.filename + "\nAudio: English";
+    }
+    f.streams = variant === "exact" ? [fresh, watched] : variant === "only foreign" ? [foreign] : [foreign, fresh];
+    await f.click();
+    const blocked = variant === "only foreign" || variant === "no compatible height";
+    assert.equal(f.plays.length, blocked ? 0 : 1);
+    if (blocked) return;
+    assert.equal(f.plays[0].url, (variant === "exact" ? watched : variant === "other profile language" ? foreign : fresh).url);
+    assert.equal(f.plays[0].options.startSeconds, 44);
+  });
+}
+
+for (const variant of ["dated file", "episode in folder", "episode in file", "episode in title"]) {
+  test("a movie name ending in E keeps its four-digit year (" + variant + ")", async t => {
+    const film = { ...movie, name: "WALL-E", releaseInfo: "2008" };
+    const f = await setup(t, film);
+    const row = namedRow(false, 1, "WALL-E.2008" + (variant === "episode in file" ? ".E12" : ""));
+    if (variant === "episode in folder") row.url = row.url.replace("/copy/", "/E12/");
+    if (variant === "episode in title") row.title = "WALL-E.2008 E12";
+    f.streams = [row];
+    await f.click();
+    assert.equal(f.plays.length, variant === "dated file" ? 1 : 0);
   });
 }
 

@@ -1942,6 +1942,24 @@ test("whole episode Next stops at a skipped finale without preparing or wrapping
   assert.equal(f.calls("tt7:1:2"), 1, "manual selection can still reach an omitted episode");
 });
 
+for (const [changed, expected] of [["same", 3], ["include", 2], ["malformed", null]]) {
+  test(`a new Watch reads the current local episode order when the grid snapshot expired (${changed})`, async t => {
+    const { host, f } = await markedSeries(t);
+    await action("open-episode", { videoId: "tt7:1:1" }); await flush();
+    const [key, raw] = [...localStorage.values].find(([key]) => key.startsWith("vortx.web.episode-choices."));
+    const rules = JSON.parse(raw);
+    if (changed === "include") rules.recap.skip = false;
+    localStorage.setItem(key, changed === "malformed" ? "invalid" : JSON.stringify(rules, null, 1));
+    await action("play-best"); firstFrame(f, 0, 1920, 1080);
+    const options = f.played[0].options;
+    assert.equal(options.nextAfterFinish?.() ?? null, expected ? `tt7:1:${expected}` : null);
+    options.onNextEpisode(); await flush();
+    assert.deepEqual(f.played.map(p => p.options.item.resumeId),
+      expected ? ["tt7:1:1", `tt7:1:${expected}`] : ["tt7:1:1"]);
+    if (expected !== 2) assert.equal(f.calls("tt7:1:2"), 0);
+  });
+}
+
 test("whole episode choices expire before a prepared advance after a storage change", async t => {
   const { host, f } = await markedSeries(t);
   await watchEpisode(host, 1); firstFrame(f, 0, 1920, 1080);

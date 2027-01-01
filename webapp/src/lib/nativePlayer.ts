@@ -84,6 +84,7 @@ export interface NativePlayOptions {
   /** The checked file needs this ID, but its history cannot be shared across installations. */
   providerBound?: boolean;
   item?: NativeItem;
+  nextAfterFinish?: () => string | undefined;
   startSeconds?: number;
   /** Previous and a specific episode selection resume. Next and automatic advance start at zero. */
   episodeStart?: "drawer" | "next";
@@ -726,7 +727,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
   const live = options.live || isLiveType(options.item?.type);
-  const admitted = captureProgressAdmission(live || options.providerBound ? undefined : options.item);
+  const admitted = captureProgressAdmission(live || options.providerBound ? undefined : options.item, !!options.item && !live && !options.providerBound);
   const replayViewer = viewerLocal("player-actions");
   const displayViewer = !live && options.browse?.allowMiniPlayer && viewerLocal("player-display");
   const trackViewer = trackEditor(viewerLocal("track-preferences"));
@@ -1197,7 +1198,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       nearEnd = { at: performance.now(), duration: position.duration };
     } else {
       nearEnd = null;
-      if (item && !live && !options.providerBound) recordProgress(item, position.seconds, position.duration, admitted);
+      if (item && !live && !options.providerBound) recordProgress(item, position.seconds, position.duration, admitted, undefined, options.nextAfterFinish);
     }
   }).then(off => {
     if (ownsMonitor()) unlisten = off;
@@ -1272,7 +1273,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     const finished = status.reason === "eof" && nearEnd && performance.now() - nearEnd.at < MAX_PROGRESS_AGE_MS;
     if (item && !live && !options.providerBound && finished && nearEnd && !requestedNext) {
       if (coverage?.sufficient()) admitted.movieEnd?.();
-      recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
+      recordProgress(item, nearEnd.duration, nearEnd.duration, admitted, undefined, options.nextAfterFinish);
     }
     const offer = finished && !requestedNext && !options.live && !options.onNextEpisode && browse?.postPlay &&
       !document.hidden && !browser?.panel() && !controlsMenu?.active() && !info && !problem?.panel();

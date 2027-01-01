@@ -245,6 +245,32 @@ test("an overlay or a profile switch invalidates an already queued system press"
   assert.equal(ui.next(), null, "round trips cannot revive the retired video action");
 });
 
+test("a sync repaint retains system Next only for the mounted viewer", t => {
+  let same = true;
+  const ui = setup(t, { context: { sameViewer: () => same } });
+  const repaint = () => window.dispatchEvent(Object.assign(new Event("vortx:profile-changed"), {
+    detail: { fromSync: true },
+  }));
+  repaint();
+  const press = ui.next();
+  assert.equal(typeof press, "function");
+  same = false;
+  repaint();
+  assert.equal(ui.next(), null);
+  same = true;
+  repaint();
+  press();
+  assert.equal(ui.requests(), 0);
+  assert.equal(ui.next(), null);
+});
+
+test("a deliberate profile change still retires a locally confirmed viewer", t => {
+  const ui = setup(t, { context: { sameViewer: () => true } });
+  assert.equal(typeof ui.next(), "function");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  assert.equal(ui.next(), null);
+});
+
 test("page exit removes Next and retires its callback", t => {
   const ui = setup(t);
   const press = ui.next();

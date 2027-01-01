@@ -49,6 +49,7 @@ import {
   rankedGroups,
   releaseLabel,
   resolutionOf,
+  resumeAudio,
   rowFacts,
   rowViewerLanguage,
   sortedSourceRows,
@@ -198,6 +199,7 @@ interface DetailState {
   backups?: BackupSearch;
   streamsLoading: boolean;
   loading?: DetailLookup;
+  episodePress?: number;
   previewBase?: string;
   retrying?: Set<StreamGroup>;
   followUps?: AbortController;
@@ -231,6 +233,8 @@ interface DetailState {
   renderedFocus?: { source?: Stream; variant?: Stream };
   sourcesCurrent?: () => boolean;
   mountedSource?: () => boolean;
+  confirmPlayback?: () => void;
+  confirmedViewer?: () => boolean;
   releaseOrder?: boolean;
   similarCurrent?: () => boolean;
   similarAliases?: RecommendationPage["aliases"];
@@ -285,7 +289,8 @@ interface DetailState {
   link: { videoId: string; startSeconds: number | null; from: DetailLink } | null;
   // The next episode's sources, found ahead of time at the player's ask (never a link opened), and a lookup still
   // out. Used once, by moving on to that episode, while fresh (see nextEpisodeTiming).
-  prepared: { episodeId: string; groups: StreamGroup[]; at: number; request: DetailLookup } | null;
+  prepared: { episodeId: string; groups: StreamGroup[]; at: number; request: DetailLookup;
+    confirmed?: { transport: string; current: () => boolean } } | null;
   preparing: { episodeId: string; promise: Promise<StreamGroup[] | null>; request: DetailLookup } | null;
   // The next episode did not start on its own because no source was as good as the one watched: its sources are
   // listed with a note until the viewer acts.
@@ -507,9 +512,10 @@ export async function openDetail(
     return profile.id === profileId && profile.nativeBinding === nativeBinding &&
       profile.badgeAccount === badgeAccount && !!profile.kids === !!kids;
   };
-  const current = () => {
+  const current = (mounted = false) => {
     if (demand && !demand.current()) return false;
-    if (!sameOwner() || activeProfile().restricted || (!locks.current() && listingBlocked(openedState, liveLocks()))) return false;
+    if (!sameOwner() && !(mounted && state === openedState && host.isConnected !== false && openedState.confirmedViewer?.())) return false;
+    if (activeProfile().restricted || (!locks.current() && listingBlocked(openedState, liveLocks()))) return false;
     if (page.queue && !queueHere()) return false;
     if (search && (search.type !== type || search.id !== id || !routeHere() || !search.current() ||
         search.provider && !installed.includes(search.provider))) return false;
@@ -600,7 +606,7 @@ export async function openDetail(
   if (!station && !liveLocks().forSource(openedState.metaSource)(meta)) return withholdStation(host);
   const series = isSeries(type);
   state.meta = meta;
-  state.sourcesCurrent = current;
+  state.sourcesCurrent = () => current(true);
   if (!demand && !kids && !station && !liveChannel && grant && !mix && state.metaSource && meta.id === id && meta.type === type) {
     state.queueViewer = playbackQueue(installed);
     if (state.queueViewer) state.queueMeta = meta;
@@ -628,7 +634,7 @@ export async function openDetail(
   }
   if (series) {
     if (!demand && !kids && !liveChannel && meta.type === type && meta.id === id && !isSchedule(meta)) {
-      state.chartCurrent = () => metadataCurrent() || (current() && openedState.mountedSource?.() === true);
+      state.chartCurrent = () => metadataCurrent() || (current(true) && openedState.mountedSource?.() === true);
     }
     const videos = listedEpisodes(state, confirmed ?? meta, confirmed ? "alternate" : "original");
     if (confirmed) {
@@ -695,10 +701,13 @@ export async function openDetail(
       } else if (admitted) {
         const top = homeResumePick(page, resume?.retried);
         const groups = page.groups;
+        const latest = offered?.latest?.();
+        const position = latest && latest.resumeId === sourceId ? latest.position : target.position;
         const current = () => metadataCurrent() && resumeCurrent() && !!page.listingCurrent?.() &&
-          page.groups === groups && page.openEpisode === target.episode && !page.streamsLoading;
+          page.groups === groups && page.openEpisode === target.episode && !page.streamsLoading &&
+          (!latest || offered?.latest?.()?.position === latest.position);
         if (top && (!resume?.matched || top === resume.matched) && current()) {
-          void playStream(top, { position: target.position, current });
+          void playStream(top, { position, current });
         }
       }
       render();
@@ -770,6 +779,13 @@ function resumeTarget(owner: DetailState, visit: ResumeVisit) {
   const saved = meta.videos?.find(video => video.id === row.resumeId);
   if (!saved || !safe(saved)) return null;
   owner.labels = seriesLabels(owner);
+  if (row.upNextAfter) {
+    // Home showed the specific successor confirmed by the last play. Never
+    // redirect that press to another episode after a catalogue change.
+    const previous = meta.videos?.find(video => video.id === row.upNextAfter);
+    if (!previous || !safe(previous) || nextEpisode(previous) !== saved ||
+        completedEpisodeIds(meta.id, [saved.id]).has(saved.id) || cwPosition(saved.id) > 0) return null;
+  }
   const episode = finished ? nextEpisode(saved) : saved;
   if (!episode || episode === "choose" || (finished && (!safe(episode) ||
       completedEpisodeIds(meta.id, [episode.id]).has(episode.id) || cwPosition(episode.id) > 0))) return null;
@@ -1050,7 +1066,8 @@ function resumeFile(owner: DetailState) {
 // This check belongs to automatic Watch and Resume only. The manual
 // source list keeps its original rows, including other editions.
 function watchFile(owner: DetailState | null | undefined, row: Stream, floor?: number) {
-  if (owner?.type === "movie" && owner.meta && anotherFilmYear(row, owner.meta.name, owner.meta.releaseInfo)) return false;
+  if (owner?.meta && (owner.type === "movie" || owner.openEpisode) &&
+      anotherFilmYear(row, owner.meta.name, owner.meta.releaseInfo, !!owner.openEpisode)) return false;
   return floor === undefined || (!isTorrent(row) && lines(resolutionOf(row)) >= floor);
 }
 
@@ -1087,7 +1104,7 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
     const matched = matchingResumeFile(owner, owner.groups, key, owner.openEpisode, eligible, snapshot);
     if (matched) return matched;
   }
-  if (evidence || owner?.type === "movie") eligible = eligible.map(group => ({ ...group,
+  if (evidence || owner?.type === "movie" || (owner?.openEpisode && owner.meta?.releaseInfo)) eligible = eligible.map(group => ({ ...group,
     streams: group.streams.filter(row => {
       const height = resolutionOf(row);
       if (watchFile(owner, row, evidence?.floor)) return true;
@@ -1115,6 +1132,7 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
       const allowed = (base: string) => (elsewhere ? !installed(base) : identicalOnly || installed(base)) &&
         addons.filter(addon => addon.transportUrl === base).length === 1;
       const strict = getSettings().preferredAudioOnly || sourcePreferences().hideUnknownAudio;
+      const preferredAudio = rowViewerLanguage(getSettings().audioLang ?? "");
       const listed = listedResumeFiles(owner.groups, owner.openEpisode, allowed, owner.meta.name);
       let best = Infinity;
       const tiers = new Map<Stream, number>();
@@ -1128,7 +1146,7 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
           // A denial or hidden row never grants this fallback.
           const unavailable = retried && reply && temporaryListing(reply);
           const tier = resumeTier(key, group.base, row, owner.openEpisode, owner.meta.name, owner.meta.releaseInfo,
-            !strict, other && !missing && !unavailable);
+            !strict, other && !missing && !unavailable, preferredAudio);
           if (tier === undefined || tier > best) continue;
           if (tier === 0) return row;
           best = tier;
@@ -1141,6 +1159,22 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
         if (picked) return picked;
       }
       if (resume === "home" || evidence.floor) return;
+    } else if (!evidence.named && evidence.floor && owner.meta) {
+      // Some older files saved only the exact link key and picture height.
+      // After a miss, the viewer's language is a preference, never a claim
+      // that a newly listed encode is the same release.
+      const language = rowViewerLanguage(getSettings().audioLang ?? "");
+      const known = new Set<Stream>();
+      eligible = eligible.map(group => ({ ...group, streams: group.streams.filter(row => {
+        if (!resumeSource(row, owner.openEpisode, snapshot, owner.meta?.name)) return false;
+        if (!language) return true;
+        const spoken = resumeAudio(row);
+        if (!spoken.size) return true;
+        if (!spoken.has(language)) return false;
+        known.add(row);
+        return true;
+      }) }));
+      if (known.size) eligible = eligible.map(group => ({ ...group, streams: group.streams.filter(row => known.has(row)) }));
     }
   }
   const pick = (choices: RankedGroup[]) => {
@@ -1286,7 +1320,8 @@ function acceptsStation(owner: DetailState, transport: string): boolean {
  *  only after the player actually asks to advance. A configured backup policy still runs in full. */
 function findStreams(owner: DetailState, type: string, id: string, episode: Video | null,
   current: () => boolean, watched?: () => WatchedSource | null, refind = false, resume?: ResumeLookup,
-  installed = addonOrder(addons, "stream")): DetailLookup {
+  installed = addonOrder(addons, "stream", owner.meta && !owner.liveChannel && !owner.onDemand &&
+    !owner.fromQueue && !owner.mix && !watched && !resume ? "title" : undefined)): DetailLookup {
   const controller = new AbortController();
   const live = !!owner.liveChannel || (!!episode && owner.liveEpisodes.has(episode));
   // Next can be prepared before it is opened. Pin this lookup's target now, including
@@ -1567,7 +1602,8 @@ async function retryResumeListing(page: DetailState, id: string, ready: () => bo
   const preferred = resume && resumeProvider(resume.key);
   for (const delay of [1500, 5000]) {
     if (!active()) return;
-    const failed = page.groups.filter(group => temporaryListing(group) && group.issue !== "Request timed out");
+    const failed = page.groups.filter(group => temporaryListing(group) &&
+      (group.issue !== "Request timed out" || (!resume?.retried && preferred?.(group.transportUrl))));
     const selected = failed.filter(group => preferred?.(group.transportUrl));
     // Other providers may have replied with a different show or a different release.
     // They can end this wait only if they actually supplied an admissible resume.
@@ -1709,17 +1745,45 @@ function withholdStation(host: HTMLElement): void {
   host.querySelector<HTMLElement>('a[href="#/live"]')?.focus();
 }
 
+// Sign-in may retire the grid before the episode opens, leaving a fresh
+// source list but no order for Next. Recheck this catalogue and this viewer's
+// local skips only on a new press. Keep an unreadable order unavailable.
+function refreshEpisodeOrder(page: DetailState, installed: Addon[]): boolean {
+  if (!page.labels) return true;
+  if (!page.chartCurrent?.()) {
+    const catalogue = page.metaSource?.transportUrl;
+    const renewed = captureMetadataScope();
+    if (!catalogue || !installed.some(a => a.transportUrl === catalogue) || !renewed?.(catalogue) ||
+        page.episodeChoice || !sourcesCurrent(page)) return false;
+    page.chartCurrent = () => !!page.sourcesCurrent?.() &&
+      (renewed(catalogue) || page.mountedSource?.() === true);
+  } else if (page.labels.current()) return true;
+  page.labels = seriesLabels(page) ?? page.labels;
+  return true;
+}
+
 /** Keep the selected episode and its controls when sync returns the same
  *  installation list. A new owner or changed access must re-open normally. */
 export function retainSyncedEpisode(type: string, id: string, installed: Addon[]): boolean {
   const page = state, episode = page?.openEpisode;
   if (!page || !episode || type !== "series" || page.type !== type || page.id !== id ||
       !page.meta?.videos?.includes(episode) || page.liveEpisodes.has(episode) || page.onDemand ||
-      !page.postersCurrent?.() || !page.sourcesCurrent?.() || (!page.streamsLoading && !page.listingCurrent?.()) ||
-      installed.length !== addons.length) return false;
+      !page.postersCurrent?.() || !page.sourcesCurrent?.() || installed.length !== addons.length) return false;
   const same = (a: Addon, b: Addon) => a.transportUrl === b.transportUrl &&
     JSON.stringify(a.manifest) === JSON.stringify(b.manifest);
-  if (installed.every((entry, index) => same(entry, addons[index]))) return true;
+  const unchanged = installed.every((entry, index) => same(entry, addons[index]));
+  // A sign-in refresh can retire the listing while the first episode press is
+  // still loading. Reissue that press once under the new grant, never use the
+  // old response or repeat a play action. Back and another choice change the token.
+  if (unchanged && page.episodePress === streamReqToken && !isPlayerOpen() &&
+      !(page.streamsLoading ? page.loading?.current() : page.listingCurrent?.())) {
+    page.episodePress = undefined;
+    if (!refreshEpisodeOrder(page, installed)) return false;
+    void loadStreams(type, episode.id);
+    return true;
+  }
+  if (!page.streamsLoading && !page.listingCurrent?.()) return false;
+  if (unchanged) return true;
 
   // An empty Next listing has no ranked rows to keep. A deferred reorder
   // must leave Retry on the incoming episode and use the new order there.
@@ -1829,6 +1893,7 @@ function refreshChart(): void {
 // including a chooser mounted outside the page. Re-adding the installation requires a fresh listing.
 if (typeof window !== "undefined") {
   const checkSources = () => {
+    state?.confirmPlayback?.();
     if (state?.sourcesCurrent) sourcesCurrent(state);
     if (state?.presentation && !state.presentation.current()) redactReading();
   };
@@ -4417,16 +4482,16 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     : state?.meta?.name ?? "VortX";
   const action = detailActionToken;
   const ownsSelection = () => state === owner && action === detailActionToken && owner?.openEpisode === (episode ?? null);
-  const admitted = captureProgressAdmission();
+  const admitted = captureProgressAdmission(undefined, !privatePlayback && !owner?.liveChannel && !owner?.onDemand);
   const { id: profileID, nativeBinding, badgeAccount, kids } = activeProfile();
   const audio = getSettings().audioLang ?? "";
   const allowDifferentAudio = () => !getSettings().preferredAudioOnly && !sourcePreferences().hideUnknownAudio;
   const ownsProfile = () => {
     const now = activeProfile();
     return admitted() && (!(owner?.liveChannel || owner?.onDemand) || !!owner.sourcesCurrent?.()) &&
-      (!owner?.episodeChoice || owner.episodeChoice.current()) && now.id === profileID &&
-      now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount &&
-      !now.restricted && !!now.kids === !!kids;
+      (!owner?.episodeChoice || owner.episodeChoice.current()) && !now.restricted && !!now.kids === !!kids &&
+      ((now.id === profileID && now.nativeBinding === nativeBinding && now.badgeAccount === badgeAccount) ||
+        admitted.confirmed?.() === true);
   };
   // Settings can change while a previously drawn Watch button still has focus.
   // Capture the actual press so opening the player menu never explains its old winner.
@@ -4567,7 +4632,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const scheduledSource = isSchedule(stream as Parameters<typeof isSchedule>[0]);
   const meta = owner?.meta;
   const liveProgramme = (!!meta && isSchedule(meta)) || (!!episode && !!owner?.liveEpisodes.has(episode));
-  const next = episode && !kids && !privatePlayback && !liveProgramme && !scheduledSource ? nextEpisode(episode) : null;
+  const canAdvance = episode && !kids && !privatePlayback && !liveProgramme && !scheduledSource;
+  if (canAdvance && how === "viewer" && !position?.run && owner?.labels && !owner.onDemand &&
+      owner.meta?.videos?.includes(episode) && !owner.liveEpisodes.has(episode) &&
+      ownsSelection() && ownsProfile() && owner.postersCurrent?.() && owner.sourcesCurrent?.() && episodeListing()) {
+    refreshEpisodeOrder(owner, addons);
+  }
+  const next = canAdvance ? nextEpisode(episode) : null;
   // Metadata can be updated in place. Pin both identities through preparation,
   // manual selection and any outstanding listing before considering a match.
   const target = next === "choose" ? undefined : next;
@@ -4577,6 +4648,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     episode.id === from.id && episode.season === from.season && episode.episode === from.number &&
     target.id === to.id && target.season === to.season && target.episode === to.number;
   const exact = () => !!episode && sameNextPair() && nextEpisode(episode) === target;
+  // A user can leave at the credits with autoplay off. Pass the checked pair
+  // through both players, without inventing an episode number in storage.
+  const successor = owner && !owner.onDemand && !owner.mix && target && !owner.episodeChoice?.confirmedResume ?
+    { nextAfterFinish: () => exact() && ownsProfile() && !owner.withheldResumeEpisodes?.has(target.id) ? target.id : undefined } : {};
 
   // Only an in-player handoff carries this run. Reopening the same title starts
   // a fresh one. Keep frame receipts here and read the saved clock at playback.
@@ -4608,14 +4683,15 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const episodeStart = position?.start === "next" && episode && run?.shown.get(episode) === key
     ? "drawer" : position?.start;
 
-  const promptSettings = next ? upNextSettings(profileID, nativeBinding) : null;
-  const allowedAtEnd = () => exact() && promptSettings?.read()?.autoplay === true;
+  let promptSettings = next ? upNextSettings(profileID, nativeBinding) : null;
+  const retainedAutoplay = () => !promptSettings && admitted.retainedPlayback?.() === true;
+  const allowedAtEnd = () => exact() && (promptSettings?.read()?.autoplay === true || retainedAutoplay());
   function endPrompt(session: () => number): UpNext | undefined {
     if (!owner || !meta || !episode || !next) return;
-    // If preferences were unavailable at launch, keep a generic manual card.
-    // The native shell's established end action only opens choices, never media.
+    // Without a settings slot, show no descriptive metadata. Only a retained
+    // playback grant or the native shell's choice prompt can advance.
     const preferences = () => promptSettings ? promptSettings.read() : {
-      autoplay: !!file, title: false, description: false, artwork: false, countdown: false, compact: true,
+      autoplay: !!file || retainedAutoplay(), title: false, description: false, artwork: false, countdown: false, compact: true,
     };
     const active = () => ownsSelection() && ownsProfile() && session() === currentPlayToken() && hostEl?.isConnected &&
       owner.groups === groupsAtPlay && owner.sourcesCurrent?.() && episodeListing() && exact();
@@ -4677,6 +4753,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       canControl: () => ownsSelection() && ownsProfile() && currentPlayToken() === token,
       episodeStart,
       startSeconds: how === "viewer" ? selectedPosition ?? useLinkOffer(episode?.id ?? nativeMeta?.id) : undefined,
+      ...successor,
       item: nativeMeta
         ? {
             id: nativeMeta.id,
@@ -4866,11 +4943,12 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   if (directFile && owner && meta && groupsAtPlay && sourceFacts && episodeID && meta.id === owner.id &&
       meta.type === owner.type && !owner.liveChannel && (meta.type === "movie" ? !episode : meta.type === "series" && episode) &&
       retry?.permitsRetry() && automatic()) {
-    const renewable = (row: Stream) => !isUsenetDirect(row) && privateSource(row) && releases().verdict(row) !== "dead" &&
-      automaticQualityAllowed(row) && matchesDirectFile(row, episode ?? null, "renewal", undefined, meta.name);
+    const eligible = (row: Stream) => !isUsenetDirect(row) && privateSource(row) && releases().verdict(row) !== "dead" &&
+      automaticQualityAllowed(row);
+    const renewable = (row: Stream) => eligible(row) && matchesDirectFile(row, episode ?? null, "renewal", undefined, meta.name);
     let stillDeclared: ((address: string) => boolean) | undefined;
     const enroll = (address: string, selected: Stream) => {
-      if (!renewable(selected)) return;
+      if (!eligible(selected)) return;
       const repair = directFileRecovery({
         selected, groups: groupsAtPlay, episode: episode ?? null, title: meta.name,
         refreshOpening: episodeChain && episodeStart === "next" && !refreshed,
@@ -4890,7 +4968,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
           return fetchStreams(providers, meta.type, episodeID, { current: valid, refind: true, foreground: true, signal,
             titleId: meta.id, movieVideoID: movieVideoID(meta.type, episodeID, meta, episode ?? null, false) });
         },
-        allowed: (groups, row) => renewable(row) && !minimum?.sameMedia(row) &&
+        allowed: (groups, row, runningOnly) => (runningOnly ? row.url === address && eligible(row) : renewable(row)) &&
+          !minimum?.sameMedia(row) &&
           (!stillDeclared || selected === stream || !exceedsCopySizeLimit(row, getSettings().maxFileSizeGB)) &&
           (!byUrl.has(row.url!) || repairs.get(row.url!)?.selected === selected) &&
           (!episodeChain || !!episode && !!(minimum?.member?.(row, episode) ??
@@ -4905,7 +4984,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     };
     for (const [address, selected] of byUrl) enroll(address, selected);
     const source = groupsAtPlay.find(group => group.streams.includes(stream));
-    if (how === "viewer" && !minimum && !episodeChain && repairs.has(stream.url) && source &&
+    if (how === "viewer" && !minimum && !episodeChain && repairs.get(stream.url)?.repair.runningOnly === false && source &&
         !source.incompleteIdentity && source.streams.length > 1 && !stream.infoHash) {
       const base = source.transportUrl;
       const snapshot = JSON.stringify(source.streams);
@@ -5122,11 +5201,40 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const group = groups.length === 1 ? groups[0] : undefined;
       const transport = group?.transportUrl;
       const catalogue = (owner.episodeSource ?? owner.metaSource)?.transportUrl;
-      const scope = transport && catalogue && captureMetadataScope([transport, catalogue]);
+      let scope = transport && catalogue && captureMetadataScope([transport, catalogue]);
+      const present = () => token === currentPlayToken() && group?.transportUrl === transport &&
+        !!group?.streams.includes(played) && played.url === url && run.current() &&
+        (owner.episodeSource ?? owner.metaSource)?.transportUrl === catalogue;
       owner.mountedSource = retainedSource = group && transport && catalogue && scope ? () =>
-        token === currentPlayToken() && group.transportUrl === transport && group.streams.includes(played) &&
-        played.url === url && run.current() && (owner.episodeSource ?? owner.metaSource)?.transportUrl === catalogue &&
-        scope(transport) : undefined;
+        present() && !!scope && scope(transport) : undefined;
+      // The first account reply may confirm the provisional viewer while an episode
+      // is playing. Renew just this mounted delivery, never the original provider list.
+      owner.confirmPlayback = admitted.confirmed && transport && catalogue && retainedSource ? () => {
+        if (!admitted.confirmed?.()) return;
+        owner.confirmPlayback = undefined;
+        if (!present() || !owner.sourcesCurrent || owner.mountedSource !== retainedSource ||
+            owner.groups !== groupsAtPlay || owner.listingCurrent !== listingAtPlay) return;
+        const renewed = captureMetadataScope([transport, catalogue]);
+        if (!renewed?.(transport)) return;
+        scope = renewed;
+        owner.confirmedViewer = () => !!admitted.confirmed?.() && renewed(transport);
+        const viewer = activeProfile();
+        promptSettings = next ? upNextSettings(viewer.id, viewer.nativeBinding) : null;
+        if (owner.labels) owner.labels = seriesLabels(owner) ?? owner.labels;
+        if (frameChecks && settingsMatch()) frameChecks.valid = captureSourceChecks();
+        const ready = owner.prepared;
+        if (!target || ready?.episodeId !== target.id || !exact() || !automatic() || ready.request.current() ||
+            !preparedFresh(ready.at, Date.now())) return;
+        // Only the playing installation can be carried forward. The next press still
+        // has to prove this exact episode and release, even on a warm hit.
+        const order = addonOrder(addons, "stream");
+        const installed = "retainStream" in order && order.retainStream?.(transport);
+        if (installed && installed() && order.addons.some(addon => addon.transportUrl === transport) &&
+            !order.custom && !order.backups?.selected.size) {
+          ready.confirmed = { transport, current: () => sameNextPair() && !!admitted.confirmed?.() &&
+            renewed(transport) && installed() };
+        }
+      } : undefined;
     }
   };
   const playing = play(stream.url, title, {
@@ -5144,14 +5252,15 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     advisory: owner?.advisories && !privatePlayback && !liveProgramme && !isSchedule(stream as Parameters<typeof isSchedule>[0])
       ? owner.advisories.start(episode ?? null) : undefined,
     browse: !privatePlayback && !liveProgramme ? browser(() => token, video => sourceForEpisode(video, "drawer", true), url => byUrl.get(url)) : undefined,
-    onRetryEpisode: owner && episode && from && episodeChecks ? (seconds: number) => {
+    onRetryEpisode: owner && episode && from && episodeChecks ? (seconds: number, phase?: "opening") => {
       const selected = () => current() && token === currentPlayToken() && owner.meta === meta && !owner.incompleteEpisodes &&
         !owner.ambiguousEpisodes?.has(episode.id) && !owner.liveEpisodes.has(episode) && episodeHasAired(episode) &&
         episode.id === from.id && episode.season === from.season && episode.episode === from.number &&
         !!meta?.videos?.includes(episode) && !!owner.sourcesCurrent?.();
       const source = () => sourceForEpisode(episode, "retry", true);
       if (!selected() || owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !source() || !Number.isFinite(seconds)) return false;
-      void playEpisodeById(run, episode, owner, token, ownsProfile, source, "retry", selected, undefined, Math.max(0, seconds - 10));
+      void playEpisodeById(run, episode, owner, token, ownsProfile, source, "retry", selected, undefined,
+        phase === "opening" ? seconds : Math.max(0, seconds - 10));
       return true;
     } : undefined,
     preloadedRow: how === "binge" && minimum && !liveProgramme && resumeAt === undefined ? stream : undefined,
@@ -5177,6 +5286,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     liveChannel: station ? step => currentStation() ? station(step) : undefined : undefined,
     liveAlternatives: station?.alternatives ? () => currentLivePlayer()
       ? station.alternatives?.().map(row => ({ ...row, open: () => currentLivePlayer() && row.open() })) ?? [] : [] : undefined,
+    ...successor,
     item: meta
       ? {
           id: meta.id,
@@ -5320,6 +5430,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       audioFallback: audioFallbacks.size || copies ? url => {
         const row = repairs.get(url)?.selected ?? byUrl.get(url);
         return row && allowDifferentAudio() ? audioFallbacks.get(row) : undefined;
+      } : undefined,
+      sameTeam: episodeChain ? url => {
+        const row = repairs.get(url)?.selected ?? byUrl.get(url);
+        return !!row && minimum.member?.(row, episode, undefined, "advance")?.sameTeam === true;
       } : undefined,
       episodeSiblings: episodeChain,
       requireMainEnglish: choice === "cold" && !anchor && !audioFallbacks.has(stream),
@@ -5670,7 +5784,8 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
   if (owner.preparing?.episodeId === next.id && owner.preparing.request.current()) return;
   const ready = owner.prepared;
   let refind = false;
-  if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) && ready.request.current()) {
+  if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) &&
+      (ready.request.current() || ready.confirmed?.current())) {
     const prior = watched();
     // Renew only when this installation's matching release expired and no
     // equally suitable row remains. Other providers cannot trigger a lookup.
@@ -5725,7 +5840,8 @@ function usePreparedStreams(owner: DetailState, episode: Video, watched?: () => 
     // search. Only Next can consume the original installation's exact prepared match.
     const prior = watched?.();
     const own = prior && groups.filter(group => prior.installedAt(group.transportUrl));
-    const retained = own?.length === 1 && ready.request.retainStream?.(own[0].transportUrl);
+    const retained = own?.length === 1 && (ready.confirmed?.transport === own[0].transportUrl
+      ? ready.confirmed.current : ready.request.retainStream?.(own[0].transportUrl));
     if (!retained || !retained() || !own || !prior || !nextStream(own, prior, episode)) {
       owner.prepared = null;
       return false;
@@ -6300,7 +6416,10 @@ async function showEpisode(episode: Video, privately = false): Promise<boolean> 
   liftBingeHold(state);
   resetListSession(state);
   if (privately) state.privatePlayback = {};
-  await loadStreams(state.type, episode.id);
+  const owner = state;
+  const loading = loadStreams(owner.type, episode.id);
+  if (!privately && owner.loading && owner.openEpisode === episode) owner.episodePress = streamReqToken;
+  await loading;
   return true;
 }
 

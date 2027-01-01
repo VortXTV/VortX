@@ -15,6 +15,31 @@ registerHooks({ resolve(name, context, next) {
   return next(name, context);
 } });
 const { directFileRecovery, directRelease, listedResumeFiles, playedFile, sameCopy } = await import("./continueSource.ts");
+const { resumeAudio } = await import("./streamRanking.ts");
+test("resume reads the complete spoken list and leaves subtitles, titles and group names out", () => {
+  function check(description, wanted, bingeGroup) {
+    const row = { description, behaviorHints: { bingeGroup } };
+    assert.deepEqual([...resumeAudio(row)].sort(), wanted, description || bingeGroup);
+  }
+  for (const sign of ["", "🌐 ", "🗣️ ", "🔊 ", "🎧 "]) {
+    for (const separator of [" | ", " · ", " • ", ", ", " / ", " ⸱ "]) {
+      const label = sign + "English" + separator + "Italian";
+      check(label + "\nSubs: French • Spanish", ["en", "it"]);
+      check(sign + "🇬🇧" + separator + "Italian", ["en", "it"]);
+      check(sign + "English" + separator + "🇮🇹", ["en", "it"]);
+    }
+  }
+  check("🗣️ ENG ⸱ ITA ∙ SPA", ["en", "es", "it"]);
+  check("🎧 Italian | 💬 English", ["it"]);
+  check("Audio: French\nSubs: 🇬🇧 • Italian", ["fr"]);
+  check("Subs: English | Italian", []);
+  check("💬 English | Italian", []);
+  check("An English Summer\nIn the library", []);
+  check("🇬🇧 English subtitles", []);
+  check("It", []);
+  check("", ["en", "it"], "source|720p|English / Italian");
+  check("", [], "English|720p|WEB-DL");
+});
 const base = "https://addon.invalid/manifest.json";
 const episode = { id: "show:1:2", season: 1, episode: 2 };
 const file = (signature, name = "[RD+]") => ({
@@ -110,6 +135,56 @@ test("a movie can renew its mounted address again after verified progress", asyn
   assert.equal(await repair.next(2160,signal,()=>true),null);
   repair.rearm(first);
   assert.equal(await repair.next(2160,signal,()=>true),make("two").url);
+});
+
+test("an opaque running address can reopen only itself, never a new link or an opening", async () => {
+  const code = "e5" + "a".repeat(30);
+  for (const tail of [code, "6f1b2c3d-e509-4a6b-8c7d-9e0f1a2b3c4d", "cd400424-a2d0-4994-890a-7972921de279",
+    "show.S01E02.mp4?sig=key&dl=1", "show.S01E02.mp4?sig=key&download=1",
+    "show.S01E02.mp4?n=CREWE02", "show.S01E02.mp4?api_password=demo"]) {
+    const selected = { ...file("old", "2160p"), url:"https://media.invalid/" + tail };
+    const fresh = file("new", "2160p");
+    const job = listing(selected, [fresh, structuredClone(selected)]);
+    assert.ok(job.recovery, tail);
+    assert.equal(job.recovery.opening(selected.url), false);
+    assert.equal(job.recovery.rememberable, false);
+    assert.equal(await job.next(), null);
+    assert.equal(job.recovery.reopen(fresh.url), false);
+    assert.equal(job.recovery.reopen(selected.url), true);
+    assert.equal(job.recovery.reopen(selected.url), false);
+    assert.deepEqual(job.accepted, []);
+    const moved = listing(selected, [fresh]);
+    assert.equal(await moved.next(), null);
+    assert.equal(moved.recovery.reopen(selected.url), false);
+    const other = structuredClone(selected);
+    other.title = "Show S01E03";
+    const conflict = listing(selected, [selected, other]);
+    assert.equal(await conflict.next(), null);
+    assert.equal(conflict.recovery.reopen(selected.url), false);
+  }
+});
+
+test("a reordered download address at another installation blocks the running file retry", async () => {
+  const selected = file("old","2160p");
+  selected.url += "&dl=1";
+  const alias = {...selected,url:selected.url.replace("sig=old&dl=1","dl=1&sig=old")};
+  const groups = [{transportUrl:base,streams:[selected]},{transportUrl:"other",streams:[alias]}];
+  const repair = directFileRecovery({selected,episode,groups,current:()=>true,allowed:()=>true,
+    accept:()=>assert.fail("no replacement"),refresh:async()=>assert.fail("ambiguous installation")});
+  assert.equal(await repair.next(2160,new AbortController().signal,()=>true),null);
+  assert.equal(repair.reopen(selected.url),false);
+});
+
+test("a running address still refuses contradictory labels, selectors and expired signatures", () => {
+  const code = "e5" + "a".repeat(30);
+  for (const tail of ["S01E03/" + code, "E03/" + code, "show.S01E03.mp4?dl=1", code + "?s=1&e=3&dl=1",
+    code + "?n=CREWE03", code + "?n=3", code + "?n=sample", code + "?n=a&n=b",
+    code + "?n=other", code + "?n=crewE03-clip", code + "?n=video1978", code + "?n=E03E02", code + "?n=Part1",
+    code + "?file=1&dl=1", code + "?path=S01E03.mp4&dl=1", code + "?dl=1&dl=1", code + "?dl=1&expires=1000000000",
+    code + "?dl=1&sig=one&sig=two", "redirect/" + code, "show-E03-" + code]) {
+    const selected = { ...file("old", "2160p"), url:"https://media.invalid/" + tail };
+    assert.equal(listing(selected).recovery, undefined, tail);
+  }
 });
 
 test("an unlabelled measured episode can renew its exact signed file, never a conflicting or lower one", async () => {
@@ -458,6 +533,48 @@ test("a printed edition can be remembered without granting the other country or 
   assert.equal(anotherFilmYear(dune(2021),"Dune: Part One","2021"),false);
   assert.equal(directRelease(dune(1984),null,"Dune: Part One","2021","resume"),undefined);
   assert.ok(directRelease(dune(2021),null,"Dune: Part One","2021","resume"));
+});
+
+test("only a plain catalogue row can recover the watched spelling from the same installation", async () => {
+  const { resumeRelease, rememberProvider, resumeTier } = await import("./continueSource.ts");
+  for (const [title, year, watched, plain, wrong, video] of [
+    ["Dune: Part One", "2021", "Dune.2021", "Dune.Part.One.2021", "Dune.Part.Two.2021", null],
+    ["The Office", "2005", "The.Office.US", "The.Office", "The.Office.UK", episode],
+    ["Marvel's Daredevil", "2015", "Daredevil", "Marvels.Daredevil", "Daredevil.Born.Again", episode],
+  ]) {
+    function row(name, team = "New", language = "English") {
+      const filename = name + (video ? ".S01E02" : "") + ".1080p.WEB-DL.x264-" + team + ".mp4";
+      return { name:"1080p", description:"Audio: " + language, url:"https://media.invalid/" + filename,
+        behaviorHints:{ filename, videoSize:876543210 } };
+    }
+    const original = row(watched, "Crew");
+    const key = rememberProvider("file", base, resumeRelease(original, video, title, year, "en"), 1080);
+    assert.equal(resumeTier(key, base, original, video, title, year), 0);
+    assert.equal(resumeTier(key, base, row(plain), video, title, year), 4, title);
+    assert.equal(resumeTier(key, base, row(plain, "New", "Italian"), video, title, year), undefined);
+    assert.equal(resumeTier(key, base, row(plain, "Crew"), video, title, year, true, true), undefined);
+    assert.equal(resumeTier(key, base, row(wrong), video, title, year), undefined);
+    assert.equal(resumeTier(key, base, row(plain), video, title, "1984"), undefined);
+  }
+});
+
+test("a series remembers its actual release year and media file even without a WEB or BluRay label", async () => {
+  const { resumeRelease, rememberProvider, resumeTier } = await import("./continueSource.ts");
+  for (const source of ["HDTV", "DVDRip", "HDRip", "HEVC"]) {
+    const file = (year, number = "02") => {
+      const filename = `Battlestar.Galactica.${year}.S01E${number}.720p.${source}.x264-Crew.mp4`;
+      return { name:"720p", description:"Audio: English", url:"https://media.invalid/" + filename,
+        behaviorHints:{ filename, videoSize:876543210 } };
+    };
+    const title = "Battlestar Galactica";
+    const saved = resumeRelease(file(2003), episode, title, "2004", "en");
+    assert.ok(saved, source);
+    const key = rememberProvider("file", base, saved, 720);
+    assert.equal(resumeTier(key, base, file(2003), episode, title, "2004"), 0);
+    assert.equal(resumeTier(key, base, file(2004), episode, title, "2004"), undefined);
+    assert.equal(resumeTier(key, base, file(2003, "03"), episode, title, "2004"), undefined);
+    assert.equal(resumeRelease(file(1978), episode, title, "2004", "en"), undefined);
+  }
 });
 
 test("a bracketed listing tag does not replace the team in a saved release", () => {

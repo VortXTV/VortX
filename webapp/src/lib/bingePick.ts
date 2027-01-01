@@ -891,7 +891,10 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
       if (+pair[1] !== episode.season || +pair[2] !== episode.episode) return;
     }
     const slot = opening && namedHint === file && !namedFile && !returned && !headers && !proxy && !url.search &&
-      publicMediaHost(url) && !url.port && /^\/dl\/(?:\d+\/stream-s\d+e\d+|[\w=-]+)$/i.test(path) &&
+      publicMediaHost(url) && !url.port &&
+      (/^\/dl\/(?:\d+\/stream-s\d+e\d+|[\w=-]+)$/i.test(path) ||
+        /^\/dl\/(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})\.(?:mp4|m4v|webm|mov|mkv)$/i.test(path) &&
+        leaf.split(".").pop()?.toLowerCase() === file.split(".").pop()?.toLowerCase()) &&
       printedMember(row, episode, path);
     if (!slot && returned !== "tb" && /^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
       const season = /\/(\d{1,3})\/\d+$/.exec(path)?.[1];
@@ -1863,17 +1866,22 @@ type EpisodeMember = NonNullable<ReturnType<typeof episodeMember>>;
 
 // A small set of opaque download addresses carries no title of its own. On the
 // same listing, require the exact name twice and an independent byte count.
-export function printedMember(row: Stream, episode: Video | null, path: string): boolean {
+// A later Continue Watching press can use the provider's structured name
+// after a size is lost. It cannot override a conflicting URL or title.
+export function printedMember(row: Stream, episode: Video | null, path: string, resume = false): boolean {
   const { filename, videoSize } = row.behaviorHints ?? {};
-  if (!filename || !videoSize || !Number.isSafeInteger(videoSize) || videoSize < 1 || !isWebReady(row) ||
-      ![row.title, row.description].some(field => typeof field === "string" &&
-        field.split(/[\r\n]/).some(line => line.trim() === filename))) return false;
+  if (!filename || !isWebReady(row)) return false;
+  const hasSize = videoSize !== undefined && Number.isSafeInteger(videoSize) && videoSize > 0;
+  if ((!hasSize && (!resume || videoSize !== undefined)) ||
+      (!resume && ![row.title, row.description].some(field => typeof field === "string" &&
+        field.split(/[\r\n]/).some(line => line.trim() === filename)))) return false;
   const leaf = path.slice(path.lastIndexOf("/") + 1);
   const number = /^stream-s(\d+)e(\d+)$/i.exec(leaf);
   if (number) return !!episode && +number[1] === episode.season && +number[2] === episode.episode;
   return /^(?:[\da-f]{16,64}|\d{1,12}|stream|watch|video|play)(?:\.(?:mp4|m4v|webm|mov|mkv))?$/i.test(leaf) ||
     /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(leaf) ||
-    /^\/dl\/[\w=-]+$/.test(path) && !/(?:s\d+e\d+|\d+x\d+|(?:19|20)\d{2}|season|episode)/i.test(leaf);
+    (/^\/dl\/[\w=-]+$/.test(path) || (/^[\w=-]{16,}$/.test(leaf) && /\d/.test(leaf) && /[a-z]/i.test(leaf))) &&
+      !/(?:s\d+e\d+|\d+x\d+|(?:19|20)\d{2}|season|episode|sample|trailer|extras?|bonus|pack|part)/i.test(leaf);
 }
 
 /** Before the first picture a release has no measured anchor. An alternate

@@ -152,6 +152,7 @@ interface OfferedSubtitle {
 }
 
 export interface PlayerControlsCtx {
+  sameViewer?: () => boolean;
   display?: PlayerDisplay;
   dismissAdvisory?: () => boolean;
   replay?: ReplaySource;
@@ -3089,6 +3090,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     refreshSpeed();
   };
+  // A sync repaint can rename another profile. Retire controls only if
+  // the original mounted viewer was lost, or a viewer explicitly switched.
+  const retained = (event: Event) => (event as CustomEvent).detail?.fromSync === true && ctx.sameViewer?.() === true;
+  const profileChanged = (event: Event) => retained(event) ? refreshSpeed() : retireViewer();
   const refreshViewer = (event: StorageEvent) => {
     if (ctx.replay?.rewind) replay?.refresh("storage");
     if (event.key === choiceViewer?.key) frames?.clear();
@@ -3131,7 +3136,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   onMedia("loadedmetadata", refreshSpeed);
   // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
   onMedia("playing", () => syncSpeed(true), { once: true });
-  window.addEventListener?.("vortx:profile-changed", retireViewer);
+  window.addEventListener?.("vortx:profile-changed", profileChanged);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
     retireViewer();
@@ -3367,6 +3372,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       attributeFilter: ["hidden", "open", "aria-modal", "aria-hidden", "disabled"],
     });
     const retire = () => { nextAction.dispose(); observer?.disconnect(); };
+    const profileChange = (event: Event) => retained(event) ? nextAction.refresh() : retire();
     for (const event of ["loadstart", "emptied", "waiting"]) onMedia(event, () => { loading = true; nextAction.refresh(); });
     for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = false; nextAction.refresh(); });
     for (const event of ["timeupdate", "durationchange", "play", "pause", "ended", "error", "seeking", "seeked",
@@ -3379,7 +3385,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const offNextProfile = onProfilesChange(nextAction.refresh);
     document.addEventListener("visibilitychange", nextAction.refresh);
     window.addEventListener("storage", storageChanged);
-    window.addEventListener("vortx:profile-changed", retire);
+    window.addEventListener("vortx:profile-changed", profileChange);
     window.addEventListener("vortx:addons-changed", nextAction.refresh);
     window.addEventListener("pagehide", retire);
     stopSystemNext = () => {
@@ -3388,7 +3394,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offNextProfile();
       document.removeEventListener("visibilitychange", nextAction.refresh);
       window.removeEventListener("storage", storageChanged);
-      window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:profile-changed", profileChange);
       window.removeEventListener("vortx:addons-changed", nextAction.refresh);
       window.removeEventListener("pagehide", retire);
     };
@@ -3584,7 +3590,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offSpeed();
       offMoments?.();
       window.removeEventListener?.("storage", refreshViewer);
-      window.removeEventListener?.("vortx:profile-changed", retireViewer);
+      window.removeEventListener?.("vortx:profile-changed", profileChanged);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
       offReceiver();

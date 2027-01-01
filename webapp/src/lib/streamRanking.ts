@@ -1327,11 +1327,21 @@ export function matchesResumeFile(row: Stream, episode: Video | null, title?: st
 }
 
 // Random codes are not labels. Keep every readable folder and the file name.
-function withoutAddressCodes(path: string) {
+function withoutAddressCodes(path: string, row: Stream) {
   const end = path.lastIndexOf("/") + 1;
   const folders = path.slice(0, end).replace(/^(\/api\/v1\/proxy\/)[eu]\.[\w-]+={0,2}\.[\w-]+={0,2}\//, "$1_/")
     .replace(/\/(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?=\/)/gi, "/_");
-  return folders + path.slice(end);
+  const leaf = path.slice(end);
+  // An opaque delivery ID may start with E and a digit. Only the final ID
+  // can stand aside for a separately printed media file. Inspect that file,
+  // every other label and the readable folders below as usual.
+  const file = row.behaviorHints?.filename;
+  if (typeof file === "string" && /\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file) &&
+      [row.title, row.description].some(text => typeof text === "string" &&
+        text.split(/[\r\n]/).some(line => line.trim() === file)) &&
+      /^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:\.(?:mp4|m4v|webm|mov|mkv))?$/i.test(leaf))
+    return folders + "_";
+  return folders + leaf;
 }
 
 // Exempt only the catalogue name in this exact, independently numbered
@@ -1340,7 +1350,8 @@ export function catalogueLabels(row: Stream, episode?: Video | null, title?: str
   const keep = (value: string) => value;
   const file = row.behaviorHints?.filename;
   if (typeof title !== "string" || !title || typeof file !== "string" || !file || file.length > 1024 ||
-      !/\b(?:samples?|trailers?|preview|extras?|bonus|packs?|complete)\b/i.test(catalogueWords(title)) ||
+      (!/\b(?:samples?|trailers?|preview|extras?|bonus|packs?|complete)\b/i.test(catalogueWords(title)) &&
+        (episode || !/\be$/i.test(catalogueWords(title)))) ||
       !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file) || /[\\/\p{Cc}]/u.test(file)) return keep;
   const member = episode ? /^(.+?)[ ._-]+(?:s(\d{1,3})e(\d{1,4})|(\d{1,3})x(\d{1,4}))(?=[ ._])/i.exec(file) :
     /^(.+?)[ ._-]+(?:19|20)\d\d(?=[ ._])/.exec(file);
@@ -1438,16 +1449,17 @@ export function matchesDirectFile(row: Stream, episode: Video | null, use: "play
       const start = members[0].lastIndexOf("/") + 1;
       members[0] = addressCodeLabels(members[0].slice(0, start)) + members[0].slice(start);
     }
-    members[0] = withoutAddressCodes(members[0]);
+    members[0] = withoutAddressCodes(members[0], row);
     const listed = row.behaviorHints?.filename;
     const own = episode && typeof listed === "string" && new RegExp("[ ._-]s0*" + episode.season + "e0*" + episode.episode + "(?=[ ._])", "i").test(listed);
     // A heading may describe the collection that holds this exactly named
     // episode. Drop only a season range that includes it and a pack label.
     const headings = (value: string) => !own ? value : value.split("\n").map(line => line.includes(listed.toLowerCase()) || /e\d/.test(line) ? line :
       collectionHeading(line, episode.season!)).join("\n");
-    const text = headings(reportedText(withoutCollectionHeadings(row, episode), "\n")) + "\n" + members.join("\n").toLowerCase();
+    const text = catalogueLabels(row, episode, title)(headings(reportedText(withoutCollectionHeadings(row, episode), "\n")) +
+      "\n" + members.join("\n").toLowerCase());
     if (members.some(member => /\.(?:torrent|nzb|rar|zip|7z|tar|tgz)$/i.test(member.trim())) ||
-        bounded(catalogueLabels(row, episode, title)(text), "sample|trailer|preview|extras?|bonus|pack")) return false;
+        bounded(text, "sample|trailer|preview|extras?|bonus|pack")) return false;
     for (const match of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
       if (Number(match[1]) !== episode?.season) return false;
     }
@@ -1785,8 +1797,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string, s
   }).join("\n");
   if (bonus || bounded(tags, "samples?|trailers?|preview|extras?|bonus|pack|commentary")) return null;
   const languages = new Set(audioLanguageCodes(tags));
-  for (const [flag, code] of [["🇫🇷", "fr"], ["🇮🇹", "it"], ["🇩🇪", "de"], ["🇪🇸", "es"], ["🇯🇵", "ja"], ["🇵🇹", "pt"],
-    ["🇧🇷", "pt"], ["🇰🇷", "ko"], ["🇷🇺", "ru"], ["🇨🇳", "zh"]]) if (tags.includes(flag)) languages.add(code);
+  for (const [flag, code] of resumeFlags) if (tags.includes(flag)) languages.add(code);
   // A service can put the language badge before the height. Require the
   // entire prefix to be labels, so title words never become a track claim.
   const prefix = read((stream.name ?? "").toLowerCase()).split(TECHNICAL_TAGS_START_RE, 1)[0]
@@ -2139,11 +2150,11 @@ export function statedAudio(stream: Stream, separateSubtitles = false, episodeFi
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
     const text = field.toLowerCase();
-    const audio = separateSubtitles ? withoutSecondaryLanguages(text) : text;
+    const audio = separateSubtitles ? withoutSecondaryLanguages(text.replace(/(?:💬|📝|📜|🔤|🔠|🗨)[^\r\n]*/gu, "")) : text;
     const clean = withoutRowNoise(episodeFields ? episodeFields(audio) : audio);
     const hasSubtitleList = SUBTITLE_LABEL.test(clean);
     for (const label of clean.split(/[·|•\n]+|(?=\b(?:audio|subs?|subtitles?)\s*:)/)) {
-      const text = label.trim();
+      const text = separateSubtitles ? label.replace(voiceDecorators, "") : label.trim();
       const start = text.search(RELEASE_START);
       const audio = text.search(AUDIO_LABEL);
       const tags = start < 0 ? text : text.slice(audio >= 0 ? Math.min(start, audio) : start);
@@ -2156,6 +2167,39 @@ export function statedAudio(stream: Stream, separateSubtitles = false, episodeFi
     }
   }
   return languages;
+}
+
+const voiceDecorators = /^[\s🌐🔈🔊🎧🗣\uFE0F]+|[\s🌐🔈🔊🎧🗣\uFE0F]+$/gu;
+const resumeFlags = new Map([
+  ["🇫🇷", "fr"], ["🇮🇹", "it"], ["🇩🇪", "de"], ["🇪🇸", "es"], ["🇯🇵", "ja"], ["🇵🇹", "pt"],
+  ["🇧🇷", "pt"], ["🇰🇷", "ko"], ["🇷🇺", "ru"], ["🇨🇳", "zh"],
+]);
+
+// Only for ranking a fresh Continue Watching listing. A compact flag or
+// group label is a hint, never evidence of a decoded or selected track.
+export function resumeAudio(row: Stream): ReadonlySet<string> {
+  const found = new Set(statedAudio(row, true));
+  function labels(text: string, group = false) {
+    // Require a complete list. A title like "It" is not a language,
+    // and a listing flag must not be lost beside a spelled-out name.
+    const list = text.replace(voiceDecorators, "").replace(/^(?:audio|languages?)\s*[:=]\s*/i, "");
+    const tokens = list.split(/[\s|,+&/·•⸱∙・]+/u).filter(Boolean);
+    if (!group && tokens.length === 1 && !/\p{Regional_Indicator}/u.test(list) && list === text.trim()) return;
+    const codes = tokens.map(token => resumeFlags.get(token) ?? episodeGroupLanguage(token));
+    if (!codes.includes(undefined)) for (const code of codes) if (code) found.add(code);
+  }
+  for (const field of [row.name, row.title, row.description]) {
+    if (typeof field !== "string") continue;
+    for (const line of field.split(/[\r\n]/)) {
+      const speech = line.split(/(?:💬|📝|📜|🔤|🔠|🗨|\b(?:subs?|subtitles?|captions?)\s*[:=])/iu, 1)[0];
+      if (!SUBTITLE_LABEL.test(speech)) labels(speech);
+    }
+  }
+  const group = row.behaviorHints?.bingeGroup;
+  if (!found.size && typeof group === "string") {
+    for (const field of group.split("|").slice(1)) labels(field, true);
+  }
+  return found;
 }
 
 export interface UnknownEffects {

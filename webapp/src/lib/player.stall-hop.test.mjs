@@ -1372,10 +1372,19 @@ for (const mode of ["film", "film with copies", "expired sibling", "revoked sibl
     }
     mock.timers.tick(1500);
     await settle();
-    assert.equal(current().src, mode === "expired sibling" ? links[2] : mode === "film with copies" ? links[1] : links[0]);
-    if (!film) return;
-    for (const delay of [5000, 10000, 0]) {
+    assert.equal(current().src, links[0], "a generic browser error does not retire the first address");
+    if (!film) {
+      const first = current();
       await fail();
+      if (mode === "expired sibling") assert.equal(current().src, links[2]);
+      else assert.equal(current(), first, "neither a revoked nor expired address can take over");
+      return;
+    }
+    for (const delay of [5000, 10000, 0]) {
+      for (const link of links) {
+        assert.equal(current().src, link);
+        await fail();
+      }
       mock.timers.tick(delay);
       await settle();
     }
@@ -1387,6 +1396,47 @@ for (const mode of ["film", "film with copies", "expired sibling", "revoked sibl
     await settle();
     assert.deepEqual(choices, []);
     assert.ok(links.includes(current().src));
+  }));
+}
+
+for (const mode of ["expired during wait", "interleaved", "unlabelled", "last audio"]) {
+  test("an opening round respects live eligibility (" + mode + ")", withClock(async () => {
+    const [a,b,c] = [CHAIN[0], CHAIN[2], CHAIN[3]];
+    const { options } = siblingOptions([a,b,c], {
+      sameTeam: url => mode === "expired during wait" || url !== b,
+      audioFallback: url => mode === "last audio" && url === c ? "last" : "eligible",
+    });
+    if (mode === "unlabelled") options.sourceFacts.set(c, { resolution:null, p2p:false });
+    const files = new Map([a,b,c].map(url => [url, {
+      current: () => true, expired: () => false, opening: candidate => candidate === url, next: async () => null,
+    }]));
+    options.directRecovery = files.get(a);
+    options.recoveryForEpisode = url => files.get(url);
+    await player.play(a,"Episode",options);
+    const refuse = async () => {
+      current().currentSrc = current().src;
+      expire();
+      await settle();
+    };
+    await refuse();
+    if (mode === "expired during wait") {
+      await refuse();
+      await refuse();
+      files.get(a).expired = () => true;
+      mock.timers.tick(1500);
+      await settle();
+      assert.equal(current().src,b,"skip an expired file without losing another eligible retry");
+    } else if (mode === "last audio") {
+      assert.equal(current().src,a,"do not promote last-resort audio to bypass the order");
+      for (const delay of [1500,5000,10000]) {
+        mock.timers.tick(delay);
+        await settle();
+        await refuse();
+      }
+      assert.equal(current().src,b);
+    } else {
+      assert.equal(current().src,c,"use the remaining matching-team file before the other team");
+    }
   }));
 }
 
@@ -1405,7 +1455,8 @@ test("an opening outage retries admitted siblings without reviving the dead firs
   const failOpening = async () => {
     const video = current();
     video.currentSrc = video.src;
-    expire(video);
+    video.error = { code:4, message:video.src === links[0] ? "HTTP 404" : "" };
+    video.dispatchEvent(new Event("error"));
     await settle();
   };
   for (const link of links) {
@@ -1413,18 +1464,18 @@ test("an opening outage retries admitted siblings without reviving the dead firs
     await failOpening();
   }
   assert.equal(current().src, links[2], "the first pass is exhausted without an immediate loop to copy one");
-  mock.timers.tick(1500);
-  await settle();
-  assert.equal(current().src, links[1], "the first retry uses the next admitted copy");
-  await failOpening();
-  mock.timers.tick(5000);
-  await settle();
-  assert.equal(current().src, links[2], "the next deadline uses a separate copy");
-  await failOpening();
-  mock.timers.tick(10000);
-  await settle();
-  assert.equal(current().src, links[2], "the retry budget remains bounded");
-  await failOpening();
+  for (const delay of [1500, 5000, 10000]) {
+    const stopped = current();
+    mock.timers.tick(delay - 1);
+    await settle();
+    assert.equal(current(), stopped, "one shared wait before each round");
+    mock.timers.tick(1);
+    await settle();
+    for (const link of links.slice(1)) {
+      assert.equal(current().src, link, "only the 404 is retired");
+      await failOpening();
+    }
+  }
   const notice = state.host.children.find(child => child.attributes?.["aria-label"] === "Episode unavailable");
   const retry = notice?.children.find(child => child.id === "pl-retry-episode");
   assert.ok(retry);

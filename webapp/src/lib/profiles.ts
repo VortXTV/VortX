@@ -35,6 +35,8 @@ export interface Profile {
   badgeAccount?: string;
   /** Device-only identity of the local or bound viewer for hidden recommendations. */
   recommendationSlot?: string;
+  /** Last roster confirmed this device may play, even without a writable settings slot. */
+  playbackOnly?: true;
 }
 
 export const PROFILE_AVATARS = [
@@ -448,7 +450,8 @@ export function selectedStorageProfile(initialise = false, purpose: "storage" | 
       if (matches.length !== 1 || !!matches[0].kids !== kids || matches[0].restricted || typeof matches[0].name !== "string") return null;
       // Another tab can retire or replace a legacy account owner without
       // changing the local id. A rename or appearance edit keeps the slot.
-      if (rows !== roster && cached && matches[0].recommendationSlot !== cached.recommendationSlot) return null;
+      if (rows !== roster && cached && (matches[0].recommendationSlot !== cached.recommendationSlot ||
+          matches[0].playbackOnly !== cached.playbackOnly)) return null;
       // Unknown limits still apply after reload. An unchanged local Kids
       // profile can play with temporary controls but gets no adult settings.
       if (purpose === "playback" && !nativeRoster && !knownLocalFields(matches[0])) return null;
@@ -464,8 +467,8 @@ export function selectedStorageProfile(initialise = false, purpose: "storage" | 
 // The thin legacy profile omits remote limits. Validate both the local shape and the
 // latest admitted roster, and forget choices when the account reuses a local row.
 function knownLocalFields(row: Profile) {
-  return Object.keys(row).every(key =>
-    ["id", "name", "avatar", "look", "kids", "restricted", "badgeAccount", "recommendationSlot"].includes(key));
+  return (row.playbackOnly === undefined || row.playbackOnly === true) && Object.keys(row).every(key =>
+    ["id", "name", "avatar", "look", "kids", "restricted", "badgeAccount", "recommendationSlot", "playbackOnly"].includes(key));
 }
 
 function unrestrictedLocal(row: Profile) {
@@ -503,8 +506,9 @@ function preferenceKeys(account: string, id: string, owner: boolean): string[] {
     ...liveTimeKeys(localAgendaKey(id, account, owner)), localGlossaryKey(account, id), localCaptionPresetsKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
 }
 
-// Only Up Next may use the sole local owner before an app has claimed this
-// account. A later sparse document cannot undo an app roster or a deletion.
+// A browser-only account can have local viewers even when older versions retired
+// their recommendations. Scope playback and Up Next to the browser owner. A sparse
+// document cannot undo an app roster or a deletion.
 let browserOwner: { revision: number; id: string; key: string; slot: string } | undefined;
 const unavailableOwners = new Set<string>();
 export function observeBrowserOwner(webOnly: boolean): void {
@@ -522,14 +526,15 @@ export function observeBrowserOwner(webOnly: boolean): void {
     }
     if (stamp === "managed" || unavailableOwners.has(key) || nativeRoster || nativeScope) return;
     const rows = profiles();
-    if (rows.length !== 1 || !unrestrictedLocal(rows[0])) return;
+    if (!rows.length || !unrestrictedLocal(rows[0])) return;
     const id = rows[0].id;
     const slot = canonicalJSONHashSync([account, id], "browser-up-next-v1");
     if (stamp === null) localStorage.setItem(key, slot);
     if (localStorage.getItem(key) !== slot) return;
     browserOwner = { revision, id, key, slot };
     if (prior?.slot !== slot || prior.revision !== revision) queueMicrotask(() => {
-      if (typeof window !== "undefined" && browserOwner?.revision === revision && browserUpNextSlot(id) === slot) {
+      if (typeof window !== "undefined" && browserOwner?.revision === revision && browserOwner.slot === slot &&
+          browserUpNextSlot(activeProfileId())) {
         window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
       }
     });
@@ -538,16 +543,19 @@ export function observeBrowserOwner(webOnly: boolean): void {
 
 export function browserUpNextSlot(id: string): string | null {
   const owner = browserOwner;
-  if (!owner || owner.id !== id || nativeRoster || nativeScope) return null;
+  if (!owner || nativeRoster || nativeScope) return null;
   try {
     const { session, revision } = sessionOwner();
     if (!session || owner.revision !== revision || !captureSessionOwnership(session)() ||
         localStorage.getItem(owner.key) !== owner.slot) return null;
     const badge = canonicalJSONHashSync(session.account.id, "badge-account-v1");
-    const valid = (rows: Profile[]) => Array.isArray(rows) && rows.length === 1 && rows[0]?.id === id &&
-      rows[0].badgeAccount === badge && unrestrictedLocal(rows[0]);
-    return valid(profiles()) && valid(JSON.parse(localStorage.getItem(KEY) ?? "null")) &&
-      selectedStorageProfile()?.id === id ? owner.slot : null;
+    const valid = (rows: Profile[]) => Array.isArray(rows) && rows[0]?.id === owner.id &&
+      rows[0].badgeAccount === badge && unrestrictedLocal(rows[0]) &&
+      rows.filter(row => row?.id === owner.id).length === 1;
+    const selected = selectedStorageProfile(false, "playback");
+    if (selected?.id !== id || selected.kids || !valid(profiles()) ||
+        !valid(JSON.parse(localStorage.getItem(KEY) ?? "null"))) return null;
+    return id === owner.id ? owner.slot : canonicalJSONHashSync([owner.slot, id], "browser-up-next-v1");
   } catch { return null; }
 }
 
@@ -904,7 +912,7 @@ export function bindBadgeAccount(id: string | undefined): { owner: BadgeSettings
   const rows = profiles();
   if (rows[0].badgeAccount !== account) {
     persist(rows.map((p, index) => ({
-      ...p, badgeAccount: index === 0 ? account : undefined, look: { ...p.look, ...BADGE_DEFAULTS },
+      ...p, badgeAccount: index === 0 ? account : undefined, playbackOnly: undefined, look: { ...p.look, ...BADGE_DEFAULTS },
     })));
   }
   return { owner: badgeSettings(profiles()[0].look), active: badgeSettings(activeProfile().look) };
@@ -967,7 +975,7 @@ export interface SyncedProfile {
  *  line up. Names + avatars come from the roster; per-profile look sync is a later phase, so an existing
  *  profile keeps its local look and a new one is seeded from the current settings. Purely-local profiles
  *  not in the roster are preserved (a read-only sync never deletes them). Returns true if anything changed. */
-export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: ReadonlySet<string>): boolean {
+export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: ReadonlySet<string>, playbackOnly?: ReadonlySet<string>): boolean {
   const valid = (Array.isArray(roster) ? roster : []).filter(
     (p) => p && typeof p.id === "string" && typeof p.name === "string",
   );
@@ -1005,8 +1013,11 @@ export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: Readonly
     for (const [index, row] of next.entries()) {
       const denied = !admitted.has(row.id) || !unrestrictedLocal(row);
       const replaced = index === 0 && owner.recommendationSlot !== row.recommendationSlot;
+      // A retired slot can also mean a restriction, a deleted viewer or a
+      // changed PIN. Only explicit playback confirmation survives a reload.
+      if (denied) next[index] = { ...row, recommendationSlot: "retired", playbackOnly: playbackOnly?.has(row.id) || undefined };
+      else if (row.playbackOnly) next[index] = { ...row, playbackOnly: undefined };
       if (!denied && !replaced && !failedRetirements.size) continue;
-      if (denied) next[index] = { ...row, recommendationSlot: "retired" };
       if ((denied || replaced) && owns()) {
         retireOffline(seriesLocalKey("offline", session, row.id));
         forgetSeasonSubtitles(row.id);

@@ -7,7 +7,7 @@ import type { HomeWatchOptions, openHomeChoices } from "../lib/homeChoices";
 import type { HistoryPlayback, ViewerHistory } from "../lib/nativeSyncProjection";
 import { hashFor } from "../lib/router";
 import { sessionOwner } from "../lib/vault";
-import { captureProgressAdmission, continueWatching, hasNativeAccountProjection, hasWatchClockWarning, type CWEntry } from "../lib/store";
+import { captureProgressAdmission, continueWatching, cwSource, hasNativeAccountProjection, hasWatchClockWarning, type CWEntry } from "../lib/store";
 import type { MetaItem } from "../lib/types";
 import { historyEntry } from "../lib/watchHistoryFile";
 
@@ -26,39 +26,53 @@ const href = ({ id, type }: MetaItem) => hashFor({ name: "detail", type, id });
 /** Only the press on a painted progress card carries this offer. A title URL never does. */
 export interface ResumeVisit {
   entry: CWEntry;
+  latest?: () => CWEntry | undefined;
   chooseSource?: boolean;
   current: () => boolean;
 }
 
 function resumeVisit(entry: CWEntry, viewer: NonNullable<Viewer>): ResumeVisit | undefined {
-  const { id, type, resumeId, position, duration, updatedAt, nativeAccepted } = entry;
+  const { id, type, resumeId, position, duration, updatedAt, nativeAccepted, upNextAfter } = entry;
   if (!id.trim() || !resumeId.trim() || (type !== "movie" && type !== "series") ||
       !Number.isFinite(position) || !Number.isFinite(duration) || !Number.isFinite(updatedAt) ||
       position < 0 || duration < 0 || (duration && position > duration) ||
-      (nativeAccepted ? !hasNativeAccountProjection() : !position || !duration) ||
+      (nativeAccepted ? !hasNativeAccountProjection() : !upNextAfter && (!position || !duration)) ||
       (type === "movie" && resumeId !== id)) return;
   const admitted = captureProgressAdmission();
   const action = continueOptions(options(viewer).row).action;
   if (action === "details") return;
-  const current = () => {
+  const file = cwSource(type, id, resumeId);
+  const latest = (atPress = false) => {
     const live = viewer.current();
     if (!live || !viewer.ownsChoices() || action !== continueOptions(options(viewer).row).action ||
-        !admitted() || hasWatchClockWarning()) return false;
-    const matches = (row: CWEntry) => row.type === type && row.id === id && row.resumeId === resumeId &&
-      row.position === position && row.duration === duration && row.updatedAt === updatedAt &&
-      row.nativeAccepted === nativeAccepted;
-    if (!continueWatching().some(matches)) return false;
+        !admitted() || hasWatchClockWarning()) return;
+    const same = (row: CWEntry) => row.type === type && row.id === id && row.resumeId === resumeId &&
+      row.nativeAccepted === nativeAccepted && row.upNextAfter === upNextAfter && row.duration === duration;
+    const current = continueWatching().find(same);
+    if (!current) return;
+    // The visible card must still be exact when pressed. Once admitted, a
+    // newer local seek can move either way within that same unfinished file.
+    if (current.position !== position || current.updatedAt !== updatedAt) {
+      if (atPress || upNextAfter || position >= duration * 0.95 || current.updatedAt < updatedAt ||
+          !Number.isFinite(current.updatedAt) || !Number.isFinite(current.position) ||
+          current.position <= 0 || current.position >= duration * 0.95 || cwSource(type, id, resumeId) !== file) return;
+    }
+    if (upNextAfter) return current;
     if (nativeAccepted) {
       // Native display metadata can name a different episode from its watch key. A conflict
       // is skipped by the read-only history projection. Zero offsets have no history entry.
       const history = live.confirmedHistory();
-      return !!history && (!history.skipped || history.entries.some(row => !row.watched && row.type === type &&
-        row.metaId === id && row.videoId === resumeId && row.at * 1000 === updatedAt && row.offsetMs / 1000 === position));
+      if (history && (!history.skipped || history.entries.some(row => !row.watched && row.type === type &&
+        row.metaId === id && row.videoId === resumeId && row.at * 1000 === current.updatedAt &&
+        row.offsetMs / 1000 === current.position))) return current;
+      return;
     }
     // Shared legacy browser keys cannot establish that a signed-in viewer owns a previous session's plays.
-    return !sessionOwner().session || hasNativeAccountProjection() || live.history().some(matches);
+    if (!sessionOwner().session || hasNativeAccountProjection() || live.playbackHistory().some(row =>
+      same(row) && row.position === current.position && row.updatedAt === current.updatedAt)) return current;
+    return;
   };
-  if (current()) return { entry, current, chooseSource: action === "sources" };
+  if (latest(true)) return { entry, latest, current: () => !!latest(), chooseSource: action === "sources" };
 }
 
 /** Index one accepted snapshot. Only an exact, typed title completion can
@@ -162,10 +176,10 @@ export function bindHomeWatch(viewer: Viewer, current: () => boolean,
       const uncertain = hasWatchClockWarning();
       // Shared legacy keys cannot lend times or episode counts to a signed-in viewer.
       const known = sessionOwner().session && !hasNativeAccountProjection()
-        ? new Map(live.history().map(row => [href(row), row])) : null;
+        ? new Map(live.playbackHistory().map(row => [href(row), row])) : null;
       view = continueRows(progress, saved.row, source, live.finishedEpisodes, Date.now(), row => {
         if (uncertain) return false;
-        if (!known) return true;
+        if (!known || row.upNextAfter) return true;
         const proof = known.get(href(row));
         return !!proof && proof.resumeId === row.resumeId && proof.updatedAt === row.updatedAt &&
           proof.duration === row.duration && proof.position === row.position;

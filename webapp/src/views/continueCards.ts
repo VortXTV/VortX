@@ -47,7 +47,8 @@ export function continueCard(row: CWEntry, view: ContinueView) {
   const info = view.facts.get(row)!;
   const action = row.type !== "movie" && row.type !== "series" ? "details" : options.action;
   const verb = action === "play" ? "Resume" : labels[action] + " for";
-  const lines = [info.episode, info.minutes !== undefined ? info.minutes + " min left" : "Time unknown"];
+  const lines = row.upNextAfter ? ["Up next", info.episode] :
+    [info.episode, info.minutes !== undefined ? info.minutes + " min left" : "Time unknown"];
   if (options.mode === "idle" && info.idleDays !== undefined) lines.push("Idle " + info.idleDays + " days");
   if (info.remaining !== undefined) lines.push(info.remaining + " aired left");
   if (options.latest && row.type === "series") lines.push(info.lastAir === undefined ? "Last aired unknown" : "Last aired " + date(info.lastAir));

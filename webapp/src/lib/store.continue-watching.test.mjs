@@ -82,6 +82,23 @@ const clearCW = () => {
   values.set("vortx.web.activeProfile.v1", "owner");
 };
 
+test("local Up next stays with its viewer and requires the matching finish marker", async () => {
+  clearCW();
+  const title = entry({ id: "tt0903747", resumeId: "tt0903747:1:1" });
+  recordProgress(title, 235, 260);
+  recordProgress(title, 248, 260, undefined, undefined, () => "tt0903747:1:2");
+  const fresh = await import("./store.ts?up-next-reload");
+  const read = () => fresh.continueWatching().map(row => [row.resumeId, row.position]);
+  assert.deepEqual(read(), [["tt0903747:1:2", 0]]);
+  assert.deepEqual(fresh.webProgressEntries(), []);
+  setActiveProfile("overlay");
+  assert.deepEqual(read(), []);
+  setActiveProfile("owner");
+  assert.deepEqual(read(), [["tt0903747:1:2", 0]]);
+  values.delete("vortx.web.cw.removed.v1");
+  assert.deepEqual(read(), []);
+});
+
 test("episode progress indexes the current viewer's newest exact positions once for a long series", t => {
   clearCW();
   const rows = Array.from({ length: 40 }, (_, i) => entry({ resumeId: "tt0903747:5:" + (i + 1), position: i, duration: 100 }));
