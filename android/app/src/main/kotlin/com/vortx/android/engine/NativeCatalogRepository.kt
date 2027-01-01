@@ -404,6 +404,21 @@ internal class NativeCatalogRepository(
     // A link still needs a fresh, enabled installation and current service routes.
     private var installationOwner: VortxNativeOwner? = null
     private val installations = mutableMapOf<String, NativeInstalledSource>()
+    private var indexerAdmission: NzbSearchAdmission? = null
+    private val indexerInstallations = mutableMapOf<String, SourceInstallation>()
+
+    // Called under the repository lock, only for the indexer's own result or retry.
+    // Two episodes share an identity, never a playback token or permission to submit.
+    private fun indexerInstallation(result: NzbSourceAggregation, base: String): SourceInstallation? {
+        val receipt = result.admission ?: return null
+        if (result.order.count { it == base } != 1) return null
+        if (receipt != indexerAdmission) {
+            indexerInstallations.clear()
+            indexerAdmission = receipt
+        }
+        return indexerInstallations.getOrPut(base) { SourceInstallation() }
+    }
+
     private fun manifestID(addon: VortxResourceAddon) = addon.manifestJson?.let {
         runCatching { JSONObject(it).opt("id") as? String }.getOrNull()
     }
@@ -2254,12 +2269,15 @@ internal class NativeCatalogRepository(
     }
 
     override suspend fun peekMeta(type: MediaType, id: String): MetaDetail? {
-        val session = session(); val read = session.read()
         val cached = synchronized(this) { detailCache[type to id] } ?: return null
-        return session.owned(read.owner) {
-            if (cached.first.sameSource(read.owner) && livePolicy(read).allowsGeneral(cached.second))
-                decorate(cached.second, read).takeIf { livePolicy(read).allowsGeneral(it) } else null
-        }
+        // Check the saved entry and its viewer in one read. A retired session
+        // is a cache miss, never a reason to terminate the detail collector.
+        return attempt {
+            session().withCurrentRead { read ->
+                if (cached.first.sameSource(read.owner) && livePolicy(read).allowsGeneral(cached.second))
+                    decorate(cached.second, read).takeIf { livePolicy(read).allowsGeneral(it) } else null
+            }
+        }.getOrNull()
     }
     override suspend fun streams(type: MediaType, id: String, episodeId: String?, rememberedQuality: String?, wantedAddon: String?, forceRefresh: Boolean): Result<List<StreamGroup>> = attempt {
         var groups = emptyList<StreamGroup>()
@@ -2887,8 +2905,10 @@ internal class NativeCatalogRepository(
                     else installations.values.removeAll { it.retired() }
                     installationOwner = read.owner
                 }
-                groups.map { group ->
-                    val matched = if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
+                groups.mapIndexed { index, group ->
+                    val directGroup = indexerGroups.getOrNull(index - rawGroups.size)
+                    val matched = if (directGroup != null) indexerInstallation(direct, directGroup.base)
+                        else if (group.base.isBlank()) null else addons.singleOrNull { it.transportUrl == group.base }
                         ?.let { addon ->
                             val captured = serviceSlots.getValue(addon.id)
                             retainedInstallation(addon) ?: captured.also {
@@ -2896,7 +2916,7 @@ internal class NativeCatalogRepository(
                                     NativeInstalledSource(it, read.owner.installationRevision, identities[addon.id])
                             }
                         }
-                    val origin = if (matched != null) context.pinOrigins[group.base]
+                    val origin = if (directGroup == null && matched != null) context.pinOrigins[group.base]
                         else group.pinOrigin ?: SourcePinOrigin.local(group.base)
                     group.copy(pinOrigin = origin, addonSlot = addonSlots[group.base] ?: Int.MAX_VALUE,
                         streams = group.streams.map row@ { source ->
@@ -2978,25 +2998,33 @@ internal class NativeCatalogRepository(
                 (resumeStream != null || indexerFinished && context.isPoolRetired()) &&
                 !parental(read) && update.resourceSettled(VortxResourceRequest.Resource.META, addons.size))
                 currentDetail?.serverEpisode(episodeId)?.takeIf { it.mayAutoAdvance() } else null
-            val settledSources = if (confirmed == null) emptyMap() else {
-                val finished = update.pages.mapNotNull { page ->
-                    if (page.request != stream) return@mapNotNull null
+            val movie = foregroundMovie && !allStreams && shown == null && linked == null &&
+                indexerFinished && context.isPoolRetired() && update.resourceSettled(VortxResourceRequest.Resource.META, addons.size)
+            val finishedInstallations = if (confirmed == null && !movie) emptySet() else {
+                val finished = allowed.mapNotNull { page ->
+                    if (page.request.resource != VortxResourceRequest.Resource.STREAM) return@mapNotNull null
                     val group = page.groups.singleOrNull()?.takeIf { it.status == "ready" } ?: return@mapNotNull null
-                    page.sourceUrls[group.addonId]
+                    val base = page.sourceUrls[group.addonId] ?: return@mapNotNull null
+                    // Movies can have a separate video ID, or fall back to the title ID per provider.
+                    val addon = addons.singleOrNull { it.id == group.addonId && it.transportUrl == base } ?: return@mapNotNull null
+                    base.takeIf { page.request == sourceBatch.streamRequest(addon) }
                 }.toSet()
-                buildMap {
+                buildSet {
                     for (group in bound) if (group.base in finished &&
                         (resumeStream == null || group.base == resumeStream.transportUrl)) {
-                        group.streams.firstNotNullOfOrNull { it.sourceInstallation }?.let { put(it, confirmed) }
+                        group.streams.firstNotNullOfOrNull { it.sourceInstallation }?.let { add(it) }
                     }
                 }
             }
             StreamLoadUpdate(bound, update.settled, update.total, terminal,
                 selectionReady = terminal || serversFinished && indexerFinished && bound.any { it.streams.isNotEmpty() } && allStreams,
-                sourcePublicationId = context.sourcePublicationId, settledEpisodeSources = settledSources)
+                sourcePublicationId = context.sourcePublicationId,
+                settledEpisodeSources = if (confirmed != null) finishedInstallations.associateWith { confirmed } else emptyMap(),
+                settledMovieSources = if (movie) finishedInstallations else emptySet())
         }?.let { snapshot ->
             // Keep progressive rows visible. Only automatic selection waits for required contributors.
-            val maySelect = snapshot.selectionReady || snapshot.settledEpisodeSources.isNotEmpty()
+            val maySelect = snapshot.selectionReady || snapshot.settledEpisodeSources.isNotEmpty() ||
+                snapshot.settledMovieSources.isNotEmpty()
             if (!maySelect || !SourceDecisions.settlementEnabled) return@let snapshot
             // Required stream work can settle before unrelated metadata and background receipts.
             val allowed = SourceDecisions.allowSelection(maySelect, snapshot.timedOut) {
@@ -3006,7 +3034,8 @@ internal class NativeCatalogRepository(
             session.publishIfLatestReceipt(slot, read.owner, update.pages, ticket) {
                 coroutine.ensureActive()
                 check(sessionProvider() === session && synchronized(this@NativeCatalogRepository) { !context.closed })
-                if (allowed) snapshot else snapshot.copy(selectionReady = false, settledEpisodeSources = emptyMap())
+                if (allowed) snapshot else snapshot.copy(selectionReady = false, settledEpisodeSources = emptyMap(),
+                    settledMovieSources = emptySet())
             }
         }
         try { coroutineScope {
@@ -4322,7 +4351,8 @@ internal class NativeCatalogRepository(
                         val group = answer.first.singleOrNull()?.let { group ->
                             val installed = target as? SourceRecovery.Target.Addon
                             val addon = installed?.leg?.addon
-                            val installation = installed?.installation
+                            val installation = if (target is SourceRecovery.Target.Indexer)
+                                indexerInstallation(context.indexerResult, group.base) else installed?.installation
                             val origin = if (addon == null) SourcePinOrigin.local(group.base) else context.pinOrigins[group.base]
                             val existing = context.latestGroups.firstOrNull { it.base == group.base }?.streams.orEmpty()
                                 .mapTo(hashSetOf()) { it.copy(nativePlaybackToken = null, sourceInstallation = null) }

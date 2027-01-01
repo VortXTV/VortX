@@ -1,7 +1,9 @@
 package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.home.ContinueWatchingAdmission
-import com.vortx.android.home.matchesContinueWatchingResume
+import com.vortx.android.home.currentContinueWatchingPosition
+import com.vortx.android.home.localContinueWatchingAdmission
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import com.vortx.android.model.Episode
@@ -60,11 +62,79 @@ class ContinueWatchingStartTest {
         assertEquals(emptyList<Int>(), ok.indices.filterNot { accepts(ok[it]) })
     }
 
-    @Test fun aRefreshedPositionCannotInheritAnEarlierTap() {
-        assertTrue(movie.matchesContinueWatchingResume(movie.copy(name = "New artwork")))
-        assertFalse(movie.matchesContinueWatchingResume(movie.copy(resumeSeconds = 999.0)))
-        assertFalse(movie.matchesContinueWatchingResume(movie.copy(continueWatchingActivityAtMillis = 51)))
-        assertFalse(movie.matchesContinueWatchingResume(movie.copy(progress = .99f)))
+    @Test fun progressDuringLookupAndAgainAfterReadyKeepsTheOriginalTapAndMount() = runBlocking {
+        for (card in listOf(movie, series)) {
+            var row = card
+            val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), card,
+                row = { row }, viewer = { true })
+            val pressed = card.copy(continueWatchingAdmission = grant)
+            val selected = card.preferredEpisode?.videoIdentity
+            val detail = (if (selected == null) MetaDetail(card.id, card.type, card.name) else meta)
+                .copy(libraryItem = history(selected ?: card.id, 123_456))
+            val fence = SourceRequestFence("owner")
+            val token = fence.begin("owner", selected)
+            val complete = MutableStateFlow<SourceRequestFence.Token?>(null)
+            val pending = async(start = CoroutineStart.UNDISPATCHED) {
+                awaitRememberedPublication(token, MutableStateFlow(EpisodeSourceSettlement(token)), complete,
+                    { grant.canStart() && fence.accepts(it, "owner") &&
+                        continueWatchingStart(pressed, detail, it.targetId) != null }) { "source" }
+            }
+            assertFalse(pending.isCompleted)
+            row = row.copy(continueWatchingActivityAtMillis = 51)
+            assertTrue(grant.canStart())
+            row = row.copy(progress = .5f)
+            assertEquals(123_456L, continueWatchingStart(pressed, detail, selected)?.offsetMs)
+            row = row.copy(resumeSeconds = 250.125)
+            complete.value = token
+            assertEquals(token to "source", pending.await())
+            val first = checkNotNull(continueWatchingStart(pressed, detail, selected))
+            assertEquals(250_125L, first.offsetMs)
+            val ready = Playable("file", "Saved", startPositionMs = first.offsetMs, mountIdentity = Any())
+            val tick = detail.copy(libraryItem = detail.libraryItem!!.copy(timeOffsetMs = first.offsetMs))
+            assertTrue(detail.sameContinueWatchingDetail(tick))
+            row = row.copy(resumeSeconds = 17.25, progress = .03f)
+            val latest = checkNotNull(continueWatchingStart(pressed, tick, selected, previousOffsetMs = first.offsetMs))
+            val delivery = checkNotNull(latest.delivery(ready, server = false))
+            assertEquals(17_250L, delivery.startPositionMs)
+            assertSame(ready.mountIdentity, delivery.mountIdentity)
+            assertNull(latest.delivery(ready, server = true))
+            assertSame(delivery, latest.delivery(delivery, server = true))
+            assertSame(grant, pressed.continueWatchingAdmission)
+            assertEquals(123.456, pressed.resumeSeconds!!, 0.0)
+        }
+    }
+
+    @Test fun aProgressRefreshCannotChangeTheViewerTargetOrResolveAConflictingClock() {
+        var row: MetaItem? = series
+        var viewer = true
+        var selected = true
+        val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), series,
+            row = { row }, viewer = { viewer }, tap = { selected })
+        val pressed = series.copy(continueWatchingAdmission = grant)
+        val detail = meta.copy(libraryItem = history(first.id, 123_456L))
+        val moved = series.copy(resumeSeconds = 222.25)
+        row = moved
+        assertSame(moved, pressed.currentContinueWatchingPosition())
+        assertNull(continueWatchingStart(pressed, detail.copy(libraryItem = history(first.id, 300_000)), first.id))
+        assertNull(continueWatchingStart(pressed, detail, second.id))
+        for (bad in listOf(null, moved.copy(id = "other"), moved.copy(watched = true),
+            moved.copy(preferredEpisode = PreferredEpisode(1, 2, second.id)), moved.copy(preferredEpisode = null),
+            moved.copy(continueWatchingUnavailableMessage = "removed"), moved.copy(progress = 1f),
+            moved.copy(resumeSeconds = Double.NaN), moved.copy(resumeSeconds = -1.0))) {
+            row = bad
+            assertFalse(grant.canStart())
+            assertNull(continueWatchingStart(pressed, detail, first.id))
+        }
+        row = moved
+        viewer = false
+        assertNull(continueWatchingStart(pressed, detail, first.id))
+        viewer = true
+        selected = false
+        assertNull(continueWatchingStart(pressed, detail, first.id))
+        for (bad in listOf(detail.copy(libraryItem = null), detail.copy(libraryItem = history(second.id, 222_250)),
+            detail.copy(libraryItem = history(first.id, 222_250).copy(removed = true)),
+            detail.copy(watchedVideoIds = setOf(first.id)), detail.withEpisodeChoices { listOf(second) }))
+            assertFalse(detail.sameContinueWatchingDetail(bad))
     }
 
     @Test fun bothShellsResolveAfterMissingDownloadsAndDetailsNeverDispatchesPlay() {
@@ -105,6 +175,10 @@ class ContinueWatchingStartTest {
         val resume = series.copy(id = id, preferredEpisode = PreferredEpisode(1, 1, origin.id))
         val current = detail.copy(watchedVideoIds = emptySet(), libraryItem = lib.copy(timeOffsetMs = 123456))
         assertEquals(origin.id, cachedContinueEpisode(resume, current)?.id)
+        val moved = resume.copy(resumeSeconds = 17.25)
+        assertEquals(origin.id, cachedContinueEpisode(resume, current, moved)?.id)
+        assertNull(cachedContinueEpisode(resume, current, moved.copy(preferredEpisode = null)))
+        assertNull(cachedContinueEpisode(resume, current.copy(libraryItem = lib.copy(timeOffsetMs = 99_000)), moved))
         assertNull(cachedContinueEpisode(resume, current.copy(libraryItem = lib)))
         assertNull(cachedContinueEpisode(card, detail.copy(libraryItem = null)))
         assertNull(cachedContinueEpisode(card, detail.copy(libraryItem = lib.copy(videoId = next.id))))

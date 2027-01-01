@@ -9,7 +9,11 @@ import com.vortx.android.data.AuthRepository
 import com.vortx.android.data.CatalogRepository
 import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.home.currentContinueWatchingPosition
+import com.vortx.android.debrid.ChosenEpisodeUsenet
+import com.vortx.android.debrid.ChosenEpisodeTorrent
 import com.vortx.android.debrid.CloudLibraryComparison
+import com.vortx.android.debrid.IndexedTorBoxResume
 import com.vortx.android.debrid.LibrarySourceCheck
 import com.vortx.android.debrid.cloudLibraryFile
 import com.vortx.android.debrid.DebridCoordinator
@@ -564,11 +568,11 @@ internal fun currentRememberedSource(
     // A provider may publish an expired address alongside its replacement. Never
     // break an ambiguous choice by letting a filter hide a conflicting publication.
     val current = matches.filter { it.currentContinueLink() }
-    if (allowFreshMember && (saved.movieMember != null || current.isEmpty() &&
-            (saved.directEpisodeFile || saved.episodeMember != null || saved.hasMovieEvidence))) {
+    if (allowFreshMember && (saved.movieMember != null || saved.episodeMember != null && current.any { it.isUsenet } ||
+            current.isEmpty() && (saved.directEpisodeFile || saved.episodeMember != null || saved.hasMovieEvidence))) {
         val shown = groups.singleOrNull { it.base == group.base && it.pinOrigin == group.pinOrigin }
         val member = currentPresentedMember(group, shown, raw, saved, current)
-        if (member != null || saved.movieMember != null) return member
+        return member
     }
     val match = matches.singleOrNull() ?: current.firstOrNull() ?: return null
     if (saved.installation != null && (match.sourceInstallation == null || match.nativePlaybackToken.isNullOrBlank()))
@@ -580,7 +584,9 @@ internal fun currentRememberedSource(
     // A playback token cannot identify two addresses, even if one address is expired.
     if (!match.isFeatureCandidate || match.liveEvidence || current.any { it.url != link } ||
         raw.any { owner -> owner.streams.any { row ->
-            owner !== group && row.url == link || row.nativePlaybackToken == match.nativePlaybackToken && row.url != link
+            owner !== group && row.url == link &&
+                (row.sourceInstallation == null || row.sourceInstallation === match.sourceInstallation) ||
+                row.nativePlaybackToken == match.nativePlaybackToken && (owner !== group || row.url != link)
         } })
         return null
     val copies = group.streams.filter { it.url == link }
@@ -601,14 +607,17 @@ private fun currentPresentedMember(
     if (shown == null || saved.installation == null) return null
     val before = StreamRanking.episodeSizeBytes(saved.source)
     val candidates = group.streams.filter { row ->
-        row.currentContinueLink() && (if (saved.hasMovieEvidence) saved.sameMovieMember(row)
-            else saved.samePresentedMember(row)) &&
-            (before == null || StreamRanking.episodeSizeBytes(row)?.let { bytes ->
-                kotlin.math.abs(before - bytes) <= maxOf(1L, before / 100)
-            } != false)
+        row.currentContinueLink() && (if (saved.hasMovieEvidence) saved.sameMovieMember(row, onPress = true)
+            else saved.samePresentedMember(row))
     }
+    // An omitted container cannot break a tie between two explicit video formats.
+    if (!saved.hasMovieEvidence && saved.episodeContainer == null &&
+        candidates.mapNotNull(LastStreamStore::episodeContainerFor).distinct().size > 1) return null
     val eligible = if (exact.isEmpty()) candidates else candidates.filter { it in exact }
-    val match = eligible.minWithOrNull(compareBy<StreamSource> { WatchedRelease.cacheRank(it) }.thenBy { row ->
+    val match = eligible.minWithOrNull(WatchedRelease.memberOrder<StreamSource>(unavailable = { WatchedRelease.cacheRank(it) > 0 })
+        .thenBy { saved.hasMovieEvidence && !saved.sameMovieAddress(it) }
+        .thenBy { saved.hasMovieEvidence && (it.title != saved.source.title || it.description != saved.source.description) }
+        .thenBy { row ->
         val bytes = StreamRanking.episodeSizeBytes(row)
         if (before == null || bytes == null) Long.MAX_VALUE else kotlin.math.abs(before - bytes)
     }) ?: return null
@@ -616,10 +625,17 @@ private fun currentPresentedMember(
         else match.url == row.url
     if (raw.any { owner -> owner.streams.any { row ->
         val address = sameAddress(row)
-        address && owner !== group || !address && row.nativePlaybackToken == match.nativePlaybackToken
+        // Another installation may list this address. Only the saved one
+        // can supply the playback token and current viewer's grant.
+        address && owner !== group && (row.sourceInstallation === match.sourceInstallation ||
+            !saved.hasMovieEvidence && row.sourceInstallation == null) ||
+            row.nativePlaybackToken == match.nativePlaybackToken && (!address || !saved.hasMovieEvidence && owner !== group)
     } }) return null
     val copies = group.streams.filter(::sameAddress)
-    if (copies.any { it !in candidates || it !== match && !LastStreamStore.sameEpisodeCopy(match, it) } ||
+    // Each movie candidate already reproduced the exact saved member, service,
+    // file selectors, size and delivery proof. Its display lines need not match.
+    if (copies.any { it !in candidates || it !== match && (it.sourceInstallation !== match.sourceInstallation ||
+            !saved.hasMovieEvidence && !LastStreamStore.sameEpisodeCopy(match, it)) } ||
         copies.toSet() != shown.streams.filter(::sameAddress).toSet()) return null
     return shown.streams.firstOrNull { it == match }
 }
@@ -631,7 +647,8 @@ internal fun missingDirectRelease(saved: LastStreamStore.Record, profile: String
         saved.source.infoHash != null || saved.debridService != null) return false
     val installed = raw.filter { LastStreamStore.installationKey(it, profile) == saved.installation }
     return installed.size <= 1 && installed.firstOrNull()?.streams.orEmpty().none {
-        it.addon == saved.source.addon && saved.sameFile(it) && it.currentContinueLink()
+        it.addon == saved.source.addon && it.currentContinueLink() &&
+            (saved.sameFile(it) || saved.hasMovieEvidence && saved.sameMovieMember(it, onPress = true))
     }
 }
 
@@ -647,6 +664,23 @@ internal fun renewedDirectSource(
     }
 }
 
+internal fun StreamLoadUpdate.confirmsContinueReply(episode: Episode?, row: StreamSource): Boolean {
+    val installation = row.sourceInstallation ?: return false
+    if (timedOut || selectionOnly || manualMovieRowsOnly || sourcePublicationId == null ||
+        row.nativePlaybackToken.isNullOrBlank() || row.liveEvidence || row.requestHeaders.isNotEmpty() ||
+        row.isMediaServer || row.vortxProvider != null || !SourceWarmer.canStageLocally(row) ||
+        !row.currentContinueLink()) return false
+    if (episode == null) {
+        if (installation !in settledMovieSources) return false
+    } else {
+        val confirmed = settledEpisodeSources[installation] ?: return false
+        if (confirmed.id != episode.id || confirmed.season != episode.season ||
+            confirmed.episode != episode.episode || !confirmed.mayAutoAdvance()) return false
+    }
+    return groups.singleOrNull { group -> group.streams.any { it.nativePlaybackToken == row.nativePlaybackToken } }
+        ?.streams?.singleOrNull { it.nativePlaybackToken == row.nativePlaybackToken }?.sourceInstallation === installation
+}
+
 /** First paint and Smart Source readiness can precede a slow matching or duplicate add-on.
  * Bind once, including a press before metadata loads, and share one deadline with list assembly. */
 internal suspend fun <T : Any> awaitRememberedPublication(
@@ -656,20 +690,35 @@ internal suspend fun <T : Any> awaitRememberedPublication(
     owns: (SourceRequestFence.Token) -> Boolean,
     earlyPublication: StateFlow<T>? = null,
     mayStartEarly: (SourceRequestFence.Token, T) -> Boolean = { _, _ -> false },
+    mayUseAvailable: ((SourceRequestFence.Token, T) -> Boolean)? = null,
+    contributorChanges: Flow<Unit> = kotlinx.coroutines.flow.flowOf(Unit),
     assemble: suspend (SourceRequestFence.Token) -> T?,
 ): Pair<SourceRequestFence.Token, T>? = withTimeoutOrNull(EpisodeResolutionBudget.SOURCE_MS) {
     val request = requestAtPress ?: requests.first { it.request != null }.request ?: return@withTimeoutOrNull null
     if (!owns(request)) return@withTimeoutOrNull null
     val rows: Flow<T?> = earlyPublication ?: kotlinx.coroutines.flow.flowOf(null)
-    val (_, early) = kotlinx.coroutines.flow.combine(requests, completed, rows) { active, finished, sample ->
+    // A silent provider emits nothing. Revisit the current publication after a grace
+    // period and on contributor completion, even if the final reply contains no rows.
+    val available = kotlinx.coroutines.flow.flow {
+        emit(false)
+        if (mayUseAvailable != null) {
+            delay(7_000)
+            contributorChanges.collect { emit(true) }
+        }
+    }
+    val (_, early, partial) = kotlinx.coroutines.flow.combine(requests, completed, rows, available) { active, finished, sample, due ->
         when {
-            active.request !== request || !owns(request) -> true to null
-            sample != null && earlyPublication?.value === sample && mayStartEarly(request, sample) -> true to sample
-            else -> (finished === request) to null
+            active.request !== request || !owns(request) -> Triple(true, null, false)
+            sample != null && earlyPublication?.value === sample && mayStartEarly(request, sample) -> Triple(true, sample, false)
+            finished === request -> Triple(true, null, false)
+            due && sample != null && earlyPublication?.value === sample &&
+                mayUseAvailable?.invoke(request, sample) == true -> Triple(true, sample, true)
+            else -> Triple(false, null, false)
         }
     }.first { it.first }
     if (early != null) return@withTimeoutOrNull if (requests.value.request === request && owns(request) &&
-        earlyPublication?.value === early && mayStartEarly(request, early)) request to early else null
+        earlyPublication?.value === early &&
+        (if (partial) mayUseAvailable?.invoke(request, early) == true else mayStartEarly(request, early))) request to early else null
     fun ready() = requests.value.request === request && completed.value === request && owns(request)
     if (!ready()) return@withTimeoutOrNull null
     val publication = assemble(request) ?: return@withTimeoutOrNull null
@@ -731,6 +780,11 @@ internal class SourceIndexPublicationBridge(
     fun currentGroups(request: SourceRequestFence.Token): List<StreamGroup>? {
         val current = publication?.takeIf { it.request === request } ?: return null
         return refresh(current).also { publication = it }.groups
+    }
+
+    fun rebound(request: SourceRequestFence.Token, source: StreamSource, visible: List<StreamGroup>): StreamSource? {
+        val raw = currentGroups(request) ?: return null
+        return source.reboundDirectSelection(visibleGroups(request, visible), raw)
     }
 
     fun isRevoked(request: SourceRequestFence.Token?): Boolean {
@@ -903,6 +957,26 @@ internal fun nativeDebridResumeRef(
         url = winner.ref.url,
         savedAtMs = savedAtMs,
     )
+}
+
+/** An index-only pack row can reopen a file only under its recorded account transfer and file IDs. */
+internal fun LastStreamStore.Record.indexedTorBoxResume(
+    row: StreamSource, detail: MetaDetail, target: Episode,
+): IndexedTorBoxResume? {
+    val transfer = torrentId?.takeIf { it > 0 } ?: return null
+    val file = fileId?.takeIf { it >= 0 } ?: return null
+    val episode = target.debridEpisodeForResolve() ?: return null
+    if (debridService != DebridService.TOR_BOX || mediaType != MediaType.SERIES || detail.type != mediaType ||
+        detail.id != mediaId || !target.hasExplicitSeason || !target.hasExplicitEpisode ||
+        mediaRef?.isSeries != true || mediaRef.season != target.season || mediaRef.episode != target.episode ||
+        installation == null || videoKey == null || !sameVideo(target.id) || torrentMember == null ||
+        fileIdx == null || row.indexedTorrentEvidence != fileIdx || row.fileIdx != fileIdx ||
+        source.title != row.title || source.description != row.description || source.quality != row.quality ||
+        !sameFile(row) || !IndexedTorBoxResume.unnamed(row, episode) ||
+        !WatchedRelease.permitsPickedMember(row, detail, target)) return null
+    return IndexedTorBoxResume(row, transfer, file, episode) { name ->
+        WatchedRelease.permitsPickedMember(row.copy(filename = name), detail, target)
+    }
 }
 
 /** A direct add-on URL cannot spend a provider write. Keep the repository's normal playback checks. */
@@ -1114,6 +1188,17 @@ class DetailViewModel(
     private var cachedContinueDetail: MetaDetail? = null
     private val seriesOwner = PlaybackOwnerEpoch.capture()
     private val seriesViewer = seriesAccess()
+    private val episodeBookViewer = ProfileStore.sharedOrNull()?.let { store ->
+        val roster = store.pickerRoster.value ?: return@let null
+        val access = store.preparedPlaybackAccess ?: return@let null
+        if (seriesViewer == null) null else com.vortx.android.profile.EpisodeBookViewer(roster, access)
+    }
+
+    private fun episodeBookCurrent(): Boolean {
+        val store = ProfileStore.sharedOrNull() ?: return false
+        return episodeBookViewer?.current(store.pickerRoster.value, store.preparedPlaybackAccess) == true &&
+            seriesAccess() != null
+    }
 
     private fun seriesAccess(): Any? {
         val epoch = seriesOwner ?: return null
@@ -1747,6 +1832,14 @@ class DetailViewModel(
     ) {
         val confirmedEnglish get() = heardLanguage?.let { read -> { video: Playable -> read(video) == "en" } }
         val redirects = EpisodeRedirectConflicts()
+
+        // A direct file is evidence of the watched release, never authority to use a
+        // provider. A new episode can start a fresh lookup under the current key set.
+        fun canRelistDirect(current: AutomaticAccess) =
+            access.profile === current.profile && current.credentialRevision >= 0 &&
+                !source.isUsenet && !source.isTorrent && source.canRepeatDirectSelection() &&
+                playable.providerRenewal == null && playable.privateSession == null &&
+                playable.transportUrl == null && !playable.isTorrent && playable.providerIsCurrent()
     }
     private val continueMount = com.vortx.android.home.ContinueWatchingMount(continueWatchingAdmission)
     internal fun captureContinueWatchingExit() = continueMount.captureExit()
@@ -1781,7 +1874,7 @@ class DetailViewModel(
     }
 
     private fun mounted(source: StreamSource, playable: Playable,
-                        verified: List<StreamSource> = emptyList()): AcceptedMount? {
+                        verified: List<StreamSource> = emptyList(), opening: Playable? = null): AcceptedMount? {
         if (source.sourceInstallation == null || source.nativePlaybackToken.isNullOrBlank() ||
             playable.mountIdentity == null || playable.watchPartyVideoId != (_selectedEpisodeId.value ?: id)) return null
         val context = playable.playbackContext ?: return null
@@ -1789,19 +1882,23 @@ class DetailViewModel(
         if (context.nativeSessionRevision != owner.revision || context.owner.profileId != owner.profileId ||
             context.videoId != playable.watchPartyVideoId) return null
         val access = automaticAccess() ?: return null
-        val publication = sourcePublicationBridge.publicationId(sourceRequestFence.currentToken())
+        val request = sourceRequestFence.currentToken()
+        val publication = sourcePublicationBridge.publicationId(request)
         val previous = acceptedMount?.takeIf {
             playable.bingeMeasuredHeight != null && it.owner == owner && it.access.accepts(access) &&
-                it.source.sourceInstallation === source.sourceInstallation && !source.bingeGroup.isNullOrBlank() &&
-                (it.source.bingeGroup == source.bingeGroup || it.playable.watchPartyVideoId == playable.watchPartyVideoId &&
-                    it.deliveries?.continues(it.source, source, publication) == true)
+                it.source.sourceInstallation === source.sourceInstallation
         }
-        val file = StreamRanking.episodeFile(source).retaining(previous?.file)
+        val carried = previous?.let {
+            it.deliveries?.carry(it.source, source, it.playable.watchPartyVideoId, playable.watchPartyVideoId,
+                request, publication)
+        }
+        val file = StreamRanking.episodeFile(source).retaining(previous?.takeIf {
+            carried != null || !source.bingeGroup.isNullOrBlank() && it.source.bingeGroup == source.bingeGroup
+        }?.file)
         val deliveries = when {
             playable.inheritedAudioIntent?.requireDecodedMain != true -> null
-            source in verified -> publication?.let { EpisodeDeliveries(it, verified) }
-            previous?.playable?.watchPartyVideoId == playable.watchPartyVideoId -> previous.deliveries
-            else -> null
+            source in verified -> publication?.let { EpisodeDeliveries(it, verified, request, opening) }
+            else -> carried
         }
         return AcceptedMount(source, playable, owner, access, file, deliveries,
             playable.bingeMeasuredHeight ?: 0, playable.bingeQualityFloor ?: 0)
@@ -1886,7 +1983,11 @@ class DetailViewModel(
                 !access.acceptsOnline(automaticAccess(), playbackOnline()) || !isRouteAdmissionCurrent() ||
                 mount.owner != repo.continueWatchingOwner() || !mount.playable.providerIsCurrent()) return false
             if (heard != null && mount.heardLanguage?.invoke(mount.playable) != heard) return false
-            if (deliveries != null && sourcePresentation?.progressOwner != null) return false
+            if (deliveries != null) {
+                val request = sourceRequestFence.currentToken()
+                if (sourcePresentation?.progressOwner != null ||
+                    !deliveries.owns(request, sourcePublicationBridge.publicationId(request))) return false
+            }
             if (proof.observedOnly && (!proof.verifiedEpisodeGroup && observedEnglish?.invoke(mount.playable) != true ||
                     !titleActionsAllowed || sourcePresentation?.progressOwner == null && deliveries == null ||
                     !allowsCompleteRelease)) return false
@@ -1912,12 +2013,16 @@ class DetailViewModel(
             if (!exactRetry && deliveries != null) {
                 val request = sourceRequestFence.currentToken() ?: return emptyList()
                 val prefs = playbackSourcePreferences()
+                // Retiring the optional pool removes its rows only. Check both ends of
+                // the retry against the current reply from the installed add-on.
+                val publication = sourcePublicationBridge.publicationId(request)
                 if (request.targetId != target || !sourceRequestFence.accepts(request, sourceSticky.currentProfileId()) ||
-                    sourcePublicationBridge.isRevoked(request) ||
+                    !sourcePublicationBridge.permitsResume(request, publication, groups, proof.source) ||
                     prefs.isKids && !StreamRanking.passesUserFilters(proof.source, prefs)) return emptyList()
                 val visible = StreamRanking.applyUserFilters(groups, prefs)
-                return deliveries.next(proof.source, sourcePublicationBridge.publicationId(request), visible, pin = currentPin()) { row ->
-                    !proof.permitsRetryAudio(row, mount.playable.episodeTitle, prefs, inheritedAudioIntent) ||
+                return deliveries.next(proof.source, publication, visible, pin = currentPin()) { row ->
+                    !sourcePublicationBridge.permitsResume(request, publication, visible, row) ||
+                        !proof.permitsRetryAudio(row, mount.playable.episodeTitle, prefs, inheritedAudioIntent) ||
                         failedRows.contains(target, row, now) ||
                         StreamRanking.releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
                         !StreamRanking.admitsBingeSource(row, bingePreference(), keepInstantSource = true)
@@ -2011,12 +2116,13 @@ class DetailViewModel(
 
     private fun automaticChoice(target: String, exactRetry: Boolean = false, deliberate: Boolean = false,
                                 observedEnglish: ((Playable) -> Boolean)? = null,
-                                picked: ManualEpisodeTarget? = null): AutomaticChoice? {
+                                picked: ManualEpisodeTarget? = null, retryOpening: Boolean = false): AutomaticChoice? {
         if ((_meta.value as? UiState.Success)?.data?.hasEpisodeChoices == true) return null
         val mount = acceptedMount ?: return null
         val access = automaticAccess() ?: return null
         // A deliberate audio selection may change the wanted track. Every subsequent await fences that intent.
-        if (!mount.access.sameOwner(access)) return null
+        if (!mount.access.sameOwner(access) && (exactRetry || target == mount.playable.watchPartyVideoId ||
+                !mount.canRelistDirect(access))) return null
         val heard = mount.heardLanguage?.invoke(mount.playable)
         val wanted = mount.access.carriedLanguage(access, mount.playable)
             ?: playbackAudioPreference.language ?: heard ?: mount.access.retryLanguage(access, target, mount.playable)
@@ -2024,9 +2130,15 @@ class DetailViewModel(
         // Reopening the same exact native row after the list was reissued needs the new binding.
         // Keep the old mounted file as the witness for every other candidate.
         val current = if (exactRetry) reboundDirect(mount.source) else null
-        val proof = WatchedRelease.capture(current ?: mount.source, mount.playable, mount.height, wanted,
+        val opening = if (retryOpening && !exactRetry && target == mount.playable.watchPartyVideoId &&
+            sourcePresentation?.progressOwner == null && mount.access.accepts(access)) {
+            val request = sourceRequestFence.currentToken()
+            mount.deliveries?.witness(mount.source, mount.playable, request, sourcePublicationBridge.publicationId(request))
+        } else null
+        val proof = WatchedRelease.capture(current ?: mount.source, opening ?: mount.playable, mount.height, wanted,
             DebridKeys.credentialRevision.value, mount.decodedClass, mount.file,
             observedEnglish = observedEnglish?.invoke(mount.playable) == true) ?: return null
+        if (opening != null && !proof.stableDirectGroup) return null
         return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate, observedEnglish, picked, heard, wanted)
             .takeIf { it.current() }
     }
@@ -2038,9 +2150,8 @@ class DetailViewModel(
 
     private fun reboundDirect(source: StreamSource, visible: List<StreamGroup> = visiblePlayerGroups()): StreamSource? {
         val request = sourceRequestFence.currentToken() ?: return null
-        if (!ownsSourceTarget(request) || sourcePublicationBridge.isRevoked(request)) return null
-        val raw = sourcePublicationBridge.currentGroups(request) ?: return null
-        return source.reboundDirectSelection(visible, raw)?.takeIf {
+        if (!ownsSourceTarget(request)) return null
+        return sourcePublicationBridge.rebound(request, source, visible)?.takeIf {
             StreamRanking.passesUserFilters(it, playbackSourcePreferences())
         }
     }
@@ -2140,13 +2251,16 @@ class DetailViewModel(
         val detail = (_meta.value as? UiState.Success)?.data ?: return null
         if (!canUseEpisodeChoices(detail)) return null
         val store = ProfileStore.sharedOrNull() ?: return null
-        val profile = store.active ?: return null
+        val selection = store.preparedPlaybackAccess ?: return null
+        val sources = sourceSelection() ?: return null
         val owner = runCatching { repo.continueWatchingOwner() }.getOrNull() ?: return null
         val access = RandomEpisodeAccess.capture(
-            owner, profile, store.needsPicker, metaId, sourceSticky.currentProfileId(), isRouteAdmissionCurrent(),
+            owner, store.active, store.needsPicker, metaId, sourceSticky.currentProfileId(), isRouteAdmissionCurrent(),
+            selection, sources,
         ) ?: return null
         return access.takeIf {
-            store.active == profile && !store.needsPicker && repo.continueWatchingOwner() == owner && metaId == access.effectiveMetaId
+            store.preparedPlaybackAccess === selection && sources.sameSource(sourceSelection()) &&
+                repo.continueWatchingOwner() == owner && metaId == access.effectiveMetaId
         }
     }
 
@@ -2277,14 +2391,17 @@ class DetailViewModel(
             _metaUnavailable.value = true
         }
         viewModelScope.launch {
+            var sources = sourceSelection()
             repo.ctxUpdates().collect {
-                clearRandomEpisodePick()
+                val live = sourceSelection()
+                if (sources?.sameSource(live) != true) clearRandomEpisodePick()
+                sources = live
                 reloadChangedSources()
             }
         }
         ProfileStore.sharedOrNull()?.let { profileStore ->
             viewModelScope.launch {
-                profileStore.activeProfile.collect { clearRandomEpisodePick() }
+                profileStore.preparedPlaybackChanges.collect { clearRandomEpisodePick() }
             }
         }
         viewModelScope.launch {
@@ -2479,10 +2596,11 @@ class DetailViewModel(
             sourceSticky.currentProfileId() == profile && ProfileStore.sharedOrNull()?.active?.isKids == false &&
             continueWatchingAdmission.canStart() && isRouteAdmissionCurrent()
         if (!current()) return null
+        val position = card.currentContinueWatchingPosition() ?: return null
         val cached = try {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 val detail = repo.peekMeta(type, id) ?: return@withContext null
-                cachedContinueEpisode(card, detail)?.let { detail to it }
+                cachedContinueEpisode(card, detail, position)?.let { detail to it }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -2898,7 +3016,9 @@ class DetailViewModel(
         val active = sourceSelection()
         if (!ownsSourceTarget(original) || !changedSourceSelection(loadedSelection, active) ||
             !source.canRepeatDirectSelection() || switching != null || pendingAutoPick ||
-            !runCatching(lease.admission).getOrDefault(false) || sourcePublicationBridge.isRevoked(original)) return false
+            !runCatching(lease.admission).getOrDefault(false) ||
+            !sourcePublicationBridge.permitsResume(original, sourcePublicationBridge.publicationId(original),
+                visiblePlayerGroups(), source)) return false
         val mount = acceptedMount
         val owner = debridKeys.ownerToken()
         val revision = debridKeys.currentCredentialRevision()
@@ -3310,9 +3430,9 @@ class DetailViewModel(
                         freshPublication = update.sourcePublicationId?.takeIf {
                             forceRefresh && advance != null && !update.timedOut && !update.selectionOnly && !update.manualMovieRowsOnly
                         })
-                    else if (type == MediaType.SERIES && !sourceSettlement.value.settled)
+                    else if ((type == MediaType.SERIES || type == MediaType.MOVIE) && !sourceSettlement.value.settled)
                         sourceSettlement.value = EpisodeSourceSettlement(request,
-                            partial = update.takeIf { it.settledEpisodeSources.isNotEmpty() })
+                            partial = update.takeIf { it.settledEpisodeSources.isNotEmpty() || it.settledMovieSources.isNotEmpty() })
                     if (type == MediaType.MOVIE && directMovieReply.subscriptionCount.value > 0 && progress == null &&
                         servers.isEmpty() && ctx.prefs.useAddonOrder && ctx.pin == null &&
                         update.isDirectMovieReply(repo::isSourcePoolPublicationCurrent) && displayRaw.isNotEmpty()
@@ -4124,6 +4244,7 @@ class DetailViewModel(
         randomPlay: (() -> Boolean)? = null,
         continueWatching: ContinueWatchingStart? = null,
         rememberedService: DebridService? = null,
+        indexedResume: IndexedTorBoxResume? = null,
         heldUpNext: TorrentRoutePlan? = null,
         continueAudio: PlaybackAudioIntent? = null,
         directRetry: Playable? = null,
@@ -4224,7 +4345,7 @@ class DetailViewModel(
                                 if (candidate === source && continueWatching != null && source.isTorrent &&
                                     (rememberedService != null || heldUpNext != null))
                                     resolveHeldFile(source, episode, actionOwner, rememberedService, upNextPlan = heldUpNext,
-                                        canDispatch = { playbackResolveFence.ownsAttempt(resolveLease) }) {
+                                        indexedResume = indexedResume, canDispatch = { playbackResolveFence.ownsAttempt(resolveLease) }) {
                                         canPublishPlaybackResolve(resolveLease) && preparedAdmission?.invoke() != false
                                     }
                                 else if (candidate === source) resolveForOwner(source, episode, actionOwner, explicitPick = manualPick,
@@ -4246,8 +4367,14 @@ class DetailViewModel(
             }
             val nextPlayback = result.fold(
                 onSuccess = { playable ->
-                    if (continueWatching != null && chosen.isMediaServer &&
-                        !continueWatchingPositionMatches(continueWatching.offsetMs, playable.startPositionMs)) {
+                    // An in-player retry has its own measured position. Only a pending card follows the rail.
+                    val start = if (continueWatching != null && directRetry == null)
+                        pendingContinueStart(continueWatching.offsetMs) else continueWatching
+                    if (continueWatching != null && start == null) {
+                        playable.playbackLease?.close()
+                        Playback.Idle
+                    } else if (start != null && chosen.isMediaServer &&
+                        !continueWatchingPositionMatches(start.offsetMs, playable.startPositionMs)) {
                         playable.playbackLease?.close()
                         Playback.Failed(com.vortx.android.engine.ServerPositionUnavailable())
                     } else if (playable.url.isBlank() || (instantOnly && playable.isTorrent) ||
@@ -4268,7 +4395,7 @@ class DetailViewModel(
                                 ?: continueAudio?.takeIf { chosen === source && playable.audioUrl == null &&
                                     !playbackSourcePreferences().preferredAudioOnly },
                             startPositionMs = selectedPlaybackStartPosition(nativeEnabled = true,
-                                playable.startPositionMs, resumeMs, startPositionOverrideMs.takeIf {
+                                playable.startPositionMs, resumeMs, (start?.offsetMs ?: startPositionOverrideMs).takeIf {
                                     !chosen.isMediaServer || manualPick || selection?.exactRetry == true
                                 }),
                             userForcedSource = playable.userForcedSource || manualPick || directRetry?.userForcedSource == true,
@@ -4448,6 +4575,7 @@ class DetailViewModel(
         confirmedEnglish: ((Playable) -> Boolean)? = null,
         requestCurrent: () -> Boolean,
         resumeRequested: () -> Boolean = { false },
+        allowRelist: Boolean = true,
         settleWarm: (suspend (Long, Deferred<Unit>?, () -> Boolean) -> Boolean)? = null,
     ): Result<PlayerSourceSwitchResolution> {
         if (type != MediaType.SERIES || _playback.value is Playback.Resolving) {
@@ -4480,29 +4608,34 @@ class DetailViewModel(
             return Result.failure(IllegalStateException("Choose a source to play this episode."))
         } else null
         protectSwitchSelection()
+        val startSelection = sourceSelection()
+        val startAudio = playbackAudioPreference.revision
+        // A same-viewer change while finding the next file invalidates the list, not
+        // the request. Never replay a provider gesture, permission or old transport.
+        fun canRelist(): Boolean {
+            if (!allowRelist || selection == null || !requestCurrent() || startAudio != playbackAudioPreference.revision ||
+                acceptedMount !== selection.mount || selection.mount.owner != repo.continueWatchingOwner() ||
+                !ownsSourceTarget(sourceRequestFence.currentToken() ?: return false) ||
+                (_meta.value as? UiState.Success)?.data?.videos?.singleOrNull { it.id == target.id } != target) return false
+            val access = automaticAccess() ?: return false
+            val now = sourceSelection()
+            return startSelection?.sameViewer(now) == true && selection.mount.canRelistDirect(access) &&
+                (changedSourceSelection(startSelection, now) || access.credentialRevision != selection.access.credentialRevision)
+        }
+        suspend fun relist() = withBingeTransport(true) {
+            resolveEpisodeSwitch(target.id, null, automatic, advance, confirmedEnglish, requestCurrent, resumeRequested,
+                allowRelist = false)
+        }
         fun recheckSelection(
             result: Result<PlayerSourceSwitchResolution>,
             preparedRequest: (() -> Boolean)? = null,
         ): Result<PlayerSourceSwitchResolution> {
             val incoming = result.getOrNull() ?: return result
-            val before = loadedSelection ?: return result
             if (selection == null || incoming.resolvedSource?.canRepeatDirectSelection() != true) return result
-            val mount = selection.mount
-            val audio = playbackAudioPreference.revision
-            // Discard rolls a cold switch back to the previous target before invoking this callback.
-            // Keep the exact episode, owner and player intent. Rebuild the ranking under current filters.
-            incoming.onSelectionExpired(preparedRequest) {
-                val original = sourceRequestFence.currentToken()
-                if (preparedRequest?.invoke() == false || !requestCurrent() || original == null || !ownsSourceTarget(original) ||
-                    !changedSourceSelection(before, sourceSelection()) || acceptedMount !== mount ||
-                    !mount.access.sameOwner(automaticAccess()) || !mount.playable.providerIsCurrent() ||
-                    audio != playbackAudioPreference.revision || mount.owner != repo.continueWatchingOwner() ||
-                    (_meta.value as? UiState.Success)?.data?.videos?.singleOrNull { it.id == target.id } != target) {
-                    return@onSelectionExpired Result.failure(IllegalStateException("Episode switch superseded"))
-                }
-                withBingeTransport(true) {
-                    resolveEpisodeSwitch(target.id, null, automatic, advance, confirmedEnglish, requestCurrent, resumeRequested)
-                }
+            // Discard rolls a cold switch back before the host requests its single new lookup.
+            incoming.onSelectionExpired(preparedRequest, canRelist = { preparedRequest?.invoke() != false && canRelist() }) {
+                if (preparedRequest?.invoke() != false && canRelist()) relist()
+                else Result.failure(IllegalStateException("Episode switch superseded"))
             }
             return result
         }
@@ -4655,7 +4788,7 @@ class DetailViewModel(
                 restorePresentation(previousPresentation)
             }
         }
-        return budget.outer(discard = { it.getOrNull()?.discard() }) { withEpisodeSwitchCancellationRollback(::restorePreviousTargetIfCurrent) {
+        val handoff = budget.outer(discard = { it.getOrNull()?.discard() }) { withEpisodeSwitchCancellationRollback(::restorePreviousTargetIfCurrent) {
             val preference = bingePreference()
             val instantOnly = preference?.keepsInstantSource == true
             // Keep this cheap enough for every provider request. Re-ranking belongs on the caller.
@@ -4769,36 +4902,65 @@ class DetailViewModel(
                     IllegalStateException("No playable source for this episode."),
                 )
             }
+            // Only a live player gesture can submit the selected episode. A refused
+            // first row leaves all remaining deliveries on the read-only path.
+            val chosen = playAdmission?.takeIf {
+                !automatic && switchIsCurrent != null && ranked.first().isTorrent &&
+                    !prefs.isKids && titleActionsAllowed && repo is NativeCatalogRepository &&
+                    target.debridEpisodeForResolve() != null && permitsMember(ranked.first()) && ownsTarget()
+            }?.let { grant -> ChosenEpisodeTorrent(ranked.first(), target) { canDispatch() && grant() } }
+            // A pressed Next and a panel pick own only the first admitted NZB.
+            // They use ordinary playback, never a detail tap's wait or NNTP fallback grant.
+            val chosenNzb = playAdmission?.takeIf {
+                !automatic && switchIsCurrent != null && ranked.first().isUsenet &&
+                    selection?.proof?.stablePeerGroup != true && !prefs.isKids && titleActionsAllowed &&
+                    repo is NativeCatalogRepository && permitsMember(ranked.first()) && ownsTarget()
+            }?.let { grant ->
+                ChosenEpisodeUsenet.forPress(ranked.first(), target, request.profileId) { canDispatch() && grant() }
+            }
             // A lead hash the transport refuses gives way to the next ranked row.
             val picked = budget.candidate(discard = { it?.second?.getOrNull()?.playbackLease?.close() }) {
                 withBingeTransport(instantOnly) {
+                    suspend fun resolveArticle(candidate: StreamSource): Result<Playable> {
+                        suspend fun read() = resolveForOwner(candidate, target, actionOwner)
+                        return if (chosenNzb?.source === candidate) chosenNzb.resolve(candidate, target, ::read)
+                            else resolvePlaybackChoice(null, ::read)
+                    }
                     suspend fun resolveCandidate(candidate: StreamSource): Result<Playable> {
                         if (refused(candidate)) return Result.failure(CancellationException("Episode switch superseded"))
                         if (selection == null && candidate.isTorrent)
                             return pick.resolveHash(candidate) {
                                 when (pick.route(candidate)) {
-                                    EpisodePickAdmission.Route.CLOUD -> resolveHeldFile(candidate, target, actionOwner, canDispatch = ::canDispatch) {
+                                    EpisodePickAdmission.Route.CLOUD -> resolveHeldFile(candidate, target, actionOwner,
+                                        chosen = chosen?.takeIf { it.source === candidate }, canDispatch = ::canDispatch) {
                                         ownsTarget() && pick.route(candidate) == EpisodePickAdmission.Route.CLOUD
                                     }
                                     EpisodePickAdmission.Route.PEER -> resolveForOwner(candidate, target, actionOwner)
                                     else -> Result.failure(CancellationException("Episode switch superseded"))
                                 }
                             }
-                        if (recovered != null && selection?.proof?.stablePeerGroup == false &&
-                            (candidate.isTorrent || candidate.isUsenet)) return withBingeTransport(true) {
-                            resolvePlaybackChoice(null) {
-                                if (candidate.isTorrent) resolveHeldFile(candidate, target, actionOwner, canDispatch = ::canDispatch) {
-                                    ownsTarget() && !refused(candidate)
-                                } else resolveForOwner(candidate, target, actionOwner)
+                        // Older cached groups can supply an eligible row without fresh recovery.
+                        // They still need the same member proof before a press can submit a hash.
+                        val cloud = selection != null && (!selection.proof.stablePeerGroup ||
+                            recovered != null && selection.proof.requiresHeldTorrent &&
+                                selection.proof.providerEpisode && open.cloud(candidate))
+                        if (cloud && (candidate.isTorrent || recovered != null && candidate.isUsenet))
+                            return withBingeTransport(true) {
+                                resolvePlaybackChoice(null) {
+                                    if (candidate.isTorrent) resolveHeldFile(candidate, target, actionOwner,
+                                        chosen = chosen?.takeIf { it.source === candidate }, canDispatch = ::canDispatch) {
+                                        ownsTarget() && !refused(candidate)
+                                    } else resolveArticle(candidate)
+                                }
                             }
-                        }
                         if (selection?.proof?.stablePeerGroup == true) {
                             val grant = if (selection.proof.requiresHeldTorrent) null else open.peerGrant(candidate)
                             return withBingeTransport(instantOnly || grant == null) {
                                 resolvePlaybackChoice(grant) { resolveForOwner(candidate, target, actionOwner) }
                             }
                         }
-                        return resolvePlaybackChoice(playAdmission.takeIf { candidate === ranked.first() }) {
+                        if (candidate.isUsenet) return resolveArticle(candidate)
+                        return resolvePlaybackChoice(playAdmission.takeIf { !candidate.isTorrent && candidate === ranked.first() }) {
                             resolveForOwner(candidate, target, actionOwner)
                         }
                     }
@@ -4888,6 +5050,7 @@ class DetailViewModel(
             restorePreviousTargetIfCurrent()
             Result.failure(IllegalStateException("Episode preparation timed out. Try this episode again."))
         }
+        return if (handoff.isFailure && canRelist()) relist() else handoff
     }
 
     private fun preparedEpisodeResolution(
@@ -4931,7 +5094,7 @@ class DetailViewModel(
         // The captured final URL opens only for this consumed episode and link, fresh, with the switch on.
         val adoptedTransport = PreparedTransportPolicy.adoptedUrl(claimed.transport, target.id, prepared.playable.url,
             finalTransportEnabled(), System.nanoTime() / 1_000_000L)
-        val original = prepared.playable.copy(startPositionMs = startPositionMs, mountIdentity = Any(),
+        val opening = prepared.playable.copy(startPositionMs = startPositionMs, mountIdentity = Any(),
                 bingeMeasuredHeight = selection?.proof?.measuredHeight,
                 inheritedAudioIntent = selection?.inheritedAudioIntent?.copy(
                     requireDecodedMain = prepared.completePublication != null && selection.proof.stableDirectGroup,
@@ -4944,8 +5107,9 @@ class DetailViewModel(
                 watchPartyVideoId = target.id,
                 expectedDurationMs = expectedRuntimeMs(), posterUrl = nowPlayingPoster(target),
                 isLive = isLivePlayback(), episodeTitle = target.title.takeIf { it.isNotBlank() },
-                bingeQualityFloor = selection?.qualityFloor(preference?.resolution), transportUrl = adoptedTransport,
-                transportResolvedAtMs = claimed.transport?.resolvedAtMs?.takeIf { adoptedTransport != null })
+                bingeQualityFloor = selection?.qualityFloor(preference?.resolution), transportUrl = null, transportResolvedAtMs = null)
+        val original = if (adoptedTransport == null) opening else opening.copy(
+            transportUrl = adoptedTransport, transportResolvedAtMs = claimed.transport?.resolvedAtMs)
         val incoming = prepared.nextVideo.adopt(original, finalTransportEnabled()) ?: run {
             acceptedMount?.redirects?.reject(target.id)
             prepared.close()
@@ -4965,7 +5129,11 @@ class DetailViewModel(
             },
             onPublished = {
                 installedRequest?.let { followPreparedSources(it, prepared) }
-                acceptedMount = mounted(prepared.source, incoming, deliveries)
+                val verified = deliveries.takeIf {
+                    installedRequest === sourceRequestFence.currentToken() && prepared.completePublication != null &&
+                        prepared.completePublication == sourcePublicationBridge.publicationId(installedRequest)
+                }.orEmpty()
+                acceptedMount = mounted(prepared.source, incoming, verified, opening)
                 stageSourcePresentation(prepared.source, incoming, if (titleActionsAllowed) sourceSticky.capture(id) else null,
                     explicit = false, continuation = true)
             },
@@ -5651,10 +5819,11 @@ class DetailViewModel(
         return kotlinx.coroutines.withContext(tapped) { resolve() }
     }
 
-    /** A repeat play may reopen the exact completed file. Never create a transfer or switch accounts. */
+    /** A repeat play can only reopen a completed file. A chosen episode keeps this same exact route. */
     private suspend fun resolveHeldFile(
         source: StreamSource, episode: Episode?, owner: DebridOwnerToken?, saved: DebridService? = null,
-        upNextPlan: TorrentRoutePlan? = null, canDispatch: () -> Boolean, current: () -> Boolean,
+        upNextPlan: TorrentRoutePlan? = null, chosen: ChosenEpisodeTorrent? = null,
+        indexedResume: IndexedTorBoxResume? = null, canDispatch: () -> Boolean, current: () -> Boolean,
     ): Result<Playable> {
         fun refused() = Result.failure<Playable>(IllegalStateException("This saved file is no longer available."))
         val request = sourceRequestFence.currentToken() ?: return refused()
@@ -5669,8 +5838,18 @@ class DetailViewModel(
                 sourceRequestFence.accepts(request, sourceSticky.currentProfileId())
         }
         if (!route.current()) return refused()
+        if (chosen != null && (saved != null || upNextPlan != null || chosen.source !== source ||
+                chosen.target != episode || request.targetId != episode?.id || !current())) return refused()
+        if (indexedResume != null && (saved != DebridService.TOR_BOX || upNextPlan != null || chosen != null ||
+                indexedResume.source !== source || request.targetId != episode?.id)) return refused()
         val result = com.vortx.android.debrid.ExistingTorrentRequest(source, route).resolve {
-            resolveForOwner(source, episode, owner)
+            when {
+                indexedResume != null -> kotlinx.coroutines.withContext(indexedResume) {
+                    resolveForOwner(source, episode, owner)
+                }
+                chosen == null -> resolveForOwner(source, episode, owner)
+                else -> chosen.resolve { resolveForOwner(source, episode, owner) }
+            }
         }
         val video = result.getOrNull() ?: return result
         val expected = episode?.let { DebridResolver.Episode(it.season, it.episode) }
@@ -5879,6 +6058,19 @@ class DetailViewModel(
             com.vortx.android.deeplink.VortXLinkStart.progressOf(detail.libraryItem))
     }
 
+    private fun pendingContinueStart(previousOffsetMs: Long): ContinueWatchingStart? {
+        val card = continueWatchingCard ?: return null
+        val detail = (_meta.value as? UiState.Success)?.data ?: return null
+        return continueWatchingStart(card, detail, _selectedEpisodeId.value, previousOffsetMs = previousOffsetMs)
+    }
+
+    /** Re-read after Ready without replacing its source, lease or mount identity. */
+    internal fun continueWatchingDelivery(ready: Playback.Ready): Playable? {
+        if (_playback.value !== ready) return null
+        val source = lastPlayedSource ?: return null
+        return pendingContinueStart(ready.playable.startPositionMs)?.delivery(ready.playable, source.isMediaServer)
+    }
+
     /**
      * Select on a local Continue Watching card is a single Play. It can use the same admitted
      * sources as Watch, never the stored transport or a provider-write gesture. Keep the original
@@ -5888,7 +6080,8 @@ class DetailViewModel(
         item: MetaItem, prepared: PreparedEpisodePick?, admitted: () -> Boolean,
         refreshed: LastStreamStore.Record? = null,
     ): Playback.Ready? {
-        if (item.id != id || item.type != type || item.continueWatchingAdmission !== continueWatchingAdmission ||
+        if (item !== continueWatchingCard || item.id != id || item.type != type ||
+            item.continueWatchingAdmission !== continueWatchingAdmission ||
             continueWatchingAdmission?.canStart() != true || !admitted() || _playback.value !is Playback.Idle ||
             choosingDownloadSource || liveStation != null || seriesMix != null) return null
         val attempt = playbackResolveFence.attemptGeneration
@@ -5932,6 +6125,30 @@ class DetailViewModel(
                 StreamRanking.knownResolution(row)).maxOrNull()
             return continueWatchingSources(row, null, emptyList(), floor, episode, requireRemembered = true).singleOrNull()
         }
+        // A slow, unrelated add-on cannot block a local Play forever. Only the issuing
+        // installation can vouch for a complete direct link. Ranking, edition and
+        // language checks below still run, including on the final player handoff.
+        fun availableReply(token: SourceRequestFence.Token, sample: SourceListState): StreamLoadUpdate? {
+            val ctx = lastCtx?.takeIf { it.requestGeneration == token.generation } ?: return null
+            val detail = (_meta.value as? UiState.Success)?.data ?: return null
+            val target = continueWatchingStart(item, detail, token.targetId) ?: return null
+            val reply = sourceSettlement.value.takeIf { it.request === token }?.partial ?: return null
+            if (!sourcesReady || _manualMovieRowsOnly.value || _serverProgress.value != null || ctx.prefs.isKids ||
+                ctx.titleMatchThreshold != 0 || reply.sourcePublicationId != sourcePublicationBridge.publicationId(token) ||
+                !sourceModel.observationSettled(sample) || !sample.rankedForAudio(ctx.prefs)) return null
+            val groups = sourcePublicationBridge.visibleGroups(token, sample.groups)
+            val saved = lastStreamStore.load(id, type)?.takeIf {
+                item.preferredEpisode?.upNext != true && it.releaseKey != null && it.sameVideo(target.episode?.id ?: id)
+            }
+            val row = if (saved == null) currentAssembledBest(sample, token) else
+                currentRememberedSource(groups, saved, profile, sourcePublicationBridge.currentGroups(token) ?: return null)
+            if (row == null || !reply.confirmsContinueReply(target.episode, row) ||
+                !sourcePublicationBridge.permitsResume(token, reply.sourcePublicationId, sample.groups, row, saved) ||
+                StreamRanking.releaseVerdict(row, sample.releases) == UsenetReleaseMemory.Verdict.DEAD) return null
+            val floor = listOfNotNull(bingePreference()?.resolution, saved?.source?.let(StreamRanking::knownResolution)).maxOrNull()
+            return reply.takeIf { continueWatchingSources(null, row, emptyList(), floor, target.episode).isNotEmpty() }
+        }
+        var available: StreamLoadUpdate? = null
         val (request, assembled) = com.vortx.android.home.continueWatchingAdmittedResult(continueWatchingAdmission) {
             Result.success(awaitRememberedPublication(sourceRequestFence.currentToken(), sourceSettlement, partySettlement,
                 { token ->
@@ -5939,11 +6156,15 @@ class DetailViewModel(
                         (_meta.value as? UiState.Success)?.data?.let {
                             continueWatchingStart(item, it, token.targetId)
                         } != null
-                }, earlyPublication = sourceModel.state.takeIf { hint != null },
+                }, earlyPublication = sourceModel.state,
                 mayStartEarly = { token, sample ->
                     earlyRow = earlySource(token, sample)
                     earlyRow != null
-                }) { token ->
+                }, mayUseAvailable = if (refreshed != null) null else { token, sample ->
+                    available = availableReply(token, sample)
+                    available != null
+                }, contributorChanges = kotlinx.coroutines.flow.combine(torbox.settlement, singularity.settlement,
+                    communityJs.settled, communityJs.epoch) { _, _, _, _ -> Unit }) { token ->
                 sourceModel.awaitSettledTarget(token.generation, token.targetId, EPISODE_SWITCH_ASSEMBLY_DEADLINE_MS)
             })
         }.getOrNull() ?: return null
@@ -5988,10 +6209,23 @@ class DetailViewModel(
         }
         val preparedRow = prepared?.takeIf(::preparedCurrent)?.let { PreparedEpisodePickPolicy.sourceToStart(groups, it, sticky) }
         val raw = sourcePublicationBridge.currentGroups(request) ?: return null
-        val remembered = preparedRow ?: saved?.let { currentRememberedSource(groups, it, profile, raw, allowFreshMember = early == null) }
+        val original = sourceModel.observationGuard(assembled)
+        val publication = sourcePublicationBridge.publicationId(request)
+        val orderPrefs = manualSourcePreferences()
+        val pinned = currentPin() != null
+        val selected = preparedRow ?: saved?.let { currentRememberedSource(groups, it, profile, raw, allowFreshMember = early == null) }
         if (saved == null && best == null) return null
-        val floor = listOfNotNull(sticky?.resolution, saved?.source?.let(StreamRanking::knownResolution),
-            priorEdition?.source?.let(StreamRanking::knownResolution), remembered?.let(StreamRanking::knownResolution)).maxOrNull()
+        val minimum = listOfNotNull(sticky?.resolution, saved?.source?.let(StreamRanking::knownResolution),
+            priorEdition?.source?.let(StreamRanking::knownResolution)).maxOrNull()
+        // Only after the original provider has settled can another installed
+        // provider supply this file. Compare large lists off the main thread.
+        val relisted = if (saved != null && selected == null && !pinned && early == null && available == null &&
+            partySettlement.value === request && (saved.episodeMember != null || saved.movieMember != null))
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                relistedDirectSource(groups, raw, saved, profile, detail, target.episode, orderPrefs, minimum)
+            } else null
+        val remembered = selected ?: relisted
+        val floor = listOfNotNull(minimum, remembered?.let(StreamRanking::knownResolution)).maxOrNull()
         val ranked = if (saved != null) emptyList() else StreamRanking.rankedCandidates(groups,
             continuity = null, pin = currentPin(), sticky = sticky,
             providerPenalty = { ProviderHealth.penaltyActive(it) }, prefs = manualSourcePreferences(),
@@ -6001,29 +6235,32 @@ class DetailViewModel(
         val episodeCheck = target.episode?.let { episode ->
             when {
                 upNext != null -> upNextLabels(detail, episode, watched, raw, profile, priorSeason = upNext.season)
+                relisted != null -> resumeFileLabels(detail, episode, saved ?: return null, relisted, false) ?: return null
                 saved != null && remembered != null && (saved.episodeMember != null || !saved.sameFile(remembered)) ->
                     resumeLabels(detail, episode, saved, remembered, raw, profile) ?: return null
                 else -> null
             }
         }
-        val orderPrefs = manualSourcePreferences()
-        val pinned = currentPin() != null
         val candidates = continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash,
             requireRemembered = saved != null, episodeCheck = episodeCheck, keepOrder = pinned || orderPrefs.useAddonOrder)
             .filter { StreamRanking.releaseVerdict(it, assembled.releases) != UsenetReleaseMemory.Verdict.DEAD }
             .orderedForUpNext(prior, upNext?.videoIdentity, target.episode, raw, profile,
                 orderPrefs, pinned = pinned, seasonYear = episodeCheck?.seasonYear, catalogue = detail.name)
-        val original = sourceModel.observationGuard(assembled)
-        val publication = sourcePublicationBridge.publicationId(request)
         // Pool revocation withdraws only the pool rows. The bridge below filters those
         // synchronously, including when the optional pool was never enabled.
-        fun acceptsPublication() = current(request) && (_meta.value as? UiState.Success)?.data === detail &&
+        fun acceptsPublication() = current(request) && detail.sameContinueWatchingDetail((_meta.value as? UiState.Success)?.data) &&
             (saved == null || lastStreamStore.load(id, type) == saved) &&
             (prior == null || lastStreamStore.load(id, type) == prior) &&
-            (if (early == null) partySettlement.value === request && original()
-             else earlySource(request, sourceModel.state.value) == early)
+            when {
+                early != null -> earlySource(request, sourceModel.state.value) == early
+                available != null -> original() && sourceSettlement.value.partial === available
+                else -> partySettlement.value === request && original()
+            }
         fun accepts(source: StreamSource) = acceptsPublication() &&
-            sourcePublicationBridge.permitsResume(request, publication, assembled.groups, source, saved) &&
+            available?.confirmsContinueReply(target.episode, source) != false &&
+            (if (source === relisted) sourcePublicationBridge.currentGroups(request) === raw &&
+                sourcePublicationBridge.permitsResume(request, publication, assembled.groups, source)
+            else sourcePublicationBridge.permitsResume(request, publication, assembled.groups, source, saved)) &&
             (source !== preparedRow || preparedCurrent(prepared))
         var generation = attempt
         // One fresh fan-out, under the same click and outer deadline. Never retry a provider
@@ -6060,6 +6297,8 @@ class DetailViewModel(
                 rememberedService = saved?.takeIf {
                     source === remembered && source.isTorrent && source.torrentRouteHash()?.equals(it.infoHash, true) == true
                 }?.debridService,
+                indexedResume = if (source === remembered && source !== relisted && upNext == null && target.episode != null)
+                    saved?.indexedTorBoxResume(source, detail, target.episode) else null,
                 heldUpNext = if (upNext != null && target.episode != null) source.heldUpNextPlan(::torrentRoutePlanForHash) else null,
                 bingeQualityFloor = floor,
                 continueAudio = continueWatchingAudioIntent(saved != null && source === remembered,
@@ -6132,7 +6371,7 @@ class DetailViewModel(
     internal fun canUseEpisodeChoices(shown: MetaDetail): Boolean =
         type == MediaType.SERIES && shown.type == type && shown.id == metaId && metaId == id &&
             !shown.hasEpisodeChoices && !choosingDownloadSource && seriesMix == null && liveStation == null &&
-            seriesViewer != null && seriesAccess() === seriesViewer && isRouteAdmissionCurrent() &&
+            episodeBookCurrent() && isRouteAdmissionCurrent() &&
             (_meta.value as? UiState.Success)?.data === shown && viewModelScope.coroutineContext[Job]?.isActive == true
 
     /// The episode that FOLLOWS the current play target in cross-season order
@@ -6597,7 +6836,7 @@ class DetailViewModel(
         if (_playback.value is Playback.Resolving) return false
         if (renewedDeliveryMount != null && renewedDeliveryMount === acceptedMount?.playable?.mountIdentity) return false
         val targetId = _selectedEpisodeId.value ?: id
-        val selection = automaticChoice(targetId) ?: return false
+        val selection = automaticChoice(targetId, retryOpening = true) ?: return false
         if (selection.proof.target != targetId) return false
         val failedSource = selection.proof.source
         failedRows.record(targetId, failedSource, System.nanoTime() / 1_000_000L)

@@ -1424,20 +1424,23 @@ class PlayerSourceSwitchingTest {
     }
 
     @Test fun onlyALiveWarmDirectRequestCanRelistAfterItsPreparationAlsoExpires() = runBlocking {
-        for (case in listOf("refresh", "ticket", "host", "gate", "provider", "unchanged", "back")) {
+        for (case in listOf("refresh", "direct", "ticket", "host", "gate", "provider", "unchanged", "back")) {
             val fixture = LeaseFixture(true)
             val retired = CountingLease()
             var retries = 0
             val gate = PlayerSourceSwitchCommitGate()
             val old = PlayerSourceSwitchResolution(
                 Playable("https://fixture.invalid/old", "Old", playbackLease = retired,
-                    selectionAdmission = { case == "unchanged" }, providerAdmission = { case != "provider" }),
+                    selectionAdmission = { case == "unchanged" || case == "direct" }, providerAdmission = { case != "provider" }),
                 fixture.source, gate, { false }, { error("expired preparation published") },
                 commitRejected = {
                     fixture.rollbacks++
                     if (case == "back") fixture.coordinator.invalidateIfCurrent(fixture.pendingState.outerSessionId)
                 },
-            ).onSelectionExpired(preparedRequest = { case != "ticket" }) {
+            ).onSelectionExpired(
+                preparedRequest = { case != "ticket" && case != "direct" },
+                canRelist = { case in listOf("direct", "gate", "host", "provider", "back") },
+            ) {
                 retries++
                 assertEquals(1, retired.closes)
                 assertEquals(1, fixture.rollbacks)
@@ -1458,7 +1461,7 @@ class PlayerSourceSwitchingTest {
             if (case != "host") fixture.resolve { Result.success(old) }
             assertEquals(case, 1, retired.closes)
             assertEquals(case, 1, fixture.rollbacks)
-            assertEquals(case, if (case == "refresh") 1 else 0, retries)
+            assertEquals(case, if (case == "refresh" || case == "direct") 1 else 0, retries)
             assertEquals(case, retries, fixture.commits)
             assertEquals(case, 0, fixture.outgoingLease.closes)
         }

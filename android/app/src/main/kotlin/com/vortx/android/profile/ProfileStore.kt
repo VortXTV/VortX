@@ -38,6 +38,33 @@ import org.json.JSONArray
 internal fun preparedProfileChanged(before: UserProfile?, after: UserProfile?, pickerBefore: Boolean, pickerAfter: Boolean): Boolean =
     before?.id != after?.id || before?.isKids != after?.isKids || before?.pin != after?.pin || pickerBefore != pickerAfter
 
+/** Only an admitted content surface can start this launch-local continuity. A cold
+ * multi-profile roster, a pending handoff and an unshown single profile cannot. */
+internal class SingleProfileUse {
+    private var viewer: PickerLaunchSelection? = null
+    val active get() = viewer != null
+
+    fun presented(shown: AdmittedPickerRoster, current: AdmittedPickerRoster?) {
+        if (shown === current && !shown.selectionPending && !shown.launchConfirmed &&
+            shown.profiles.singleOrNull()?.id == shown.activeID)
+            viewer = PickerLaunchSelection(shown.account, shown.activeID)
+    }
+
+    fun retain(previous: AdmittedPickerRoster?, mount: Any?, account: SessionOwnerSnapshot.Account?,
+               profiles: List<UserProfile>, activeID: String?, pending: Boolean): Boolean {
+        val admitted = viewer ?: return false
+        val before = previous?.profiles?.singleOrNull { it.id == activeID }
+        val after = profiles.singleOrNull { it.id == activeID }
+        val keep = previous != null && admitted.matches(previous.account, previous.activeID) &&
+            previous.mount === mount && previous.account == account && previous.activeID == activeID &&
+            !previous.needsSelection && !pending &&
+            before != null && after != null && !preparedProfileChanged(before, after, false, false) &&
+            before.isOwner == after.isOwner && before.usesEngineHistory == after.usesEngineHistory
+        if (!keep) viewer = null
+        return keep
+    }
+}
+
 /** One process lane for actual direct profile, overlay and tombstone writes. */
 internal object RestoreProfileDirectWriters {
     internal class Reservation {
@@ -248,6 +275,7 @@ class ProfileStore private constructor(context: Context) {
     private val _pickerRoster = MutableStateFlow<AdmittedPickerRoster?>(null)
     internal val pickerRoster = _pickerRoster.asStateFlow()
     private var launchSelection: PickerLaunchSelection? = null
+    private val singleProfileUse = SingleProfileUse()
     private var pickedThisLaunch: Boolean = false
         set(value) {
             val pickerBefore = needsPicker
@@ -279,22 +307,39 @@ class ProfileStore private constructor(context: Context) {
     var deletedProfileIDs: Set<String> = emptySet()
         private set(value) { noteRestoreProfileWrite(); field = value }
 
+    internal fun profileContentPresented(roster: AdmittedPickerRoster) {
+        if (!selectionPending && roster.mount === nativeProjectionMount && roster.account == acknowledgedNativeAccount &&
+            roster.profiles === profiles && roster.activeID == activeID)
+            singleProfileUse.presented(roster, _pickerRoster.value)
+    }
+
+    // Run before changing profiles. Opening the picker even briefly would retire the
+    // running player's prepared access before the new roster could be published.
+    private fun retainSingleViewer(account: SessionOwnerSnapshot.Account?, next: List<UserProfile>, id: String?) {
+        if (singleProfileUse.active)
+            pickedThisLaunch = singleProfileUse.retain(_pickerRoster.value, nativeProjectionMount,
+                account, next, id, selectionPending)
+    }
+
     private fun publishPickerRoster(
         account: SessionOwnerSnapshot.Account?, projection: NativeProfileGateway.Projection? = null,
     ) {
         val mount = nativeProjectionMount
         val selected = active
+        retainSingleViewer(account, profiles, activeID)
         if (mount == null || account == null || selected == null) {
             _pickerRoster.value = null
             badgeMirror.publish(prefs, null, null)
             return
         }
-        pickedThisLaunch = launchSelection?.matches(account, selected.id) == true
+        val confirmed = launchSelection?.matches(account, selected.id) == true
+        val continued = singleProfileUse.active && profiles.size > 1
+        pickedThisLaunch = confirmed || continued
         val previous = _pickerRoster.value
         val roster = if (previous != null && previous.mount === mount && previous.account == account && previous.profiles === profiles &&
             previous.activeID == selected.id && previous.selectionPending == selectionPending &&
-            previous.launchConfirmed == pickedThisLaunch) previous else AdmittedPickerRoster(
-                mount, account, profiles, selected.id, selectionPending, pickedThisLaunch)
+            previous.launchConfirmed == confirmed && previous.viewerContinues == continued) previous else AdmittedPickerRoster(
+                mount, account, profiles, selected.id, selectionPending, confirmed, continued)
         // Include remote removals. Only a complete, authenticated roster can retire local choices.
         if (previous?.account != account || previous.profiles !== profiles) {
             com.vortx.android.home.HomeRailPreferences.shared(appContext)
@@ -590,6 +635,7 @@ class ProfileStore private constructor(context: Context) {
                 transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY) {
                 ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
                     retireViewerPreferences(effects.account, value.profiles)
+                    retainSingleViewer(effects.account, value.profiles, value.activeID)
                     profiles = value.profiles; activeID = value.activeID
                     active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                         ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }
@@ -687,6 +733,7 @@ class ProfileStore private constructor(context: Context) {
         }
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
             retireViewerPreferences(providerGuard?.owner, acknowledged.profiles)
+            retainSingleViewer(providerGuard?.owner, acknowledged.profiles, acknowledged.activeID)
             profiles = acknowledged.profiles; activeID = acknowledged.activeID
             active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                 ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }

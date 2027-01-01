@@ -40,6 +40,19 @@ class PreparedEpisodePickStoreTest {
     private val source = StreamSource("row-e2", "Cinema Add-on", "Show S01E02 1080p WEB", quality = "1080p",
         url = "https://addon.example/play/e2", bingeGroup = "cinema|1080p|web")
 
+    @Test fun changedSelectionKeepsTheLocalPressButDropsTheOldPreparedFile() {
+        val item = com.vortx.android.model.MetaItem("tt100", com.vortx.android.model.MediaType.SERIES, "Show")
+        val start = com.vortx.android.ui.ContinueWatchingRequest(item, 7L, null, pick(), true, Any(), 8L, 9L)
+        assertTrue(start.forLookup(8L, 9L) === start)
+        for (lookup in listOf(start.forLookup(9L, 9L), start.forLookup(8L, 10L))) {
+            assertTrue(lookup.matches(item, 7L))
+            assertFalse(lookup.matches(item, 8L))
+            assertNull(lookup.upNext)
+            assertNull(lookup.forLookup(8L, 9L).upNext)
+        }
+        assertNotNull(start.upNext)
+    }
+
     private fun pick(series: String = "tt100", origin: String = "tt100:1:1", video: String = "tt100:1:2",
                      at: Long = NOW, torrent: Boolean = false, kids: Boolean = false, row: StreamSource = source,
                      watchedClass: String? = "instant") =

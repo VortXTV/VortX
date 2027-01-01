@@ -12,6 +12,8 @@ import com.vortx.android.player.PlayerProgressTimeline
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.isRejectedPlayerEnd
 import com.vortx.android.skip.SkipTimeline
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -241,6 +243,66 @@ class MpvMetadataLoadIdentityTest {
                 assertTrue("mp4=$mp4 prepared=$prepared start=$start", handoff(mp4, startMs = start, prepared = prepared))
     }
 
+    private fun selectedPair(mp4: Boolean): JSONArray {
+        val tracks = JSONArray(if (mp4) mp4Tracks else matroskaTracks)
+        return JSONArray().put(tracks.getJSONObject(0)).put(tracks.getJSONObject(1))
+    }
+
+    @Test fun matchingPictureAndSoundReachTheEndWithoutAHeaderLengthSubtitle() {
+        for (mp4 in listOf(false, true)) {
+            val late = if (mp4) mp4Tracks.replace("711", "706")
+                else matroskaTracks.replace("00:11:51", "00:11:46")
+            val unmarked = selectedPair(mp4).put(JSONObject().put("type", "sub")
+                .put("external", false).put("selected", false)).toString()
+            for (tracks in listOf(late, unmarked, selectedPair(mp4).toString()))
+                for (prepared in listOf(false, true)) for (start in listOf(null, 40_000L, 699_600L))
+                    assertTrue("mp4=$mp4 prepared=$prepared start=$start", handoff(mp4, tracks,
+                        startMs = start, prepared = prepared))
+        }
+        // Neither an unreadable caption length nor an external subtitle provides the proof.
+        val malformed = matroskaTracks.replace("00:11:51.000000000", "00:61:51.000000000")
+        val external = JSONArray(mp4Tracks).apply { getJSONObject(2).put("external", true) }.toString()
+        for ((mp4, tracks) in listOf(false to malformed, true to external)) {
+            assertTrue(handoff(mp4, tracks))
+            val noSound = JSONArray(tracks).apply { getJSONObject(1).put("selected", false) }
+            assertFalse(handoff(mp4, noSound.toString()))
+        }
+    }
+
+    @Test fun withoutAnExplanationBothSelectedInternalTracksMustFinishAtTheReadCursor() {
+        for (mp4 in listOf(false, true)) {
+            val pair = selectedPair(mp4).toString()
+            assertFalse(handoff(mp4, pair, cachedEof = false))
+            assertFalse(handoff(mp4, pair, lastMs = 697_500L))
+            for (index in 0..1) {
+                fun altered(key: String, value: Any) = selectedPair(mp4).apply {
+                    getJSONObject(index).put(key, value)
+                }.toString()
+                assertFalse(handoff(mp4, altered("selected", false)))
+                assertFalse(handoff(mp4, altered("external", true)))
+                assertFalse(handoff(mp4, altered("demux-duration", 0)))
+                assertFalse(handoff(mp4, altered("demux-duration", 711)))
+                assertFalse(handoff(mp4, altered("demux-duration", 698.95)))
+                val missing = selectedPair(mp4).apply {
+                    getJSONObject(index).remove(if (mp4) "demux-duration" else "metadata")
+                }
+                assertFalse(handoff(mp4, missing.toString()))
+                val single = JSONArray().put(selectedPair(mp4).getJSONObject(index))
+                assertFalse(handoff(mp4, single.toString()))
+                val duplicate = selectedPair(mp4).put(selectedPair(mp4).getJSONObject(index))
+                assertFalse(handoff(mp4, duplicate.toString()))
+            }
+        }
+        // Two close lengths can still contradict the demux cursor on the earlier track.
+        val early = selectedPair(true).apply {
+            getJSONObject(0).put("demux-duration", 698.8)
+            getJSONObject(1).put("demux-duration", 699.7)
+        }
+        assertFalse(handoff(true, early.toString()))
+        val malformed = selectedPair(false).toString().replace("00:11:40.000000000", "00:61:40.000000000")
+        assertFalse(handoff(false, malformed))
+    }
+
     @Test fun truncationOrAnAbortedLoadCannotBecomeAnExplainedEndOrAWatch() {
         for (mp4 in listOf(false, true)) {
             assertFalse(handoff(mp4, lastMs = 530_000L))
@@ -252,10 +314,7 @@ class MpvMetadataLoadIdentityTest {
                 assertFalse(handoff(mp4, terminal = reason))
         }
         assertFalse(handoff(false, matroskaTracks.replace("00:11:40.000000000", "00:11:51.000000000")))
-        assertFalse(handoff(false, matroskaTracks.replace("00:11:51.000000000", "00:61:51.000000000")))
         assertFalse(handoff(true, mp4Tracks.replace("700.032", "711")))
-        assertFalse(handoff(true, mp4Tracks.replace(""""type":"sub","selected":true,"external":false""",
-            """"type":"sub","selected":true,"external":true""")))
         assertFalse(handoff(true, mp4Tracks.replace("711", "710.9"), lastMs = 689_000L))
     }
 

@@ -172,6 +172,34 @@ class EpisodeReleaseContinuityTest {
         }
     }
 
+    @Test fun aRepeatedGroupLabelOnlyLosesWeightWhenTheHeardTrackContradictsIt() {
+        val strict = prefs.copy(preferredAudioOnly = true)
+        for (manual in listOf(null, pick)) for (proxy in listOf(false, true)) {
+            fun member(n: Int, language: String, team: String = "NTb"): StreamSource {
+                val r = delivered(n, proxy, team)
+                return r.copy(bingeGroup = r.bingeGroup + "|" + language, filename = r.filename!!.replace("NTb", team),
+                    url = r.url!!.replace("NTb", team), nativePlaybackToken = team + language + n)
+            }
+            val from = member(1, "French")
+            val same = member(2, "French")
+            val other = member(2, "English", "FLUX")
+            val heard = member(2, "English").let { row ->
+                row.copy(url = row.url!!.replace("_NTb-", "_Eng-"), nativePlaybackToken = "English2")
+            }
+            fun first(vararg rows: StreamSource, source: StreamSource = from, reading: SourcePrefsSnapshot = prefs) =
+                select(source, *rows, manual = manual, reading = reading).firstOrNull()
+            assertEquals(same, first(other, same))
+            assertEquals(same, first(same, other))
+            assertEquals(heard, first(other, same, heard))
+            assertEquals(other, first(same, other, reading = strict))
+            assertTrue(first(same, reading = strict) == null)
+            val dub = same.copy(description = "Audio: French")
+            assertEquals(other, first(dub, other))
+            assertEquals(dub, first(dub))
+            assertEquals(other, first(same, other, source = member(1, "English")))
+        }
+    }
+
     @Test fun aLabelOnTheMountedFileCannotReplaceTheActualDialogue() {
         val missing = mutableSetOf<String>()
         for ((label, heard) in listOf("English" to "ja", "Italian" to "en", "French" to "ko", "Korean" to "en")) {
@@ -1054,6 +1082,25 @@ class EpisodeReleaseContinuityTest {
             }
         }
         assertTrue(missed.take(12).toString(), missed.isEmpty())
+    }
+
+    @Test fun aSeasonPackCreditDoesNotVetoTheSelectedEpisodeFile() {
+        val from = row(1).copy(videoSize = 1_400_000_000L)
+        val clip = row(2, row(2).filename!!.replace(".1080p", ".Interview.1080p"), "clip")
+            .copy(videoSize = 150_000_000L)
+        val other = row(2, row(2).filename!!.replace("NTb", "FLUX"), "other")
+        for (manual in listOf(null, pick)) for (only in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = only)
+            fun first(heading: String) = select(from, other, clip, row(2).copy(description = heading,
+                videoSize = 1_400_000_000L), manual = manual, reading = reading).firstOrNull()?.filename
+            for (heading in listOf("Test Series S01 1080p WEB-DL x265-Ghost",
+                "Test.Series.S01.1080p.ATVP.WEB-DL.DDP5.1.x265-Ghost"))
+                assertEquals(heading, row(2).filename, first(heading))
+            for (wrong in listOf("Other Series S01 1080p WEB-DL x265-Ghost",
+                "Test Series S02 1080p WEB-DL x265-Ghost", "Test.Series.S01E02.1080p.WEB-DL.x265-Ghost",
+                "Test.Series.S01E03.1080p.WEB-DL.x265-NTb"))
+                assertNotEquals(wrong, row(2).filename, first(wrong))
+        }
     }
 
     @Test fun technicalCreditsIdentifyTeamsAndTheEpisodeTitleCanBeAHeading() {

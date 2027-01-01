@@ -811,6 +811,7 @@ class DebridPlaybackProvenanceTest {
                             cacheQueries += url.query
                             cacheReply
                         }
+                        "createusenetdownload" -> JSONObject().put("usenetdownload_id", 35)
                         "createtorrent" -> accepted
                         else -> error("unexpected dispatch")
                     }
@@ -821,6 +822,142 @@ class DebridPlaybackProvenanceTest {
 
         suspend fun renew(id: Int? = 35, fileId: Int? = 7) =
             resolver.reresolveLink(DebridService.TOR_BOX, hash, id, fileId, 19, episode, owner, revision)
+    }
+
+    private class EpisodeArticleFixture(name: String = "Show.S02E07.mkv") {
+        val account = TorrentFixture()
+        val url = "https://news.invalid/article/" + account.hash + ".nzb"
+        val target = Episode("show:2:7", "Seven", 2, 7)
+        var active = true
+        var configured = true
+        val policy = AddonUsenetSelection("slot", AddonUsenetRoutes(), { configured })
+        val source = StreamSource("row", "News", "1080p", nzbUrl = url, filename = name,
+            videoSize = 1000L, nativePlaybackToken = "token", sourceInstallation = SourceInstallation("slot", policy))
+        init {
+            account.listed = false
+            account.row.put("hash", account.resolver.usenetIdentifier(url))
+        }
+        fun choice(row: StreamSource = source) = ChosenEpisodeUsenet.forPress(row, target, "viewer") { active }
+        val press = requireNotNull(choice())
+        var renewal: ProviderRenewal? = null
+
+        suspend fun read(article: String = url, profile: String = "viewer", cloudOnly: Boolean = true,
+                         episode: DebridResolver.Episode = account.episode, wait: TorBoxUsenetWait? = null,
+                         options: AddonUsenetSelection = policy) = withProviderSource({ true }, profile) {
+            com.vortx.android.usenet.NativeNzbRouting.cloud(cloudOnly, { active }) { allowed ->
+                account.resolver.resolveUsenet(article, episode = episode, expectedOwner = account.owner,
+                    allowCreate = allowed, addonSelection = options, expectedRevision = account.revision, wait = wait)
+            }.also { renewal = kotlinx.coroutines.currentCoroutineContext()[ProviderSource]?.renewal }
+        }
+
+        suspend fun play(grant: ChosenEpisodeUsenet = press, block: suspend () -> String = { read() }) =
+            grant.resolve(source, target) { runCatching { block() } }
+    }
+
+    @Test fun aPressedReleaseNameNeedsTheSingleSelectedVideoAndTheOriginalArticleGrant() = runBlocking {
+        val name = "Show.S02E07.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb"
+        val f = EpisodeArticleFixture(name)
+        f.account.file.put("name", "$name.mkv")
+        assertEquals(f.account.link, f.play().getOrThrow())
+        assertEquals("$name.mkv", f.renewal?.file?.shortName)
+        assertTrue(f.play().isFailure)
+        assertEquals(listOf("createusenetdownload"), f.account.writes)
+        for (bad in listOf("Show.S02E07", "$name.nzb", "$name.exe", name.replace("E07", "E08"),
+            name.replace("E07", "E07.Sample")))
+            assertNull(bad, f.choice(f.source.copy(filename = bad)))
+        for (other in listOf(name, "$name.srt", name.replace("NTb", "Other") + ".mkv")) {
+            val mismatch = EpisodeArticleFixture(name)
+            mismatch.account.file.put("name", other)
+            assertTrue(other, mismatch.play().isFailure)
+            assertFalse("requestdl" in mismatch.account.calls)
+        }
+    }
+
+    @Test fun onePressedArticleCanCreateOnceAndAReadOrRetryCannotStartItAgain() = runBlocking {
+        val f = EpisodeArticleFixture()
+        assertTrue(runCatching { f.read() }.isFailure)
+        assertEquals(listOf("mylist"), f.account.calls)
+        assertTrue(f.account.writes.isEmpty())
+        f.account.calls.clear()
+        assertEquals(f.account.link, f.play().getOrThrow())
+        assertEquals(listOf("mylist", "createusenetdownload", "mylist", "requestdl"), f.account.calls)
+        assertEquals(7, f.renewal?.file?.id)
+        assertTrue(f.renewal?.usenet == true)
+        assertEquals(f.account.episode, f.renewal?.episode)
+        assertTrue(f.play().isFailure)
+        assertTrue(f.play(requireNotNull(f.choice())).isFailure)
+        assertTrue(runCatching { f.read() }.isFailure)
+        assertEquals(listOf("createusenetdownload"), f.account.writes)
+        f.account.listed = true
+        assertEquals(f.account.link, f.read())
+        assertEquals(f.account.link, f.play(requireNotNull(f.choice())).getOrThrow())
+        assertEquals(listOf("createusenetdownload"), f.account.writes)
+    }
+
+    @Test fun anArticlePressNeverMovesToAPackSiblingWaitOrAnotherAccountRoute() = runBlocking {
+        val f = EpisodeArticleFixture()
+        val row = f.source
+        for (bad in listOf(row.copy(filename = null), row.copy(filename = "Show.S02E08.mkv"),
+            row.copy(filename = "Show.S02E07.Sample.mkv"), row.copy(fileIdx = 3), row.copy(fileMustInclude = ".*"),
+            row.copy(description = "Show S02 Complete"), row.copy(description = "Show.S02E08.mkv"),
+            row.copy(description = "Other.S02E07.mkv"), row.copy(title = "[RD+] 1080p"),
+            row.copy(nzbUrls = listOf("https://news.invalid/another.nzb")), row.copy(isTorrent = true),
+            row.copy(sourceInstallation = null), row.copy(nativePlaybackToken = null),
+            row.copy(sourceInstallation = SourceInstallation("slot",
+                AddonUsenetSelection("slot", AddonUsenetRoutes(torBox = false), { true })))))
+            assertNull(f.choice(bad))
+        assertTrue(f.press.resolve(row.copy(), f.target) { Result.success("unreachable") }.isFailure)
+        assertTrue(f.press.resolve(row, f.target.copy(episode = 8)) { Result.success("unreachable") }.isFailure)
+        suspend fun refused(block: suspend () -> String) {
+            assertTrue(f.play(requireNotNull(f.choice()), block).isFailure)
+        }
+        refused { f.read(article = "https://news.invalid/other.nzb") }
+        refused { f.read(profile = "someone else") }
+        refused { f.read(episode = DebridResolver.Episode(2, 8)) }
+        refused { f.read(wait = TorBoxUsenetWait { }) }
+        refused { f.read(options = AddonUsenetSelection("other", AddonUsenetRoutes(), { true })) }
+        assertTrue(f.account.calls.isEmpty())
+        refused { f.read(cloudOnly = false) }
+        assertEquals(listOf("mylist"), f.account.calls)
+        assertTrue(f.account.writes.isEmpty())
+    }
+
+    @Test fun aStoppedOrUncertainArticleSubmissionCannotMoveOnToAnotherJob() = runBlocking {
+        for (stop in listOf("before", "policy", "revision", "issue", "lost", "after")) {
+            val f = EpisodeArticleFixture()
+            f.account.onRequest = {
+                if (it == "mylist") when (stop) {
+                    "before" -> f.active = false
+                    "policy" -> f.configured = false
+                    "revision" -> check(f.account.keys.setKey(DebridService.TOR_BOX, "replacement"))
+                }
+                if (stop == "after" && it == "createusenetdownload") f.active = false
+            }
+            f.account.onOpen = { if (stop == "issue" && it == "createusenetdownload") f.active = false }
+            f.account.status = { if (stop == "lost" && it == "createusenetdownload") 0 else 200 }
+            assertTrue(stop, f.play().isFailure)
+            f.active = true
+            f.configured = true
+            assertTrue(stop, f.play().isFailure)
+            assertEquals(stop, if (stop == "lost" || stop == "after") 1 else 0, f.account.writes.size)
+            assertFalse(f.account.calls.contains("requestdl"))
+        }
+        for (change in listOf("alias", "name", "size", "delivery", "pack")) {
+            val f = EpisodeArticleFixture()
+            when (change) {
+                "alias" -> f.account.file.put("short_name", "Other.S02E07.mkv")
+                "name" -> f.account.file.put("name", "Other.S02E07.mkv")
+                "size" -> f.account.file.put("size", 600)
+                "delivery" -> f.account.readyLink = "https://media.invalid/Show.S02E08.mkv"
+                "pack" -> f.account.row.getJSONArray("files").put(
+                    JSONObject().put("id", 8).put("name", "Show.S02E08.mkv").put("size", 1000))
+            }
+            assertTrue(change, f.play().isFailure)
+            assertTrue(change, f.play().isFailure)
+            assertEquals(change, listOf("createusenetdownload"), f.account.writes)
+            assertEquals(change, change == "delivery", f.account.calls.contains("requestdl"))
+            assertNull(f.renewal)
+        }
     }
 
     private class ExistingFixture(val service: DebridService) {
@@ -887,6 +1024,83 @@ class DebridPlaybackProvenanceTest {
             }
     }
 
+    private class IndexedResumeFixture {
+        val f = ExistingFixture(DebridService.TOR_BOX)
+        val row = f.row.copy(filename = null, description = "Show S02 1080p WEB-DL-FLUX", fileIdx = 3)
+            .withDeclaredIndex(3)
+        fun entry(id: Int, name: String) = JSONObject().put("id", id).put("name", name).put("size", 1000)
+        val files = JSONArray().put(entry(50, "Show.S02E07.srt")).put(entry(62, "Show.S02E05.mkv"))
+            .put(entry(24, "Show.S02E06.mkv")).put(f.fake.file)
+        init { f.fake.row.put("files", files) }
+
+        suspend fun open(source: StreamSource = row, transfer: Int = 35, file: Int = 7, allowed: Boolean = true) =
+            ExistingTorrentRequest(source, TorrentRoutePreference(f.service, f.fake.owner, f.revision, "viewer",
+                f.fake.hash) { f.playing }).resolve {
+                kotlinx.coroutines.withContext(IndexedTorBoxResume(source, transfer, file, f.fake.episode) {
+                    allowed && it == "Show.S02E07.mkv"
+                }) { f.open(source) }
+            }
+    }
+
+    @Test fun unnamedTorBoxResumeUsesTheFullArrayPositionAndTheIndependentlySavedFileId() = runBlocking {
+        val fixture = IndexedResumeFixture()
+        val f = fixture.f
+        assertTrue(runCatching { f.open(fixture.row) }.isFailure)
+        assertTrue(runCatching { withProviderPlay({ true }) { fixture.open() } }.isFailure)
+        for (bad in listOf(fixture.row.copy().withDeclaredIndex("3"),
+            fixture.row.copy(description = "Show S03").withDeclaredIndex(3),
+            fixture.row.copy(description = "Show.S02E07.mkv\nOther.S02E07.mkv").withDeclaredIndex(3),
+            fixture.row.copy(description = "1080p").withDeclaredIndex(3)))
+            assertTrue(runCatching { fixture.open(bad) }.isFailure)
+        assertTrue(f.calls.isEmpty())
+        val proof = fixture.open()
+        assertEquals(listOf("mylist", "mylist", "requestdl"), f.calls)
+        assertEquals(7, proof.file.id)
+        assertEquals(3, proof.index)
+        assertEquals(35, f.renewal?.transfer)
+        assertTrue(proof.identifies(fixture.row, f.fake.episode, "viewer", f.fake.link))
+        assertFalse(proof.identifies(fixture.row.copy().withDeclaredIndex(3), f.fake.episode, "viewer", f.fake.link))
+        assertTrue(f.fake.writes.isEmpty())
+    }
+
+    @Test fun unnamedResumeNeverSearchesForAnAlternativeMemberOrRepairsAnUncertainInventory() = runBlocking {
+        suspend fun reject(change: IndexedResumeFixture.() -> Unit = {}, index: Int = 3,
+                           transfer: Int = 35, file: Int = 7, allowed: Boolean = true) {
+            val fixture = IndexedResumeFixture().apply(change)
+            val row = fixture.row.copy(fileIdx = index).withDeclaredIndex(index)
+            assertTrue(runCatching { fixture.open(row, transfer, file, allowed) }.isFailure)
+            assertTrue(fixture.f.calls.all { it == "mylist" })
+            assertTrue(fixture.f.fake.writes.isEmpty())
+            assertNull(fixture.f.renewal)
+            assertNull(fixture.f.fileProof)
+        }
+        reject(index = 0)
+        reject(index = 2)
+        reject(index = 4)
+        reject(file = 3)
+        reject(transfer = 34)
+        reject(allowed = false)
+        reject({ f.fake.listed = false })
+        reject({ f.fake.duplicate = true })
+        reject({ f.fake.row.put("download_present", false) })
+        reject({ f.fake.onRequest = { if (f.calls.size == 2) f.fake.row.put("hash", "c".repeat(40)) } })
+        reject({ f.fake.onRequest = { if (f.calls.size == 2) files.put(1, entry(62, "Show.S02E02.mkv")) } })
+        reject({ f.fake.onRequest = { if (f.calls.size == 2) f.playing = false } })
+        reject({ files.put(0, JSONObject.NULL) })
+        reject({ files.put(0, entry(7, "Show.S02E07.srt")) })
+        reject({ files.put(entry(84, "Show.S02E07.1080p.mkv")) })
+        reject({ files.put(entry(84, "Other/Show.S02E07.mkv").put("size", 2)) })
+        reject({ f.fake.file.put("name", "Show.S02E08.mkv") })
+        reject({ f.fake.file.put("name", "../Show.S02E07.mkv") })
+        reject({ f.fake.file.put("name", "Season 03/Show.S02E07.mkv") })
+        reject({ f.fake.file.put("name", "E08/Show.S02E07.mkv") })
+        reject({ files.put(entry(84, "Show.S02E07.1080p.mkv").put("short_name", "notes.txt")) })
+        reject({ f.fake.file.put("name", "S02E08/Show.S02E07.mkv") })
+        reject({ f.fake.file.put("short_name", "Show.S02E08.mkv") })
+        reject({ f.fake.file.put("size", 900) })
+        reject({ f.fake.file.put("mimetype", "text/plain") })
+    }
+
     @Test fun anIndexedTransferCanUseOneRepeatedFilenameButNeverAnIndexAsAProviderFileId() = runBlocking {
         for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID, DebridService.TOR_BOX)) {
             val f = ExistingFixture(service)
@@ -897,7 +1111,7 @@ class DebridPlaybackProvenanceTest {
                 assertTrue(runCatching { f.open(bad) }.isFailure)
                 assertTrue(f.calls.isEmpty())
             }
-            val file = row("$name\n👤 10")
+            val file = row("$name\n${name.uppercase()}\n👤 10")
             val receipt = f.open(file)
             assertTrue(receipt.identifies(file, f.fake.episode, "viewer", f.fake.link))
             assertFalse(receipt.identifies(row("Other.S02E07.mkv"), f.fake.episode, "viewer", f.fake.link))
@@ -942,6 +1156,48 @@ class DebridPlaybackProvenanceTest {
         }
     }
 
+    @Test fun existingMemberAcceptsRoundedHintsAndCaseChangesThroughDelivery() = runBlocking {
+        for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID, DebridService.TOR_BOX)) {
+            for (hint in listOf(980L, 1020L)) {
+                val f = ExistingFixture(service)
+                val source = f.row.copy(videoSize = hint)
+                val name = "SHOW.S02E07.MKV"
+                val restricted = "https://restricted.invalid/$name"
+                val address = "https://media.invalid/show.s02e07.MKV?filename=$name"
+                f.fake.file.put("name", "pack/$name").put("short_name", "show.s02e07.mkv")
+                f.fake.readyLink = address
+                f.file.put("path", "/$name").put("filename", name).put("link", restricted)
+                if (f.rd) f.info.getJSONArray("links").put(0, restricted)
+                f.unlocked.put("filename", "show.s02e07.MKV").put("filesize", 1000)
+                    .put("link", address).put("download", address)
+
+                val proof = f.open(source)
+                assertEquals(1000L, proof.file.size)
+                assertTrue(proof.identifies(source, f.fake.episode, "viewer", address))
+                assertFalse(proof.identifies(source.copy(videoSize = 1021L), f.fake.episode, "viewer", address))
+                assertFalse(proof.identifies(source.copy(fileIdx = 7), f.fake.episode, "viewer", address))
+                assertFalse(proof.identifies(source, f.fake.episode, "sibling", address))
+                assertEquals(3, f.calls.size)
+                assertTrue(f.fake.writes.isEmpty())
+            }
+        }
+    }
+
+    @Test fun existingMemberStillRejectsOversizedDifferencesAndAmbiguousAliasesBeforeDelivery() = runBlocking {
+        for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID, DebridService.TOR_BOX)) {
+            for (hint in listOf(979L, 1021L, Long.MAX_VALUE)) {
+                val f = ExistingFixture(service)
+                val result = runCatching { f.open(f.row.copy(videoSize = hint)) }
+                assertEquals(DebridResolver.DebridException.NoMatchingFile, result.exceptionOrNull())
+                assertEquals(2, f.calls.size)
+            }
+        }
+        val f = ExistingFixture(DebridService.TOR_BOX)
+        f.fake.row.getJSONArray("files").put(JSONObject().put("id", 9).put("name", "SHOW.S02E07.MKV").put("size", 42))
+        assertEquals(DebridResolver.DebridException.NoMatchingFile, runCatching { f.open() }.exceptionOrNull())
+        assertEquals(2, f.calls.size)
+    }
+
     @Test fun ambiguousInventoriesSelectionsAndSizesCannotMintADirectLink() = runBlocking {
         for (service in listOf(DebridService.REAL_DEBRID, DebridService.ALL_DEBRID)) {
             for (problem in listOf("duplicate", "changed", "busy", "bytes", "name", "alias", "link", "incomplete")) {
@@ -950,7 +1206,7 @@ class DebridPlaybackProvenanceTest {
                     "duplicate" -> f.rows.put(JSONObject(f.listed.toString()).put("id", 77))
                     "changed" -> f.info.put("hash", "f".repeat(40))
                     "busy" -> f.info.put("status", "downloading").put("statusCode", 2)
-                    "bytes" -> f.file.put("bytes", 999).put("size", 999)
+                    "bytes" -> f.file.put("bytes", 979).put("size", 979)
                     "name" -> f.file.put("path", "Other.S02E07.mkv").put("filename", "Other.S02E07.mkv")
                     "alias" -> f.info.getJSONArray(if (f.rd) "files" else "links").put(
                         JSONObject(f.file.toString()).put("id", 9).put("selected", 0).put("link", "https://restricted.invalid/def"))
@@ -963,10 +1219,12 @@ class DebridPlaybackProvenanceTest {
                 assertTrue(problem, runCatching { f.open() }.isFailure)
                 assertEquals(problem, if (problem == "duplicate" || f.rd && problem == "incomplete") 1 else 2, f.calls.size)
             }
-            val f = ExistingFixture(service)
-            f.unlocked.put("filename", "Show.S02E08.mkv")
-            assertTrue(runCatching { f.open() }.isFailure)
-            assertEquals(3, f.calls.size)
+            for ((field, value) in listOf("filename" to "Show.S02E08.mkv", "filesize" to 999)) {
+                val f = ExistingFixture(service)
+                f.unlocked.put(field, value)
+                assertTrue(runCatching { f.open() }.isFailure)
+                assertEquals(3, f.calls.size)
+            }
         }
         val rd = ExistingFixture(DebridService.REAL_DEBRID)
         rd.file.put("selected", 0)

@@ -478,12 +478,15 @@ internal sealed interface EngineFailureResolution<out T> {
 
 /**
  * Engine-owned arbitration for terminal callbacks that overlap a concrete demotion opportunity.
- * There is no elapsed-time assumption: terminal publication waits until every active opportunity has
- * completed, and a fallback completion permanently suppresses the old engine's pending terminal.
+ * A completed fallback suppresses the old engine's pending terminal. Only an accepted EOF retires
+ * outstanding audio checks early, since the output can close as part of normal file teardown.
  */
 internal class EngineFailureCoordinator<T> {
     private var nextOpportunity = 0L
     private val activeOpportunities = mutableSetOf<Long>()
+    private val audioChecks = mutableSetOf<Long>()
+    @Volatile var audioChecksRetired = false
+        private set
     private var pendingTerminal: T? = null
     private var terminalCommitted = false
     private var fallbackConsumed = false
@@ -491,6 +494,8 @@ internal class EngineFailureCoordinator<T> {
     @Synchronized
     fun reset() {
         activeOpportunities.clear()
+        audioChecks.clear()
+        audioChecksRetired = false
         pendingTerminal = null
         terminalCommitted = false
         fallbackConsumed = false
@@ -504,8 +509,21 @@ internal class EngineFailureCoordinator<T> {
     }
 
     @Synchronized
-    fun onTerminal(terminal: T): EngineFailureResolution<T> {
+    fun beginAudioCheck(): Long? {
+        if (audioChecksRetired) return null
+        return beginOpportunity().also { audioChecks.add(it) }
+    }
+
+    @Synchronized
+    fun onTerminal(terminal: T, endOfFile: Boolean = false): EngineFailureResolution<T> {
         if (fallbackConsumed || terminalCommitted) return EngineFailureResolution.None
+        if (endOfFile) {
+            // Retire even the checks whose cancellation callbacks have not run. Surface and
+            // subtitle work must still settle before this load can publish its end.
+            audioChecksRetired = true
+            activeOpportunities.removeAll(audioChecks)
+            audioChecks.clear()
+        }
         if (activeOpportunities.isNotEmpty()) {
             pendingTerminal = terminal
             return EngineFailureResolution.None
@@ -520,9 +538,11 @@ internal class EngineFailureCoordinator<T> {
         fallbackReason: EngineFallbackReason? = null,
     ): EngineFailureResolution<T> {
         if (!activeOpportunities.remove(opportunity)) return EngineFailureResolution.None
+        audioChecks.remove(opportunity)
         if (fallbackReason != null) {
             pendingTerminal = null
             activeOpportunities.clear()
+            audioChecks.clear()
             if (fallbackConsumed || terminalCommitted) return EngineFailureResolution.None
             fallbackConsumed = true
             return EngineFailureResolution.Demote(fallbackReason)

@@ -227,7 +227,8 @@ class MpvPlayer private constructor(
     private val terminalGate = MpvTerminalGate { hasEnded, hasError, isBuffering, terminal ->
         val verdict = EngineTerminalVerdict(hasEnded, hasError, isBuffering, terminalSourceGeneration)
         if (terminal) {
-            applyFailureResolution(failureCoordinator.onTerminal(verdict))
+            val finished = hasEnded && !hasError && _state.value.reachedMpvEnd(playingIdentity)
+            applyFailureResolution(failureCoordinator.onTerminal(verdict, endOfFile = finished))
         } else {
             // Source reset runs under the terminal gate's lock, preserving one global lock order:
             // terminal gate -> failure coordinator. Old async opportunity completions then become no-ops.
@@ -2599,7 +2600,7 @@ class MpvPlayer private constructor(
     private fun audioOutputCheckActive(generation: Long): Boolean {
         val state = _state.value
         return !released.get() && subtitleLoadGeneration.get() == generation &&
-            audioFileLoadedGeneration == generation &&
+            audioFileLoadedGeneration == generation && !failureCoordinator.audioChecksRetired &&
             !state.hasError && !state.hasEnded
     }
 
@@ -3057,11 +3058,11 @@ internal fun <T> CoroutineScope.launchMpvAudioCheck(
     coordinator: EngineFailureCoordinator<T>,
     publish: (EngineFailureResolution<T>) -> Unit,
     verify: suspend (Long) -> Unit,
-): Job {
-    // Reserve the replacement first so cancelling its predecessor cannot release a held end.
-    val opportunity = coordinator.beginOpportunity()
+): Job? {
+    // Reserve before cancelling the old check. A late reconfigure cannot reopen a finished file.
+    val opportunity = coordinator.beginAudioCheck() ?: return null
     previous?.cancel()
-    val job = launch { verify(opportunity) }
+    val job = launch { if (!coordinator.audioChecksRetired) verify(opportunity) }
     job.invokeOnCompletion { cause ->
         // A cancelled launch can skip verifyAudioOutput's finally entirely. Once entered, its
         // verdict wins and completing that token again (also after a source reset) is a no-op.

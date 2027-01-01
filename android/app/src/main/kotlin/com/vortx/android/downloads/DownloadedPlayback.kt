@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import com.vortx.android.VortXApplication
 import com.vortx.android.engine.NativeCatalogRepository
+import com.vortx.android.home.currentContinueWatchingPosition
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.Episode
@@ -216,14 +217,12 @@ internal class DownloadedContinueWatchingRequest private constructor(
             is Copy.Exact -> DownloadStore.record(copy.id)?.takeIf(target::matches)
                 ?: return DownloadedContinueWatchingResult.Unavailable
         }
-        val expected = item.resumeSeconds?.let { Math.round(it * 1000.0) }
-        val local = openDownloadedPlaybackWithResume(context, record, selection, episodeTitle = null,
-            refreshSeasonBoundaryOnMount = true, continueWatchingMs = expected)
-            ?: return DownloadedContinueWatchingResult.Unavailable
-        // A missing edition-specific position must not turn a resume into Play from start.
-        if (!isCurrent() || expected != null && expected != local.startPositionMs ||
-            local.startPositionMs == 0L && (item.progress ?: 0f) > 0f) return DownloadedContinueWatchingResult.Unavailable
-        return DownloadedContinueWatchingResult.Ready(local)
+        val local = openDownloadedPlayback(context, record, selection, episodeTitle = null,
+            refreshSeasonBoundaryOnMount = true) ?: return DownloadedContinueWatchingResult.Unavailable
+        val ready = currentDownloadedResume(item, ::isCurrent) { expected ->
+            withDownloadedResume(context, record, selection, local, expected)
+        } ?: return DownloadedContinueWatchingResult.Unavailable
+        return DownloadedContinueWatchingResult.Ready(ready)
     }
 
     companion object {
@@ -246,6 +245,26 @@ internal class DownloadedContinueWatchingRequest private constructor(
                 .takeIf { it.isCurrent() }
         }
     }
+}
+
+// A sync during the local lookup can move the clock. Re-read the same file once if necessary.
+// Never replace a missing or conflicting edition-specific position with the title clock.
+internal suspend fun currentDownloadedResume(
+    item: MetaItem, current: () -> Boolean, read: suspend (Long?) -> Playable?,
+): Playable? {
+    fun position() = item.currentContinueWatchingPosition()?.takeIf { current() }
+    fun MetaItem.offset() = resumeSeconds?.let { Math.round(it * 1000.0) }
+    var expected = (position() ?: return null).offset()
+    repeat(2) {
+        val local = read(expected) ?: return null
+        val row = position() ?: return null
+        val latest = row.offset()
+        if ((latest == null || latest == local.startPositionMs) &&
+            (local.startPositionMs != 0L || (row.progress ?: 0f) <= 0f)) return local
+        if (latest == expected) return null
+        expected = latest
+    }
+    return null
 }
 
 internal sealed interface DownloadedContinueWatchingResult {
@@ -324,10 +343,15 @@ private suspend fun openDownloadedPlaybackWithResume(
     selection: DownloadedSelection,
     episodeTitle: String?,
     refreshSeasonBoundaryOnMount: Boolean = false,
-    continueWatchingMs: Long? = null,
 ): Playable? {
     val local = openDownloadedPlayback(context, record, selection, episodeTitle,
         refreshSeasonBoundaryOnMount) ?: return null
+    return withDownloadedResume(context, record, selection, local, null)
+}
+
+private suspend fun withDownloadedResume(
+    context: Context, record: DownloadRecord, selection: DownloadedSelection, local: Playable, continueWatchingMs: Long?,
+): Playable? {
     val bound = local.playbackContext ?: return null
     val native = nativeDownloads(context)
     val resume = if (record.remoteURL == OfflineSource.MARKER) {

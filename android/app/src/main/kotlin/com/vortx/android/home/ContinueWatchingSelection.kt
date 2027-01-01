@@ -117,17 +117,26 @@ class ContinueWatchingAdmission internal constructor(
     internal val sourceChoice: MetaItem? = null,
     private val acceptsPosition: () -> Boolean = { true },
     internal val localViewer: (() -> Boolean)? = null,
+    private val localPosition: (() -> MetaItem?)? = null,
     private val acceptsCapture: () -> Boolean,
 ) {
-    // A mounted player may legitimately advance its own clock. Only a pending press requires the exact position.
-    internal fun canStart(): Boolean = isCurrent() && runCatching(acceptsPosition).getOrDefault(false)
+    internal fun canStart(): Boolean = isCurrent() && runCatching {
+        acceptsPosition() && (localPosition == null || localPosition.invoke() != null)
+    }.getOrDefault(false)
+
+    // Only read progress from the original rail. Never replace the tapped card or its authority.
+    internal fun positionFor(item: MetaItem): MetaItem? {
+        if (item.continueWatchingAdmission !== this) return null
+        val read = localPosition ?: return item.takeIf { canStart() }
+        if (!isCurrent()) return null
+        return runCatching(read).getOrNull()?.takeIf { it.matchesContinueWatchingTarget(item) }
+    }
 
     fun isCurrent(): Boolean = downloadedResumeOwner?.let(PlaybackOwnerEpoch::isCurrent) != false &&
         runCatching(acceptsCapture).getOrDefault(false)
 }
 
-/** The rail can already be showing the following episode when the mounted player reaches EOF.
- * Keep the exact rendered target and position mandatory for the tap, including its final Ready. */
+/** A progress publication can move either way. Changing the target still retires a pending press. */
 internal fun localContinueWatchingAdmission(
     epoch: PlaybackOwnerToken,
     item: MetaItem,
@@ -137,11 +146,12 @@ internal fun localContinueWatchingAdmission(
     tap: () -> Boolean = { true },
 ): ContinueWatchingAdmission {
     val revision = ContinueWatchingSelectionRevision.current()
+    fun current() = row()?.takeIf { it.matchesContinueWatchingTarget(item) }
     return ContinueWatchingAdmission(epoch, renderedDownloadId,
-        acceptsPosition = { row()?.matchesContinueWatchingResume(item) == true },
+        localPosition = { current()?.takeIf { it.validContinueWatchingPosition() } },
         localViewer = { revision == ContinueWatchingSelectionRevision.current() && viewer() &&
             revision == ContinueWatchingSelectionRevision.current() }) {
-        viewer() && tap() && row() != null
+        viewer() && tap() && current() != null
     }
 }
 
@@ -245,14 +255,15 @@ internal class ContinueWatchingMount(
     }
 }
 
-// Widening Float to Double is exact. Primitive equality keeps signed zeros equal and NaN unequal.
-private fun samePlaybackPosition(first: Number?, second: Number?): Boolean =
-    if (first == null) second == null else second != null && first.toDouble() == second.toDouble()
+internal fun MetaItem.validContinueWatchingPosition(): Boolean =
+    progress?.let { it !in 0f..<1f } != true &&
+        resumeSeconds?.let { !it.isFinite() || it < 0 || it * 1000 >= Long.MAX_VALUE } != true &&
+        (preferredEpisode?.upNext != true || (resumeSeconds ?: 0.0) == 0.0)
 
-internal fun MetaItem.matchesContinueWatchingResume(other: MetaItem): Boolean =
-    matchesContinueWatchingTarget(other) && samePlaybackPosition(resumeSeconds, other.resumeSeconds) &&
-        samePlaybackPosition(progress, other.progress) &&
-        continueWatchingActivityAtMillis == other.continueWatchingActivityAtMillis
+internal fun MetaItem.currentContinueWatchingPosition(): MetaItem? {
+    val admission = continueWatchingAdmission ?: return this
+    return admission.positionFor(this)
+}
 
 internal fun MetaItem.matchesContinueWatchingTarget(other: MetaItem): Boolean =
     id == other.id && type == other.type && preferredEpisode == other.preferredEpisode &&

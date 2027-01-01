@@ -1,8 +1,14 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.data.StreamLoadUpdate
+import com.vortx.android.model.Episode
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamGroup
+import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SourceRequestFence
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -10,6 +16,94 @@ import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ContinueWatchingPublicationTest {
+    @Test fun onlyOneCurrentDirectReplyFromTheConfirmedInstallationCanStart() {
+        val source = SourceInstallation()
+        val episode = Episode("two", "Second", 1, 2)
+        val row = StreamSource("one", "Provider", "Second", url = "https://video.invalid/second.mkv",
+            nativePlaybackToken = "second", sourceInstallation = source)
+        val group = StreamGroup("Provider", listOf(row), "https://source.invalid/one")
+        val reply = StreamLoadUpdate(listOf(group), 3, 4, terminal = false, selectionReady = false,
+            sourcePublicationId = "batch", settledEpisodeSources = mapOf(source to episode))
+        val film = reply.copy(settledEpisodeSources = emptyMap(), settledMovieSources = setOf(source))
+        assertTrue(reply.confirmsContinueReply(episode, row))
+        assertTrue(film.confirmsContinueReply(null, row))
+        assertFalse(film.confirmsContinueReply(episode, row))
+        assertFalse(reply.confirmsContinueReply(null, row))
+        assertFalse(reply.confirmsContinueReply(episode.copy(episode = 3), row))
+        assertFalse(reply.confirmsContinueReply(episode.copy(season = 2), row))
+        assertFalse(reply.confirmsContinueReply(episode.copy(id = "other"), row))
+        for (bad in listOf(reply.copy(timedOut = true), reply.copy(manualMovieRowsOnly = true),
+            reply.copy(selectionOnly = true), reply.copy(sourcePublicationId = null),
+            reply.copy(groups = listOf(group, group)), reply.copy(groups = listOf(group.copy(streams = listOf(row, row)))))) {
+            assertFalse(bad.confirmsContinueReply(episode, row))
+        }
+        for (bad in listOf(row.copy(nativePlaybackToken = "other"), row.copy(sourceInstallation = SourceInstallation()),
+            row.copy(liveEvidence = true), row.copy(requestHeaders = mapOf("X-Test" to "test")),
+            row.copy(infoHash = "a".repeat(40)), row.copy(url = null), row.copy(communityJsTransport = true))) {
+            assertFalse(reply.confirmsContinueReply(episode, bad))
+            assertFalse(film.confirmsContinueReply(null, bad))
+        }
+    }
+
+    @Test fun anEmptyContributorCompletionCanReleaseUnchangedRows() = runTest {
+        val token = SourceRequestFence("owner").begin("owner", "show:1:2")
+        val contributed = MutableStateFlow(false)
+        val rows = MutableStateFlow("confirmed")
+        val pending = async {
+            awaitRememberedPublication(token, MutableStateFlow(EpisodeSourceSettlement(token)),
+                MutableStateFlow(null), { true }, rows, mayUseAvailable = { _, _ -> contributed.value },
+                contributorChanges = contributed.map { Unit }) { error("unrelated provider never settled") }
+        }
+        testScheduler.advanceTimeBy(12_000)
+        assertFalse(pending.isCompleted)
+        contributed.value = true
+        assertEquals(token to "confirmed", pending.await())
+        assertEquals(12_000L, testScheduler.currentTime)
+    }
+
+    @Test fun aQuietProviderDoesNotHoldAConfirmedDirectReplyUntilThePressExpires() = runTest {
+        for (condition in listOf("quiet", "late", "complete", "left", "replaced", "stale", "withdrawn")) {
+            val fence = SourceRequestFence("owner")
+            val token = fence.begin("owner", "show:1:3")
+            val active = MutableStateFlow(EpisodeSourceSettlement(token))
+            val complete = MutableStateFlow<SourceRequestFence.Token?>(null)
+            val rows = MutableStateFlow(if (condition == "late") "pending" else "ready")
+            val started = testScheduler.currentTime
+            var present = true
+            var checks = 0
+            val pending = async {
+                awaitRememberedPublication(token, active, complete, { present && fence.accepts(it, "owner") }, rows,
+                    mayUseAvailable = { request, row ->
+                        ++checks
+                        request === token && row == "ready" && (condition != "stale" || checks == 1)
+                    }) { "complete" }
+            }
+            testScheduler.advanceTimeBy(6_999)
+            assertFalse(pending.isCompleted)
+            assertEquals(0, checks)
+            when (condition) {
+                "complete" -> complete.value = token
+                "left" -> present = false
+                "replaced" -> active.value = EpisodeSourceSettlement(fence.begin("owner", token.targetId))
+                "withdrawn" -> rows.value = "pending"
+                "late" -> {
+                    testScheduler.advanceTimeBy(501)
+                    assertFalse(pending.isCompleted)
+                    rows.value = "ready"
+                }
+            }
+            when (condition) {
+                "complete" -> assertEquals(token to "complete", pending.await())
+                "quiet", "late" -> {
+                    assertEquals(token to "ready", pending.await())
+                    assertEquals(if (condition == "late") 7_500L else 7_000L, testScheduler.currentTime - started)
+                    assertNull(complete.value)
+                }
+                else -> assertNull(pending.await())
+            }
+        }
+    }
+
     @Test fun anApprovedEpisodeMayStartBeforeTheFinalUnrelatedReply() = runTest {
         val fence = SourceRequestFence("owner")
         val token = fence.begin("owner", "show:1:3")

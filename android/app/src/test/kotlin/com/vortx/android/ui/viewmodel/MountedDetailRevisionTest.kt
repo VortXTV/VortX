@@ -28,7 +28,8 @@ class MountedDetailRevisionTest {
             lateinit var model: ViewModelStoreOwner
             composition.setContent {
                 val revision = rememberDetailSourceRevision(latest, playing, route, viewer)
-                model = rememberReplacingViewModelStoreOwner("$route:$delivery:$revision", viewer)
+                val credentials = rememberDetailSourceRevision(delivery, playing, route, viewer)
+                model = rememberReplacingViewModelStoreOwner("$route:$credentials:$revision", viewer)
             }
             return model
         }
@@ -48,7 +49,8 @@ class MountedDetailRevisionTest {
             assertNotSame(returned, back)
             val route = frame(5, true, route = 5)
             assertNotSame(back, route)
-            assertNotSame(route, frame(5, true, route = 5, delivery = 2))
+            assertSame(route, frame(5, true, route = 5, delivery = 2))
+            assertNotSame(route, frame(5, false, route = 5, delivery = 2))
         } finally {
             composition.dispose()
             recomposer.cancel()

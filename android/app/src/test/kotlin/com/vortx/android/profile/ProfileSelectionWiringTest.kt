@@ -194,6 +194,101 @@ class ProfileSelectionWiringTest {
         assertEquals(ProfilePickerEntry.CHOOSE, profilePickerEntry(true, false, roster(listOf(adult), pending = true, picked = true)))
     }
 
+    @Test fun aDisplayedViewerSurvivesRosterGrowthWithoutConfirmingAPinOrChangingTheNextLaunch() {
+        val owner = com.vortx.android.sync.SessionOwnerSnapshot.Account("account", 7L)
+        val mount = Any()
+        val viewer = UserProfile("one", "Viewer", "sun", pin = "unchanged")
+        val second = UserProfile("two", "Child", "moon", isKids = true)
+        val single = AdmittedPickerRoster(mount, owner, listOf(viewer), viewer.id, false, false)
+        val expanded = listOf(viewer.copy(name = "Renamed"), second)
+        val use = SingleProfileUse()
+        fun choose(previous: AdmittedPickerRoster, profiles: List<UserProfile>): AdmittedPickerRoster {
+            val retained = use.retain(previous, mount, owner, profiles, viewer.id, false)
+            return AdmittedPickerRoster(mount, owner, profiles, viewer.id, false, false, retained)
+        }
+        assertEquals(ProfilePickerEntry.CHOOSE, profilePickerEntry(true, false, choose(single, expanded)))
+        use.presented(single, single)
+        val shown = choose(single, expanded)
+        assertEquals(ProfilePickerEntry.CONTENT, profilePickerEntry(true, false, shown))
+        assertFalse(preparedProfileChanged(viewer, expanded.first(), single.needsSelection, shown.needsSelection))
+        assertFalse(shown.launchConfirmed)
+        assertTrue(com.vortx.android.ui.tv.TvPinPrompt.requiresChoice("unreadable", shown))
+        assertFalse(choose(shown, expanded.reversed()).needsSelection)
+        val nextLaunch = AdmittedPickerRoster(mount, owner, expanded, viewer.id, false, false)
+        assertEquals(ProfilePickerEntry.CHOOSE, profilePickerEntry(true, false, nextLaunch))
+        assertTrue(AdmittedPickerRoster(mount, owner, expanded, viewer.id, true, false, true).needsSelection)
+    }
+
+    @Test fun singleViewerContinuityRequiresTheSameAccountMountPolicyAndCompletedPresentation() {
+        val account = com.vortx.android.sync.SessionOwnerSnapshot.Account("account", 7L)
+        val mount = Any()
+        val viewer = UserProfile("one", "Viewer", "sun")
+        val other = UserProfile("two", "Other", "moon")
+        val initial = AdmittedPickerRoster(mount, account, listOf(viewer), viewer.id, false, false)
+        fun rejected(next: List<UserProfile> = listOf(viewer, other), selected: String = viewer.id,
+                     session: Any? = mount, owner: com.vortx.android.sync.SessionOwnerSnapshot.Account? = account,
+                     pending: Boolean = false) {
+            val use = SingleProfileUse()
+            use.presented(initial, initial)
+            assertTrue(use.active)
+            assertFalse(use.retain(initial, session, owner, next, selected, pending))
+            assertFalse(use.retain(initial, mount, account, listOf(viewer, other), viewer.id, false))
+        }
+        rejected(session = Any())
+        rejected(owner = null)
+        rejected(owner = account.copy(id = "different"))
+        rejected(owner = account.copy(generation = 8L))
+        rejected(selected = other.id)
+        rejected(next = listOf(other))
+        rejected(next = listOf(viewer, viewer))
+        rejected(pending = true)
+        for (changed in listOf(viewer.copy(isKids = true), viewer.copy(pin = "new"),
+            viewer.copy(isOwner = true), viewer.copy(usesOwnAccount = true))) rejected(listOf(changed, other))
+        val cold = AdmittedPickerRoster(mount, account, listOf(viewer, other), viewer.id, false, false)
+        val waiting = AdmittedPickerRoster(mount, account, listOf(viewer), viewer.id, true, false)
+        val use = SingleProfileUse()
+        use.presented(initial, cold)
+        use.presented(cold, cold)
+        use.presented(waiting, waiting)
+        assertFalse(use.active)
+        use.presented(initial, initial)
+        val successor = AdmittedPickerRoster(mount, account.copy(generation = 8L), listOf(viewer), viewer.id, false, false)
+        assertFalse(use.retain(successor, mount, successor.account, listOf(viewer, other), viewer.id, false))
+    }
+
+    @Test fun episodeBookKeepsCosmeticEditsButRejectsChangedAccessOrSelection() {
+        val mount = Any()
+        val account = com.vortx.android.sync.SessionOwnerSnapshot.Account("test-account", 7L)
+        val viewer = UserProfile("one", "Viewer", "sun")
+        val access = Any()
+        val first = AdmittedPickerRoster(mount, account, listOf(viewer), viewer.id, false, false)
+        val book = EpisodeBookViewer(first, access)
+        val renamed = listOf(viewer.copy(name = "Changed"))
+        assertTrue(book.current(AdmittedPickerRoster(mount, account, renamed, viewer.id, false, false), access))
+        assertFalse(book.current(first, Any()))
+        assertFalse(book.current(null, access))
+        assertFalse(book.current(AdmittedPickerRoster(Any(), account, renamed, viewer.id, false, false), access))
+        assertFalse(book.current(AdmittedPickerRoster(mount, account.copy(generation = 8L), renamed, viewer.id, false, false), access))
+        assertFalse(book.current(AdmittedPickerRoster(mount, account, renamed, viewer.id, true, false), access))
+        assertFalse(book.current(AdmittedPickerRoster(mount, account, renamed, "other", false, true), access))
+    }
+
+    @Test fun bothHostsRecordSingleViewerOnlyAfterContentAndBeforePublishingAnyExpandedRoster() {
+        for (path in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
+            val host = source(path)
+            val picker = host.indexOf(if (path == "ui/VortXApp.kt") "if (showAdmittedPicker ||" else "if (showPicker ||")
+            val returned = host.indexOf("return@VortXTheme", picker)
+            val shown = host.indexOf("profileStore?.profileContentPresented(pickerRoster)")
+            assertTrue(path, picker > 0 && returned > picker && shown > returned)
+            assertTrue(path, "app?.isPickerRosterCurrent(syncManager, pickerRoster) == true" in host.substring(returned, shown))
+        }
+        val store = source("profile/ProfileStore.kt")
+        for ((account, projection) in listOf("effects.account" to "value", "providerGuard?.owner" to "acknowledged")) {
+            val retain = store.indexOf("retainSingleViewer($account, $projection.profiles, $projection.activeID)")
+            assertTrue(retain >= 0 && retain < store.indexOf("profiles = $projection.profiles; activeID = $projection.activeID"))
+        }
+    }
+
     @Test fun `launch confirmation follows the exact account generation and selected profile`() {
         val account = com.vortx.android.sync.SessionOwnerSnapshot.Account("test-account", 7L)
         val chosen = PickerLaunchSelection(account, "child")

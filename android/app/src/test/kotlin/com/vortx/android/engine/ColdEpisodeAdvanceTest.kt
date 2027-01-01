@@ -109,7 +109,10 @@ class ColdEpisodeAdvanceTest {
                         .flatMap { it.streams }
                 }
                 for (pick in listOf(false, true)) {
-                    assertEquals(listOf(best, quiet, wrong), choose(other, wrong, quiet, best, manual = pick))
+                    val alternate = other.takeIf { family == "team" }
+                    assertEquals(listOfNotNull(best, quiet, alternate, wrong), choose(other, wrong, quiet, best, manual = pick))
+                    assertEquals(listOfNotNull(alternate), choose(other, manual = pick))
+                    assertEquals(listOfNotNull(alternate, wrong), choose(wrong, other, manual = pick))
                     assertEquals(listOf(quiet, wrong), choose(wrong, quiet, manual = pick))
                     assertEquals(listOf(wrong), choose(wrong, manual = pick))
                     assertTrue(choose(wrong, manual = pick,
@@ -119,7 +122,8 @@ class ColdEpisodeAdvanceTest {
                 assertTrue(choose(best, open = null).isEmpty())
                 assertTrue(choose(quiet, reading = prefs.copy(isKids = true)).isEmpty())
                 assertTrue(proof.eligible(listOf(group(best)), next, 1L, releases) { false }.isEmpty())
-                for (bad in listOf(other, member(3, "f"), quiet.copy(filename = "Test.Series.2160p.WEB-DL.HEVC-Group.mkv"),
+                for (bad in listOf(other.copy(bingeGroup = "another"), member(3, "f"),
+                    quiet.copy(filename = "Test.Series.2160p.WEB-DL.HEVC-Group.mkv"),
                     quiet.copy(sourceInstallation = SourceInstallation()), quiet.copy(nativePlaybackToken = null),
                     quiet.copy(nativePlaybackToken = watched.nativePlaybackToken),
                     quiet.copy(filename = quietName.replace("Test", "Another")),
@@ -149,6 +153,82 @@ class ColdEpisodeAdvanceTest {
                     route = true
                 }
             }
+    }
+
+    @Test fun completeReleaseNamesAndBracketedResolutionsKeepTheActualMemberThroughNextAndTheDrawer() {
+        val viewer = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val account = com.vortx.android.debrid.DebridOwnerToken(
+            com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 1L)
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN),
+            cloud = { it.isTorrent }, held = { it.isTorrent }, owns = { it.owner == account && it.revision == 3L })
+        val missed = mutableListOf<String>()
+        for (kind in listOf("opaque", "direct", "ungrouped", "news", "held")) {
+            val cloud = kind == "news" || kind == "held"
+            for (format in listOf("neither", "before", "after", "bracket")) {
+                val bracket = format == "bracket"
+                val season = if (bracket) 4 else 2
+                val show = if (bracket) "Dr. Stone" else "Severance"
+                val start = Episode("series:$season:5", "Start", season, 5)
+                val target = Episode("series:$season:6", "Finish", season, 6)
+                val meta = detail.copy(name = show, videos = listOf(start, target))
+                fun context(ep: Episode) = PlaybackContext(PlaybackContext.Owner("p", true), meta.id, ep.id, meta.type.id,
+                    season, ep.episode, show, null, PlaybackContext.Provenance(null, null, false, null, null), viewer.revision)
+                fun name(n: Int) = if (bracket) "[Team] Dr. Stone S4 - 0$n [1080p][AB12CD3$n].mkv"
+                    else "Severance.S02E0$n.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb" +
+                        if (format == (if (n == 5) "before" else "after")) ".mkv" else ""
+                fun row(n: Int, file: String = name(n)) = watched.copy(id = "row-$n", title = "⚡ 1080p",
+                    description = "$file\n⚡ 1.4 GB | English", filename = file, nativePlaybackToken = "token-$n",
+                    bingeGroup = if (kind == "ungrouped" || bracket) null else "agg|1080p|WEB-DL|English",
+                    url = when { cloud -> null; kind == "direct" -> episodeUrl(file); else -> "https://media.invalid/play/handout-$n" },
+                    nzbUrl = if (kind == "news") "https://news.invalid/article/$n.nzb" else null,
+                    infoHash = if (kind == "held") n.toString().repeat(40) else null, isTorrent = kind == "held")
+                if (bracket && !cloud) continue
+                val source = row(5)
+                val mounted = video.copy(url = source.url ?: "https://cdn.invalid/first",
+                    playbackContext = context(start), watchPartyVideoId = start.id)
+                val proof = WatchedRelease.capture(source, mounted, 1080, "en", 2L)
+                val label = "$kind/$format"
+                if (proof == null) {
+                    missed += "$label capture"
+                    continue
+                }
+                val after = row(6)
+                for (pick in listOf(null, ManualEpisodeTarget(target) { true })) {
+                    fun choose(candidate: StreamSource): Boolean {
+                        val raw = listOf(group(candidate))
+                        val reading = prefs.copy(audioLanguages = listOf("en"), preferredAudioOnly = true)
+                        return proof.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), meta, target,
+                            reading, false, releases, pick, live) { false }.flatMap { it.streams }.singleOrNull() === candidate
+                    }
+                    if (!choose(after)) missed += "$label pick=${pick != null}"
+                    if (!bracket && kind != "ungrouped" && !choose(after.copy(description = "🗣️ English · Japanese")))
+                        missed += "$label spoken list"
+                    val file = name(6)
+                    for (bad in listOf(row(7), row(6, file.replace(show, "Other Show")), row(6, file.replace("1080p", "720p")),
+                        row(6, file.replace("1080p", "Sample.1080p")), row(6, file + ".exe"),
+                        row(6, file.replace("1080p", "E07.1080p")), row(6, file.replace("1080p", "07.1080p")),
+                        after.copy(sourceInstallation = SourceInstallation()),
+                        after.copy(description = "Audio: French")))
+                        if (choose(bad)) missed += "$label admitted ${bad.filename} ${bad.description}"
+                }
+                if (!cloud) continue
+                val listed = name(6)
+                val actual = if (listed.endsWith(".mkv")) listed else "$listed.mkv"
+                fun admits(file: String, alias: String = file): Boolean {
+                    val receipt = com.vortx.android.debrid.ProviderRenewal(account, 3L, "p", kind == "news",
+                        after.infoHash ?: "b".repeat(32), com.vortx.android.debrid.DebridResolver.Episode(season, 6),
+                        null, null, 7, com.vortx.android.debrid.DebridResolver.DebridFile(2, file, alias, 500_000_000L))
+                    val incoming = Playable("https://cdn.invalid/two", "1080p", playbackContext = context(target),
+                        providerRenewal = receipt)
+                    return proof.matchesResolvedEpisode(incoming, after, target, meta, viewer, live)
+                }
+                if (!admits(actual)) missed += "$label receipt"
+                if (admits(actual.replace("1080p", "720p")) || admits(actual + ".exe") ||
+                    admits(actual.replace("NTb", "Other").replace("[Team]", "[Other]"))) missed += "$label wrong receipt"
+                if (!listed.endsWith(".mkv") && (admits(listed) || admits("$listed.mp4", actual))) missed += "$label alias"
+            }
+        }
+        assertTrue(missed.toString(), missed.isEmpty())
     }
 
     @Test fun pairedProviderMembersCanBothLackAReleaseTagButMustStillProveTheExactEdition() {
@@ -228,6 +308,110 @@ class ColdEpisodeAdvanceTest {
                         assertTrue(bad.filename, choose(bad).isEmpty())
                     }
                 }
+            }
+        }
+    }
+
+    @Test fun providerFallbackKeepsTheVerifiedFamilyAndVoiceThroughResolution() {
+        val viewer = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val account = com.vortx.android.debrid.DebridOwnerToken(
+            com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 1L)
+        val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN)
+        val live = EpisodePlaybackAccess(mainAudio = intent, cloud = { it.isTorrent },
+            owns = { it.owner == account && it.profile == "p" && it.revision == 3L })
+        val locked = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+        fun context(ep: Episode) = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, ep.id, detail.type.id,
+            1, ep.episode, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), viewer.revision)
+        val base = "agg|2160p|WEB-DL"
+        for (news in listOf(false, true)) for (indexed in listOf(false, true)) {
+            if (news && indexed) continue
+            fun member(n: Int, key: String, team: String, suffix: String = ""): StreamSource {
+                val item = direct(n, badge = "4K", team = team).copy(id = key, nativePlaybackToken = key, url = null,
+                    bingeGroup = if (indexed) null else base + suffix, infoHash = key.repeat(40).takeUnless { news },
+                    isTorrent = !news, fileIdx = if (indexed) 3 else null,
+                    usenetKnownHash = if (news) key.repeat(32) else null,
+                    nzbUrl = if (news) "https://news.invalid/item/$key.nzb" else null)
+                return if (indexed) item.withDeclaredIndex(3) else item
+            }
+            val origin = member(1, "a", "-NTb", "|English")
+            val proof = requireNotNull(WatchedRelease.capture(origin, video.copy(url = "https://cdn.invalid/one",
+                playbackContext = context(first)), 2160, "en", 1L))
+            val other = member(2, "b", "-FLUX")
+            val heard = member(2, "c", "-FLUX", "|English").let {
+                if (indexed) it.copy(description = "Audio: English").withDeclaredIndex(3) else it
+            }
+            val quiet = member(2, "d", "-NTb", "|Multi")
+            val foreign = member(2, "e", "-NTb", "|French").let {
+                if (indexed) it.copy(description = "Audio: French").withDeclaredIndex(3) else it
+            }
+            val otherName = requireNotNull(other.filename)
+            val receipt = com.vortx.android.debrid.ProviderRenewal(account, 3L, "p", news,
+                if (news) "b".repeat(32) else other.infoHash!!, com.vortx.android.debrid.DebridResolver.Episode(1, 2),
+                other.fileIdx, null, 7, com.vortx.android.debrid.DebridResolver.DebridFile(2, otherName, otherName, 500_000_000L))
+            val incoming = Playable("https://cdn.invalid/two", "4K", playbackContext = context(next), providerRenewal = receipt)
+            assertTrue(proof.matchesResolvedEpisode(incoming, other, next, detail, viewer, live))
+            assertFalse(proof.matchesResolvedEpisode(incoming.copy(playbackContext = context(first)), other, next, detail, viewer, live))
+            assertFalse(proof.matchesResolvedEpisode(incoming, heard, next, detail, viewer, live))
+            assertFalse(proof.namedEpisode(other, next))
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun choose(vararg rows: StreamSource, reading: SourcePrefsSnapshot = prefs,
+                           deliberate: Boolean = true, hidden: StreamSource? = null): List<StreamSource> {
+                    val raw = listOf(group(*rows))
+                    val shown = listOf(group(*rows.filterNot { it === hidden }.toTypedArray()))
+                    return proof.freshEpisode(raw, shown, detail, next, reading, false, releases, pick, live,
+                        deliberate = deliberate) { false }.flatMap { it.streams }
+                }
+                assertEquals(listOf(heard, foreign), choose(foreign, heard))
+                val voiceInFile = foreign.copy(filename = foreign.filename!!.replace("2160p", "GERMAN.2160p"),
+                    bingeGroup = if (indexed) null else "$base|German", description = "Audio: German")
+                    .let { if (indexed) it.withDeclaredIndex(3) else it }
+                assertEquals(listOf(heard, voiceInFile), choose(voiceInFile, heard))
+                assertEquals(listOf(quiet, heard, other, foreign), choose(foreign, other, heard, quiet))
+                assertEquals(listOf(quiet, heard, other), choose(foreign, other, heard, quiet, reading = locked))
+                assertEquals(listOf(other), choose(other))
+                if (pick == null) assertEquals(listOfNotNull(other.takeUnless { indexed }), choose(other, deliberate = false))
+                assertTrue(choose(other, hidden = other).isEmpty())
+                assertTrue(choose(other, reading = prefs.copy(isKids = true)).isEmpty())
+                if (indexed) assertTrue(choose(other.copy()).isEmpty())
+                for (bad in listOf(member(3, "f", "-FLUX"), other.copy(bingeGroup = "unrelated"),
+                    other.copy(sourceInstallation = SourceInstallation()), other.copy(description = "Audio: French"),
+                    other.copy(filename = otherName.replace("2160p", "1080p")),
+                    other.copy(filename = otherName.replace("WEB-DL", "WEBRip")),
+                    other.copy(filename = otherName.replace("Test.Series", "Another.Show")),
+                    other.copy(filename = otherName.replace("2160p", "Recap.2160p")))) {
+                    assertTrue(choose(if (indexed) bad.withDeclaredIndex(3) else bad).isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test fun providerOrdinalsNeedTwoFirstSeasonMembersAndAnUnambiguousCatalogue() {
+        val access = EpisodePlaybackAccess(cloud = { it.isTorrent })
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, first.id, detail.type.id,
+            1, 1, detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 8L)
+        for (news in listOf(true, false)) for (credit in listOf("[SubsPlease] ", "")) {
+            fun member(n: Int, key: String): StreamSource {
+                val file = "${credit}Test Series - 0$n (2160p).mkv"
+                return direct(n, badge = "4K").copy(filename = file, url = null, bingeGroup = null,
+                    infoHash = key.repeat(40).takeUnless { news }, isTorrent = !news,
+                    nzbUrl = if (news) "https://news.invalid/$key.nzb" else null)
+            }
+            val origin = member(1, "a")
+            val row = member(2, "b")
+            val proof = requireNotNull(WatchedRelease.capture(origin, video.copy(url = "https://cdn.invalid/one",
+                playbackContext = context), 2160, "en", 1L))
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun choose(file: StreamSource): List<StreamSource> {
+                    val raw = listOf(group(file))
+                    return proof.freshEpisode(raw, raw, detail, next, prefs, false, releases, pick, access) { false }
+                        .flatMap { it.streams }
+                }
+                assertEquals(listOf(row), choose(row))
+                for (bad in listOf(member(3, "c"), row.copy(filename = "Another Series - 02 (2160p).mkv"),
+                    row.copy(filename = "${credit}Test Series - 02-03 (2160p).mkv"),
+                    row.copy(filename = "${credit}Test Series - 02 (2160p) [Bonus].mkv"),
+                    row.copy(filename = "${credit}Test Series - S01E02 (2160p).mkv"),
+                    row.copy(description = "Test Series S02E02"))) assertTrue(choose(bad).isEmpty())
             }
         }
     }
@@ -364,6 +548,14 @@ class ColdEpisodeAdvanceTest {
                 val case = "anonymous=$anonymous manual=" + (picked != null)
                 if (offer(row) != listOf(row)) failures += "same $case"
                 if (anonymous) {
+                    fun withoutTrack(file: StreamSource): List<StreamSource> {
+                        val rows = listOf(group(file))
+                        return proof.freshEpisode(rows, rows, detail, next, prefs.copy(preferredAudioOnly = true),
+                            false, releases, picked, EpisodePlaybackAccess(peerPlay = { tapped })) { false }
+                            .flatMap { it.streams }
+                    }
+                    if (withoutTrack(row) != listOf(row)) failures += "no language tag $case"
+                    if (withoutTrack(member(2, "d", extra = " German")).isNotEmpty()) failures += "different voice $case"
                     if (offer(member(2, "c", extra = " Edition")).isNotEmpty()) failures += "changed $case"
                 } else {
                     val sibling = member(2, "c", "-FLUX")
@@ -687,6 +879,91 @@ class ColdEpisodeAdvanceTest {
         assertTrue(skips.toString(), skips.isEmpty())
     }
 
+    @Test fun groupedNumberedMembersReadListingTextAsPresentationAndSeparateSpokenTracksFromCaptions() {
+        val misses = mutableListOf<String>()
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, first.id, detail.type.id, 1, 1,
+            detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 8L)
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN),
+            cloud = { it.isTorrent })
+        for (kind in listOf("direct", "opaque", "usenet", "hash")) {
+            fun row(n: Int, text: String): StreamSource {
+                val original = direct(n, team = "-FLUX", badge = "⚡ 4K")
+                return original.copy(bingeGroup = "agg|2160p|WEB-DL|English",
+                    description = "${original.filename}\n$text\n📦 1.4 GB",
+                    url = when (kind) {
+                        "direct" -> original.url
+                        "opaque" -> "https://media.invalid/play/handout-$n"
+                        else -> null
+                    },
+                    nzbUrl = if (kind == "usenet") "https://news.invalid/item$n.nzb" else null,
+                    infoHash = if (kind == "hash") n.toString().repeat(40) else null, isTorrent = kind == "hash")
+            }
+            for (text in listOf("🗣️ English · Spanish", "EN • JA", "🔊️ ENG ⸱ ITA ∙ SPA",
+                "Subs: English / German", "Subtitles: EN ・ DE ・ FR", "Audio: EN • DD+ 5.1",
+                "🗣️ English\n💬 EN / DE", "in library", "Proxied: no", "No subs", "No seeders", "ID: 12", "Est. 3.8 Mbps")) {
+                val before = row(1, text)
+                val after = row(2, text)
+                val mounted = video.copy(url = before.url ?: "https://media.invalid/one", playbackContext = context)
+                val proof = WatchedRelease.capture(before, mounted, 2160, "en", 2L)
+                if (proof == null) {
+                    misses += "$kind capture $text"
+                    continue
+                }
+                val raw = listOf(group(after))
+                for (pick in listOf(null, ManualEpisodeTarget(next) { true })) for (only in listOf(false, true)) {
+                    val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+                    val chosen = proof.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), detail, next,
+                        reading, false, releases, pick, live) { false }.flatMap { it.streams }
+                    if (chosen.singleOrNull() !== after) misses += "$kind pick=${pick != null} only=$only $text"
+                }
+            }
+        }
+        assertTrue(misses.toString(), misses.isEmpty())
+    }
+
+    @Test fun displayTextDoesNotMoveTheEpisodeOrOverrideVoiceAndRouteChecks() {
+        val origin = direct(1)
+        val prior = video.copy(url = requireNotNull(origin.url))
+        val proof = requireNotNull(WatchedRelease.capture(origin, prior, 2160, "en", 2L))
+        val wanted = direct(2)
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun select(vararg rows: StreamSource, only: Boolean = true, meta: MetaDetail = detail): List<StreamSource> {
+                val raw = listOf(group(*rows))
+                val reading = prefs.copy(preferredAudioOnly = only, audioLanguages = listOf("en"))
+                return proof.freshEpisode(raw, StreamRanking.applyUserFilters(raw, reading), meta, next,
+                    reading, false, releases, pick, live) { false }.flatMap { it.streams }
+            }
+            val plain = wanted.copy(description = "Proxied: no\nSubs: English / French")
+            val dub = wanted.copy(description = "🔊️ FRA • DEU\nSubs: English / Spanish", nativePlaybackToken = "dub",
+                url = wanted.url!!.replace("/m/", "/d/"))
+            val english = wanted.copy(description = "🗣️ Japanese ⸱ English", nativePlaybackToken = "main",
+                url = requireNotNull(wanted.url).replace("/m/", "/a/"))
+            assertEquals(listOf(english, plain), select(dub, plain, english))
+            assertEquals(listOf(english, plain, dub), select(dub, plain, english, only = false))
+            assertEquals(listOf(dub), select(dub, only = false))
+            for (bad in listOf("Subs: English / Spanish | Audio: French", "Audio: FR | Subs: English / German",
+                "Language: JA", "Audio: NO", "English Subs | Audio: French", "French audio / English subtitles",
+                "Audio: French | 🇬🇧 Subs", "Audio: French | English Subs", "Subs: English | FR dubbed",
+                "🇬🇧 | Audio: French", "fr dubbed", "4K FR", "No English", "French only", "🇫🇷", "Audio: FR\n🗣️ English"))
+                assertTrue(bad, select(plain.copy(description = bad)).isEmpty())
+            for ((text, language) in listOf("Audio: FR • Proxied: no" to "no", "🗣️ FRA • ID: 12" to "id",
+                "French • German | Proxied: no" to "no", "🇩🇪 | 🇫🇷 • ID: 12" to "id",
+                "Audio: French • DTS-HD HR" to "hr")) {
+                val reading = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf(language))
+                assertNull(text, WatchedRelease.upNextAudioRank(plain.copy(description = text), language, next.title, reading))
+            }
+            assertTrue(select(plain.copy(description = "Test Series 1995 S01E02"), only = false,
+                meta = detail.copy(releaseInfo = "2020")).isEmpty())
+            for (bad in listOf(plain.copy(description = "Other Series S01E02"), plain.copy(description = "S01E03"),
+                plain.copy(description = "Test Series UK S01E02"), plain.copy(title = "[TB+] 4K"),
+                plain.copy(filename = direct(3).filename), plain.copy(url = wanted.url + "?episode=9"),
+                plain.copy(sourceInstallation = SourceInstallation()), plain.copy(bingeGroup = "changed"),
+                plain.copy(title = "Trailer"), plain.copy(url = origin.url)))
+                assertTrue(select(bad, only = false).isEmpty())
+        }
+    }
+
     @Test fun labelledSubtitleAndTrackListsRespectTheLanguageActuallyHeard() {
         val missed = mutableSetOf<String>()
         fun check(from: StreamSource, row: StreamSource, tag: String, language: String? = "en") {
@@ -774,6 +1051,75 @@ class ColdEpisodeAdvanceTest {
         for (bad in listOf("French", "German", "French.Only", "Audio.FR", "Trailer", "Sample", "Preview", "Featurette"))
             assertTrue(bad, fresh(direct(2, "$bad.2160p.WEB-DL"), source = direct(1)).isEmpty())
         assertTrue(missed.toString(), missed.isEmpty())
+    }
+
+    @Test fun aShorterPartTitleNeedsTheNumberedEpisodeBeforeItCanMaskALanguage() {
+        val only = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+        val row = direct(2, "Going.Dutch.2160p.WEB-DL")
+        val target = next.copy(title = "Going Dutch (1)")
+        assertNull(WatchedRelease.upNextAudioRank(row, "en", target.title, only))
+        assertNull(WatchedRelease.upNextAudioRank(row, "en", first.copy(title = target.title), only))
+        assertNotNull(WatchedRelease.upNextAudioRank(row, "en", target, only))
+        assertNull(WatchedRelease.upNextAudioRank(row.copy(description = "Audio: French"), "en", target, only))
+    }
+
+    @Test fun qualityLabelsPreserveConfirmedCaptionsAndStillCheckEveryAudioAndClipClaim() {
+        val only = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+        fun offer(title: String, row: StreamSource, source: StreamSource = direct(1), label: String = detail.name): Boolean {
+            val target = next.copy(title = title)
+            return fresh(row, source = source, selected = target, reading = only,
+                meta = detail.copy(name = label, videos = listOf(first, target))) == listOf(row)
+        }
+        for ((title, tag) in listOf("Going Dutch (1)" to "Going.Dutch", "Going Dutch, Part 1" to "Going.Dutch",
+            "Dutch" to "Dutch.PROPER", "Dutch" to "Dutch.REPACK")) {
+            val row = direct(2, "$tag.2160p.WEB-DL")
+            assertTrue(title, offer(title, row))
+            assertFalse(offer("Second", row))
+            assertFalse(offer(title, row.copy(description = "Audio: French")))
+            assertFalse(offer(title, direct(2, "$tag.2160p.WEB-DL.French")))
+        }
+        fun named(n: Int) = direct(n, series = "French.Saunders").copy(description = "French & Saunders S01")
+        assertTrue(offer("Second", named(2), named(1), "French & Saunders"))
+        assertFalse(offer("Second", named(2).copy(description = "French & Saunders S01\nAudio: French"),
+            named(1), "French & Saunders"))
+        val full = direct(2).let { it.copy(description = "${it.filename}\nPreview available", videoSize = 1_400_000_000) }
+        assertTrue(offer("Second", full))
+        assertFalse(offer("Second", full.copy(videoSize = null)))
+        assertFalse(offer("Second", full.copy(videoSize = 10_000_000)))
+        assertFalse(offer("Second", full.copy(description = "Preview available")))
+        assertFalse(offer("Second", full.copy(description = "${full.filename}\nPreview")))
+        assertFalse(offer("Second", full.copy(description = "${full.description}\nAudio: French")))
+    }
+
+    @Test fun qualityLabelsOnTheCatalogueTitleDoNotTurnAnAiredEpisodeIntoARecap() {
+        val target = next.copy(title = "Previously On")
+        val cat = detail.copy(videos = listOf(first, target))
+        val other = direct(2, team = "-Other").copy(id = "other", nativePlaybackToken = "other")
+        fun picked(row: StreamSource) = fresh(other, row, source = direct(1), selected = target, meta = cat).firstOrNull()
+        for (extra in listOf("2021", "DSNP.WEB-DL", "DV.HDR")) {
+            val row = direct(2, "Previously.On.$extra.2160p.WEB-DL")
+            assertEquals(extra, row, picked(row))
+        }
+        assertEquals(other, picked(direct(2, "Previously.On.Deleted.Scenes.2160p.WEB-DL")))
+        assertEquals(other, picked(direct(2, "Previously.On.2021.2160p.WEB-DL.Sample")))
+    }
+
+    @Test fun qualityOfACreditedFileIsIndependentOfItsSeasonListing() {
+        fun row(n: Int, season: String = "1, 2 & 3", series: String = "Test Series"): StreamSource {
+            val file = "Test Series (2005) - S01E0$n - Chapter (2160p AMZN WEB-DL x265 Silence).mkv"
+            val listing = "📂 $series - The Complete Series - Season $season ┈➤ $file"
+            return direct(n).copy(filename = file, url = episodeUrl(file), description = listing)
+        }
+        val from = row(1)
+        val to = row(2)
+        assertEquals(listOf(to), fresh(to, source = from))
+        val heading = to.copy(description = "Test Series (2005) S01-S03 2160p BluRay x265\n" + to.filename)
+        assertEquals(listOf(heading), fresh(heading, source = from))
+        for (bad in listOf(row(3), row(2, "2, 3 & 4"), row(2, series = "Other Series"),
+            row(2, "1, 2 & 3 Deleted Scenes"), heading.copy(description = "Test Series S01-S03 1080p BluRay"),
+            to.copy(description = "💾 1.4 GB 📦 12 GB (S02 + Extras)"),
+            to.copy(description = "💾 1.4 GB 📦 12 GB (S01 - 03)")))
+            assertTrue(bad.description, fresh(bad, source = from).isEmpty())
     }
 
     @Test fun captionRecognitionNeverHidesAClipOrAnExplicitTrackDeclaration() {
@@ -1237,6 +1583,11 @@ class ColdEpisodeAdvanceTest {
         val b = direct(2)
         val name = b.filename!!
         check("extension from link", a, b.copy(filename = name.removeSuffix(".mkv")))
+        for (suffix in listOf("exe", "zip", "srt", "m3u8", "nzb")) {
+            val other = name.removeSuffix(".mkv") + "." + suffix
+            val row = b.copy(filename = other, url = episodeUrl("$other.mkv"))
+            assertTrue(suffix, fresh(row, source = a).isEmpty())
+        }
         check("name in text", a, b.copy(filename = null, description = name, url = "https://media.invalid/d/abc2.mkv"))
         check("same group different spelling", a, b.copy(filename = "Test Series S01E02 (2160p WEB-DL x265 Group).mkv",
             url = "https://media.invalid/m/Test.Series.S01E02.2160p.WEB-DL.x265.Group.mkv"))
@@ -1613,7 +1964,7 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
-    @Test fun aLanguageSuffixCanChangeOnlyOnTheSameNamedEdition() {
+    @Test fun aLanguageSuffixCanChangeOnlyWithinTheSameVerifiedFamily() {
         val base = "aggregate.example.org|1080p|WEB-DL"
         fun row(n: Int, suffix: String, team: String = "-Group", tags: String = "1080p.WEB-DL") =
             direct(n, tags, badge = "✅ • ${tags.take(5)}", team = team).copy(
@@ -1631,13 +1982,17 @@ class ColdEpisodeAdvanceTest {
                 "|English" to "|Unknown", "|English" to "|English|French", "|English|French" to "|English",
                 "|Multi" to "", "|Dual Audio" to "|English")) {
                 val wanted = row(2, after)
-                assertEquals(listOf(wanted), offer(before, row(2, after, "-Others"), wanted))
+                val sibling = row(2, after, "-Others")
+                assertEquals(listOf(wanted, sibling), offer(before, sibling, wanted))
+                assertEquals(listOf(sibling), offer(before, sibling))
+                val rotated = wanted.copy(url = wanted.url!!.replace("media.invalid", "second.invalid"))
+                assertEquals(listOf(rotated), offer(before, rotated))
             }
             val unknown = row(2, "")
             assertEquals(listOf(unknown), offer("|Japanese", unknown, language = "ja"))
             assertEquals(listOf(row(2, "|Group")), offer("|Group", row(2, "|Others", "-Others"), row(2, "|Group")))
             for (wrong in listOf(row(2, "|French"), row(2, "|French|Unknown"), row(2, "|Group"),
-                row(2, "|1080p"), row(2, "|"), row(2, "|service"), row(2, "", "-Others"),
+                row(2, "|1080p"), row(2, "|"), row(2, "|service"), row(2, "|French", "-Others"),
                 row(2, "", tags = "1080p.WEBRip"), row(2, "", tags = "2160p.WEB-DL"),
                 row(2, "", tags = "1080p.WEB-DL.French"), row(3, ""),
                 unknown.copy(sourceInstallation = SourceInstallation()), unknown.copy(bingeGroup = "other|1080p|WEB-DL"),
@@ -1664,7 +2019,7 @@ class ColdEpisodeAdvanceTest {
                     title = "✅ • 1080p\n📦1.4 GB", description = null, url = link(id, name), filename = name,
                     videoSize = 1_400_000_000L, bingeGroup = "aggregate.example.org|1080p|WEB-DL$suffix")
             }
-            for (before in listOf("|English", "")) for (after in listOf("|English", "")) {
+            for (before in listOf("|English", "")) for (after in listOf("|English", "", "|Multi")) {
                 val from = row(1, before)
                 val wanted = row(2, after)
                 val proof = requireNotNull(WatchedRelease.capture(from, video.copy(url = from.url!!), 1080, null, 2L))
@@ -1674,13 +2029,49 @@ class ColdEpisodeAdvanceTest {
                         return proof.freshEpisode(raw, raw, detail, next, prefs.copy(preferredAudioOnly = only),
                             false, releases, tap, open) { false }.flatMap { it.streams }.firstOrNull()
                     }
-                    assertEquals("route $index", wanted, select(listOf(row(2, after, "Others"), wanted)))
+                    val sibling = row(2, after, "Others")
+                    assertEquals("route $index", wanted, select(listOf(sibling, wanted)))
+                    assertEquals("route $index", sibling, select(listOf(sibling)))
+                    assertFalse(proof.namedEpisode(sibling, next))
+                    assertNull(select(listOf(sibling), open = null))
                     assertNull(select(listOf(row(3, after))))
                     if (before != after) {
                         assertNull(select(listOf(wanted), open = null))
-                        assertNull(select(listOf(wanted.copy(url = wanted.url!!.replace(".example.", ".other.")))))
+                        val rotated = wanted.copy(url = wanted.url!!.replace(".example.", ".other."))
+                        assertEquals("route $index", rotated, select(listOf(rotated)))
+                        assertNull(select(listOf(rotated.copy(sourceInstallation = SourceInstallation()))))
+                        assertNull(select(listOf(rotated.copy(requestHeaders = mapOf("Referer" to home)))))
                     }
                 }
+            }
+        }
+    }
+
+    @Test fun aCreditedFileWithoutASourceWordCanKeepTheSameGroupAcrossLanguageLabels() {
+        val base = "aggregate.example.org|1080p|WEB-DL"
+        fun row(n: Int, suffix: String, team: String = "SubsPlease"): StreamSource {
+            val file = "[$team] Dr. Stone - S04E0$n (1080p) [AB12CD3$n].mkv"
+            return direct(n, badge = "1080p").copy(filename = file, url = episodeUrl(file), bingeGroup = base + suffix)
+        }
+        val from = Episode("series:4:5", "Start", 4, 5)
+        val target = Episode("series:4:6", "Finish", 4, 6)
+        val meta = detail.copy(name = "Dr. Stone", videos = listOf(from, target))
+        for ((before, after) in listOf("|English" to "", "" to "|English", "|English" to "|Multi")) {
+            val source = row(5, before)
+            val proof = requireNotNull(WatchedRelease.capture(source, video.copy(url = source.url!!,
+                watchPartyVideoId = from.id), 1080, "en", 2L))
+            for (pick in listOf(null, ManualEpisodeTarget(target) { true })) {
+                fun choose(file: StreamSource): List<StreamSource> {
+                    val rows = listOf(group(file))
+                    return proof.freshEpisode(rows, rows, meta, target, prefs, false, releases, pick,
+                        EpisodePlaybackAccess()) { false }.flatMap { it.streams }
+                }
+                val preferred = row(6, after)
+                assertEquals(listOf(preferred), choose(preferred))
+                for (bad in listOf(row(7, after), row(6, after, "OtherSubs"), row(6, "|German"),
+                    preferred.copy(bingeGroup = "another|1080p|WEB-DL"), preferred.copy(title = "720p"),
+                    preferred.copy(bingeGroup = "aggregate.example.org|1080p|BluRay")))
+                    assertTrue(choose(bad).isEmpty())
             }
         }
     }
@@ -2470,6 +2861,121 @@ class ColdEpisodeAdvanceTest {
         assertTrue(missed.toString(), missed.isEmpty())
     }
 
+    @Test fun collectionHeadingsNeedTheRightFileAndSpecialsNeedAnExactCatalogueTitle() {
+        val viewer = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN),
+            cloud = { it.isTorrent }, held = { it.isTorrent })
+        val failed = mutableSetOf<String>()
+        for (news in listOf(false, true)) for (anime in listOf(false, true)) {
+            val show = if (anime) "Dr. Stone" else "The Office (US)"
+            val season = if (anime) 4 else 3
+            fun episode(n: Int, title: String) = Episode("series:$season:$n", title, season, n)
+            val start = episode(5, "Start")
+            val end = episode(6, "Finish")
+            fun name(n: Int, label: String = "") = if (anime)
+                "[Erai-raws] Dr. Stone S4 - 0$n$label [1080p CR WEB-DL AVC AAC][MultiSub][AB12CD34].mkv"
+                else "The.Office.US.S03E0$n$label.1080p.BluRay.DDP5.1.x265-TEAM.mkv"
+            fun row(file: String, heading: String, n: Int) = watched.copy(id = "row-$n", title = "1080p",
+                description = if (heading.isEmpty()) file else "$heading\n$file", filename = file,
+                nativePlaybackToken = "id-$n", bingeGroup = if (news) null else "agg|1080p|English",
+                url = if (news) null else episodeUrl(file),
+                nzbUrl = if (news) "https://news.invalid/article/$n.nzb" else null)
+            fun test(heading: String, good: Boolean, file: String = name(6), title: String = end.title) {
+                val target = end.copy(title = title)
+                val meta = detail.copy(name = show, videos = listOf(start, target), releaseInfo = if (anime) null else "2005-2013")
+                val context = PlaybackContext(PlaybackContext.Owner("p", true), meta.id, start.id, meta.type.id,
+                    season, start.episode, show, null, PlaybackContext.Provenance(null, null, false, null, null), viewer.revision)
+                val source = row(name(5), if (good) heading.replace("S4 - 06 ", "S4 - 05 ") else "", 5)
+                val mounted = video.copy(url = source.url ?: "https://cdn.invalid/first",
+                    playbackContext = context, watchPartyVideoId = start.id)
+                val proof = WatchedRelease.capture(source, mounted, 1080, "en", 2L)
+                val nextRow = row(file, heading, 6)
+                val raw = listOf(group(nextRow))
+                val tag = "news=$news $heading $file $title"
+                if (WatchedRelease.permitsPickedMember(nextRow, meta, target, source, start.id) != good)
+                    failed += "panel $tag"
+                for (pick in listOf(null, ManualEpisodeTarget(target) { true })) {
+                    val offered = proof?.freshEpisode(raw, raw, meta, target, prefs, false, releases, pick, live) { false }
+                        ?.flatMap { it.streams }?.singleOrNull()
+                    if ((offered === nextRow) != good) failed += "next ${pick != null} $tag"
+                }
+            }
+            test("", true)
+            test("", false, name(7))
+            test("", false, name(6, ".Sample"))
+            val valid = if (anime) listOf("[Erai-raws] Dr. Stone S4 - 01 ~ 12 [1080p][Multiple Subtitle]",
+                "Dr. Stone S4 - 01-12", "[EMBER] Dr. Stone S4 [1080p] [HEVC WEBRip] (Batch)",
+                "[Erai-raws] Dr. Stone 4th Season - 01 ~ 12 [1080p CR WEB-DL AVC AAC][MultiSub]")
+                else listOf("The Office US S01-S09 1080p BluRay x265", "The Office US S01-S09 + Extras 1080p",
+                    "The Office US - The Complete Series - Season 1, 2, 3, 4, 5, 6, 7, 8 & 9",
+                    "The Office US S01-S09 (with Featurettes) 1080p", "The Office US (2005-2013) S01-S09 1080p")
+            for (heading in valid) {
+                test(heading, true)
+                test(heading, false, name(7))
+                test("$heading\nOther S03E07", false)
+            }
+            val bad = if (anime) listOf("Other Show S4 - 01-12", "Dr. Stone S4 - 07-12", "Dr. Stone S4 - 01-05",
+                "Dr. Stone S3 - 01-12", "Dr. Stone S4 - 12-01", "Dr. Stone S4 - 01-12 Extras",
+                "Dr. Stone S4 - 01-12 Bloopers", "Dr. Stone S4 - 01-12 Deleted Scenes")
+                else listOf("The Office US Season 1, 2 & 4", "The Office UK Season 1, 2 & 3",
+                    "Other Season 1, 2 & 3", "The Office US S04-S09 (with Featurettes) 1080p")
+            for (heading in bad) test(heading, false)
+            if (!anime) {
+                for (tail in listOf("Extras", "Bloopers", "Deleted Scenes"))
+                    test("The Office US S01-S09 $tail", false)
+                test("The Office US S01-S09 (with Featurettes) 720p", false)
+                test("The Office US (2013-2005) S01-S09 1080p", false)
+                test("The Office US (1992-1998) S01-S09 1080p", false)
+                test("Other Show S01-S09 1080p", false)
+            }
+            for (label in listOf("Talk", "Movie", "Stage Event", "OAD", "Radio", "Creditless Opening", "Special", "Menu"))
+                test("", false, name(6, if (anime) " ($label)" else "." + label.replace(' ', '.')))
+            test("", false, name(6, ".5"))
+            test("", false, name(6, if (anime) " Talk" else ".Event"))
+            test("", false, name(6, if (anime) " OAV" else ".Radio.Drama"))
+            test("", false, name(6).replace(".mkv", "[Stage Event].mkv"))
+            test("", true, name(6, if (anime) " Talk" else ".Talk"), "Talk")
+            if (anime) {
+                test("", false, name(6).replace(" - 06 ", " - Talk 06 "))
+                test("Dr. Stone S4 - 07 [1080p] (Batch)", false)
+                test("Dr. Stone S4 - 07 [1080p]", false)
+                test("Dr. Stone S4 - 06 [1080p]", true)
+            } else {
+                test("", true, name(6, ".5.Days"), "5 Days")
+                test("", true, name(6, ".The.Special"), "The Special")
+                test("", true, name(6, ".Special"), "Special")
+                test("", true, name(6, ".Special"), "Episode 6")
+                test("", false, name(6, ".Special.1"), "Episode 6")
+                test("", true, name(6, ".9"), "9")
+                test("The Office US S01-S09 + Movie + Extras 1080p", true)
+                test("💾 1.4 GB 📦 12 GB (S03 + Extras)", true)
+                test("The Office US Complete Series S01-S09 1080p", true,
+                    name(6).replace(".US.", ".US.2005."))
+                test("", true, name(6, ".We.Need.To.Talk"), "We Need To Talk")
+            }
+        }
+        assertTrue(failed.joinToString("\n"), failed.isEmpty())
+    }
+
+    @Test fun extensionlessFansubRowsStillVetoTheWrongEpisodeWithoutChangingTheSentFilename() {
+        for (season in listOf(1, 4)) {
+            val base = "[SubsPlease] Dr. Stone" + if (season == 4) " S4" else ""
+            val start = Episode("series:$season:5", "Start", season, 5)
+            val target = Episode("series:$season:6", "Finish", season, 6)
+            val meta = detail.copy(name = "Dr. Stone", videos = listOf(start, target))
+            fun file(n: Int) = "$base - 0$n (1080p) [AB12CD34]"
+            fun candidate(name: String) = watched.copy(filename = name, title = "1080p", description = name,
+                url = episodeUrl(name), nativePlaybackToken = "new", bingeGroup = null)
+            fun admits(name: String) = WatchedRelease.permitsPickedMember(candidate(name), meta, target,
+                candidate(file(5)), start.id)
+            assertTrue(file(6), admits(file(6)))
+            assertFalse(file(7), admits(file(7)))
+            assertFalse(admits(file(6).replace("Dr. Stone", "Another")))
+            assertFalse(admits(file(6).replace(base, "[SubsPlease] Dr. Stone S3")))
+            assertFalse(admits(file(6).replace("06 ", "06 (Talk) ")))
+        }
+    }
+
     @Test fun seasonRangesDescribeOnlyASeparatelyNamedEpisodeWithinThePack() {
         val missed = mutableSetOf<String>()
         val headings = listOf("Test Series S01 E01-E10 2160p", "Test.Series.S01.E01-E10.2160p.WEB-DL",
@@ -2910,6 +3416,7 @@ class ColdEpisodeAdvanceTest {
                 .copy(id = "caption", nativePlaybackToken = "caption")
             val translated = next.copy(title = "Das Interview")
             assertEquals(interview, select(full, interview, target = translated).firstOrNull())
+            assertEquals(full, select(interview, full, target = next.copy(title = "The Return")).firstOrNull())
             assertEquals(intended, select(interview, intended, target = translated).firstOrNull())
             for (tags in listOf("The.Interview.Extra.2160p.WEB-DL",
                 "The.Interview.2160p.Interview.WEB-DL", "2160p.Interview.WEB-DL")) {
@@ -2926,7 +3433,25 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
-    @Test fun translatedEpisodeTitlesUseTheMountedSizeAndOnlyAnOrdinarySameEditionBreaksAnUnknownTie() {
+    @Test fun aPlainEpisodePrecedesAnUnmeasuredInterviewAcrossBothNextAndTheDrawer() {
+        val origin = direct(1)
+        val proof = requireNotNull(WatchedRelease.capture(origin, video.copy(url = origin.url!!), 2160, "en", 2L))
+        val whole = direct(2)
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+            for (name in listOf("Interview", "Promo", "Previously.On", "Inside.the.Episode")) {
+                val clip = direct(2, "$name.2160p.WEB-DL").copy(id = name, nativePlaybackToken = name)
+                val batches = listOf(group(clip, whole))
+                val chosen = proof.freshEpisode(batches, batches, detail, next, prefs, false,
+                    releases, pick, EpisodePlaybackAccess()) { false }.flatMap { it.streams }
+                assertEquals(name, whole, chosen.firstOrNull())
+                assertEquals(name, whole, StreamRanking.rankedCandidates(
+                    listOf(group(*chosen.toTypedArray())), StreamRanking.signature(origin), origin.bingeGroup,
+                    prefs = prefs, automaticBinge = true).firstOrNull())
+            }
+        }
+    }
+
+    @Test fun translatedEpisodeTitlesKeepFullSizedReleasesButDoNotPromoteAnUnmeasuredClip() {
         val previous = first.copy(id = "series:1:7", episode = 7)
         val german = next.copy(id = "series:1:8", episode = 8, title = "Die Rückkehr")
         val meta = detail.copy(name = "WandaVision", videos = listOf(previous, german))
@@ -2952,7 +3477,8 @@ class ColdEpisodeAdvanceTest {
                 assertEquals(title, full, select(other, full))
                 assertEquals(title, full, select(full, plain))
                 assertEquals(title, other, select(full.copy(videoSize = 1_000_000_000L), other))
-                assertEquals(title, unknown, select(other, unknown))
+                assertEquals(title, other, select(other, unknown))
+                assertEquals(title, other, select(unknown, other))
                 assertEquals(title, plain, select(unknown, plain))
             }
             for (tag in listOf("Sample", "Trailer", "Behind.The.Scenes", "Deleted.Scene", "The.Interview.Extra")) {
@@ -3042,6 +3568,55 @@ class ColdEpisodeAdvanceTest {
                     }
                 }
             }
+    }
+
+    @Test fun aVerifiedGrouplessOpeningCarriesTheThirdLinkOnlyWithinTheSamePublication() {
+        val requests = com.vortx.android.sources.SourceRequestFence("p")
+        val token = requests.begin("p", next.id)
+        val rows = List(4) { n ->
+            direct(2, team = "-FLUX").copy(id = "row-$n", nativePlaybackToken = "row-$n", bingeGroup = null,
+                url = "https://media.invalid/d/handout-$n?sig=fixture$n&expires=2200000000")
+        }
+        val (a, b, c, d) = rows
+        val shown = listOf(group(*rows.toTypedArray()))
+        val deliveries = EpisodeDeliveries("opening", rows, token)
+        assertEquals(listOf(b), deliveries.next(a, "opening", shown) { false }.flatMap { it.streams })
+        val second = requireNotNull(deliveries.carry(a, b, next.id, next.id, token, "opening"))
+        assertEquals(listOf(c), second.next(b, "opening", shown) { false }.flatMap { it.streams })
+        assertTrue(second.next(c, "opening", shown) { false }.isEmpty())
+        assertNull(second.carry(c, d, next.id, next.id, token, "opening"))
+        assertNull(second.carry(b, a, next.id, next.id, token, "opening"))
+        assertNull(second.carry(b, c, first.id, next.id, token, "opening"))
+        assertNull(second.carry(b, c, next.id, first.id, token, "opening"))
+        assertNull(second.carry(b, c.copy(sourceInstallation = SourceInstallation()), next.id, next.id, token, "opening"))
+        assertNull(second.carry(b, c, next.id, next.id, token, "new"))
+        assertNull(second.carry(b, c, next.id, next.id, requests.begin("p", next.id), "opening"))
+    }
+
+    @Test fun preparedDirectRetryUsesOnlyTheAcceptedMountBeforeItsTransportWasAttached() {
+        val requests = com.vortx.android.sources.SourceRequestFence("p")
+        val token = requests.begin("p", next.id)
+        val row = direct(2, team = "-FLUX").copy(bingeGroup = null,
+            url = "https://media.invalid/d/handout-2?sig=fixture2&expires=2200000000")
+        val other = row.copy(id = "other", nativePlaybackToken = "other", url = "https://media.invalid/d/other")
+        val opening = video.copy(watchPartyVideoId = next.id, url = requireNotNull(row.url), mountIdentity = Any())
+        val files = EpisodeDeliveries("batch", listOf(row, other), token, opening)
+        val cdn = opening.copy(transportUrl = "https://cdn.invalid/video.mkv", transportResolvedAtMs = 42L)
+        val buffered = cdn.copy(transportUrl = "http://127.0.0.1:1234/opening", playbackLease = AutoCloseable {})
+        for (mounted in listOf(cdn, buffered)) {
+            assertNull(WatchedRelease.capture(row, mounted, 2160, "en", 1L))
+            val witness = requireNotNull(files.witness(row, mounted, token, "batch"))
+            assertSame(opening, witness)
+            assertTrue(requireNotNull(WatchedRelease.capture(row, witness, 2160, "en", 1L)).stableDirectGroup)
+            assertNull(files.witness(row, mounted.copy(mountIdentity = Any()), token, "batch"))
+            assertNull(files.witness(row, mounted.copy(watchPartyVideoId = first.id), token, "batch"))
+            assertNull(files.witness(row, mounted.copy(headers = mapOf("X-Test" to "fixture")), token, "batch"))
+            assertNull(files.witness(row, mounted, token, "other"))
+            assertNull(files.witness(other, mounted, token, "batch"))
+            assertNull(files.witness(row.copy(sourceInstallation = SourceInstallation()), mounted, token, "batch"))
+        }
+        assertNull(EpisodeDeliveries("batch", listOf(row, other), token).witness(row, cdn, token, "batch"))
+        assertNull(files.witness(row, cdn, requests.begin("p", next.id), "batch"))
     }
 
     @Test fun thePlayerCanRetryOnlyTheRemainingFilesOfItsOwnVerifiedEpisode() {
@@ -4151,5 +4726,147 @@ class ColdEpisodeAdvanceTest {
             }
         }
         assertEquals(emptyList<String>(), failures)
+    }
+
+    @Test fun fansubHeadingsAndFirstSeasonBatchesStillRequireTheSelectedMember() {
+        val stamp = "(1080p) [AB12CD34]"
+        fun admits(heading: String, filename: String, season: Int): Boolean {
+            val target = next.copy(id = "series:$season:2", season = season)
+            val meta = detail.copy(videos = listOf(first.copy(id = "series:$season:1", season = season), target))
+            val row = candidate.copy(title = "Add-on 1080p", description = "$heading\n$filename",
+                filename = filename, bingeGroup = null, url = "https://media.invalid/play/two")
+            return WatchedRelease.permitsPickedMember(row, meta, target)
+        }
+        val credit = "[Group] Test Series"
+        val file = "$credit - S04E02 $stamp.mkv"
+        assertTrue(admits("$credit S4 - 02 $stamp", file, 4))
+        assertFalse(admits("$credit S4 - 03 $stamp", file, 4))
+        assertFalse(admits("$credit S5 - 02 $stamp", file, 4))
+        assertFalse(admits("[Group] Other Series S4 - 02 $stamp", file, 4))
+
+        val single = "$credit - 02 $stamp.mkv"
+        assertTrue(admits("$credit - 01 ~ 12 (1080p)", single, 1))
+        assertFalse(admits("$credit - 03 ~ 12 (1080p)", single, 1))
+        assertFalse(admits("[Group] Other Series - 01 ~ 12 (1080p)", single, 1))
+        assertFalse(admits("$credit - 01 ~ 12 (1080p)", single, 2))
+    }
+
+    @Test fun manualPickOnAnAnonymousDeliveryUsesThePanelAndStillChecksTheMember() {
+        val named = direct(1, team = "-NTb").copy(bingeGroup = null)
+        val source = named.copy(url = "https://media.invalid/d/handout-1")
+        val target = direct(2, team = "-NTb").copy(bingeGroup = null, url = "https://other.invalid/d/handout-2")
+        assertTrue(WatchedRelease.supportsEpisodePick(named))
+        assertTrue(WatchedRelease.supportsEpisodePick(source.copy(bingeGroup = "watched")))
+        assertFalse(WatchedRelease.supportsEpisodePick(source))
+        fun admitted(row: StreamSource) = WatchedRelease.permitsPickedMember(row, detail, next, source, first.id)
+        assertTrue(admitted(target))
+        assertFalse(admitted(target.copy(filename = source.filename)))
+        assertFalse(admitted(target.copy(url = "https://other.invalid/d/handout-2?episode=9")))
+    }
+
+    @Test fun anonymousDeliveryNeedsTwoNumberedFilesFromTheSameMountedInstallation() {
+        fun member(n: Int) = direct(n, team = "-FLUX").copy(bingeGroup = null,
+            url = "https://media.invalid/d/handout-$n?sig=fixture$n&expires=2200000000")
+        val source = member(1)
+        val target = member(2)
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        val mounted = video.copy(url = requireNotNull(source.url))
+        val seen = requireNotNull(WatchedRelease.capture(source, mounted, 2160, "en", 1L))
+        val unknown = requireNotNull(WatchedRelease.capture(source, mounted, 2160, null, 1L))
+        val url = requireNotNull(target.url)
+        val file = requireNotNull(target.filename)
+        val invalid = listOf(
+            target.copy(filename = null), target.copy(filename = source.filename),
+            target.copy(filename = file.replace("Test.Series", "Other.Show")),
+            target.copy(filename = file.replace("FLUX", "OTHER")),
+            target.copy(filename = file.replace("2160p", "720p")),
+            target.copy(filename = file.replace("E02", "E02E03")),
+            target.copy(filename = file.replace(".mkv", ".srt")),
+            target.copy(description = "S01E09"), target.copy(title = "Recap"),
+            target.copy(requestHeaders = mapOf("X-Example" to "fixture")),
+            target.copy(nativePlaybackToken = null), target.copy(sourceInstallation = SourceInstallation()),
+            target.copy(url = source.url), target.copy(url = url.replace("handout-2", "handout-1")),
+            target.copy(url = url.replace("media.", "other.")),
+            target.copy(url = url.replace("/d/", "/changed/")),
+            target.copy(url = url.replace("/d/", "/S01E09/")),
+            target.copy(url = url.replace("handout-2", "S01E09")),
+            target.copy(url = url.replace("https", "http")),
+            target.copy(url = url.replace("media.invalid", "127.0.0.1")),
+            target.copy(url = "$url&file=2"), target.copy(url = "$url&sig=new"),
+            target.copy(url = "$url&episode=9"), target.copy(url = "$url&sub=en"), target.copy(url = "$url#other"),
+        )
+        for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+            fun offered(row: StreamSource, proof: WatchedRelease = seen, available: EpisodePlaybackAccess? = live,
+                        reading: SourcePrefsSnapshot = prefs): List<StreamSource> {
+                val rows = listOf(group(row))
+                return proof.freshEpisode(rows, rows, detail, next, reading, false, releases, pick, available) { false }
+                    .flatMap { it.streams }
+            }
+            assertEquals(listOf(target), offered(target))
+            assertEquals(listOf(target), offered(target, unknown))
+            val rotated = target.copy(url = url.replace("sig=", "Signature=").replace("expires=", "Expires="))
+            assertEquals(listOf(rotated), offered(rotated))
+            assertTrue(offered(rotated.copy(url = rotated.url + "&signature=other")).isEmpty())
+            assertTrue(offered(target, available = null).isEmpty())
+            assertTrue(offered(target, reading = prefs.copy(isKids = true)).isEmpty())
+            invalid.forEachIndexed { index, bad -> assertTrue("variant $index", offered(bad).isEmpty()) }
+        }
+        val viewer = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, next.id, detail.type.id, 1, 2,
+            detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), viewer.revision)
+        val media = Playable(url, "4K", playbackContext = context)
+        assertTrue(media.matchesDirectEpisode(target, next, detail, viewer))
+        assertFalse(media.matchesDirectEpisode(target, next, detail, viewer.copy(profileId = "different")))
+        assertFalse(media.copy(url = mounted.url).matchesDirectEpisode(target, next, detail, viewer))
+    }
+
+    @Test fun numberedReleasesSeparateSubtitleListsFromAudioAndHonourExplicitLanguageFilters() {
+        val subs = " [Multiple Subtitle] [ENG][POR-BR][SPA-LA]"
+        val live = EpisodePlaybackAccess(mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        val only = prefs.copy(preferredAudioOnly = true, audioLanguages = listOf("en"))
+        for (kind in listOf("subtitles", "credited", "news", "direct", "other subtitles")) {
+            val news = kind == "news"
+            fun member(n: Int): StreamSource {
+                val release = "Test.Series.S01E0$n.2160p.WEB-DL.HEVC-FLUX"
+                val name = when (kind) {
+                    "subtitles" -> "$release$subs.mkv"
+                    "credited" -> "[Erai-raws] Test Series S1 - 0$n [2160p][HEVC]$subs.mkv"
+                    "other subtitles" -> "$release [MultiSub] [FRE][GER][SPA].mkv"
+                    else -> release
+                }
+                val path = if (kind == "direct") "opaque-$n" else name
+                return direct(n).copy(filename = name, url = if (news) null else episodeUrl(path),
+                    nzbUrl = if (news) "https://news.invalid/item$n.nzb" else null)
+            }
+            val source = member(1)
+            val target = member(2)
+            val file = requireNotNull(target.filename)
+            val context = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, first.id, detail.type.id, 1, 1,
+                detail.name, null, PlaybackContext.Provenance(null, null, false, null, null), 8L)
+            val mounted = video.copy(url = source.url ?: "https://media.invalid/playing", playbackContext = context)
+            val proof = requireNotNull(WatchedRelease.capture(source, mounted, 2160, "en", 2L, observedEnglish = true))
+            for (pick in listOf(null, ManualEpisodeTarget(next) { true })) {
+                fun choose(row: StreamSource, reading: SourcePrefsSnapshot = prefs): List<StreamSource> {
+                    val rows = listOf(group(row))
+                    return proof.freshEpisode(rows, rows, detail, next, reading, true, releases, pick, live) { false }
+                        .flatMap { it.streams }
+                }
+                val french = target.copy(description = "Audio: French")
+                val english = target.copy(description = "Audio: English")
+                assertEquals(kind, listOf(target), choose(target))
+                if (kind == "direct") {
+                    val rotated = target.copy(url = target.url!!.replace("media.invalid", "other.invalid"))
+                    assertTrue(choose(rotated).isEmpty())
+                }
+                assertEquals(kind, listOf(english), choose(english, only))
+                assertTrue(kind, choose(french, only).isEmpty())
+                assertEquals(kind, listOf(french), choose(french))
+                val invalid = listOf(target.copy(filename = source.filename), target.copy(filename = "$file.srt"),
+                    target.copy(filename = "$file.nzb"), target.copy(filename = "$file.rar"),
+                    target.copy(filename = file.replace("S01E02", "S01E04").replace("S1 - 02", "S1 - 04")),
+                    target.copy(description = "Other show S01E03"), target.copy(sourceInstallation = SourceInstallation()))
+                invalid.forEachIndexed { index, bad -> assertTrue("$kind variant $index", choose(bad).isEmpty()) }
+            }
+        }
     }
 }

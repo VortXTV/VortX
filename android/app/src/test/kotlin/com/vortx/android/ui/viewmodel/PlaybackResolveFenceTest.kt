@@ -63,6 +63,24 @@ class PlaybackResolveFenceTest {
         assertFalse(changedSourceSelection(null, proof(changed)))
     }
 
+    @Test fun aDirectFileCanRebindWithoutAnActivePoolButAnExpiredPoolRowCannot() {
+        val bridge = SourceIndexPublicationBridge { false }
+        val request = SourceRequestFence("profile").begin("profile", "episode")
+        val direct = StreamSource("row", "Fixture", "Show S01E02", url = "https://media.example.org/2.mkv",
+            sourceInstallation = SourceInstallation(), nativePlaybackToken = "first", filename = "Show.S01E02.mkv")
+        val refreshed = direct.copy(nativePlaybackToken = "fresh")
+        val pool = direct.copy(id = "pool", url = "https://pool.example.org/2.mkv", nativePlaybackToken = "pool")
+        val rows = listOf(StreamGroup("Fixture", listOf(refreshed), "fixture"),
+            StreamGroup("Pool", listOf(pool), com.vortx.android.singularity.SourceIndexClient.GROUP_ID))
+        bridge.accept(request, "active", rows)
+        assertTrue(bridge.isRevoked(request))
+        assertTrue(refreshed === bridge.rebound(request, direct, rows))
+        assertNull(bridge.rebound(request, pool, rows))
+        assertNull(bridge.rebound(request, direct, emptyList()))
+        bridge.accept(request, "next", emptyList())
+        assertNull(bridge.rebound(request, direct, rows))
+    }
+
     @Test fun refreshedChoiceNeedsTheSameUniqueVisibleInstallationFileAndTransportWithoutANewGrant() {
         val old = StreamSource("row", "Fixture", "Show S01E02", url = "https://media.example.org/2.mkv",
             sourceInstallation = SourceInstallation(), nativePlaybackToken = "first", filename = "Show.S01E02.mkv")

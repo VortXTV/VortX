@@ -159,6 +159,8 @@ data class StreamLoadUpdate(
     val manualMovieRowsOnly: Boolean = false,
     /** Installation-specific completeness only. An advance still needs the accepted release and current owner. */
     internal val settledEpisodeSources: Map<SourceInstallation, Episode> = emptyMap(),
+    /** Individual native movie replies. These never complete a party or the full list. */
+    internal val settledMovieSources: Set<SourceInstallation> = emptySet(),
 )
 
 /// The seam between the UI and the engine. The Compose screens depend only on this interface, so the

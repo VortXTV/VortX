@@ -224,12 +224,15 @@ class PlayerSourceSwitchResolution internal constructor(
     private var expired = false
 
     private var stillRequestedPreparation: (() -> Boolean)? = null
+    private var canRelistDirect: (() -> Boolean)? = null
 
     internal fun onSelectionExpired(
         preparedRequest: (() -> Boolean)? = null,
+        canRelist: (() -> Boolean)? = null,
         lookup: suspend () -> Result<PlayerSourceSwitchResolution>,
     ) = apply {
         stillRequestedPreparation = preparedRequest
+        canRelistDirect = canRelist
         refresh = lookup
     }
 
@@ -269,7 +272,8 @@ class PlayerSourceSwitchResolution internal constructor(
                     // A native preparation itself expires on a selection change.
                     // Never adopt it. Its still-live direct request may re-list once.
                     if (!current || !playable.selectionIsCurrent()) {
-                        expired = current || (stillRequestedPreparation?.invoke() == true && !playable.selectionIsCurrent())
+                        expired = current || (stillRequestedPreparation?.invoke() == true && !playable.selectionIsCurrent()) ||
+                            canRelistDirect?.invoke() == true
                         discard()
                         return@synchronized false
                     }

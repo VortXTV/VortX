@@ -1,5 +1,18 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.model.Playable
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.isJunkPlayerEof
+
+// A dropped connection can also deliver END_FILE. Retire audio checks only for
+// the real tail. A jump uses its target, never the old clock at the other end.
+internal fun PlayerState.reachedMpvEnd(mounted: Playable?): Boolean {
+    if (mounted == null || startupEvidence == PlaybackStartupEvidence.AWAITING) return false
+    val position = if (seekPending) seekTargetMs ?: positionMs else positionMs
+    return !isJunkPlayerEof(position, durationMs, mounted)
+}
+
 internal enum class MpvAudioOutputHealthAction {
     NONE,
     RETRY_DECODED_STEREO,

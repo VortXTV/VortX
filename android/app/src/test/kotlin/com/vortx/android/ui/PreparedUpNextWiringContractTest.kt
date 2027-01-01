@@ -60,7 +60,9 @@ class PreparedUpNextWiringContractTest {
         }
         assertTrue(launch.contains("PreparedUpNextStart.pickFor(context, item)"))
         assertTrue(launch.contains("item.continueWatchingAdmission?.canStart() == true"))
-        assertTrue(launch.contains("viewModel.playContinueWatching(request.item, request.upNext, ::admitted)"))
+        assertTrue(launch.contains("remember(viewModel, request) { request.forLookup() }"))
+        assertTrue(launch.contains("lookup.isCurrent() && lookup.selectionCurrent()"))
+        assertTrue(launch.contains("viewModel.playContinueWatching(lookup.item, lookup.upNext, ::admitted)"))
         assertTrue(launch.contains("!admitted() || !ready.isAdmitted()"))
         assertTrue(launch.contains("viewModel.abandonPlaybackRoute()"))
         assertTrue(launch.contains("BackHandler(onBack = cancel)"))
