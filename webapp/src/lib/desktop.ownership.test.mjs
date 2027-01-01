@@ -87,6 +87,7 @@ function closePlayer() {
 }
 function httpSourcePlayer(played) {
   let linkPosition = 37;
+  const sourcePreferences = () => ({ hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false });
   return productionFunction("../views/detail.ts", "async function playStream(", "/** The episode that follows", {
     state: null,
     titleTracks: () => undefined,
@@ -104,7 +105,8 @@ function httpSourcePlayer(played) {
     desktop,
     torrentMovie: productionFunction("../views/detail.ts", "function torrentMovie(", "// Cache only within this Detail", {}, "torrentMovie"),
     isTorrent: productionFunction("./streamRanking.ts", "export function isTorrent(", "/** A playable stream:", { hasArchive }, "isTorrent"),
-    sourcePreferences: () => ({ hideUnknownSize: false, hideUnknownAudio: false, guardAutoQuality: false }),
+    sourcePreferences,
+    sourceRules: productionFunction("../views/detail.ts", "function sourceRules(", "/** The all-sources list:", { sourcePreferences }, "sourceRules"),
     releaseNative,
     rankedFiltered: () => [],
     continuityGroups: () => [],

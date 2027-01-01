@@ -1814,6 +1814,14 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string, s
   return { languages, mixed, service };
 }
 
+export function conflictingResolutions(stream: Stream) {
+  const measures = measurementText(stream);
+  const sizes = new Set<string>();
+  for (const match of measures.matchAll(HEIGHT)) if (isHeight(measures, match)) sizes.add(match[1]);
+  if (bounded(measures, "4k|uhd")) sizes.add("2160");
+  return sizes.size > 1;
+}
+
 function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
   use: "played" | "incoming", audioText?: (text: string) => string, action?: "advance") {
   if (hasArchive(stream)) return null;
@@ -1822,11 +1830,7 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
   if (!tier) return null;
   if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
     !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
-  const measures = measurementText(stream);
-  const sizes = new Set<string>();
-  for (const match of measures.matchAll(HEIGHT)) if (isHeight(measures, match)) sizes.add(match[1]);
-  if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
-  if (sizes.size > 1) return null;
+  if (conflictingResolutions(stream)) return null;
   const tags = streamTechnicalTags(stream, audioText ? text => withoutRowNoise(audioText(text)) : withoutRowNoise);
   if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
   if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;

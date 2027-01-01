@@ -254,6 +254,7 @@ export type AuthKind = "login" | "register" | "recover" | "reset" | "reset-send"
 export type AuthResult = Readonly<{ status: "persisted" | "memory-only" | "not-persisted" | "retired" | "unavailable" | "uncertain"; effect?: AuthEffect }>;
 type RemoteOutcome = "not-sent" | "rejected" | "unknown" | "accepted";
 type Operation = {
+  validation?: true;
   kind: AuthKind; surface?: AuthSurface; revision: number; before: Pair; priorOwner: Session | null; priorMode: typeof ownerMode; controller: AbortController;
   candidate?: Session; recoveryCode?: string; staged?: Pair; requestEvidence?: string; material?: { dataKey: Uint8Array; request: string };
   remote: RemoteOutcome; invoked: boolean; dispatched: boolean; used: boolean; result?: AuthResult; proofReady: boolean;
@@ -319,6 +320,14 @@ function inspectSession(): Inspection {
 }
 /** Compatibility reader is now PURE. Migration is an explicit guarded restore, never a read effect. */
 export function loadSession(): Session | null { return inspectSession().session ?? null; }
+/** Only a successful /me for the exact saved session can bridge an in-flight playback check.
+ *  The revision still changes for readers and writes, even if the account name is unchanged. */
+export function refreshedSameSession(origin: AuthAttempt | undefined, revision: number): boolean {
+  const op = origin && operations.get(origin);
+  return !!op?.validation && op.kind === "refresh" && op.used && op.revision === revision &&
+    revision + 1 === authorityRevision && ownerMode === "persisted" && op.priorMode === "persisted" &&
+    matchesSession(op.priorOwner, owner) && matchesSession(op.candidate ?? null, owner);
+}
 function publishAuthority(origin?: AuthAttempt): void {
   // Authority/result already changed. A listener cannot roll back it or prevent other retirement.
   for (const listener of [...ownerListeners]) { try { listener(origin); } catch { /* nonsecret, isolated effect */ } }
@@ -799,6 +808,7 @@ export async function validateSession(session: Session): Promise<"retained" | "i
   const attempt = beginAuthAttempt("refresh"), op = operations.get(attempt)!;
   const snapshot = copySession(session);
   let r: ApiResult;
+  op.validation = true;
   try { r = await api("/v1/auth/me", { token: snapshot.token, signal: op.controller.signal }); }
   catch { return "retained"; } // no refresh/publish authority inferred from network failure
   if (!operationLive(op) || !owns()) return "retained";

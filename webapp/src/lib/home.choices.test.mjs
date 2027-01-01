@@ -404,8 +404,13 @@ test("native choices follow the authenticated binding and never the matching loc
   f.pin(2).click();
   assert.equal(f.hero(), "three");
   const stale = f.pin(0);
-  const writes = f.local.writes.length;
+  const beforeChange = f.local.writes.length;
   bind("second");
+  assert.equal(f.local.getItem("vortx.web.playback-viewer.v1." + scope),
+    "main:" + profiles.nativePlaybackIdentity(scope, "owner", "second"));
+  assert.equal(f.local.getItem(active + "." + scope), null);
+  assert.equal(f.local.writes.length, beforeChange + 1, "only the implicit main comparison changed");
+  const writes = f.local.writes.length;
   stale.click();
   assert.equal(f.local.writes.length, writes);
   await f.load();
@@ -422,6 +427,26 @@ test("native choices follow the authenticated binding and never the matching loc
   bind("first");
   await f.load();
   assert.equal(f.hero(), "three");
+});
+
+test("locking the selected native viewer revokes even an unreadable playback comparison", async () => {
+  const f = await setup();
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const user = session("account-a");
+  seedOwned(user);
+  storageEvent();
+  const scope = "account." + user.account.id;
+  const key = "vortx.web.playback-viewer.v1." + scope;
+  const bind = restricted => profiles.setNativeProfiles(scope, [
+    { ...roster[0], main: true, binding: "first", look: {}, restricted },
+  ]);
+  f.local.values.set(active + "." + scope, "owner");
+  bind(false);
+  assert.equal(f.local.getItem(key), profiles.nativePlaybackIdentity(scope, "owner", "first"));
+  f.local.fault = (op, name) => { if (op === "get" && name === key) throw Error("unreadable"); };
+  bind(true);
+  f.local.fault = undefined;
+  assert.equal(f.local.getItem(key), null);
 });
 
 test("an unusable catalogue cannot prevent a neighbouring row from loading or becoming featured", async () => {

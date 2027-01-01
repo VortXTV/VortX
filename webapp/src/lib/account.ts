@@ -8,7 +8,7 @@
 
 import { BADGE_DEFAULTS, BADGE_KEYS, badgeLookFromProfile, profileBadgeFields, profileBadgeRevision } from "./sourceBadgeSettings";
 import { isEpisodeFinishKey } from "./continue-watching-dedupe";
-import { clearSession, validateSession, migrateSession, sessionOwner, startSessionAuthority, onSessionAuthority, captureSessionOwnership, completeAuthAttempt, fetchSync, connectSyncSocket, mutateSyncDoc, SyncUpgradeRequiredError, SyncSessionExpiredError, type Session, type AuthAttempt, type AuthResult } from "./vault";
+import { clearSession, refreshedSameSession, validateSession, migrateSession, sessionOwner, startSessionAuthority, onSessionAuthority, captureSessionOwnership, completeAuthAttempt, fetchSync, connectSyncSocket, mutateSyncDoc, SyncUpgradeRequiredError, SyncSessionExpiredError, type Session, type AuthAttempt, type AuthResult } from "./vault";
 import {
   mergeInstalledAddons,
   pruneInstalledAddons,
@@ -48,6 +48,9 @@ import {
   isOwnerProfile,
   onProfilesChange,
   setNativeProfiles,
+  savedNativePlayback,
+  playbackSelectionRevision,
+  nativePlaybackIdentity,
   blockNativeProfiles,
   hasNativeProfiles,
   registerNativeLookSyncPusher,
@@ -116,11 +119,19 @@ function setSession(next: Session | null): void {
   try { bindReceiveSession(next); } catch { /* no receive authority inferred from callback success */ }
   notify();
 }
-function reconcileAuthority(): void {
+function reconcileAuthority(origin?: AuthAttempt): void {
   const state = sessionOwner();
   if (state.revision === observedAuthorityRevision && cached !== undefined) return;
+  const previous = observedAuthorityRevision;
   observedAuthorityRevision = state.revision;
+  // A slow boot-time /me verifies the same local viewer. Rebind just the
+  // pending play, leaving edits and in-flight reads on the old revision.
+  const first = settingsSyncState.playbackOwner;
+  if (first && !first.current && first.revision === previous && refreshedSameSession(origin, previous)) {
+    first.revision = state.revision;
+  }
   setSession(state.session);
+  if (first && !first.current && first.revision === state.revision) notifyPlaybackViewer(first);
 }
 /** Known blocked/memory owners remain accounts; availability is checked by captured ownership guards. */
 export function currentSession(): Session | null {
@@ -419,8 +430,13 @@ function applySyncDocument(doc: Record<string, unknown> | null | undefined, pend
   const first = settingsSyncState.playbackOwner;
   if (first && !first.current) {
     const before = selectedStorageProfile(false, "playback");
-    if (!before?.owner || before.kids || before.nativeScope || before.id !== first.local ||
-        localProfiles()[0]?.recommendationSlot !== first.slot) settingsSyncState.playbackOwner = null;
+    const saved = localProfiles().find(row => row.id === first.local);
+    const native = first.native && savedNativePlayback(first.native.scope);
+    if (!before || before.owner !== first.owner || before.kids !== first.kids || before.nativeScope || before.id !== first.local ||
+        saved?.recommendationSlot !== first.slot || saved?.playbackMain !== first.playbackMain ||
+        first.native && (native?.id !== first.native.id || native.identity !== first.native.identity)) {
+      settingsSyncState.playbackOwner = null;
+    }
   }
   const previousAccess = copyAccess;
   settingsSyncState.localPlayback = undefined;
@@ -650,18 +666,6 @@ function applySyncDocLocally(doc: Record<string, unknown>, previous: typeof copy
   const libraryChanged = mergeLibrary(vortx.library);
   if (!current()) return;
 
-  // Apply markers before live rows. Native clients interpret removed.byProfile as
-  // whole-title dismissals, so played-episode finishes travel in a separate sibling.
-  const webProg = doc.webProgress && typeof doc.webProgress === "object" ? (doc.webProgress as Record<string, unknown>) : null;
-  const removed = markerSlots(webProg?.removed), finished = markerSlots(webProg?.finished);
-  let cwChanged = mergeContinueWatchingTombstonesForScope("", progressMarkers(removed.owner, finished.owner));
-  const viewers = new Set([...Object.keys(removed.byProfile ?? {}), ...Object.keys(finished.byProfile ?? {})]);
-  for (const pid of viewers) {
-    if (!pid) continue;
-    const markers = progressMarkers(removed.byProfile?.[pid], finished.byProfile?.[pid]);
-    if (mergeContinueWatchingTombstonesForScope(pid, markers)) cwChanged = true;
-  }
-
   // Profiles roster + per-profile (byProfile) library/CW. Without this the webapp only ever showed the
   // local "You" profile and never the user's real synced roster, and secondary profiles had empty
   // libraries. Ports the dashboard normalizeDoc essentials (roster + tombstones + profileEdits overlay)
@@ -680,13 +684,24 @@ function applySyncDocLocally(doc: Record<string, unknown>, previous: typeof copy
   const rosterChanged = !browserUpNextSlot(activeProfileId()) && mergeSyncedProfiles(roster, admitted, playbackOnly);
   if (!current()) return;
   observePlaybackOwner();
+  // Apply markers before live rows. Native clients interpret removed.byProfile as
+  // whole-title dismissals, so played-episode finishes travel in a separate sibling.
+  const webProg = doc.webProgress && typeof doc.webProgress === "object" ? (doc.webProgress as Record<string, unknown>) : null;
+  const removed = markerSlots(webProg?.removed), finished = markerSlots(webProg?.finished);
+  let cwChanged = mergeContinueWatchingTombstonesForScope("", progressMarkers(removed.owner, finished.owner));
+  const viewers = new Set([...Object.keys(removed.byProfile ?? {}), ...Object.keys(finished.byProfile ?? {})]);
+  for (const pid of viewers) {
+    if (!pid) continue;
+    const markers = progressMarkers(removed.byProfile?.[pid], finished.byProfile?.[pid]);
+    if (mergeContinueWatchingTombstonesForScope(pid, markers)) cwChanged = true;
+  }
   // The local owner ID may now represent a different main. Bind the received
   // progress proof only after the current roster and its grants are installed.
   if (mergeContinueWatching([...cwEntriesFrom(vortx.continueWatching), ...cwEntriesFrom(vortx.library)], afterAdmission)) cwChanged = true;
   // First paint can use a cached roster before its permissions arrive. Refresh even if
   // the names and IDs were unchanged, once the current viewer is positively admitted.
   const active = activeProfileId();
-  const grantArrived = !previous && !!copyAccess && admitted.has(active);
+  const grantArrived = !previous && !!copyAccess && (admitted.has(active) || playbackOnly.has(active));
   const protectionChanged = previous?.held.get(active) !== copyAccess?.held.get(active);
   let byProfileChanged = false;
   const byProfile = vortx.byProfile && typeof vortx.byProfile === "object" ? (vortx.byProfile as Record<string, unknown>) : null;
@@ -770,7 +785,10 @@ export async function hydrateFromAccount(session: Session): Promise<void> {
   try {
     const status = await fetchSync(session, { isCurrent });
     if (isCurrent() && status.contents && !status.decryptFailed) applySyncDoc(status.contents);
-    else if (isCurrent() && !status.synced) observeBrowserOwner(true);
+    else if (isCurrent() && !status.synced) {
+      observeBrowserOwner(true);
+      observePlaybackOwner();
+    }
   } catch {
     // network / decrypt failure: sign-in still succeeds with local state.
   }
@@ -933,6 +951,7 @@ function requestAccountPull(state: ReceiveState, fullRead = false): Promise<void
           state.readProblem = undefined;
           state.empty = true;
           observeBrowserOwner(true);
+          observePlaybackOwner();
         } else {
           state.readProblem = "unavailable";
         }
@@ -1079,7 +1098,12 @@ const ACCOUNT_READ_SETTING_DEFAULTS: Partial<Settings> = {
 interface SettingsSyncState {
   legacyBadgeProfile: boolean;
   localPlayback?: { id: string; kids: boolean };
-  playbackOwner?: { local: string; slot?: string; revision: number; current?: () => boolean } | null;
+  awaitingNative?: { selection: number; id: string; identity: string };
+  playbackOwner?: {
+    local: string; owner: boolean; slot?: string; playbackMain?: string; revision: number; selection: number; protected: boolean; kids: boolean;
+    native?: { scope: string; id: string; identity: string };
+    current?: () => boolean;
+  } | null;
   session: Session | null;
   requiresStoredSession: boolean;
   ownsStoredSession: () => boolean;
@@ -1553,6 +1577,8 @@ function bindSettingsSyncState(session: Session | null): void {
     });
   });
   settingsSyncState = createSettingsSyncState(session, { ...resetSnapshot!, ...badges.owner });
+  const pendingViewer = session && savedNativePlayback("account." + session.account.id.toLowerCase());
+  if (pendingViewer) settingsSyncState.awaitingNative = { ...pendingViewer, selection: playbackSelectionRevision() };
   if (prior && !prior.nativeScope && localProfiles().some(row =>
       row.id === prior.id && row.recommendationSlot === "retired" && row.playbackOnly === true)) {
     settingsSyncState.localPlayback = { id: prior.id, kids: prior.kids };
@@ -2124,44 +2150,72 @@ registerCwSyncPusher((hint) => {
   queueProgress(state, scope, binding, entries, hint.removal ? [hint.removal] : []);
   persistIntents(state);
   scheduleIntentPush(state, WEBPROGRESS_PUSH_DELAY);
-}, captureViewer, id => settingsSyncState.localPlayback?.id !== id && !copyAccess?.kidsPlayback.has(id));
+}, captureViewer, id => settingsSyncState.localPlayback?.id !== id &&
+    (!copyAccess || copyAccess.allowed.has(id) || copyAccess.playbackOnly.has(id) || createdHere.has(id)),
+  () => !!settingsSyncState.awaitingNative && !hasNativeProfiles());
 
 // The first account reply can replace a local owner with its account ID.
 // Only an already mounted play can cross that boundary. Never give earlier
 // lists, edits or queued progress a new target, or restore a revoked grant.
+const mainPlaybackSlot = (id: string) => canonicalJSONHashSync(JSON.stringify(id), "home-main-v1");
+
+// The sign-in check and the first projection may arrive seconds apart. Only a
+// mounted episode may recheck its own providers across those two boundaries.
+function notifyPlaybackViewer(first: NonNullable<SettingsSyncState["playbackOwner"]>) {
+  if (typeof window !== "undefined" && settingsSyncState.playbackOwner === first) {
+    window.dispatchEvent(new Event("vortx:playback-viewer-checked"));
+  }
+}
+
 function observePlaybackOwner() {
   const state = settingsSyncState;
   const first = state.playbackOwner;
   state.playbackOwner = null;
-  if (!first || first.revision !== sessionOwner().revision) return;
+  if (hasNativeProfiles() || copyAccess || browserUpNextSlot(activeProfileId())) state.awaitingNative = undefined;
+  if (!first || first.revision !== sessionOwner().revision || first.selection !== playbackSelectionRevision()) return;
   const selected = selectedStorageProfile(false, "playback");
-  if (!selected?.owner || selected.kids) return;
+  if (!selected || selected.kids !== first.kids) return;
   const id = selected.id;
-  let remote: string;
   if (selected.nativeScope) {
-    const owner = appliedNativeProjection?.profiles.find(row => row.id === id && row.main);
-    if (!owner || owner[recommendationRestricted] || owner.binding !== selected.binding) return;
-    remote = id;
+    const row = appliedNativeProjection?.profiles.find(row => row.id === id);
+    if (!row || row[recommendationRestricted] || row.binding !== selected.binding || first.protected || first.kids) return;
+    if (first.native) {
+      if ((first.native.id ? first.native.id !== id : !row.main) ||
+          first.native.identity !== nativePlaybackIdentity(selected.nativeScope, id, row.binding)) return;
+    } else {
+      const main = first.slot ?? first.playbackMain;
+      if (!row.main || !first.owner || main && main !== mainPlaybackSlot(id)) return;
+    }
   } else {
-    if (!copyAccess || copyAccess.main.local !== id || copyAccess.held.has(id) ||
-        !(copyAccess.allowed.has(id) || copyAccess.playbackOnly.has(id))) return;
-    remote = copyAccess.main.remote;
+    if (first.native || first.local !== id || first.owner !== selected.owner) return;
+    if (copyAccess) {
+      if (first.protected !== copyAccess.held.has(id)) return;
+      if (first.kids ? !copyAccess.kidsPlayback.has(id) :
+          !copyAccess.allowed.has(id) && !copyAccess.playbackOnly.has(id)) return;
+      const main = first.slot === "retired" ? first.playbackMain : first.slot ?? first.playbackMain;
+      if (first.owner && (copyAccess.main.local !== id || main && main !== mainPlaybackSlot(copyAccess.main.remote))) return;
+    } else if (first.protected || first.kids || !browserUpNextSlot(id)) return;
   }
-  if (first.slot && first.slot !== canonicalJSONHashSync(JSON.stringify(remote), "home-main-v1")) return;
+  const initial = !first.current;
   first.current ??= captureViewer();
-  if (first.current()) state.playbackOwner = first;
+  if (first.current()) {
+    state.playbackOwner = first;
+    if (initial) queueMicrotask(() => notifyPlaybackViewer(first));
+  }
 }
 
-function captureViewer(mounted = false): (() => boolean) & { confirmed?: () => boolean; retainedPlayback?: () => boolean } {
+function captureViewer(mounted = false): (() => boolean) & { confirmed?: () => boolean; refreshed?: () => boolean; retainedPlayback?: () => boolean; childPlayback?: () => boolean } {
   const session = currentSession(), state = settingsSyncState, selected = selectedStorageProfile(false, "playback");
   // Legacy mains reuse the same local ID. Keep the binding from playback
   // start, even when a roster update leaves the player on screen.
   const legacySlot = () => session && selected && !selected.nativeScope
     ? localProfiles().find(row => row.id === selected.id)?.recommendationSlot : undefined;
   const originalSlot = legacySlot();
+  const selection = playbackSelectionRevision();
   const local = state.localPlayback;
   const returning = local && session && selected && !selected.nativeScope && originalSlot === "retired" &&
-    selected.id === local.id && selected.kids === local.kids && captureSessionOwnership(session);
+    selected.id === local.id && selected.kids === local.kids && (() =>
+      sameSession(session, state.session) && state.ownsStoredSession());
   const permitted = () => {
     if (!session) return sessionOwner().mode === "guest";
     if (!selected || selected.nativeScope) return true;
@@ -2180,17 +2234,37 @@ function captureViewer(mounted = false): (() => boolean) & { confirmed?: () => b
   const legacyMain = () => session && selected && !selected.nativeScope && copyAccess?.main.local === selected.id
     ? copyAccess.main : undefined;
   const originalMain = legacyMain();
-  const first = mounted && initiallyPermitted && session && selected?.owner && !selected.kids &&
-    !selected.nativeScope && !copyAccess && !browserUpNextSlot(selected.id) &&
-    state.playbackOwner !== null && !state.playbackOwner?.current &&
-    (!state.playbackOwner || (state.playbackOwner.local === selected.id && state.playbackOwner.slot === originalSlot &&
-      state.playbackOwner.revision === sessionOwner().revision))
-    ? state.playbackOwner ??= { local: selected.id, slot: originalSlot, revision: sessionOwner().revision }
-    : undefined;
+  let first: SettingsSyncState["playbackOwner"];
+  if (mounted && initiallyPermitted && session && selected && !selected.nativeScope &&
+      !copyAccess && !browserUpNextSlot(selected.id) && (!selected.kids || returning) &&
+      state.playbackOwner !== null && !state.playbackOwner?.current) {
+    const revision = sessionOwner().revision;
+    const scope = "account." + session.account.id.toLowerCase();
+    const saved = savedNativePlayback(scope);
+    const pending = state.awaitingNative;
+    // A local selection made while the roster is on its way cannot claim
+    // the last native viewer, even if the viewer switches away and back.
+    if (pending ? pending.selection === selection && saved?.id === pending.id &&
+        saved.identity === pending.identity : !saved) {
+      if (state.playbackOwner && state.playbackOwner.selection !== selection) state.playbackOwner = undefined;
+      const candidate = state.playbackOwner ??= {
+        local: selected.id, owner: selected.owner, kids: selected.kids, protected: !!returning && !selected.kids,
+        slot: originalSlot, playbackMain: localProfiles().find(row => row.id === selected.id)?.playbackMain,
+        revision, selection, native: saved ? { scope, ...saved } : undefined,
+      };
+      if (candidate.local === selected.id && candidate.slot === originalSlot && candidate.revision === revision) first = candidate;
+    }
+  }
   const guest = !selected && !session && sessionOwner().mode === "guest" ? temporaryGuestProfile() : null;
   const current = () => {
-    if (state !== settingsSyncState || !sameAccountScope(state.session, session)) return false;
-    if (first?.current) return state.playbackOwner === first && first.current();
+    if (state !== settingsSyncState || !sameAccountScope(state.session, session) ||
+        selection !== playbackSelectionRevision()) return false;
+    if (first && (state.playbackOwner !== first || first.revision !== sessionOwner().revision)) return false;
+    if (first?.current) return first.current();
+    if (first?.native) {
+      const saved = savedNativePlayback(first.native.scope);
+      if (!saved || saved.id !== first.native.id || saved.identity !== first.native.identity) return false;
+    }
     if (!selected) return !!guest && sessionOwner().mode === "guest" && temporaryGuestProfile() === guest;
     if (!initiallyPermitted || !permitted()) return false;
     const live = selectedStorageProfile(false, "playback");
@@ -2198,13 +2272,22 @@ function captureViewer(mounted = false): (() => boolean) & { confirmed?: () => b
       live.binding === selected.binding && live.kids === selected.kids && legacySlot() === originalSlot &&
       heldViewer() === originalViewer && legacyMain() === originalMain;
   };
+  const revision = first?.revision;
+  const grant = first ? Object.assign(current, {
+    confirmed: () => !!first.current && current(),
+    refreshed: () => !first.current && first.revision !== revision && current(),
+  }) : current;
+  if (mounted && initiallyPermitted && selected?.kids && !selected.nativeScope &&
+      (returning || copyAccess?.kidsPlayback.has(selected.id))) {
+    return Object.assign(grant, { childPlayback: current });
+  }
   // A PIN-protected legacy viewer has no durable settings slot. The mounted
   // episode can use ordinary playback defaults only for the same retained grant.
   if (mounted && selected && !selected.kids && originalSlot === "retired" && initiallyPermitted &&
       (returning || originalViewer !== undefined && copyAccess?.playbackOnly.has(selected.id))) {
-    return Object.assign(current, { retainedPlayback: current });
+    return Object.assign(grant, { retainedPlayback: current });
   }
-  return first ? Object.assign(current, { confirmed: () => !!first.current && current() }) : current;
+  return grant;
 }
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {

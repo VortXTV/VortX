@@ -700,7 +700,34 @@ test("Details, modifiers, context menus and removal never consume a resume actio
   assert.deepEqual(f.requests, []);
 });
 
-for (const mode of ["first", "second", "exhausted", "empty", "denied", "cancel", "profile", "route", "progress"]) {
+for (const meta of [series, movie]) for (const cancel of [false, true]) {
+  test("one Home press can wait twenty seconds for its provider: " + meta.type + ", cancel " + cancel, async t => {
+    const f = await setup(t, meta);
+    const pending = deferred(), read = globalThis.fetch;
+    const requests = [];
+    f.streams = pending.promise;
+    globalThis.fetch = (url, options) => {
+      if (new URL(url).pathname.includes("/stream/")) requests.push(options.signal);
+      return read(url, options);
+    };
+    t.after(() => { globalThis.fetch = read; });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await f.click();
+    t.mock.timers.tick(12000);
+    await tick();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].aborted, false);
+    if (cancel) f.host.querySelector("[data-cancel-resume]").click();
+    t.mock.timers.tick(8000);
+    pending.resolve([media]);
+    await tick();
+    assert.equal(requests.length, 1);
+    assert.equal(f.plays.length, cancel ? 0 : 1);
+    if (!cancel) assert.equal(f.plays[0].options.startSeconds, 31.25);
+  });
+}
+
+for (const mode of ["first", "second", "third", "exhausted", "empty", "denied", "cancel", "profile", "route", "progress"]) {
   test("Home retries only a temporary missed listing for the same press (" + mode + ")", async t => {
     const f = await setup(t, series);
     const read = globalThis.fetch;
@@ -710,7 +737,7 @@ for (const mode of ["first", "second", "exhausted", "empty", "denied", "cancel",
       requests++;
       if (mode === "empty") return Response.json({ streams: [] });
       if (mode === "denied") return Promise.resolve(new Response(null, { status: 403 }));
-      if (mode === "first" && requests === 2 || mode === "second" && requests === 3) {
+      if (mode === "first" && requests === 2 || mode === "second" && requests === 3 || mode === "third" && requests === 4) {
         return read(url, options);
       }
       return Promise.resolve(new Response(null, { status: 503 }));
@@ -728,8 +755,8 @@ for (const mode of ["first", "second", "exhausted", "empty", "denied", "cancel",
       t.mock.timers.tick(wait);
       await tick();
     }
-    assert.equal(requests, mode === "first" ? 2 : ["second", "exhausted"].includes(mode) ? 3 : 1);
-    assert.equal(f.plays.length, ["first", "second"].includes(mode) ? 1 : 0);
+    assert.equal(requests, mode === "first" ? 2 : mode === "second" ? 3 : ["third", "exhausted"].includes(mode) ? 4 : 1);
+    assert.equal(f.plays.length, ["first", "second", "third"].includes(mode) ? 1 : 0);
     if (f.plays.length) assert.equal(f.plays[0].options.startSeconds, 31.25);
     if (mode === "exhausted") assert.equal(f.host.querySelector("[data-cancel-resume]"), null);
   });

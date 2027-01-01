@@ -332,6 +332,113 @@ test("the real player binds Next to its loaded source and retires it before a re
   assert.equal(handler, null);
 });
 
+for (const mode of ["buffering", "network", "retry timer", "HTTP 503", "HTTP 403", "decode", "opening",
+  "emptied", "withdrawn", "expired", "live duration", "replaced", "repair reading", "repair restoring",
+  "repair expired", "repair revoked", "repair denied", "repair decode", "repair retired", "repair replaced"]) {
+  test("system Next during an interrupted episode uses the mounted file only: " + mode, async t => {
+    const player = await import("./player.ts");
+    const host = document.createElement("div");
+    host.id = "player";
+    host.classList.add("hidden");
+    document.body.appendChild(host);
+    const keys = new Map();
+    Object.defineProperty(navigator, "mediaSession", { configurable: true, value: {
+      setActionHandler(action, handler) { keys.set(action, handler); },
+    } });
+    t.after(() => { player.close(); host.remove(); delete navigator.mediaSession; });
+    const repair = mode.startsWith("repair ");
+    const url = "https://video.invalid/interrupted.mp4";
+    let advance = 0, current = true, expired = false, release, reopen = false;
+    const pending = new Promise(resolve => { release = resolve; });
+    await player.play(url, "Episode", {
+      item: { id: "tt100", name: "Synthetic", type: "series", resumeId: "tt100:1:1" },
+      continuity: { minimumHeight: null, minimumFloor: null, measured() {}, audioChanged() {}, choose() {},
+        automatic: () => true, current: () => true },
+      badSourceAutoRetry: () => true,
+      directRecovery: { current: () => current, expired: () => expired,
+        next: async () => repair || mode === "retry timer" ? null : pending,
+        reopen() { reopen = true; return true; } },
+      systemNextAllowed: address => address === url,
+      onNextEpisode: () => { advance++; },
+    });
+    const v = host.querySelector("video");
+    const signal = event => v.dispatchEvent(new FakeEvent(event));
+    const next = () => keys.get("nexttrack");
+    v.currentSrc = url;
+    if (mode !== "opening") {
+      Object.assign(v, { readyState: 4, videoWidth: 1920, videoHeight: 1080, currentTime: 300 });
+      signal("playing");
+      signal("timeupdate");
+      assert.equal(typeof next(), "function");
+    }
+    const press = next();
+    if (mode === "emptied") signal("emptied");
+    if (repair || mode === "retry timer") t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    Object.assign(v, { readyState: 0, videoWidth: 0, videoHeight: 0 });
+    signal("waiting");
+    if (mode !== "buffering") {
+      v.duration = NaN;
+      v.error = { code: mode === "decode" ? 3 : mode.startsWith("HTTP") ? 4 : 2, message: repair ? "network" : mode };
+      signal("error");
+    }
+    if (mode === "withdrawn") current = false;
+    if (mode === "expired") expired = true;
+    if (mode === "live duration") v.duration = Infinity;
+    if (mode === "replaced") v.currentSrc = "https://video.invalid/other.mp4";
+    if (mode === "retry timer") {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(reopen, true, "same-file retry is scheduled");
+      t.mock.timers.tick(3000);
+    }
+    if (repair) {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(reopen);
+      t.mock.timers.tick(5000);
+      await new Promise(resolve => setImmediate(resolve));
+      const replacement = host.querySelector("video");
+      assert.notEqual(replacement, v);
+      const fire = event => replacement.dispatchEvent(new FakeEvent(event));
+      Object.assign(replacement, { currentSrc: url, duration: NaN, readyState: 0, videoWidth: 0, videoHeight: 0 });
+      fire("loadstart");
+      assert.ok(!next());
+      if (mode === "repair restoring") {
+        Object.assign(replacement, { seeking: true, currentTime: 300 });
+        fire("seeking");
+      }
+      replacement.error = mode === "repair denied" ? { code: 4, message: "HTTP 403" } :
+        mode === "repair decode" ? { code: 3 } : mode === "repair reading" ? { code: 4, message: "" } : { code: 2 };
+      fire("error");
+      await new Promise(resolve => setImmediate(resolve));
+      if (mode === "repair expired") expired = true;
+      if (mode === "repair revoked") current = false;
+      if (mode === "repair retired") fire("emptied");
+      if (mode === "repair replaced") replacement.currentSrc = "https://video.invalid/other.mp4";
+      press?.();
+      assert.equal(advance, 0, "the former mount has no further authority");
+      const retryKey = next();
+      retryKey?.();
+      retryKey?.();
+      const wanted = mode === "repair reading" || mode === "repair restoring";
+      assert.equal(advance, Number(wanted));
+      if (wanted) {
+        t.mock.timers.tick(15000);
+        assert.equal(host.querySelector("video"), replacement);
+      }
+      return;
+    }
+    const allowed = ["buffering", "network", "retry timer", "HTTP 503"].includes(mode);
+    if (allowed) assert.equal(next(), press, "a pending media key remains bound to the same episode");
+    press?.();
+    press?.();
+    assert.equal(advance, Number(allowed));
+    assert.ok(!next(), "neither a duplicate nor an ineligible request remains available");
+    release("https://video.invalid/repaired.mp4");
+    if (mode === "retry timer") t.mock.timers.tick(3000);
+    await new Promise(resolve => setImmediate(resolve));
+    if (allowed) assert.equal(host.querySelector("video"), v, "late repair cannot replace the requested episode");
+  });
+}
+
 test("child profiles are not offered Next even if a caller supplies an eligible target", t => {
   store.set(selectedKey, "child");
   t.after(() => store.set(selectedKey, "adult"));

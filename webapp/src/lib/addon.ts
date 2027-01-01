@@ -97,7 +97,7 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
   };
   const abort = () => controller.abort();
   read?.signal?.addEventListener("abort", abort, { once: true });
-  const remaining = until === undefined ? REQUEST_TIMEOUT_MS : Math.min(REQUEST_TIMEOUT_MS, Math.max(0, until - now));
+  const remaining = until === undefined ? REQUEST_TIMEOUT_MS : Math.max(0, Math.floor(until - now));
   const timer = setTimeout(abort, remaining);
   let admitted = false;
   try {
@@ -1043,6 +1043,7 @@ interface StreamListing extends ResourceRead, PlaybackIdentity {
   current: () => boolean;
   onGroup?: (group: StreamGroup, pending: number) => void;
   watchedInstallation?: (transport: string) => boolean;
+  continuing?: boolean;
 }
 
 /** Keep the success-only projection for standalone callers. A mounted listing also receives
@@ -1089,7 +1090,10 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     let group: StreamGroup;
     try {
       const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
-      const deadline = requestID === id ? undefined : performance.now() + REQUEST_TIMEOUT_MS;
+      // A specific resume or episode press can wait for its provider without
+      // starting the same slow read over. Other add-ons keep their usual budget.
+      const continuing = listing?.continuing && (candidates.length === 1 || listing.watchedInstallation?.(transportUrl));
+      const deadline = continuing ? performance.now() + 25_000 : requestID !== id ? performance.now() + REQUEST_TIMEOUT_MS : undefined;
       let blocked = false, hidden = false;
       const observe = isLiveType(type) ? (headers: Headers, redirected: boolean) => {
         blocked ||= redirected || !recordingHeaders(key => headers.get(key));

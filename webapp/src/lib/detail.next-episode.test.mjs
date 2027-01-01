@@ -949,7 +949,7 @@ test("a late browser ending cannot replace an episode the viewer has reopened", 
   closeDetail();
 });
 
-for (const change of ["account", "audio", "offline"]) {
+for (const change of ["account", "audio preference", "audio only", "offline"]) {
   test("a pending episode lookup rechecks " + change + " before dispatch", async () => {
     const pending = deferred();
     const f = fixture(id => id.endsWith(":1") ? [addon("a", proved(id))] : pending.promise);
@@ -961,14 +961,23 @@ for (const change of ["account", "audio", "offline"]) {
       play.onPrepareNextEpisode();
       play.onNextEpisode();
       if (change === "account") f.account++;
-      if (change === "audio") globalThis.detailSettings = { audioLang: "hi" };
+      if (change.startsWith("audio ")) globalThis.detailSettings = { audioLang: "hi", preferredAudioOnly:change === "audio only" };
       if (change === "offline") Object.defineProperty(navigator, "connection", { value: { type: "none" }, configurable: true });
       pending.resolve([addon("a", proved("next"))]);
       await flush();
-      assert.equal(f.played.length, 1);
       assert.equal(f.calls("tt7:1:2"), 1);
-      if (change !== "account") assert.ok(host.querySelector('[data-action="play-stream"]'));
-      else assert.equal(host.querySelector('[data-action="play-best"]'), null);
+      if (change === "audio preference") {
+        assert.equal(f.played.length, 2, "a preference alone still allows the only matching release");
+        assert.equal(f.played[1].url, proved("next").url);
+        return;
+      }
+      assert.equal(f.played.length, 1);
+      if (change === "offline") assert.ok(host.querySelector('[data-action="play-stream"]'));
+      if (change === "account") assert.equal(host.querySelector('[data-action="play-best"]'), null);
+      if (change === "audio only") {
+        assert.equal(host.querySelector('[data-action="play-stream"]'), null);
+        assert.ok(host.querySelector('[data-action="show-filtered"]'));
+      }
     } finally {
       delete navigator.connection;
       delete globalThis.detailSettings;
@@ -3666,7 +3675,7 @@ for (const mode of ["Next", "Previous", "drawer", "failed opening", "lower", "ot
   });
 }
 
-for (const mode of ["first", "second", "wrong sibling", "wrong show", "changed settings", "lost viewer", "expired", "duplicate"]) {
+for (const mode of ["first", "second", "wrong sibling", "wrong show", "direct only", "new size limit", "lost viewer", "expired", "duplicate"]) {
   test("a guarded episode can renew a signed sibling once (" + mode + ")", async t => {
     const from = releaseMember(1), first = releaseMember(2, "V1."), second = releaseMember(2, "V2."), third = releaseMember(3);
     const original = mode === "first" ? first : second;
@@ -3690,9 +3699,11 @@ for (const mode of ["first", "second", "wrong sibling", "wrong show", "changed s
     const next = () => owned.next(2160, new AbortController().signal, () => true);
     const request = next();
     if (mode === "lost viewer") f.account++;
-    if (mode === "changed settings") globalThis.detailSettings = { directLinksOnly:true };
+    if (mode === "direct only") globalThis.detailSettings = { directLinksOnly:true };
+    if (mode === "new size limit") globalThis.detailSettings = { maxFileSizeGB:1 };
     pending.resolve([addon(newsBase, fresh, ...(mode === "duplicate" ? [{...fresh, url:fresh.url + "&sig=another"}] : []))]);
-    const success = ["first", "second"].includes(mode);
+    // A direct file still qualifies under Direct only. A 3 GB copy never fits a new 1 GB limit.
+    const success = ["first", "second", "direct only"].includes(mode);
     assert.equal(await request, success ? fresh.url : null);
     assert.equal(await next(), null);
     assert.deepEqual(f.providers, [[newsBase]]);

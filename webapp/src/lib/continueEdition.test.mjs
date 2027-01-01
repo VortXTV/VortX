@@ -3,6 +3,76 @@ import assert from "node:assert/strict";
 import { deferred } from "./auth-adoption.fixtures.mjs";
 import { tick, movie, series, setup, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
+for (const meta of [series, movie]) {
+  const copy = (slot, team, height, audio, label) => {
+    const row = namedRow(meta === series, slot, undefined, "pack", "-" + team);
+    const file = row.behaviorHints.filename.replace(".720p", label ? "" : "." + height + "p");
+    row.url = row.url.replace(row.behaviorHints.filename, file);
+    row.behaviorHints.filename = file;
+    row.behaviorHints.videoSize = height === 2160 ? 8000000000 : 2000000000;
+    row.name = label === "description" ? "[RD+]" : "[RD+] " + height + "p";
+    row.description = file + (label === "description" ? "\nQuality: " + height + "p" : "") +
+      (audio ? "\nAudio: " + audio : "");
+    return row;
+  };
+
+  for (const field of ["name", "description"]) {
+    test("dead link needs agreeing add-on heights for the same " + meta.type + " file in " + field, async t => {
+      const f = await setup(t, meta);
+      const rows = [1, 2, 3, 4].map(n => copy(n, "Crew", 720, "", field));
+      rows[1].description += "\nQuality: 720p / 480p";
+      rows[2].description = rows[2].description.replace("720p", "480p");
+      if (field === "name") rows[2].name = "[RD+] 480p";
+      f.streams = rows;
+      await f.click();
+      const { url, options } = f.plays[0];
+      assert.equal(url, rows[0].url);
+      assert.deepEqual(options.continuity.copies?.(0, 0, "en"), [rows[3].url]);
+    });
+  }
+
+  for (const [audio, field, ownTeam] of [
+    ["English"], ["MULTi", "name"], ["DUAL", "description"], ["English", "name", true],
+  ]) {
+    const choice = ownTeam ? "the watched team at 2160p" : "the watched height before " + audio;
+    test("dead link chooses " + choice + " for a " + meta.type, async t => {
+      const before = await rememberPlay(t, meta, copy(1, "Crew", 720, "", field), "en");
+      const f = await setup(t, meta, undefined, false, null, null, before.local);
+      const larger = copy(2, ownTeam ? "Crew" : "Other", 2160, audio, field);
+      const same = copy(3, "Alternate", 720, "", field);
+      f.streams = [larger, same];
+      await f.click();
+      assert.equal(f.plays[0]?.url, ownTeam ? larger.url : same.url);
+      assert.equal(f.plays[0].options.startSeconds, 43);
+    });
+  }
+
+  test("dead link keeps the decoded " + meta.type + " height without a saved edition", async t => {
+    const before = await rememberPlay(t, meta, copy(1, "Crew", 720), "en");
+    const { url, options } = before.plays[0];
+    const key = options.continueSource(url).split(":").slice(0, 2).join(":") + ":h720";
+    before.store.recordProgress(options.item, 44, 120, options.continuity.current, key);
+    const f = await setup(t, meta, undefined, false, null, null, before.local);
+    const match = copy(3, "Alternate", 720, "", "name");
+    f.streams = [copy(2, "Other", 2160, "English", "name"), match];
+    await f.click();
+    assert.equal(f.plays[0]?.url, match.url);
+    assert.equal(f.plays[0].options.startSeconds, 44);
+  });
+}
+
+test("dead link uses the first film year and still detects clips after The Interview", async t => {
+  const film = { ...movie, name: "The Interview", releaseInfo: "2014" };
+  const before = await rememberPlay(t, film, namedRow(false, 1, "The.Interview.2014"));
+  const f = await setup(t, film, undefined, false, null, null, before.local);
+  const right = namedRow(false, 4, "The.Interview.2014", "pack", "-Other");
+  f.streams = [namedRow(false, 2, "The.Interview.1992.Remastered.2014"),
+    namedRow(false, 3, "The.Interview.2014.Featurette"), right];
+  await f.click();
+  assert.equal(f.plays[0]?.url, right.url);
+  assert.equal(f.plays[0].options.startSeconds, 43);
+});
+
 for (const meta of [series, movie]) for (const shape of [
   "same", "no group", "no bytes", "no label", "per file", "square team", "no team", "no file hint", "size badge",
   "alternate", "mismatched title", "bonus", "wrong address", "raw torrent", "other duration",
@@ -679,6 +749,21 @@ for (const meta of [series, movie]) {
       } else assert.equal(f.plays.length, 0);
     });
   }
+}
+
+for (const meta of [series, movie]) {
+  test("a replacement " + meta.type + " cannot exceed the saved size limit through byte hints", async t => {
+    const before = await rememberPlay(t, meta, namedRow(meta === series, 1), "en");
+    const f = await setup(t, meta, undefined, false, null, null, before.local);
+    document.documentElement.style = { setProperty() {}, removeProperty() {} };
+    const { updateSettings } = await import("./settings.ts" + f.query);
+    updateSettings({ maxFileSizeGB: 4 });
+    const next = namedRow(meta === series, 2, undefined, "pack", "-Other");
+    next.behaviorHints.videoSize = 8_000_000_000;
+    f.streams = [next];
+    await f.click();
+    assert.equal(f.plays.length, 0);
+  });
 }
 
 test("Continue Watching accepts only complete old and current source choices", async t => {

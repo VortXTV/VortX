@@ -670,9 +670,13 @@ test("returning to the same temporary viewer retires repeat and borrowed caption
     window.dispatchEvent(Object.assign(new Event("storage"), { key, newValue }));
   }
   assert.equal(en.mode, "disabled");
+  assert.equal(ui.find("video"), null, "a round trip through another profile retires the mounted file");
+  // Late events from the detached element must not reactivate the loop or captions.
   await video.play();
-  ui.at(35.1);
+  video.currentTime = 35.1;
+  video.dispatchEvent(new FakeEvent("timeupdate"));
   assert.equal(video.currentTime, 35.1);
+  assert.equal(en.mode, "disabled");
   assert.equal(ui.visible("tools"), false);
 });
 

@@ -1440,7 +1440,7 @@ for (const mode of ["expired during wait", "interleaved", "unlabelled", "last au
   }));
 }
 
-test("an opening outage retries admitted siblings without reviving the dead first copy", withClock(async () => {
+for (const entry of ["next", "drawer", "watch"]) test("an opening outage retries admitted siblings without reviving the dead first copy, " + entry, withClock(async () => {
   const links = [CHAIN[0], CHAIN[2], CHAIN[3]];
   const { options, choices } = siblingOptions(links);
   const repairs = new Map(links.map(url => [url, {
@@ -1450,7 +1450,8 @@ test("an opening outage retries admitted siblings without reviving the dead firs
   options.directRecovery = repairs.get(links[0]);
   options.recoveryForEpisode = url => repairs.get(url);
   let freshListing = 0;
-  options.onRetryEpisode = () => { freshListing++; return true; };
+  if (entry !== "watch") options.episodeStart = entry;
+  options.onRetryEpisode = (_, phase) => { assert.equal(phase, "opening"); freshListing++; return true; };
   await player.play(links[0], "Episode", options);
   const failOpening = async () => {
     const video = current();
@@ -1479,9 +1480,15 @@ test("an opening outage retries admitted siblings without reviving the dead firs
   const notice = state.host.children.find(child => child.attributes?.["aria-label"] === "Episode unavailable");
   const retry = notice?.children.find(child => child.id === "pl-retry-episode");
   assert.ok(retry);
+  const failedFile = current();
   retry.click();
-  assert.equal(freshListing, 1, "manual retry asks Detail for a fresh listing");
-  assert.equal(current().src, links[2], "the stale direct URL is not exposed to the fresh-list callback");
+  if (entry === "watch") {
+    assert.equal(freshListing, 0, "first Watch has no previous episode to match");
+    assert.notEqual(current(), failedFile, "manual retry opens a new element for the admitted file");
+  } else {
+    assert.equal(freshListing, 1, "manual retry asks Detail for a fresh listing");
+  }
+  assert.equal(current().src, links[2], "manual retry never brings back the dead first copy");
   assert.deepEqual(choices, []);
 }));
 

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { createFakeDom } from "./fixtures/fakeDom.mjs";
 
 // Execute the actual entry-point state, reload helper and receiving listeners. Transport, route
 // rendering and browser startup are injected boundaries; no account or network is used here.
@@ -15,6 +16,7 @@ function sourcePart(start, end) {
 }
 const production = stripTypeScriptTypes([
   sourcePart("let addons: Addon[] = [];", "const APP_SHELL ="),
+  sourcePart("function mainHost(): HTMLElement", "/** Update the shell background"),
   sourcePart("async function reloadAddonsAndRender(", "/** Wire the search box:"),
   sourcePart('  window.addEventListener("vortx:addons-changed",', "  // Validate the token"),
 ].join("\n"), { mode: "strip" });
@@ -42,9 +44,10 @@ function environment() {
     return promise;
   }
   const player = {}, observers = new Set();
+  const main = createFakeDom().document.createElement("main");
   const bindings = {
     window, CustomEvent: ProfileSyncEvent, loadInstalledAddons,
-    el: id => { assert.equal(id, "player"); return player; },
+    el: id => { if (id === "main") return main; assert.equal(id, "player"); return player; },
     MutationObserver: class {
       constructor(onChange) { this.callback = onChange; }
       observe(element, options) {
@@ -65,7 +68,6 @@ function environment() {
     setDetailVisible: (visible) => { assert.equal(visible, false); clearedDetail++; },
     renderRoute: async (route) => { renders.push({ route, addons: application.readAddons() }); },
     renderLibrary: () => assert.fail("unrelated watchlist receiver must not run"),
-    mainHost: () => assert.fail("unrelated watchlist receiver must not run"),
   };
   application = Function(...Object.keys(bindings), production +
     "\nreturn { readAddons: () => addons, generation: () => addonReloadGeneration };"
@@ -76,7 +78,7 @@ function environment() {
     listener(event);
   }
   return {
-    requests, renders, application, releaseAccounts, replaced, searchDisposals,
+    requests, renders, application, releaseAccounts, replaced, searchDisposals, main,
     setProfile: (value) => { profile = value; },
     setPlayerOpen: (value) => { playerOpen = value; },
     flushPlayerChanges: () => { for (const callback of [...observers]) callback(); },
@@ -198,6 +200,27 @@ test("an add-ons reload checks playback when it completes, not when it starts", 
   env.setPlayerOpen(false);
   await env.finishLoad(0, a);
   assert.deepEqual(env.renders, [{ route: { name: "home" }, addons: a }]);
+});
+
+test("overlapping Home syncs keep space for the withdrawn posters until the current reload finishes", async () => {
+  const env = environment(), host = env.main, layout = new Map();
+  host.innerHTML = '<div class="board"><div id="featured"></div><div id="home-viewing"><a class="poster"></a></div></div>';
+  host.querySelector(".board").offsetHeight = 640;
+  host.style.setProperty = (name, value) => layout.set(name, value);
+  host.style.removeProperty = name => layout.delete(name);
+  env.addonsChanged();
+  assert.equal(host.classList.contains("home-refresh"), true);
+  assert.equal(layout.get("--previous-board-height"), "640px");
+  host.querySelector(".board").offsetHeight = 300;
+  env.profileChanged(true);
+  await env.finishLoad(0, catalog("stale"));
+  assert.equal(env.renders.length, 0);
+  assert.equal(host.classList.contains("home-refresh"), true);
+  assert.equal(layout.get("--previous-board-height"), "640px");
+  await env.finishLoad(1, catalog("current"));
+  assert.equal(env.renders.length, 1);
+  assert.equal(host.classList.contains("home-refresh"), false);
+  assert.equal(layout.size, 0);
 });
 
 

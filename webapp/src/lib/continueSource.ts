@@ -3,7 +3,7 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { fileNamespace, namedUploadId, printedMember } from "./bingePick";
 import { directPath } from "./sourceShortlist";
 import { cwSource } from "./store";
-import { catalogueWords, isWebReady, linkAvailability, matchesDirectFile, matchesFileQuery, providerEpisodeFile, releaseClassScore, resolutionOf, resumeAudio, sourceExpired, statedAudio, withoutCollectionHeadings } from "./streamRanking";
+import { catalogueWords, conflictingResolutions, isWebReady, linkAvailability, matchesDirectFile, matchesFileQuery, providerEpisodeFile, releaseClassScore, resolutionOf, resumeAudio, sourceExpired, statedAudio, withoutCollectionHeadings } from "./streamRanking";
 import type { Stream, Video } from "./types";
 
 // Compare freshly returned rows. Neither a configured add-on address nor a signed
@@ -266,7 +266,12 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   // label. A fresh provider substitution still needs a known picture floor.
   const credit = releaseCredit(file);
   const grade = releaseClassScore({ name: file });
-  if (purpose === "resume" ? grade <= 0 && !credit : grade <= 0 || !resolutionOf({ name: file })) return;
+  const fileHeight = resolutionOf({ name: file });
+  // A provider can put the only picture label beside the named file.
+  // Keep conflicting measurements out of automatic substitutions.
+  const declaredHeight = fileHeight ?? (purpose ? resolutionOf(row) : null);
+  if (!fileHeight && declaredHeight && conflictingResolutions(row)) return;
+  if (purpose === "resume" ? grade <= 0 && !credit : grade <= 0 || !declaredHeight) return;
   const size = row.behaviorHints?.videoSize;
   // A generic endpoint cannot override a readable, contradictory name.
   if (last !== file) {
@@ -334,7 +339,7 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
       const other = own.reduce((rest, item) => rest.replace(" " + item + " ", " | "), " " + said + " ");
       const height = resolutionOf({ name: line });
       if (/\.(?:mp4|m4v|webm|mov|mkv|avi)\b|\b(?:p2p|torrent|magnet|uncached|download)\b/i.test(line) ||
-          (height && height !== resolutionOf({ name: file })) || extra.test(other)) return;
+          (height && height !== declaredHeight) || extra.test(other)) return;
       const badges = [...line.matchAll(serviceBadge)];
       if (badges.length) {
         const claim = badges[0][0].toLowerCase();
@@ -385,7 +390,7 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   const copyService = resolver?.split("/").slice(0, 4).join("/") ?? route;
   const fixed = sameListing && !matchesFileQuery(link, episode, "signed")
     ? canonicalJSONHashSync(link.search, "continue-same-list-fields") : undefined;
-  const copy = JSON.stringify([link.origin, copyService, namespace, release, row.name, linkAvailability(row), badge, fixed]);
+  const copy = JSON.stringify([link.origin, copyService, namespace, release, row.name, linkAvailability(row), badge, fixed, declaredHeight]);
   // Resume ranks a new, current listing for the same title. The original
   // transport remains part of the exact file key and of in-player renewal.
   const releaseYear = !episode && catalogue ? catalogue : dated ?? catalogue;

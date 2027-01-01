@@ -203,6 +203,8 @@ export interface PlayerControlsCtx {
   onNextEpisode?: () => void;
   /** The main browser player still owns a confirmed manual Next target. */
   systemNextAllowed?: (confirm: boolean) => boolean;
+  /** The same direct episode was playing before this file interruption. */
+  systemNextDuringWait?: () => boolean;
   /** A single episode's automatic advance. A retired source has no authority. */
   autoAdvance?: {
     status(): "ready" | "stay" | "requested" | null;
@@ -3353,9 +3355,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   if (nextButton && ctx.onNextEpisode && ctx.systemNextAllowed && !ctx.privatePlayback && !ctx.protectedPlayback && !ctx.live &&
       sessionOwner().session && selectedStorageProfile()?.kids === false) {
     const viewerCurrent = capturePosterViewer();
-    let loading = false;
-    const nextAction = mountSystemNext(confirm => !loading && ownsVideo() && !host.hidden && !host.classList.contains("hidden") &&
-      !mini?.active() && onDemand() && video.readyState >= 2 && video.videoWidth > 0 && !video.error && !video.seeking &&
+    let loading = false, buffering = false, emptied = false;
+    const ready = () => buffering || video.error
+      ? !emptied && (!loading || !!video.error) && (onDemand() || Number.isNaN(video.duration)) && ctx.systemNextDuringWait?.() === true
+      : !loading && !video.seeking && onDemand() && video.readyState >= 2 && video.videoWidth > 0;
+    const nextAction = mountSystemNext(confirm => ownsVideo() && !host.hidden && !host.classList.contains("hidden") &&
+      !mini?.active() && ready() &&
       !video.srcObject && !video.mediaKeys && zoomOutput.local() && !remoteSound(video) &&
       !document.pictureInPictureElement && !("webkitPresentationMode" in video && video.webkitPresentationMode === "picture-in-picture") &&
       !nextButton.disabled && (!nextButton.hidden || (!!upcoming?.visible() && !upcoming.held())) &&
@@ -3373,8 +3378,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     });
     const retire = () => { nextAction.dispose(); observer?.disconnect(); };
     const profileChange = (event: Event) => retained(event) ? nextAction.refresh() : retire();
-    for (const event of ["loadstart", "emptied", "waiting"]) onMedia(event, () => { loading = true; nextAction.refresh(); });
-    for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = false; nextAction.refresh(); });
+    onMedia("emptied", () => { loading = emptied = true; nextAction.refresh(); });
+    onMedia("loadstart", () => { loading = true; nextAction.refresh(); });
+    onMedia("waiting", () => { buffering = true; nextAction.refresh(); });
+    for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = buffering = emptied = false; nextAction.refresh(); });
     for (const event of ["timeupdate", "durationchange", "play", "pause", "ended", "error", "seeking", "seeked",
       "enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged", "webkitcurrentplaybacktargetiswirelesschanged"]) {
       onMedia(event, nextAction.refresh);
@@ -3429,7 +3436,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (stations) renderChannels();
     },
     problemFailed() { problem?.mediaFailed(); },
-    refreshRecovery: renderPlay,
+    refreshRecovery: () => { renderPlay(); systemNext?.refresh(); },
     reviewFailure(leave) { return problem?.reviewFailure(leave) ?? false; },
     setHls(next: Hls | null) {
       if (next !== hls) {

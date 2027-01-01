@@ -1,5 +1,5 @@
 import type { Addon } from "./types";
-import { profileLabelsOnly, viewerRefresh } from "./viewerLocal";
+import { preservesProfileRoster, viewerRefresh } from "./viewerLocal";
 import { LIVE_LOCKS_KEY } from "./liveLocks";
 import { searchChoices, searchStorageChanged } from "./addonSearch";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
@@ -20,10 +20,10 @@ if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:profile-changed", refresh.changed);
   window.addEventListener?.("vortx:addons-changed", refresh.changed);
   window.addEventListener?.("storage", event => {
-    if (profileLabelsOnly(event)) return;
+    if (preservesProfileRoster(event)) return;
     const { key } = event;
     if (affectsAddonOrder(key)) {
-      generation++;
+      refresh.changed(event);
       searchStorageChanged(null);
     } else searchStorageChanged(key);
   });

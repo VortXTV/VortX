@@ -406,6 +406,14 @@ input:focus-visible {
   flex-direction: column;
   gap: 1.75rem;
 }
+.home-refresh .board {
+  min-height: var(--previous-board-height);
+  overflow-anchor: none;
+}
+.home-refresh .board .featured[hidden] {
+  display: block;
+  visibility: hidden;
+}
 .rail-section.rail-empty {
   display: none;
 }

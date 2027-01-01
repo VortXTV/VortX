@@ -1676,6 +1676,49 @@ test("Live opens the lineup for a guest created in another tab without replacing
   assert.equal(saved.has("vortx.live.numbers.third"), true);
 });
 
+for (const change of ["profile", "installation", "replace viewer", "duplicate", "replace source", "bad roster", "switch back"]) {
+  test("a second tab can append to a roster without adopting the playing episode: " + change, async t => {
+    const { addonOrder, captureMetadataScope } = await import("./addonOrder.ts");
+    const { viewerLocal } = await import("./viewerLocal.ts");
+    const before = new Map([installed,rosterKey,selected].map(k => [k,saved.get(k)]));
+    t.after(() => {
+      for (const [key,value] of before) saved.set(key,value);
+      window.dispatchEvent(new Event("vortx:profile-changed"));
+      window.dispatchEvent(new Event("vortx:addons-changed"));
+    });
+    const order = addonOrder(base,"stream");
+    const held = order.retainStream(B.transportUrl);
+    const metadata = captureMetadataScope([A.transportUrl,B.transportUrl]);
+    const viewer = viewerLocal("up-next");
+    assert.ok(held() && metadata() && viewer?.current());
+    const set = (key,value) => {
+      const oldValue = saved.get(key);
+      saved.set(key,value);
+      window.dispatchEvent(Object.assign(new Event("storage"),{key,oldValue,newValue:value}));
+    };
+    const add = make("New");
+    const rows = JSON.parse(saved.get(rosterKey));
+    if (change === "profile") set(rosterKey,JSON.stringify([...rows,{id:"three",name:"New",look:{}}]));
+    if (change === "installation") set(installed,JSON.stringify([...base,add].map(a => a.transportUrl)));
+    if (change === "replace viewer") set(rosterKey,JSON.stringify([{...rows[0],kids:true},rows[1]]));
+    if (change === "duplicate") set(rosterKey,JSON.stringify([...rows,rows[0]]));
+    if (change === "bad roster") set(rosterKey,"[]");
+    if (change === "switch back") { set(selected,"two"); set(selected,"one"); }
+    if (change === "replace source") {
+      set(installed,JSON.stringify([A.transportUrl,C.transportUrl]));
+      set(installed,before.get(installed));
+    }
+    const keep = change === "profile" || change === "installation";
+    if (keep) {
+      addonOrder(change === "profile" ? base : [...base,add],"stream");
+      assert.equal(order.retainStream(add.transportUrl)(),false,"the old press cannot use the new installation");
+    }
+    assert.equal(held(),keep,"watched installation");
+    assert.equal(metadata(),keep,"current catalogue");
+    if (change !== "replace source") assert.equal(viewer.current(),keep,"active viewer");
+  });
+}
+
 test("guest orders stay independent on reload with opaque installation IDs, keyboard focus and per-task reset", () => {
   const original = saved.get(installed);
   show();

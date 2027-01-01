@@ -779,7 +779,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
   let nearEnd: { at: number; duration: number } | null = null;
   const coverage = admitted.movieEnd ? desktopMovieCoverage() : null;
-  let seekRevision = 0;
+  let seekRevision = 0, confirmedSeek = false;
   let seeksPending = 0;
   let previousSample: number | undefined;
   type EpisodeTime = { seconds: number; duration: number; at: number };
@@ -814,7 +814,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     } else seekLanding = null;
     nearEnd = null;
     coverage?.interrupt();
-    seekRevision++;
+    const revision = ++seekRevision;
+    confirmedSeek = false;
     intro?.clear();
     episodeClock = null;
     upcoming?.clear();
@@ -827,7 +828,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     let moved = false;
     try {
       moved = await action();
-      if (moved) awaitingResume = false;
+      if (moved && seekRevision === revision) {
+        awaitingResume = false;
+        confirmedSeek = true;
+      }
       return moved;
     } finally {
       if (!moved) seekLanding = null;
@@ -1161,6 +1165,8 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     if (!sessionBound || requestedNext) return;
     seekLanding = null;
     if (awaitingResume && position.seconds < initialTime - 0.25) return;
+    const landed = confirmedSeek;
+    confirmedSeek = false;
     awaitingResume = false;
     episodeClock = { ...position, at: playingTime() };
     intro?.progress({ ...progress, paused });
@@ -1198,7 +1204,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       nearEnd = { at: performance.now(), duration: position.duration };
     } else {
       nearEnd = null;
-      if (item && !live && !options.providerBound) recordProgress(item, position.seconds, position.duration, admitted, undefined, options.nextAfterFinish);
+      if (item && !live && !options.providerBound) recordProgress(item, position.seconds, position.duration, admitted, undefined, options.nextAfterFinish, landed);
     }
   }).then(off => {
     if (ownsMonitor()) unlisten = off;
@@ -1283,8 +1289,10 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // mpv can confirm EOF after buffering without sending a final position while seeking.
     // Give a jump into the last step more time. A real sample or a missed status retires it.
     const tail = seekLanding ? seekLanding.duration - seekLanding.seconds : 0;
+    // Compare the inclusive deadline in microseconds. A fractional clock origin
+    // can otherwise put an exact 60-second interval just above 60,000 ms.
     const seekEnd = status.reason === "eof" && seekLanding !== null && elapsed >= 0 &&
-      (tail <= SEEK_STEP_SECONDS ? elapsed <= 60_000 : elapsed < MAX_PROGRESS_AGE_MS) &&
+      (tail <= SEEK_STEP_SECONDS ? Math.round(elapsed * 1000) <= 60_000_000 : elapsed < MAX_PROGRESS_AGE_MS) &&
       tail * 1000 <= elapsed + STATUS_POLL_MS;
     const automatic = (finished || seekEnd) && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
       (options.upNext?.automatic() ?? true);
