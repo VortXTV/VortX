@@ -17,6 +17,14 @@ struct PlaybackMutationTarget: Equatable {
     var entry: Int64 = 1
     var track: Int? = 1
     var seconds = 0.6
+    private var globalDelay = 0.0
+    private var fileScoped = false
+
+    func open(delay: Double?) {
+        activeLoadToken = PlayerLoadToken()
+        fileScoped = delay != nil
+        seconds = delay ?? globalDelay
+    }
     var writes = [Double]()
 
     func audioDelayReading(for load: PlayerLoadToken) -> (entry: Int64, track: Int, seconds: Double)? {
@@ -27,6 +35,7 @@ struct PlaybackMutationTarget: Equatable {
     func setAudioDelay(_ seconds: Double) {
         writes.append(seconds)
         self.seconds = seconds
+        if !fileScoped { globalDelay = seconds }
     }
 }
 
@@ -183,7 +192,7 @@ struct PlaybackMutationTarget: Equatable {
         precondition(!saveButton.isCurrent(player: player, viewer: viewer, core: core, revision: 2))
         precondition(saveButton.issue(.later, player: player, viewer: viewer, core: core, revision: 1))
         precondition(!saveButton.isCurrent(player: player, viewer: viewer, core: core, revision: 1))
-        sound.adjusted(-0.1, session: episode, load: player.activeLoadToken)
+        sound.adjusted(-0.1, session: episode, load: player.activeLoadToken, overSaved: true)
         player.activeLoadToken = PlayerLoadToken()
         player.seconds = 0
         apply(episode, saved: -0.2)
@@ -191,7 +200,7 @@ struct PlaybackMutationTarget: Equatable {
         player.activeLoadToken = PlayerLoadToken()
         apply(next, saved: -0.2)
         precondition(player.writes == [-0.2, -0.1, -0.1, -0.2])
-        sound.adjusted(0, session: next, load: player.activeLoadToken)
+        sound.adjusted(0, session: next, load: player.activeLoadToken, overSaved: true)
         player.activeLoadToken = PlayerLoadToken()
         apply(next, saved: -0.2)
         precondition(player.seconds == 0)
@@ -212,6 +221,40 @@ struct PlaybackMutationTarget: Equatable {
         precondition(PlayerAudioDelaySession.fileOptions("start=127.250,alang=en", seconds: 0.2) ==
                      "start=127.250,alang=en,audio-delay=0.20")
         precondition(PlayerAudioDelaySession.fileOptions("start=0.000", seconds: 0) == "start=0.000,audio-delay=0.00")
+        // A runtime change on an unscoped mpv file can survive later file-scoped loads.
+        let hot = PlayerAudioDelaySession()
+        let reused = MPVMetalViewController()
+        func openOn(_ output: String, _ session: String, _ saved: Double?, changeOnly: Bool = false) {
+            hot.observeOutput(output)
+            if !changeOnly { reused.open(delay: hot.opening(saved, session: session)) }
+            hot.recall(saved, session: session, load: reused.activeLoadToken!, player: reused,
+                       viewer: viewer, core: core, revision: 1)
+        }
+        openOn("TV", episode, nil)
+        openOn("speaker", episode, -0.2, changeOnly: true)
+        precondition(reused.seconds == -0.2)
+        openOn("speaker", next, -0.2)
+        openOn("TV", next, nil, changeOnly: true)
+        precondition(reused.seconds == 0)
+        openOn("TV", "three", nil)
+        precondition(reused.seconds == 0, "an old mpv global must not return on a later episode")
+
+        let fileForTemporary = PlayerLoadToken()
+        let untuned = PlayerAudioDelaySession()
+        untuned.observeOutput("TV")
+        untuned.adjusted(0.4, session: episode, load: fileForTemporary, overSaved: false)
+        untuned.observeOutput("Headphones")
+        precondition(untuned.opening(nil, session: episode) == 0.4, "an ordinary adjustment follows untuned outputs")
+        precondition(untuned.opening(0, session: episode) == 0, "a saved zero is a calibrated output")
+        precondition(untuned.opening(-0.3, session: episode) == -0.3)
+        untuned.observeOutput("TV")
+        player.activeLoadToken = fileForTemporary
+        untuned.recall(0.4, session: episode, load: fileForTemporary, player: player, viewer: viewer, core: core, revision: 1)
+        untuned.observeOutput("Headphones")
+        precondition(untuned.opening(nil, session: episode) == 0, "saving during playback binds a correction to that speaker")
+        untuned.observeOutput("TV")
+        precondition(untuned.opening(0.4, session: episode) == 0.4)
+
         let start = PlayerAudioDelaySession()
         start.observeOutput("speaker A")
         precondition(start.opening(nil, session: episode) == nil, "an untouched player keeps its options")
@@ -225,7 +268,7 @@ struct PlaybackMutationTarget: Equatable {
         let prior = player.writes.count
         observe(-0.3)
         precondition(!start.needsRecall(file) && player.writes.count == prior, "opening already applied the saved offset")
-        start.adjusted(-0.1, session: episode, load: file)
+        start.adjusted(-0.1, session: episode, load: file, overSaved: true)
         player.seconds = -0.1
         start.observeOutput(nil)
         precondition(start.matchesOutput("speaker A") && !start.matchesOutput("TV"))
@@ -248,8 +291,15 @@ struct PlaybackMutationTarget: Equatable {
         precondition(player.seconds == 0.2)
         start.observeOutput("speaker A")
         observe(-0.3)
-        precondition(player.seconds == -0.3, "a one-off edit doesn't travel between outputs")
-        start.adjusted(-0.3, session: episode, load: file)
+        precondition(player.seconds == -0.1, "returning to the original speaker restores this episode's correction")
+        start.observeOutput("speaker B")
+        start.adjusted(0.4, session: episode, load: file, overSaved: true)
+        start.observeOutput("speaker A")
+        precondition(start.opening(-0.3, session: episode) == -0.1)
+        start.observeOutput("speaker B")
+        precondition(start.opening(0.2, session: episode) == 0.4, "a retry keeps each output separate")
+        start.observeOutput("speaker A")
+        start.adjusted(-0.3, session: episode, load: file, overSaved: true)
         start.restoreDefault()
         precondition(start.needsRecall(file), "the active file must inherit again")
         observe(0.2)
@@ -257,6 +307,14 @@ struct PlaybackMutationTarget: Equatable {
         start.restoreDefault()
         observe(nil)
         precondition(player.seconds == 0, "clearing the last saved correction restores neutral timing")
+        start.observeOutput("speaker B")
+        observe(0.2)
+        precondition(player.seconds == 0.4, "clearing A leaves B alone")
+        let newLoad = PlayerLoadToken()
+        player.activeLoadToken = newLoad
+        start.recall(0.2, session: next, load: newLoad, player: player, viewer: viewer, core: core, revision: 1)
+        precondition(player.seconds == 0.2 && start.opening(0.2, session: next) == 0.2)
+        player.activeLoadToken = file
         let late = PlayerAudioDelaySession()
         player.track = nil
         precondition(!late.canRecall(file, player: player, now: 10))
@@ -269,7 +327,7 @@ struct PlaybackMutationTarget: Equatable {
         precondition(late.opening(-0.2, session: episode) == -0.2, "use the route at engine admission")
         late.recall(-0.2, session: episode, load: file, player: player, viewer: viewer, core: core, revision: 1)
         precondition(!late.canRecall(file, player: player, now: 12) && player.seconds == -0.2)
-        late.adjusted(0.3, session: episode, load: file)
+        late.adjusted(0.3, session: episode, load: file, overSaved: true)
         let nextLoad = PlayerLoadToken()
         player.activeLoadToken = nextLoad
         late.recall(-0.2, session: episode, load: nextLoad, player: player, viewer: viewer, core: core, revision: 1)

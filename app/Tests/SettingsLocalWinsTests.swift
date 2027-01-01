@@ -18,6 +18,8 @@
 //     plutil -create xml1 "$out/Info.plist"
 //     plutil -insert CFBundleIdentifier -string "$test_id" "$out/Info.plist"
 //     node scripts/extract-subtitle-proof-hosts.cjs "$PWD" full-shells "$out/ProofHosts.swift" >"$out/proofs.json"
+//     sed -n '/^enum ExternalSyncToggle {$/,/^}$/p' app/SourcesShared/ExternalScrobbleProvider.swift >"$out/Tracker.swift"
+//     sed -n '1,/^}$/p' app/SourcesShared/ExternalSyncToggleSync.swift >>"$out/Tracker.swift"
 //     xcrun swiftc -swift-version 5 -parse-as-library -j 1 -num-threads 1 -whole-module-optimization \
 //         -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$out/Info.plist" \
 //         app/SourcesShared/SettingsDirtyKeys.swift \
@@ -28,7 +30,7 @@
 //         app/SourcesShared/SettingsBackup.swift \
 //         app/SourcesShared/CredentialScope.swift \
 //         app/SourcesShared/Keychain.swift \
-//         "$out/ProofHosts.swift" app/Tests/SettingsLocalWinsTests.swift -o "$out/checks"
+//         "$out/Tracker.swift" "$out/ProofHosts.swift" app/Tests/SettingsLocalWinsTests.swift -o "$out/checks"
 //     VORTX_SETTINGS_TEST_BUNDLE_ID="$test_id" "$out/checks"
 //
 // The stubs below SHADOW the real app types of the same name (exactly as SettingsBackupSecretsTests notes):
@@ -96,6 +98,14 @@ func testValuesEqual() {
 // MARK: - 2. SettingsDirtyKeys: the differ (only USER-facing syncable keys are tracked)
 
 func testDifferTracksOnlySyncableChanges() {
+    let speaker = "vortx.outputDelay.v1.speaker"
+    let delays = [speaker: 2, "vortx.audio.savedPreset.\(UUID()).sound.v1." + speaker: -1]
+    expect(delays.keys.allSatisfy { !SettingsBackup.isSyncable($0) }, "speaker delays stay on this device")
+    expect(SettingsBackup.fileDomain(delays, badgeOwnerPrefix: nil).isEmpty, "speaker delays stay out of backups")
+    for (before, after) in [([:], delays), (delays, [:])] {
+        expect(SettingsDirtyKeys.changedSyncableKeys(from: before, to: after,
+               isSyncable: SettingsBackup.isSyncable).isEmpty, "saving or clearing a delay cannot queue a settings push")
+    }
     for key in ["vortx.local.addonSearch.v1.opaque", "vortx.local.searchRecents.v1.opaque",
                 "stremiox.searchHistory.default", "stremiox.searchHistory." + UUID().uuidString] {
         expect(!SettingsBackup.isSyncable(key), "search consent and recents stay out of account sync")

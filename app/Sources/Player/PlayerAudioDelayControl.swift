@@ -99,11 +99,15 @@ struct PlayerAudioDelayControl {
 @MainActor
 final class PlayerAudioDelaySession {
     private var applied: PlayerLoadToken?
-    private var manual: (session: String, seconds: Double)?
+    private var manualSession: String?
+    // A normal one-off adjustment still follows the episode between untuned
+    // outputs. A saved value (even zero) and edits on it belong to one output.
+    private var temporary: (origin: String?, seconds: Double)?
+    private var manual: [String?: Double] = [:]
     private var hasOffset = false
-    // Changing a pristine mpv instance by hand can change its global option.
-    // Keep writing a per-file zero after this, even after a successful reset.
-    private var touchedByHand = false
+    // A runtime write on a file opened without audio-delay may change mpv's
+    // global option. Later files need an explicit zero even after a scoped reset.
+    private var wroteAtRuntime = false
 
     private var output: String?
     private var lastProbe: (load: PlayerLoadToken, time: TimeInterval)?
@@ -131,39 +135,59 @@ final class PlayerAudioDelaySession {
         // An empty route during a display mode change is not a new speaker.
         guard let key, output != key else { return }
         output = key
-        restoreDefault()
+        applied = nil
+        lastProbe = nil
     }
 
     /// A pending episode still shares the old session ID until its first
     /// accepted frame. Do not copy its manual adjustment to the next file,
     /// or lose it if the viewer cancels that switch.
     func opening(_ saved: Double?, session: String?) -> Double? {
-        let next = !replayingEpisode && session == manual?.session ? manual?.seconds ?? saved : saved
+        let canCarry = !replayingEpisode && session == manualSession
+        let correction = manual[output] ?? (temporary?.origin == output || saved == nil ? temporary?.seconds : nil)
+        let next = canCarry ? correction ?? saved : saved
         if let next, next != 0 { hasOffset = true }
-        return next ?? (hasOffset || touchedByHand ? 0 : nil)
+        return next ?? (hasOffset || wroteAtRuntime ? 0 : nil)
+    }
+
+    func didSave(_ seconds: Double) {
+        manual[output] = seconds
+        temporary = nil
     }
 
     /// A clear from the player also restores the inherited value on this file.
     func restoreDefault() {
         applied = nil
-        manual = nil
+        manual[output] = nil
+        temporary = nil
         lastProbe = nil
     }
 
     func needsRecall(_ load: PlayerLoadToken) -> Bool { applied != load }
 
-    func adjusted(_ seconds: Double, session: String, load: PlayerLoadToken?) {
-        touchedByHand = true
-        manual = (session, seconds)
+    private func useSession(_ session: String) {
+        guard session != manualSession else { return }
+        manualSession = session
+        manual.removeAll()
+        temporary = nil
+    }
+
+    func adjusted(_ seconds: Double, session: String, load: PlayerLoadToken?, overSaved: Bool) {
+        useSession(session)
+        wroteAtRuntime = true
+        if overSaved { manual[output] = seconds }
+        else { temporary = (output, seconds) }
         applied = load
         hasOffset = seconds != 0
     }
 
     func recall(_ saved: Double?, session: String, load: PlayerLoadToken, player: any PlayerEngine,
                  viewer: PlaybackMutationTarget, core: CoreBridge, revision: UInt64) {
-        guard needsRecall(load), player.activeLoadToken == load else { return }
-        if manual?.session != session { manual = nil }
-        let desired = manual?.seconds ?? saved
+        guard player.activeLoadToken == load else { return }
+        useSession(session)
+        if saved != nil, let temporary, temporary.origin == output { didSave(temporary.seconds) }
+        guard needsRecall(load) else { return }
+        let desired = manual[output] ?? saved ?? temporary?.seconds
         // libmpv may keep the previous file's offset on the next file. Leave a
         // fresh engine untouched when the viewer has never opted in.
         guard desired != nil || hasOffset else { applied = load; return }
@@ -179,6 +203,7 @@ final class PlayerAudioDelaySession {
               viewer.stillOwnsCurrentContext(core: core),
               edit.seconds == seconds || edit.restore(seconds, player: player, viewer: viewer, core: core,
                                                       revision: revision, current: { true }) else { return }
+        if edit.seconds != seconds { wroteAtRuntime = true }
         applied = load
         hasOffset = seconds != 0
     }

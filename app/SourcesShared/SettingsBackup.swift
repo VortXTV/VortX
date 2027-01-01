@@ -235,8 +235,8 @@ enum SettingsBackup {
         "vortx.streams.savedQuickFilters.",
         // Pattern consent and exceptions belong to this device and viewer, even on file restore.
         "vortx.streams.sourceLimits.",
-        // Explicitly saved sound preset for a profile on this device only.
-        "vortx.audio.savedPreset.",
+        // Profile sound presets and shared speaker timing belong to this device.
+        "vortx.audio.savedPreset.", "vortx.outputDelay.",
         "vortx.preferAddonSDH.", "vortx.local.trackOptions.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.episodeEnd.v1.",
