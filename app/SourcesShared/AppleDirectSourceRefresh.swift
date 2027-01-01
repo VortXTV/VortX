@@ -56,6 +56,16 @@ struct AppleDirectSourceRefresh: Sendable {
         }
     }
 
+    /// What is being looked for in place of a dead link. A late error of that link changes nothing meanwhile.
+    struct Search {
+        let load: PlayerLoadToken
+        /// Why the add-on is asked for a fresh link. Nil while a copy is looked for.
+        var reason: String?
+        var timedOut: String?
+        /// The file could still run and was stopped for the search, so a late picture of it does not count.
+        var isParked = false
+    }
+
     let mediaType: String
     let libraryID: String
     let videoID: String

@@ -99,10 +99,10 @@ enum AppleCWSourceChoiceTests {
     private static func copies(_ check: (Bool, String) -> Void) {
         let base = "https://addon.invalid/a", profile = "p", token = PlaybackInstallation.token(for: base, profile: profile)!
         func copy(of row: CoreStream, _ rows: [CoreStream], movie: Bool = false, heard: String? = "en", height: Int = 1080,
-                  from addon: String = "A") -> CoreStream? {
+                  from addon: String = "A", titled title: String = "Example") -> CoreStream? {
             final class Box: @unchecked Sendable { var row: CoreStream? }
             let box = Box(), ended = AppleCWSourceChoice.Ended(
-                row: row, title: "Example", episodeTitle: movie ? nil : "The Second One",
+                row: row, title: title, episodeTitle: movie ? nil : "The Second One",
                 episode: movie ? nil : .init(id: "tt1:1:2", season: 1, episode: 2), profile: profile, installation: token,
                 language: heard, height: height, pin: nil)
             var done = false
@@ -144,6 +144,101 @@ enum AppleCWSourceChoiceTests {
         check(copy(of: film, [file("Example.2020.480p.DVDRip.x264-NTb.mkv", label: "[RD+] 480p")], movie: true) == nil, "a film never gets smaller")
         let bare = stream(["name": "Example", "url": "https://cdn.invalid/one.mkv"]), tall = file("Example.2020.1080p.WEB-DL-NTb.mkv")
         check(copy(of: bare, [file("Example.2020.720p.WEB-DL-NTb.mkv", label: "[RD+] 720p"), tall], movie: true) == tall, "a file without a label keeps the height of its picture")
+        copiesStayThere({ copy(of: $0, $1, movie: $2, heard: $3, height: $4, titled: $5) }, check)
+    }
+
+    private typealias Copy = (CoreStream, [CoreStream], Bool, String?, Int, String) -> CoreStream?
+
+    /// A copy takes over in the middle of a file. It may not turn into another language, another title or a smaller picture.
+    private static func copiesStayThere(_ copy: Copy, _ check: (Bool, String) -> Void) {
+        let giga: Int64 = 1_000_000_000
+        func at(_ host: String, _ name: String, group: String? = "a|1080p", label: String = "[RD+] 1080p", size: Int64? = nil) -> CoreStream {
+            var hints: [String: Any] = ["filename": name]
+            hints["bingeGroup"] = group
+            hints["videoSize"] = size
+            return stream(["name": label, "behaviorHints": hints, "url": "https://\(host).invalid/\(abs(name.hashValue))"])
+        }
+        func series(_ row: CoreStream, _ rows: [CoreStream], heard: String? = "en", height: Int = 1080) -> CoreStream? { copy(row, rows, false, heard, height, "Example") }
+        func film(_ row: CoreStream, _ rows: [CoreStream], heard: String? = "en", titled title: String = "Example") -> CoreStream? { copy(row, rows, true, heard, 1080, title) }
+
+        // The language. A file that is named after it goes on in one that is named after it too, whatever its group.
+        for (kind, name) in [(false, "Example.S01E02"), (true, "Example.2020")] {
+            func pick(_ row: CoreStream, _ rows: [CoreStream]) -> CoreStream? { kind ? film(row, rows, heard: "it") : series(row, rows, heard: "it") }
+            let watched = file("\(name).iTALiAN.1080p.WEB-DL.H.264-MeM.mkv", group: "a|w")
+            let plain = file("\(name).1080p.WEB-DL.H.264-FLUX.mkv", group: "a|w"), far = file("\(name).iTALiAN.1080p.BluRay.x264-NovaRip.mkv", group: "a|b")
+            let dual = file("\(name).iTA.ENG.1080p.WEB-DL.x264-NovaRip.mkv", group: "a|w")
+            check(pick(watched, [plain, far]) == far, "\(name): the heard language in another group before an unlabelled file")
+            check(pick(watched, [plain, dual]) == dual, "\(name): also when it is one of two")
+            check(pick(dual, [plain, far]) == far, "\(name): also after a file with two")
+            check(pick(watched, [plain]) == plain, "\(name): an unlabelled file when nothing else is there")
+            let own = file("\(name).REPACK.1080p.WEB-DL.H.264-MeM.mkv", group: "a|w")
+            check(pick(watched, [far, own]) == own, "\(name): the watched team before every other team")
+            let again = file("\(name).iTALiAN.1080p.WEB-DL.H.264-MeM.mkv", group: "a|w", path: "again")
+            check(pick(watched, [own, far, again]) == again, "\(name): the same file before everything")
+        }
+
+        // The title.
+        let show = at("one", "Example.S01E02.1080p.WEB-DL.H.264-NTb.mkv", size: 2 * giga), right = at("one", "Example.S01E02.1080p.WEB-DL.H.264-FLUX.mkv", size: 2 * giga)
+        let wrong = at("one", "Different.Show.S01E02.1080p.WEB-DL.H.264-NTb.mkv", size: 2 * giga)
+        check(series(show, [wrong, right]) == right, "the right show from another team")
+        check(series(show, [wrong]) == nil, "never another show once the name is known")
+        let foreign = at("one", "Das.Beispiel.S01E02.1080p.WEB-DL.H.264-NTb.mkv")
+        check(series(foreign, [right]) == right, "a translated name may go on under the title of the catalogue")
+        check(series(foreign, [at("one", "Das.Beispiel.S01E02.1080p.WEB-DL.H.264-FLUX.mkv")]) != nil, "and under the same translated name")
+        check(series(foreign, [at("one", "El.Ejemplo.S01E02.1080p.WEB-DL.H.264-FLUX.mkv")]) != nil, "a third spelling is the last resort, as in a press")
+        let movie = at("one", "Example.2020.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga)
+        let goal = at("one", "Example.2020.1080p.WEB-DL.x264-FLUX.mkv", group: "b", size: 8 * giga)
+        for (name, size) in [("Example.2.2022.1080p.BluRay.x264-NTb.mkv", 10), ("Different.Movie.2020.1080p.BluRay.x264-NTb.mkv", 10), ("Example.1987.1080p.BluRay.x264-NTb.mkv", 10),
+                             ("Example.2020.Extras.1080p.BluRay.x264-NTb.mkv", 1), ("Example.2020.Bonus.1080p.BluRay.x264-NTb.mkv", 1), ("Example.2020.Featurette.1080p.BluRay.x264-NTb.mkv", 1),
+                             ("Example.Trailer.1080p.WEB-DL.x264-NTb.mkv", 0), ("Example.Part.Two.2020.1080p.BluRay.x264-NTb.mkv", 10)] {
+            let bad = at("one", name, group: "a", size: max(Int64(size) * giga, 60_000_000))
+            check(film(movie, [bad, goal]) == goal, "the watched film before \(name)")
+            check((film(movie, [bad]) == nil) != name.contains("Part.Two"), "nothing else than the watched film: \(name)")
+        }
+        for name in ["Example.2021.1080p.BluRay.x264-NTb.mkv", "The.Example.2020.1080p.BluRay.x264-NTb.mkv", "Example.(2020).REMASTERED.1080p.BluRay.x264-NTb.mkv",
+                     "Example.2020.EXTENDED.1080p.BluRay.x264-NTb.mkv", "folder/Example 2020 1080p BluRay x264-NTb.mkv", "Example-1080p-BluRay-x264-NTb.mkv"] {
+            let good = at("one", name, group: "a", size: 9 * giga)
+            check(film(movie, [goal, good]) == good, "another spelling of the watched film: \(name)")
+        }
+        let translated = at("one", "Das.Beispiel.2020.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga)
+        check(film(translated, [goal]) == goal, "a film with a translated name goes on under the title of the catalogue")
+        check(film(translated, [goal, at("one", "Das.Beispiel.2020.PROPER.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga)])?.behaviorHints?.filename?.hasPrefix("Das") == true,
+              "and under its own name first")
+        let number = at("one", "1917.1080p.BluRay.x264-NTb.mkv", group: "a"), numbered = at("one", "1917.2019.1080p.WEB-DL.x264-FLUX.mkv", group: "a")
+        let blade = at("one", "Example.2049.2017.1080p.BluRay.x264-NTb.mkv", group: "a"), short = at("one", "Example.2049.1080p.WEB-DL.x264-NTb.mkv", group: "a")
+        check(film(blade, [short], titled: "Example 2049") == short && film(short, [blade], titled: "Example 2049") == blade, "a year in the title")
+        check(film(number, [at("one", "1918.2020.1080p.BluRay.x264-NTb.mkv", group: "a"), numbered]) == numbered, "a title that is a number")
+
+        // The height, wherever it is written.
+        for (label, name, text) in [("Addon 1080p", nil as String?, "Example S01E02 720p WEB-DL"), ("Addon 1080p", nil, "Example.S01E02.720p.WEB-DL.H.264-NTb"),
+                                    ("Addon 4K", nil, "Example S01E02 480p"), ("Addon 1080p", "Example.S01E02.mkv", "720p x264"), ("Addon HD 1080", "Example.S01E02.mkv", "SD 576p")] {
+            var fields: [String: Any] = ["name": label, "description": text, "url": "https://one.invalid/low"]
+            fields["behaviorHints"] = ["filename": name, "bingeGroup": "a|1080p"].compactMapValues { $0 }
+            check(series(show, [stream(fields)]) == nil, "never smaller, also when only the text says it: \(label) / \(text)")
+        }
+        let high = at("one", "Example.S01E02.2160p.WEB-DL.H.265-FLUX.mkv", group: "a|4k", label: "[RD+] 4k")
+        check(series(show, [high]) == high, "a higher one when nothing else is there")
+        let unnamed = at("one", "Example.S01E02.WEB-DL.H.265-NTb.mkv", label: "[RD+]"), low = at("one", "Example.S01E02.480p.WEB-DL.H.264-NTb.mkv", label: "[RD+] 480p")
+        check(series(unnamed, [low], height: 2160) == nil, "a file without a label is measured by its picture")
+
+        // The service. Only a mark of its own says that another one holds the file.
+        let service = at("one", "Example.S01E02.1080p.WEB-DL.H.264-NTb.mkv", label: "[RD+] 1080p")
+        for (label, opens) in [("[TB+] 1080p", true), ("⚡ TorBox 1080p", true), ("[TB] 1080p", false), ("TorBox 1080p", false), ("[RD] 1080p", true), ("1080p", true)] {
+            let row = at("one", "Example.S01E02.1080p.WEB-DL.H.264-NTb.mkv", label: label, size: giga)
+            check((series(service, [row]) != nil) == opens, "a file of the watched team labelled \(label)")
+        }
+        check(series(service, [at("one", "Example.S01E02.1080p.WEB-DL.H.264-FLUX.mkv", label: "1080p")]) == nil, "another team says which service holds its file")
+
+        // A child stays with the watched series and team. Another team may not bring in another host.
+        ProfileStore.kids = true
+        defer { ProfileStore.kids = false }
+        let moved = at("two", "Example.S01E02.1080p.WEB-DL.H.264-NTb.mkv"), stranger = at("two", "Example.S01E02.1080p.WEB-DL.H.264-FLUX.mkv")
+        check(series(show, [stranger, moved]) == moved, "a child goes on with the watched file from another host")
+        check(series(show, [stranger]) == nil, "but not with another team from there")
+        check(series(show, [right]) == right, "another team from the same host")
+        check(series(show, [wrong]) == nil && series(foreign, [wrong]) == nil, "never another show for a child")
+        check(series(show, [at("two", "Different.Show.S01E02.1080p.WEB-DL.H.264-NTb.mkv")]) == nil, "nor from another host")
+        check(film(movie, [at("two", "Different.Movie.2020.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga)]) == nil, "never another film for a child")
     }
 
     /// Only names that read like a language are taken out of the rows. That may never change an answer.

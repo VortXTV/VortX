@@ -29,8 +29,15 @@ struct Pending { var issued = false; var debridRef: Ref?; var selectionReceipt: 
 struct Ref { var nativeUsenetLease: Lease? }; struct Lease { var isClosed = false }
 struct Target { @MainActor func stillOwnsCurrentContext(core: Core) -> Bool { true } }
 struct Clock { var isPaused = false }
-@MainActor final class Engine { var activeLoadToken: PlayerLoadToken? }
-@MainActor struct Coordinator { var player: Engine? = Engine() }
+@MainActor class Engine { var activeLoadToken: PlayerLoadToken?, stopped = false; func pause() { stopped = true } }
+@MainActor final class MPVMetalViewController: Engine {
+    func parkAfterTerminalFailure(owner: PlayerLoadToken) { stopped = true }
+    func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) { stopped = true }
+}
+@MainActor struct Coordinator { var player: Engine? = MPVMetalViewController() }
+struct SeekEOFRecoveryExhaustion { var target = 1200.0, duration = 2400.0 }
+enum TerminalAction { case handleCommitted, ignored }; enum TerminalKind { case error }
+enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: Int) -> Int? { height > 0 ? height : nil } }
 @MainActor func withAnimation(_ body: () -> Void) { body() }
 
 @MainActor class PlayerBase {
@@ -43,6 +50,12 @@ struct Clock { var isPaused = false }
     var directSourceRefresh = AppleDirectSourceRefresh.Budget(), firstFrameRenderedAt: TimeInterval?
     var episodeSwitchGeneration = 0, sourceSwitchGeneration = 0, resumeRetryGeneration = 0, sourcePin: Int?, mountedInstallation: String?
     var resumeSeconds: Double?, resumeIsMidPlayRecovery = false, midPlayFailureResume: Double?, currentTime = 0.0
+    var videoWidth = 0, videoHeight = 0, deadLinkSearch: AppleDirectSourceRefresh.Search?, watchedFile: (row: CoreStream, height: Int)?
+    /// What the chooser was given to measure a copy by, and the language each copy was asked to go on in.
+    var measured: [String] = [], heard: [Int?] = []
+    var inFlightSeekTarget: Double?, sourceResolutionTask: Task<Void, Never>?, recoveryDeadline: Task<Void, Never>?, trailerStopsEarly = false
+    var isPaused = false, scrubbing = false, switchingEpisode = false, lastSaved = 0.0, lastReported = 0.0, suppressedResumeFloor: Double?
+    var failedResumeSeekRetry: (PlayerLoadToken, Double)?, abandonedResumeRecovery: Int?
     var pendingAudioReapply: Int?, pendingSubtitleReapply: Int?, userPickedSubtitle = false
     var loadTimeout: Task<Void, Never>?, avStartWatchdog: Task<Void, Never>?, avPostReplacementFirstFrameDeadline: Task<Void, Never>?
     var autoRetryTask: Task<Void, Never>?, directAVNoFrameRecovery: Int?
@@ -58,7 +71,7 @@ struct Clock { var isPaused = false }
     var currentSourceGroups: [(streams: [String], id: Int)] { [(copies + looser, 0)] }
     var leftPlayback = false, playbackExited = false, isTrailer = false, curIsTorrent = false, isLive = false, curDebridRef: Ref?
     var isTorrentPlayback: Bool { false }; var isCurrentLiveStream: Bool { false }; var recordMeta: PlaybackMeta? { curMeta }
-    let decodedQualityGateApplies = true
+    let decodedQualityGateApplies = true, effectivelyLive = false, isCurrentLiveStreamNow = false
 
     func mountedSourceRequest() -> (installation: String, request: AppleDirectSourceRefresh)? {
         guard hasLookup, BadSourceAutoRetrySetting.isEnabled() else { return nil }
@@ -72,7 +85,11 @@ struct Clock { var isPaused = false }
     }
     func recoveryResumeTarget(confirmedPositionOverride: Double? = nil) -> Double { confirmedPositionOverride ?? (hasStartedPlaying ? currentTime : resumeSeconds ?? 0) }
     func retryResumeTarget(confirmedPositionOverride: Double? = nil) -> Double { confirmedPositionOverride ?? (hasStartedPlaying ? currentTime : midPlayFailureResume ?? 0) }
-    func captureSelectedAudioChoice() -> Int? { nil }; func captureSubtitleChoice() -> Int? { nil }
+    /// The tracks go away together with the file.
+    func captureSelectedAudioChoice() -> Int? { pendingAudioReapply ?? (hasStartedPlaying ? 7 : nil) }; func captureSubtitleChoice() -> Int? { nil }
+    func terminalAction(for: PlayerLoadToken, kind: TerminalKind) -> TerminalAction { .handleCommitted }; func finishUnplayableTrailer() {}
+    func clearPostFrameResumeSeekWatchdog() {}; func cancelPostFrameResumeSeekWatchdog() {}; func stopTrailerResume(target: Double, owner: PlayerLoadToken) {}
+    func armLocalNNTPShortResume(target: Double) {}; func nudgeResume(to: Double, allowShortResume: Bool) {}
     func queueIncomingTransportIntent(paused: Bool) {}; func invalidateSubtitlePresentationForReplacement() {}; func startLoadTimeout() {}
     func hydratePendingEpisodeAfterFailure(terminal: Bool) {}; func startDeferredEpisodeSourceHydration(for: String?) {}; func srcProbe(_ s: String) {}
     func recoverTrailer(at: Double) {}; func warmUpTorrent() {}; func scheduleLiveStreamReconnect(reason: String) {}
@@ -98,12 +115,12 @@ struct Clock { var isPaused = false }
         return token
     }
     func firstFrame() {
-        hasStartedPlaying = true; directSourceRefresh.started(); firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
+        hasStartedPlaying = true; directSourceRefresh.started(); deadLinkSearch = nil; pendingAudioReapply = nil; firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
         autoRetryCount = 0; midPlayFailureResume = nil; reconnecting = false
     }
     /// The chooser has its own tests. Here it only answers a little later, as it does in the app.
     func closestCopy() async -> (row: CoreStream, base: String)? {
-        looked += 1
+        looked += 1; measured.append((watchedFile?.row.url).flatMap { URL(string: $0)?.lastPathComponent } ?? "-")
         try? await Task.sleep(for: .milliseconds(5))
         return looser.first { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString }.map { (.init(url: $0), "addon") }
     }
@@ -112,13 +129,14 @@ struct Clock { var isPaused = false }
         guard sourceHops < maxSourceHops, let next = closest?.row.url ?? copies.first(where: { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString }) else { return false }
         let at = recoveryResumeTarget(confirmedPositionOverride: resumeOverride ?? (midPlayFailureResume ?? resumeSeconds))
         if let curURL { exhaustedURLs.insert(curURL) }
+        heard.append(captureSelectedAudioChoice())
         sourceHops += 1; midPlayRecoveryCount = 0; autoRetryCount = 0; currentPickWasExplicit = false; sourceSwitchGeneration += 1
-        curURL = URL(string: next)!; curSourceStream = .init(url: next); hasStartedPlaying = false
+        curURL = URL(string: next)!; curSourceStream = .init(url: next); hasStartedPlaying = false; firstFrameRenderedAt = nil
         resumeSeconds = at; midPlayFailureResume = at
         _ = open(curURL!)
         return true
     }
-    func reload() { curSourceStream = .init(url: curURL!.absoluteString); _ = open(curURL!) }
+    func reload() { hasStartedPlaying = false; firstFrameRenderedAt = nil; curSourceStream = .init(url: curURL!.absoluteString); _ = open(curURL!) }
     func fail(_ reason: String) { fatalError("overridden") }
 }
 
@@ -132,7 +150,8 @@ struct Clock { var isPaused = false }
     @MainActor static func playing(_ link: String = a, minutes: Double = 5, answers: [String?] = [], copies: [String] = [], looser: [String] = [], alive: Set<String> = []) -> Player {
         let p = Player()
         p.curURL = URL(string: link)!; p.curSourceStream = .init(url: link); p.coordinator.player?.activeLoadToken = PlayerLoadToken()
-        p.firstFrame(); p.firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime - minutes * 60; p.currentTime = 600
+        p.videoWidth = 1920; p.videoHeight = 1080
+        p.firstFrame(); p.tick(); p.firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime - minutes * 60; p.currentTime = 600
         p.answers = answers; p.copies = copies; p.looser = looser; p.alive = alive
         return p
     }
@@ -193,13 +212,13 @@ struct Clock { var isPaused = false }
             let p = playing(answers: [nil], copies: [b], alive: [b]); p.currentPickWasExplicit = true; p.fail(dead); await settle(p)
             check(p.hasStartedPlaying && p.opened.last == "B.mkv", "picked source dies while playing: \(p.opened) \(p.ended ?? "")")
             let q = playing(answers: [nil], copies: [b], alive: [b]); q.currentPickWasExplicit = true; q.currentTime = 0
-            q.hasStartedPlaying = false; q.firstFrameRenderedAt = nil; q.fail(dead); await settle(q)
+            q.hasStartedPlaying = false; q.firstFrameRenderedAt = nil; q.watchedFile = nil; q.fail(dead); await settle(q)
             check(q.loadFailed && !q.opened.contains("B.mkv"), "picked source that never opened stays the viewer's choice: \(q.opened)")
         }
         // Continue Watching with a stored link that is dead.
         for reason in [dead, refused] {
             let p = playing(answers: [nil], copies: [b], alive: [b]); p.currentPlaybackIsResume = true; p.currentPickWasExplicit = true
-            p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.resumeSeconds = 600; p.midPlayFailureResume = 600
+            p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.watchedFile = nil; p.resumeSeconds = 600; p.midPlayFailureResume = 600
             p.fail(reason); await settle(p)
             check(p.hasStartedPlaying && p.opened.last == "B.mkv" && at(p) == 600, "stored link, \(reason): \(p.opened)")
         }
@@ -210,22 +229,91 @@ struct Clock { var isPaused = false }
         }
         // A link that never showed a picture already had its time.
         do {
-            let p = playing(answers: [nil], copies: [b], alive: [b]); p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil
+            let p = playing(answers: [nil], copies: [b], alive: [b]); p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.watchedFile = nil
             p.handleStartTimeout(); await settle(p)
             check(p.hasStartedPlaying && p.opened == ["B.mkv"], "no picture, a copy follows at once: \(p.opened)")
-            let q = playing(answers: [nil]); q.hasStartedPlaying = false; q.firstFrameRenderedAt = nil; q.handleStartTimeout(); await settle(q)
+            let q = playing(answers: [nil]); q.hasStartedPlaying = false; q.firstFrameRenderedAt = nil; q.watchedFile = nil; q.handleStartTimeout(); await settle(q)
             check(q.ended == "Timed out, the source never started.", "no picture and no copy: \(q.ended ?? "-")")
-            let r = playing(answers: [nil], alive: [a]); r.hasStartedPlaying = false; r.firstFrameRenderedAt = nil; r.aether = true
+            let r = playing(answers: [nil], alive: [a]); r.hasStartedPlaying = false; r.firstFrameRenderedAt = nil; r.watchedFile = nil; r.aether = true
             r.handleStartTimeout(); await settle(r)
             check(r.hasStartedPlaying && r.opened == ["A.mkv"], "the other engine still gets its turn: \(r.opened) \(r.ended ?? "")")
         }
         // A picked source that only starts slowly gets its extra time, also after the question.
         do {
             let p = playing(answers: [nil], copies: [b], alive: [a, b]); p.currentPickWasExplicit = true; p.hasStartedPlaying = false
-            p.firstFrameRenderedAt = nil; p.handleStartTimeout(); await settle(p)
+            p.firstFrameRenderedAt = nil; p.watchedFile = nil; p.handleStartTimeout(); await settle(p)
             check(p.hasStartedPlaying && p.opened == ["A.mkv"], "a slow picked source is opened once more: \(p.opened) \(p.ended ?? "")")
             let q = playing("https://a.example.org/Once.mkv?h=1", answers: [nil], looser: [b], alive: [b]); q.fail(dead); await settle(q)
             check(q.hasStartedPlaying && q.opened == ["B.mkv"], "one-use link, closest copy: \(q.opened) \(q.ended ?? "")")
+        }
+        // A picked source that has played goes on like any other, also when its reload shows no picture.
+        for (label, hangs) in [("fails", false), ("hangs", true)] {
+            let p = playing(answers: [nil], copies: [b], alive: [b]); p.currentPickWasExplicit = true
+            p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.midPlayFailureResume = 600; p.resumeSeconds = 600
+            if hangs { p.handleStartTimeout() } else { p.handleLoadFailure(dead) }
+            await settle(p)
+            check(p.hasStartedPlaying && p.opened.last == "B.mkv" && at(p) == 600, "a picked source whose reload \(label): \(p.opened) \(p.ended ?? "")")
+        }
+        // A refused link that has no lookup of its own is not opened again either.
+        do {
+            let p = playing(copies: [b], alive: [b]); p.mayRefreshMountedSource = false; p.fail(refused); await settle(p)
+            check(p.hasStartedPlaying && p.opened == ["B.mkv"], "refused, and nobody may be asked: \(p.opened)")
+        }
+        // While a copy is looked for, the old file changes nothing any more.
+        do {
+            let p = playing(looser: [b], alive: [b]); p.hasLookup = false; p.loadErrorMsg = "stalled"
+            check(p.awaitCopy() && p.coordinator.player?.stopped == true, "a stalling file is stopped for the search")
+            p.tick(); p.handleLoadFailure(dead); _ = p.refreshMountedSource(refused)
+            check(!p.hasStartedPlaying && p.reconnecting, "a late picture or error of it does not end the search")
+            await settle(p)
+            check(p.hasStartedPlaying && p.opened == ["B.mkv"] && p.looked == 1 && at(p) == 600, "and the copy plays: \(p.opened) looked \(p.looked)")
+        }
+        // Every further copy is measured by the file that was watched, and goes on in the language that was heard.
+        do {
+            let p = playing(answers: [nil, nil, nil], looser: [b, c], alive: [c]); p.fail(dead); await settle(p)
+            check(p.hasStartedPlaying && p.opened.last == "C.mkv" && p.measured == ["A.mkv", "A.mkv"], "measured by the watched file: \(p.measured)")
+            check(p.heard.allSatisfy { $0 == 7 } && !p.heard.isEmpty, "the heard language goes along: \(p.heard)")
+            p.videoHeight = 720; p.tick()
+            check(p.watchedFile?.height == 1080, "a copy does not lower the watched height: \(p.watchedFile?.height ?? -1)")
+            let q = playing(); q.videoWidth = 0; q.videoHeight = 0; q.tick()
+            check(q.watchedFile?.height == 1080, "an empty track list does not lower it either")
+        }
+        // A jump on an expired link. The engine has tried it twice, so the add-on is asked, then a copy goes on there.
+        do {
+            let jump = SeekEOFRecoveryExhaustion()
+            func jumped(_ p: Player) async { check(p.handleExhaustedSeekEOFRecovery(jump, loadToken: p.coordinator.player?.activeLoadToken), "handled"); await settle(p) }
+            let p = playing(answers: [fresh], copies: [b], alive: [fresh, b]); await jumped(p)
+            check(p.hasStartedPlaying && p.opened == ["Fresh.mkv"] && p.resumeSeconds ?? p.midPlayFailureResume == 1200 || HOST == "Touch" && p.opened == ["Fresh.mkv"], "a jump gets a fresh link: \(p.opened)")
+            let q = playing(answers: [nil], looser: [b], alive: [b]); q.inFlightSeekTarget = 1200; await jumped(q)
+            check(q.hasStartedPlaying && q.opened == ["B.mkv"] && at(q) == 1200 && q.inFlightSeekTarget == nil || HOST == "Touch" && at(q) == 1200, "a jump goes on in a copy: \(q.opened) at \(at(q))")
+            let r = playing(answers: [nil], copies: [b], alive: [b]); r.currentPickWasExplicit = true; await jumped(r)
+            check(r.hasStartedPlaying && r.opened == ["B.mkv"], "also in a picked source: \(r.opened) \(r.ended ?? "")")
+            let s = playing(answers: [nil], copies: [b], alive: [b]); s.currentPickWasExplicit = true; s.hasStartedPlaying = false; s.watchedFile = nil
+            await jumped(s)
+            check(s.ended?.hasPrefix("This source stopped near the seek position") == true && s.opened.isEmpty, "a pick without a picture stays: \(s.opened)")
+            let t = playing(answers: [nil]); await jumped(t)
+            check(t.ended?.hasPrefix("This source stopped near the seek position") == true && t.opened.isEmpty, "nothing left says why: \(t.ended ?? "-")")
+        }
+        // A start at the saved spot that never lands.
+        do {
+            let p = playing(looser: [b], alive: [b]); p.hasLookup = false; p.currentTime = 3
+            p.recoverFromUnsettledResume(target: 900, owner: p.coordinator.player!.activeLoadToken!); p.tick(); await settle(p)
+            check(p.hasStartedPlaying && p.opened == ["B.mkv"] && at(p) == 900, "the closest copy starts at the saved spot: \(p.opened) at \(at(p))")
+            let q = playing(); q.hasLookup = false
+            q.recoverFromUnsettledResume(target: 900, owner: q.coordinator.player!.activeLoadToken!); await settle(q)
+            check(q.ended?.hasPrefix("This source could not reach") == true && q.coordinator.player?.stopped == true, "without one the message: \(q.ended ?? "-")")
+        }
+        // On the TV a pick stops the search. When it opens nothing, the search goes on.
+        if HOST == "TV" {
+            for (label, answers) in [("question", [nil, nil]), ("copy", [])] as [(String, [String?])] {
+                let p = playing(answers: answers, looser: [b], alive: [b]); p.hasLookup = label == "question"
+                if label == "question" { p.fail(refused) } else { _ = p.awaitCopy() }
+                p.sourceSwitchGeneration += 1; p.sourceResolutionTask = Task {}
+                try? await Task.sleep(for: .milliseconds(400))
+                check(p.opened.isEmpty && !p.loadFailed, "\(label): a pick stops the search")
+                p.sourceResolutionTask = nil; p.resumeDeadLinkSearch(); await settle(p)
+                check(p.hasStartedPlaying && p.opened == ["B.mkv"], "\(label): and a pick that opens nothing lets it go on: \(p.opened) \(p.ended ?? "")")
+            }
         }
         // Every copy dead, a viewer who left, retries switched off: it ends, and never goes round in circles.
         do {
@@ -251,16 +339,16 @@ struct Clock { var isPaused = false }
             let t = playing(answers: [nil], looser: [b], alive: [b]); t.fail(refused); await Task.yield(); t.leftPlayback = true; t.playbackExited = true
             try? await Task.sleep(for: .milliseconds(400))
             check(t.opened.isEmpty, "a viewer who left sees nothing start: \(t.opened)")
-            let u = playing(answers: [nil], looser: [b], alive: [b]); u.hasStartedPlaying = false; u.firstFrameRenderedAt = nil; u.handleStartTimeout(); await settle(u)
+            let u = playing(answers: [nil], looser: [b], alive: [b]); u.hasStartedPlaying = false; u.firstFrameRenderedAt = nil; u.watchedFile = nil; u.handleStartTimeout(); await settle(u)
             check(u.hasStartedPlaying && u.opened == ["B.mkv"], "no picture, the closest copy: \(u.opened)")
             let v = playing(answers: [nil], looser: [b], alive: [b]); v.pendingAdvance = Pending(); v.mayRefreshMountedSource = false
-            v.hasStartedPlaying = false; v.firstFrameRenderedAt = nil; v.awaitedFreshSources = true; v.autoRetryCount = 2; v.handleLoadFailure(dead); await settle(v)
+            v.hasStartedPlaying = false; v.firstFrameRenderedAt = nil; v.watchedFile = nil; v.awaitedFreshSources = true; v.autoRetryCount = 2; v.handleLoadFailure(dead); await settle(v)
             check(v.ended != nil && v.looked == 0, "the next episode has its own search: \(v.opened)")
         }
         // Continue Watching: the list arrives while the stored link fails.
         do {
             let p = playing(answers: [nil], alive: [b]); p.currentPlaybackIsResume = true; p.awaitedFreshSources = false; p.hasStartedPlaying = false
-            p.firstFrameRenderedAt = nil; p.resumeSeconds = 600; p.midPlayFailureResume = 600; p.autoRetryCount = 2; p.fail(dead)
+            p.firstFrameRenderedAt = nil; p.watchedFile = nil; p.resumeSeconds = 600; p.midPlayFailureResume = 600; p.autoRetryCount = 2; p.fail(dead)
             try? await Task.sleep(for: .milliseconds(600)); p.copies = [b]; await settle(p)
             check(p.hasStartedPlaying && p.opened == ["B.mkv"], "a list that arrives later: \(p.opened) \(p.ended ?? "")")
         }

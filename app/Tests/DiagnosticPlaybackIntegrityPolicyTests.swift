@@ -1033,8 +1033,9 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
             expect(source.contains("EpisodicAssetSanityPolicy.gatesDecodedQuality(\n            explicitPick: currentPickWasExplicit, resume: currentPlaybackIsResume,\n            inPlayerAdvance: currentEpisodeIsInPlayerAdvance\n        )"),
                    "\(path): the gate scope is the shared policy over the pick, the resume and the in-player advance")
             expect(source.contains("@State private var currentEpisodeIsInPlayerAdvance = false")
-                   && source.components(separatedBy: "currentEpisodeIsInPlayerAdvance = false").count - 1 == 1,
-                   "\(path): a player starts outside the binge, and once it advances in place it stays there")
+                   && source.components(separatedBy: "currentEpisodeIsInPlayerAdvance = false").count - 1 == 2
+                   && source.contains("if closest != nil { recoveringWatchedRelease = false; currentEpisodeIsInPlayerAdvance = false }"),
+                   "\(path): a player starts outside the binge, and once it advances in place only the last copy left ends it")
             let settleScope = source.components(separatedBy: "private func settleAssetSanityIfPossible").last!
                 .components(separatedBy: "private func recheckParkedAssetAfterTelemetry").first!
             expect(settleScope.contains("awaitingPicture: decodedQualityGateApplies\n"),

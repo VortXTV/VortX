@@ -1520,14 +1520,26 @@ enum StreamRanking {
         return suffix
     }
 
+    /// Whether a file is labelled with a language, alone or beside others as in "iTA.ENG".
+    static func labelsEpisodeAudio(_ stream: CoreStream, language: String) -> Bool {
+        guard let code = TrackLanguage(language)?.base else { return false }
+        return episodeAudioLanguages(in: [stream.name, stream.description, stream.behaviorHints?.filename]).contains(code)
+    }
+
     private static func singleEpisodeAudio(in fields: [String?]) -> String? {
+        let languages = episodeAudioLanguages(in: fields)
+        return languages.count == 1 ? languages.first : nil
+    }
+
+    /// Every language that the labels name. Empty when one of them says that there are more.
+    private static func episodeAudioLanguages(in fields: [String?]) -> Set<String> {
         var languages = Set<String>()
         for case let text? in fields {
             let audio = withoutSubtitleLabels(text.lowercased(), pattern: episodeSubtitleLabelPattern)
             for line in audio.split(whereSeparator: \.isNewline) {
                 if let tracks = declaredAudioTracks(in: line) { languages.formUnion(tracks); continue }
                 let tags = episodeAudioEvidence(String(line))
-                if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return nil }
+                if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return [] }
                 for word in tags.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
                     let key = String(word)
                     if let code = episodeAudioLabels[key] { languages.insert(code) }
@@ -1539,7 +1551,7 @@ enum StreamRanking {
                 }
             }
         }
-        return languages.count == 1 ? languages.first : nil
+        return languages
     }
 
     // A flag alone does not mean the parser recognizes the language's name
