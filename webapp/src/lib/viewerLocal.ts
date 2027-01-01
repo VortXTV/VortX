@@ -36,8 +36,20 @@ function syncIdentity(profile: Selection, revision: number, account?: string, ev
   } catch { return; }
 }
 
+// Only an exact extension of the installed list can reuse its existing grants.
+// A late event for a removal followed by reinstallation must still revoke them.
+function appendedInstallations(event: StorageEvent): boolean {
+  const { key, oldValue, newValue } = event;
+  if (key !== "vortx.web.addons.v1" || !oldValue || !newValue || localStorage.getItem(key) !== newValue) return false;
+  const before = JSON.parse(oldValue), after = JSON.parse(newValue);
+  return Array.isArray(before) && before.length > 0 && Array.isArray(after) && before.length < after.length &&
+    after.every(url => typeof url === "string" && url.trim()) && new Set(after).size === after.length &&
+    before.every((url, index) => after[index] === url);
+}
+
 export function viewerRefresh(retire: () => void, installations?: (search: boolean) => string[], reordered?: () => void) {
   let original: string | undefined;
+  let childPlayback: (() => boolean) | undefined;
   // Hold only opaque identities here. Each captured reader can use only
   // the transports it started with. Removing and re-adding one rotates its
   // identity without invalidating older readers that never admitted it.
@@ -58,16 +70,20 @@ export function viewerRefresh(retire: () => void, installations?: (search: boole
   }
   const revoke = () => {
     original = undefined;
+    childPlayback = undefined;
     grants.clear();
     retire();
   };
   return {
-    capture(profile: Selection, revision: number, account?: string, urls?: string[], search = false) {
-      const now = syncIdentity(profile, revision, account);
+    capture(profile: Selection, revision: number, account?: string, urls?: string[], search = false, child?: () => boolean) {
+      // Only a title the child opened explicitly can carry a playback grant.
+      // The account keeps that grant in memory and revokes it on any change in access.
+      const now = child ? JSON.stringify(["child", revision, account, profile.id]) : syncIdentity(profile, revision, account);
       const stamp = urls && digest(urls);
-      if ((original !== undefined && original !== now) ||
+      if ((childPlayback && !childPlayback()) || (original !== undefined && original !== now) ||
           (stamp && grants.has(search) && !same(grants.get(search)!, stamp))) revoke();
       original = now;
+      childPlayback = child;
       if (!stamp) return;
       const held = grants.get(search) ?? issue(stamp);
       grants.set(search, held);
@@ -82,17 +98,19 @@ export function viewerRefresh(retire: () => void, installations?: (search: boole
     },
     changed(event: Event) {
       try {
-        if (original && typeof CustomEvent !== "undefined" && event instanceof CustomEvent) {
+        let preserve = installations && event.type === "storage" && appendedInstallations(event as StorageEvent);
+        if (typeof CustomEvent !== "undefined" && event instanceof CustomEvent) {
           const detail = event.detail;
-          const sync = detail && Object.keys(detail).length === 1 &&
+          preserve = detail && Object.keys(detail).length === 1 &&
             (event.type === "vortx:profile-changed" ? detail.fromSync === true :
               event.type === "vortx:addons-changed" && typeof detail.libraryOnly === "boolean");
-          if (sync) {
-            const { session, revision } = sessionOwner();
-            const profile = captionStyleProfile(session?.account.id);
-            if (profile && syncIdentity(profile, revision, session?.account.id, event) === original &&
-                canDisplaySavedPosters(revision) && revalidate()) return;
-          }
+        }
+        if (original && preserve) {
+          const { session, revision } = sessionOwner();
+          const profile = captionStyleProfile(session?.account.id);
+          const sameViewer = childPlayback ? childPlayback() : profile &&
+            syncIdentity(profile, revision, session?.account.id, event) === original;
+          if (sameViewer && canDisplaySavedPosters(revision) && revalidate()) return;
         }
       } catch { /* A failed read also retires the original grant. */ }
       revoke();
@@ -105,13 +123,15 @@ let profileGeneration = 0;
 let observed: string | null = null;
 // Compare both event snapshots, not just today's selected id. A delayed
 // switch away and back must still invalidate every previous reader.
-export function profileLabelsOnly(event: StorageEvent): boolean {
+export function preservesProfileRoster(event: StorageEvent): boolean {
   const { key, oldValue, newValue } = event;
   if (key !== "vortx.web.profiles.v1" || !oldValue || !newValue) return false;
   try {
     if (localStorage.getItem(key) !== newValue) return false;
     const before = JSON.parse(oldValue), after = JSON.parse(newValue);
-    if (!Array.isArray(before) || !before.length || !Array.isArray(after) || before.length !== after.length) return false;
+    if (!Array.isArray(before) || !before.length || !Array.isArray(after) || before.length > after.length ||
+        !after.every(row => typeof row?.id === "string" && row.id.trim() && typeof row.name === "string") ||
+        new Set(after.map(row => row.id)).size !== after.length) return false;
     return before.every((row, i) => {
       const next = after[i];
       if (typeof row?.id !== "string" || !row.id || typeof row.name !== "string" ||
@@ -124,7 +144,7 @@ export function profileLabelsOnly(event: StorageEvent): boolean {
 
 export function viewerStorageChanged(event: StorageEvent): boolean {
   const key = event.key;
-  if (key === "vortx.web.profiles.v1") return !profileLabelsOnly(event);
+  if (key === "vortx.web.profiles.v1") return !preservesProfileRoster(event);
   return key === null || key === "vortx.web.activeProfile.v1" || key?.startsWith("vortx.web.activeProfile.v1.");
 }
 

@@ -33,6 +33,13 @@ export function lines(resolution: number | null | undefined): number {
   return resolution === 4000 ? 2160 : resolution;
 }
 
+/** A DVD can be labelled 480p and decode at 576 lines. Keep the actual
+ *  measurement for display and use the common SD class for matching. */
+export function pictureClass(resolution: number | null | undefined): number {
+  const height = lines(resolution);
+  return height >= 480 && height <= 576 ? 480 : height;
+}
+
 /** The decoded picture's width class: 3200 and wider is 2160, 1800 and wider 1080, 1200 and wider 720. There is no
  *  1440 width bucket, so an ultrawide 2560x1080 file stays 1080. */
 export function widthClass(width: number): number {
@@ -82,7 +89,7 @@ export function hopTargetIndex(
   for (let at = index + 1; at < chain.length; at += 1) {
     const facts = factsOf(chain[at]);
     if (!facts || facts.p2p || facts.resolution === null) continue;
-    if (lines(facts.resolution) >= lines(floor)) return at;
+    if (pictureClass(facts.resolution) >= pictureClass(floor)) return at;
   }
   return -1;
 }

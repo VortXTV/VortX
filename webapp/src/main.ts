@@ -323,6 +323,28 @@ async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVi
 async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon): Promise<void> {
   clearPlaybackRefresh();
   const generation = ++addonReloadGeneration;
+  // Sync withdraws the old posters before the new catalogues arrive. Keep
+  // only the space they occupied so the click cannot land on another row.
+  const host = mainHost();
+  if (preservePlayback && !isPlayerOpen() && parseRoute().name === "home" &&
+      host?.querySelector("#home-viewing a.poster") && !host.classList.contains("home-refresh")) {
+    const height = host.querySelector<HTMLElement>(".board")?.offsetHeight;
+    if (height && host.querySelector("#featured:not([hidden])")) {
+      host.style.setProperty("--previous-board-height", height + "px");
+      host.classList.add("home-refresh");
+    }
+  }
+  try {
+    await refreshRoute(generation, preservePlayback, checked);
+  } finally {
+    if (generation === addonReloadGeneration && host?.classList.contains("home-refresh")) {
+      host.classList.remove("home-refresh");
+      host.style.removeProperty("--previous-board-height");
+    }
+  }
+}
+
+async function refreshRoute(generation: number, preservePlayback: boolean, checked?: Addon): Promise<void> {
   disposeSearch(true);
   const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;

@@ -152,6 +152,7 @@ interface OfferedSubtitle {
 }
 
 export interface PlayerControlsCtx {
+  sameViewer?: () => boolean;
   display?: PlayerDisplay;
   dismissAdvisory?: () => boolean;
   replay?: ReplaySource;
@@ -202,6 +203,8 @@ export interface PlayerControlsCtx {
   onNextEpisode?: () => void;
   /** The main browser player still owns a confirmed manual Next target. */
   systemNextAllowed?: (confirm: boolean) => boolean;
+  /** The same direct episode was playing before this file interruption. */
+  systemNextDuringWait?: () => boolean;
   /** A single episode's automatic advance. A retired source has no authority. */
   autoAdvance?: {
     status(): "ready" | "stay" | "requested" | null;
@@ -281,7 +284,7 @@ export interface PlayerController {
   manualSkip?(): boolean;
   /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
   atEpisodeEnd(next: () => void): void;
-  atEpisodeFailure?(): boolean;
+  atEpisodeFailure?(retryFailed?: boolean): boolean;
   atFeatureEnd(): void;
   /** Remove listeners + timers. */
   dispose(): void;
@@ -3063,6 +3066,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    if (ctx.autoAdvance?.interrupted?.()) renderStay();
     replay?.refresh();
     if (!speedCurrent()) resetZoom();
     renderChannels();
@@ -3089,6 +3093,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     refreshSpeed();
   };
+  // A sync repaint can rename another profile. Retire controls only if
+  // the original mounted viewer was lost, or a viewer explicitly switched.
+  const retained = (event: Event) => (event as CustomEvent).detail?.fromSync === true && ctx.sameViewer?.() === true;
+  const profileChanged = (event: Event) => retained(event) ? refreshSpeed() : retireViewer();
   const refreshViewer = (event: StorageEvent) => {
     if (ctx.replay?.rewind) replay?.refresh("storage");
     if (event.key === choiceViewer?.key) frames?.clear();
@@ -3131,7 +3139,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   onMedia("loadedmetadata", refreshSpeed);
   // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
   onMedia("playing", () => syncSpeed(true), { once: true });
-  window.addEventListener?.("vortx:profile-changed", retireViewer);
+  window.addEventListener?.("vortx:profile-changed", profileChanged);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
     retireViewer();
@@ -3348,9 +3356,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   if (nextButton && ctx.onNextEpisode && ctx.systemNextAllowed && !ctx.privatePlayback && !ctx.protectedPlayback && !ctx.live &&
       sessionOwner().session && selectedStorageProfile()?.kids === false) {
     const viewerCurrent = capturePosterViewer();
-    let loading = false;
-    const nextAction = mountSystemNext(confirm => !loading && ownsVideo() && !host.hidden && !host.classList.contains("hidden") &&
-      !mini?.active() && onDemand() && video.readyState >= 2 && video.videoWidth > 0 && !video.error && !video.seeking &&
+    let loading = false, buffering = false, emptied = false;
+    const ready = () => buffering || video.error
+      ? !emptied && (!loading || !!video.error) && (onDemand() || Number.isNaN(video.duration)) && ctx.systemNextDuringWait?.() === true
+      : !loading && !video.seeking && onDemand() && video.readyState >= 2 && video.videoWidth > 0;
+    const nextAction = mountSystemNext(confirm => ownsVideo() && !host.hidden && !host.classList.contains("hidden") &&
+      !mini?.active() && ready() &&
       !video.srcObject && !video.mediaKeys && zoomOutput.local() && !remoteSound(video) &&
       !document.pictureInPictureElement && !("webkitPresentationMode" in video && video.webkitPresentationMode === "picture-in-picture") &&
       !nextButton.disabled && (!nextButton.hidden || (!!upcoming?.visible() && !upcoming.held())) &&
@@ -3367,8 +3378,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       attributeFilter: ["hidden", "open", "aria-modal", "aria-hidden", "disabled"],
     });
     const retire = () => { nextAction.dispose(); observer?.disconnect(); };
-    for (const event of ["loadstart", "emptied", "waiting"]) onMedia(event, () => { loading = true; nextAction.refresh(); });
-    for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = false; nextAction.refresh(); });
+    const profileChange = (event: Event) => retained(event) ? nextAction.refresh() : retire();
+    onMedia("emptied", () => { loading = emptied = true; nextAction.refresh(); });
+    onMedia("loadstart", () => { loading = true; nextAction.refresh(); });
+    onMedia("waiting", () => { buffering = true; nextAction.refresh(); });
+    for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = buffering = emptied = false; nextAction.refresh(); });
     for (const event of ["timeupdate", "durationchange", "play", "pause", "ended", "error", "seeking", "seeked",
       "enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged", "webkitcurrentplaybacktargetiswirelesschanged"]) {
       onMedia(event, nextAction.refresh);
@@ -3379,7 +3393,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const offNextProfile = onProfilesChange(nextAction.refresh);
     document.addEventListener("visibilitychange", nextAction.refresh);
     window.addEventListener("storage", storageChanged);
-    window.addEventListener("vortx:profile-changed", retire);
+    window.addEventListener("vortx:profile-changed", profileChange);
     window.addEventListener("vortx:addons-changed", nextAction.refresh);
     window.addEventListener("pagehide", retire);
     stopSystemNext = () => {
@@ -3388,7 +3402,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offNextProfile();
       document.removeEventListener("visibilitychange", nextAction.refresh);
       window.removeEventListener("storage", storageChanged);
-      window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:profile-changed", profileChange);
       window.removeEventListener("vortx:addons-changed", nextAction.refresh);
       window.removeEventListener("pagehide", retire);
     };
@@ -3423,7 +3437,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (stations) renderChannels();
     },
     problemFailed() { problem?.mediaFailed(); },
-    refreshRecovery: renderPlay,
+    refreshRecovery: () => { renderPlay(); systemNext?.refresh(); },
     reviewFailure(leave) { return problem?.reviewFailure(leave) ?? false; },
     setHls(next: Hls | null) {
       if (next !== hls) {
@@ -3500,10 +3514,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         if (restore && ownsVideo()) { stage.focus({ preventScroll: true }); show(); }
       });
     },
-    atEpisodeFailure() {
+    atEpisodeFailure(retryFailed) {
       if (!ownsVideo() || !upcoming || !ctx.onRetryEpisode) return false;
+      if (retryFailed) {
+        cancelFailureTimer();
+        upcoming.retryFailed();
+      }
       renderStay();
-      startFailureTimer();
+      if (!retryFailed) startFailureTimer();
       return document.hidden || upcoming.visible();
     },
     atEpisodeEnd(next: () => void) {
@@ -3584,7 +3602,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offSpeed();
       offMoments?.();
       window.removeEventListener?.("storage", refreshViewer);
-      window.removeEventListener?.("vortx:profile-changed", retireViewer);
+      window.removeEventListener?.("vortx:profile-changed", profileChanged);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
       offReceiver();

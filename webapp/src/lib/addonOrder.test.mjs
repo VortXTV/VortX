@@ -1676,6 +1676,49 @@ test("Live opens the lineup for a guest created in another tab without replacing
   assert.equal(saved.has("vortx.live.numbers.third"), true);
 });
 
+for (const change of ["profile", "installation", "replace viewer", "duplicate", "replace source", "bad roster", "switch back"]) {
+  test("a second tab can append to a roster without adopting the playing episode: " + change, async t => {
+    const { addonOrder, captureMetadataScope } = await import("./addonOrder.ts");
+    const { viewerLocal } = await import("./viewerLocal.ts");
+    const before = new Map([installed,rosterKey,selected].map(k => [k,saved.get(k)]));
+    t.after(() => {
+      for (const [key,value] of before) saved.set(key,value);
+      window.dispatchEvent(new Event("vortx:profile-changed"));
+      window.dispatchEvent(new Event("vortx:addons-changed"));
+    });
+    const order = addonOrder(base,"stream");
+    const held = order.retainStream(B.transportUrl);
+    const metadata = captureMetadataScope([A.transportUrl,B.transportUrl]);
+    const viewer = viewerLocal("up-next");
+    assert.ok(held() && metadata() && viewer?.current());
+    const set = (key,value) => {
+      const oldValue = saved.get(key);
+      saved.set(key,value);
+      window.dispatchEvent(Object.assign(new Event("storage"),{key,oldValue,newValue:value}));
+    };
+    const add = make("New");
+    const rows = JSON.parse(saved.get(rosterKey));
+    if (change === "profile") set(rosterKey,JSON.stringify([...rows,{id:"three",name:"New",look:{}}]));
+    if (change === "installation") set(installed,JSON.stringify([...base,add].map(a => a.transportUrl)));
+    if (change === "replace viewer") set(rosterKey,JSON.stringify([{...rows[0],kids:true},rows[1]]));
+    if (change === "duplicate") set(rosterKey,JSON.stringify([...rows,rows[0]]));
+    if (change === "bad roster") set(rosterKey,"[]");
+    if (change === "switch back") { set(selected,"two"); set(selected,"one"); }
+    if (change === "replace source") {
+      set(installed,JSON.stringify([A.transportUrl,C.transportUrl]));
+      set(installed,before.get(installed));
+    }
+    const keep = change === "profile" || change === "installation";
+    if (keep) {
+      addonOrder(change === "profile" ? base : [...base,add],"stream");
+      assert.equal(order.retainStream(add.transportUrl)(),false,"the old press cannot use the new installation");
+    }
+    assert.equal(held(),keep,"watched installation");
+    assert.equal(metadata(),keep,"current catalogue");
+    if (change !== "replace source") assert.equal(viewer.current(),keep,"active viewer");
+  });
+}
+
 test("guest orders stay independent on reload with opaque installation IDs, keyboard focus and per-task reset", () => {
   const original = saved.get(installed);
   show();
@@ -3190,6 +3233,136 @@ for (const when of ["cold", "pending", "ready"]) {
     assert.equal(episodePlays.length, 3, "the remaining reply cannot replace a deliberate selection");
   });
 }
+
+function slowListing(t) {
+  const read = globalThis.fetch, held = Promise.withResolvers(), signals = [];
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = async (url, options) => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/stream/") && hostname === "alpha.invalid") {
+      const { signal } = options;
+      signals.push(signal);
+      await Promise.race([held.promise, new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
+    }
+    return read(url, options);
+  };
+  t.after(() => { held.resolve(); globalThis.fetch = read; });
+  return { signals, release: held.resolve, async advance(ms) {
+    await tick();
+    now += ms;
+    t.mock.timers.tick(ms);
+    await tick();
+  } };
+}
+
+for (const type of ["movie", "series"]) {
+  test("Slow listing on a first Watch keeps its sole eligible provider for 32 seconds · " + type, async t => {
+    const providers = type === "series" ? [A] : [A, { ...B, manifest: { ...B.manifest, resources: ["meta"] } }];
+    allow(providers);
+    globalThis.episodePlays = [];
+    streamReply = id => Response.json({ streams: [direct(id, type === "series" ? 1 : undefined)] });
+    const slow = slowListing(t);
+    const opened = openDetail(host, providers, type, "tt123", null);
+    if (type === "series") await opened;
+    const lookup = type === "series" ? handleDetailClick(find('[data-action="open-episode"]')) : opened;
+    await slow.advance(32_000);
+    assert.equal(slow.signals.length, 2);
+    assert.equal(slow.signals[0].aborted, false);
+    slow.release();
+    await lookup; await tick();
+    await handleDetailClick(find('[data-action="play-best"]'));
+    assert.deepEqual(episodePlays[0]?.fallbacks, [direct("alpha", type === "series" ? 1 : undefined).url]);
+    assert.equal(slow.signals.length, 2);
+  });
+}
+
+for (const reason of ["manual", "eof", "choose"]) {
+  test("Slow listing prepared for Next shares one 50-second window · " + reason, async t => {
+    const providers = reason === "manual" ? [A] : base;
+    allow(providers);
+    const play = await watchFirstEpisode(providers);
+    const slow = slowListing(t);
+    play.onPrepareNextEpisode();
+    await slow.advance(5_000);
+    assert.equal(slow.signals.length, 1);
+    if (reason === "choose") play.upNext.choose();
+    else play.onNextEpisode(reason === "eof" ? reason : undefined);
+    await slow.advance(27_000);
+    assert.equal(slow.signals[0].aborted, false);
+    assert.equal(episodePlays.length, 1);
+    slow.release();
+    await tick(); await tick();
+    if (reason === "choose") {
+      assert.equal(episodePlays.length, 1);
+      assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
+    } else assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+    assert.equal(slow.signals.length, 2);
+  });
+}
+
+test("Slow listing on first Watch still yields to a configured backup after 12 seconds", async t => {
+  useBackups(1);
+  const slow = slowListing(t);
+  const opened = openDetail(host, [A, B], "movie", "tt123", null);
+  await slow.advance(12_000);
+  assert.equal(slow.signals[0]?.aborted, true);
+  assert.deepEqual(streamHosts(), ["bravo"]);
+  await opened;
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const reason of ["manual", "eof"]) {
+  test("Slow listing stops after the only provider spends its full window · " + reason, async t => {
+    allow([A]);
+    const play = await watchFirstEpisode([A]);
+    const slow = slowListing(t), misses = [];
+    play.onEpisodeListMiss(again => { misses.push(again); return reason === "manual"; });
+    play.onNextEpisode(reason === "eof" ? reason : undefined);
+    await slow.advance(49_999);
+    assert.equal(slow.signals[0].aborted, false);
+    await slow.advance(1);
+    assert.equal(slow.signals[0].aborted, true);
+    assert.equal(slow.signals.length, 2);
+    assert.equal(slow.signals[1].aborted, true);
+    assert.deepEqual(misses, [undefined]);
+    assert.equal(episodePlays.length, 1);
+    if (reason === "eof") assert.ok(find('[data-action="refresh-sources"]'));
+  });
+}
+
+test("Next waits for the watched provider at 32 seconds without extending unrelated providers", async t => {
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.continuity.measured(1920, 1080);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const read = globalThis.fetch, signals = new Map();
+  t.after(() => { globalThis.fetch = read; });
+  globalThis.fetch = (url, options) => {
+    signals.set(new URL(url).hostname.split(".")[0].toLowerCase(), options.signal);
+    return read(url, options);
+  };
+  wait("alpha", "bravo", "charlie");
+  try {
+    play.onNextEpisode();
+    await tick();
+    now = 32_000;
+    t.mock.timers.tick(now);
+    assert.equal(signals.get("bravo").aborted, true);
+    assert.equal(signals.get("charlie").aborted, true);
+    assert.equal(signals.get("alpha").aborted, false);
+    await finish("alpha");
+    assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  } finally { await finish("alpha", "bravo", "charlie"); }
+});
 
 test("when the watched provider finishes last, Next retains the complete list in saved order", async () => {
   globalThis.episodePlays = [];

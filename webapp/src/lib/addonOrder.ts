@@ -1,5 +1,5 @@
 import type { Addon } from "./types";
-import { profileLabelsOnly, viewerRefresh } from "./viewerLocal";
+import { preservesProfileRoster, viewerRefresh } from "./viewerLocal";
 import { LIVE_LOCKS_KEY } from "./liveLocks";
 import { searchChoices, searchStorageChanged } from "./addonSearch";
 import { canonicalJSONHashSync } from "./nativeProfileEvents";
@@ -20,10 +20,10 @@ if (typeof window !== "undefined") {
   window.addEventListener?.("vortx:profile-changed", refresh.changed);
   window.addEventListener?.("vortx:addons-changed", refresh.changed);
   window.addEventListener?.("storage", event => {
-    if (profileLabelsOnly(event)) return;
+    if (preservesProfileRoster(event)) return;
     const { key } = event;
     if (affectsAddonOrder(key)) {
-      generation++;
+      refresh.changed(event);
       searchStorageChanged(null);
     } else searchStorageChanged(key);
   });
@@ -123,7 +123,7 @@ function streamRoles(key: string, addons: Addon[], identity: (addon: Addon) => s
 
 /** A saved preference can only rearrange supplied, enabled installations. Neither the list nor
  *  an installation's address is written to account settings, profiles or portable backups. */
-export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover" | "home") {
+export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover" | "home" | "title") {
   const denied = { backups: null, search: null, addons: [] as Addon[], custom: false, editable: false, bound: false,
     current: () => false, save: (_next: Addon[] | null) => false };
   try {
@@ -140,7 +140,12 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
     if (!session && !hasNativeAccountProjection() && localStorage.getItem("vortx.web.profiles.v1") === null &&
         localStorage.getItem("vortx.web.activeProfile.v1") === null) profiles();
     const profile = sourcePreferenceProfile(account);
-    const retained = profile ? refresh.capture(profile, revision, account, urls, task === "search") : undefined;
+    const child = !profile && surface === "title" && task === "stream" && !hasNativeAccountProjection()
+      ? selectedStorageProfile(false, "playback") : null;
+    const childGrant = child?.kids && !child.nativeScope ? captureProgressAdmission(undefined, true) : undefined;
+    const retained = profile ? refresh.capture(profile, revision, account, urls, task === "search")
+      : child && childGrant?.childPlayback?.() ? refresh.capture(child, revision, account, urls, false, childGrant.childPlayback)
+      : undefined;
     const captured = generation;
     const editor = orderRevision;
     const installed = retainRoster(urls, retained, task);
@@ -159,6 +164,17 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
       const guest = !session && !hasNativeAccountProjection() && temporaryGuestProfile();
       if (guest) {
         const current = guard(() => !hasNativeAccountProjection() && temporaryGuestProfile() === guest);
+        return current() ? { ...denied, addons, current } : denied;
+      }
+      // Only an explicitly opened title can request streams for a local Kids
+      // viewer. Use enabled providers in their original order, with no editor,
+      // stored preferences, search, speculative fetch or backup privileges.
+      if (child && childGrant) {
+        const current = guard(() => {
+          const active = selectedStorageProfile(false, "playback");
+          return !hasNativeAccountProjection() && childGrant() && !!active?.kids &&
+            !active.nativeScope && active.id === child.id;
+        });
         return current() ? { ...denied, addons, current } : denied;
       }
       // Home may show enabled posters to the selected local Kids profile. It never

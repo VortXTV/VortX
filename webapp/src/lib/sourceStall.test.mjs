@@ -9,9 +9,20 @@ import {
   lines,
   observeStall,
   persistentBuffering,
+  pictureClass,
   playingFloor,
   startStallClock,
 } from "./sourceStall.ts";
+
+test("SD picture comparisons keep the measured sizes but permit the same DVD in a different standard", () => {
+  for (const h of [480, 540, 576]) {
+    assert.equal(decodedFloor(720, h), h);
+    assert.equal(pictureClass(h), 480);
+    assert.equal(hopTargetIndex(["a", "b", "c"], 0, h, url => ({ resolution: url === "b" ? 360 : 480, p2p: false })), 2);
+  }
+  assert.equal(pictureClass(4000), 2160);
+  assert.equal(hopTargetIndex(["a","b"], 0, 720, () => ({ resolution:576, p2p:false })), -1);
+});
 
 // The stall hop's pure rules: how long a source may sit buffering, the grace every load gets, the picture a
 // source is really playing, and which later source a stalled one may hand over to.

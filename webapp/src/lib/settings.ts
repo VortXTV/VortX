@@ -474,15 +474,19 @@ export function getSettings(refresh?: "permissions" | "episode-preview"): Settin
 
 /** Account and profile snapshots can outlive the browser choices they captured. Only
  *  an explicit local edit can change those choices, even if a snapshot contains them. */
-export function applySettingsSnapshot(snapshot: Partial<Settings>): Settings {
+export function applySettingsSnapshot(snapshot: Partial<Settings>, afterMerge?: (publish: () => void) => void): Settings {
   const patch = { ...snapshot };
   for (const key of browserPermissions) delete patch[key];
   for (const key of Object.keys(browseChoices({})) as (keyof Settings)[]) delete patch[key];
-  return updateSettings(patch);
+  return writeSettings(patch, afterMerge);
 }
 
 /** Patch + persist + apply + notify. Returns the new settings. */
 export function updateSettings(patch: Partial<Settings>): Settings {
+  return writeSettings(patch);
+}
+
+function writeSettings(patch: Partial<Settings>, afterMerge?: (publish: () => void) => void): Settings {
   const previous = getSettings("permissions");
   const next = { ...previous, ...patch };
   if (previous.mdblistKey !== next.mdblistKey) forgetMDBListHealth();
@@ -500,7 +504,11 @@ export function updateSettings(patch: Partial<Settings>): Settings {
   }
   applySettings(next);
   if (Object.keys(patch).some(key => !browserPermissions.some(field => field === key))) {
-    listeners.forEach((fn) => fn(next));
+    // New profiles inherit the current look immediately. Player listeners need
+    // the matching roster too, and a reentrant edit supersedes this snapshot.
+    const publish = () => listeners.forEach((fn) => fn(next));
+    if (afterMerge) afterMerge(() => { if (cache === next) publish(); });
+    else publish();
   }
   return next;
 }

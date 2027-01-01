@@ -694,12 +694,13 @@ for (const [mode, advances] of [
 
 for (const [position, elapsed, advances] of [
   [178, 3000, true], [178, 6000, true], [178, 12000, true], [172, 9000, true],
-  [175, 60000, true], [165, 30000, true], [164, 16000, false], [165, 3000, false],
+  [175, 60000, true], [175, 60001, false], [165, 30000, true], [164, 16000, false], [165, 3000, false],
 ]) {
   test(`desktop jump from ${position}s then EOF after ${elapsed}ms without another position`, async t => {
     const f = await setup();
     await press();
-    let now = performance.now();
+    // A fractional clock origin used to put the 30th poll a few ulps past 60s.
+    let now = 2000.001;
     t.mock.method(performance, "now", () => now);
     f.progress({ payload: { sessionId: "1", positionMs: position * 1000, durationMs: 185000 } });
     f.player.onclick({ target: f.player.querySelector('[data-native-action="fwd10"]') });

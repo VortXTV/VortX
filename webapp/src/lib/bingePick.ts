@@ -5,7 +5,7 @@ import { additionalEpisode, catalogueWords, headingLines, seasonBadge, seasonAud
   episodeSizeBytes, isPlayable, isWebReady, pickPreferred, pictureMode, playbackFallbacks, providerEpisodeFile, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type PictureMode, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
-import { decodedFloor, lines } from "./sourceStall";
+import { decodedFloor, lines, pictureClass } from "./sourceStall";
 import { episodeHasAired } from "./series";
 
 type CopyAudio = { languages: ReadonlySet<string>; mixed: boolean };
@@ -144,7 +144,7 @@ export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedS
     const facts = continuityFacts(episodeListing(stream, episode), episode, "incoming");
     return !!facts && (facts.language === watched.language || !retry && !!episode && watched.otherAudio?.(stream, episode)) &&
       (facts.tier === watched.tier || delivery === "verifiedBadge") &&
-      lines(resolutionOf(stream)) >= watched.floor;
+      pictureClass(resolutionOf(stream)) >= pictureClass(watched.floor);
   });
   return streams.length ? [{ ...group, streams }] : [];
 }
@@ -891,7 +891,10 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
       if (+pair[1] !== episode.season || +pair[2] !== episode.episode) return;
     }
     const slot = opening && namedHint === file && !namedFile && !returned && !headers && !proxy && !url.search &&
-      publicMediaHost(url) && !url.port && /^\/dl\/(?:\d+\/stream-s\d+e\d+|[\w=-]+)$/i.test(path) &&
+      publicMediaHost(url) && !url.port &&
+      (/^\/dl\/(?:\d+\/stream-s\d+e\d+|[\w=-]+)$/i.test(path) ||
+        /^\/dl\/(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64})\.(?:mp4|m4v|webm|mov|mkv)$/i.test(path) &&
+        leaf.split(".").pop()?.toLowerCase() === file.split(".").pop()?.toLowerCase()) &&
       printedMember(row, episode, path);
     if (!slot && returned !== "tb" && /^\d{1,4}$/.test(leaf) && (!namedHint || (actionPath.test(path) && !hashRoute))) {
       const season = /\/(\d{1,3})\/\d+$/.exec(path)?.[1];
@@ -1633,9 +1636,9 @@ function episodeClaims(row: Stream, episode: Video, file: string, parts: string[
   const claims = [row.name, row.title, row.description, ...(row.behaviorHints?.filename?.split("/") ?? []), ...parts];
   for (const [index, field] of claims.entries()) for (const line of field?.split(/[\r\n]|\s+\/\s+/) ?? []) {
     const height = resolutionOf({ name: line });
-    if (height && label && lines(height) < lines(label)) return;
+    if (height && label && pictureClass(height) < pictureClass(label)) return;
     for (const match of line.matchAll(/(?<![a-z0-9])(\d{3,4})[pi](?![a-z0-9])/ig)) {
-      if (label && +match[1] >= 240 && lines(+match[1]) < lines(label)) return;
+      if (label && +match[1] >= 240 && pictureClass(+match[1]) < pictureClass(label)) return;
     }
     if (line === file) continue;
     const text = episodeLine(line);
@@ -1727,7 +1730,7 @@ export function peerEpisodeSource(groups: readonly StreamGroup[], stream: Stream
     const candidate = direct ?? peerMember(row, next, checkedPath, current.edition, true);
     if (!candidate || episodeBonus(row, episode, candidate.file) ||
         (candidate.processing && candidate.processing !== current.processing) || !sameNumbering(current.named, candidate.named) ||
-        (candidate.hdts && !current.hdts) || (candidate.label && lines(candidate.label) < source.floor) ||
+        (candidate.hdts && !current.hdts) || (candidate.label && pictureClass(candidate.label) < pictureClass(source.floor)) ||
         (candidate.named && current.named && !sameSeries(candidate.named.series, current.named.series))) return;
     const different = language && !candidate.mixed && candidate.languages.size && !candidate.languages.has(language);
     const grade = "grade" in candidate ? candidate.grade : episodeGrade(row, candidate.file);
@@ -1863,17 +1866,22 @@ type EpisodeMember = NonNullable<ReturnType<typeof episodeMember>>;
 
 // A small set of opaque download addresses carries no title of its own. On the
 // same listing, require the exact name twice and an independent byte count.
-export function printedMember(row: Stream, episode: Video | null, path: string): boolean {
+// A later Continue Watching press can use the provider's structured name
+// after a size is lost. It cannot override a conflicting URL or title.
+export function printedMember(row: Stream, episode: Video | null, path: string, resume = false): boolean {
   const { filename, videoSize } = row.behaviorHints ?? {};
-  if (!filename || !videoSize || !Number.isSafeInteger(videoSize) || videoSize < 1 || !isWebReady(row) ||
-      ![row.title, row.description].some(field => typeof field === "string" &&
-        field.split(/[\r\n]/).some(line => line.trim() === filename))) return false;
+  if (!filename || !isWebReady(row)) return false;
+  const hasSize = videoSize !== undefined && Number.isSafeInteger(videoSize) && videoSize > 0;
+  if ((!hasSize && (!resume || videoSize !== undefined)) ||
+      (!resume && ![row.title, row.description].some(field => typeof field === "string" &&
+        field.split(/[\r\n]/).some(line => line.trim() === filename)))) return false;
   const leaf = path.slice(path.lastIndexOf("/") + 1);
   const number = /^stream-s(\d+)e(\d+)$/i.exec(leaf);
   if (number) return !!episode && +number[1] === episode.season && +number[2] === episode.episode;
   return /^(?:[\da-f]{16,64}|\d{1,12}|stream|watch|video|play)(?:\.(?:mp4|m4v|webm|mov|mkv))?$/i.test(leaf) ||
     /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(leaf) ||
-    /^\/dl\/[\w=-]+$/.test(path) && !/(?:s\d+e\d+|\d+x\d+|(?:19|20)\d{2}|season|episode)/i.test(leaf);
+    (/^\/dl\/[\w=-]+$/.test(path) || (/^[\w=-]{16,}$/.test(leaf) && /\d/.test(leaf) && /[a-z]/i.test(leaf))) &&
+      !/(?:s\d+e\d+|\d+x\d+|(?:19|20)\d{2}|season|episode|sample|trailer|extras?|bonus|pack|part)/i.test(leaf);
 }
 
 /** Before the first picture a release has no measured anchor. An alternate
@@ -2205,7 +2213,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
         (!candidate.publicHost && candidate.origin !== current.origin &&
           !(sameRelease && current.publicHttpFile && candidate.publicHttpFile)) ||
         (action !== "retry" && (minimum.sameMedia(row) || physicalKeys(row, candidate.route).some(key => played.includes(key)))) ||
-        (candidate.label && lines(candidate.label) < floor) ||
+        (candidate.label && pictureClass(candidate.label) < pictureClass(floor)) ||
         !sameNumbering(current.named, candidate.named) ||
         (candidate.named && series && !sameSeries(candidate.named.series, series))) return;
     // Without a stable group, require the same complete named release from this
@@ -2391,7 +2399,7 @@ export function coldSource(groups: readonly StreamGroup[], stream: Stream, prefe
   const played = physicalKeys(stream).filter(key => !key.startsWith("torrentio|"));
   const rank = (row: Stream) => {
     if (minimum.sameMedia(row) || physicalKeys(row).some(key => played.includes(key)) ||
-        lines(resolutionOf(row)) < minimum.floor) return 0;
+        pictureClass(resolutionOf(row)) < pictureClass(minimum.floor)) return 0;
     const sameRelease = row.behaviorHints?.bingeGroup === minimum.release;
     const candidate = directMember(row, next, "incoming", seriesTitle, sameRelease && allowUnknown && current.verifiedTitle, current.edition);
     if (!candidate || candidate.provider !== current.provider || candidate.series !== current.series ||

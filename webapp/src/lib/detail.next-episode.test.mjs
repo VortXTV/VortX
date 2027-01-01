@@ -790,8 +790,19 @@ test("a next episode started on its own falls back only to sources that qualify"
   closeDetail();
 });
 
-test("a decoded 576p episode does not roll on to a 540p source", async () => {
-  const f = fixture((id) => [addon("a", row(id, id === "tt7:1:1" ? "A 576p WEB-DL" : "A 540p WEB-DL"))]);
+for (const label of [480, 540, 576]) test(`a decoded 576p episode continues on the same release labelled ${label}p`, async () => {
+  const f = fixture((id) => [addon("a", row(id, id === "tt7:1:1" ? "A 576p WEB-DL" : `A ${label}p WEB-DL`))]);
+  await watchEpisode(newHost(), 1);
+  firstFrame(f, 0, 720, 576);
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.played.length, 2);
+  assert.equal(f.played[1].url, `https://media.invalid/tt7:1:2/A%20${label}p%20WEB-DL`);
+  assert.equal(f.closed, 0);
+  closeDetail();
+});
+
+test("a decoded 576p episode does not roll on to a 360p source", async () => {
+  const f = fixture((id) => [addon("a", row(id, id === "tt7:1:1" ? "A 576p WEB-DL" : "A 360p WEB-DL"))]);
   await watchEpisode(newHost(), 1);
   firstFrame(f, 0, 720, 576);
   f.played[0].options.onNextEpisode(); await flush();
@@ -949,7 +960,7 @@ test("a late browser ending cannot replace an episode the viewer has reopened", 
   closeDetail();
 });
 
-for (const change of ["account", "audio", "offline"]) {
+for (const change of ["account", "audio preference", "audio only", "offline"]) {
   test("a pending episode lookup rechecks " + change + " before dispatch", async () => {
     const pending = deferred();
     const f = fixture(id => id.endsWith(":1") ? [addon("a", proved(id))] : pending.promise);
@@ -961,14 +972,23 @@ for (const change of ["account", "audio", "offline"]) {
       play.onPrepareNextEpisode();
       play.onNextEpisode();
       if (change === "account") f.account++;
-      if (change === "audio") globalThis.detailSettings = { audioLang: "hi" };
+      if (change.startsWith("audio ")) globalThis.detailSettings = { audioLang: "hi", preferredAudioOnly:change === "audio only" };
       if (change === "offline") Object.defineProperty(navigator, "connection", { value: { type: "none" }, configurable: true });
       pending.resolve([addon("a", proved("next"))]);
       await flush();
-      assert.equal(f.played.length, 1);
       assert.equal(f.calls("tt7:1:2"), 1);
-      if (change !== "account") assert.ok(host.querySelector('[data-action="play-stream"]'));
-      else assert.equal(host.querySelector('[data-action="play-best"]'), null);
+      if (change === "audio preference") {
+        assert.equal(f.played.length, 2, "a preference alone still allows the only matching release");
+        assert.equal(f.played[1].url, proved("next").url);
+        return;
+      }
+      assert.equal(f.played.length, 1);
+      if (change === "offline") assert.ok(host.querySelector('[data-action="play-stream"]'));
+      if (change === "account") assert.equal(host.querySelector('[data-action="play-best"]'), null);
+      if (change === "audio only") {
+        assert.equal(host.querySelector('[data-action="play-stream"]'), null);
+        assert.ok(host.querySelector('[data-action="show-filtered"]'));
+      }
     } finally {
       delete navigator.connection;
       delete globalThis.detailSettings;
@@ -1941,6 +1961,24 @@ test("whole episode Next stops at a skipped finale without preparing or wrapping
   start.browse.play(start.browse.episodes()[1]); await flush();
   assert.equal(f.calls("tt7:1:2"), 1, "manual selection can still reach an omitted episode");
 });
+
+for (const [changed, expected] of [["same", 3], ["include", 2], ["malformed", null]]) {
+  test(`a new Watch reads the current local episode order when the grid snapshot expired (${changed})`, async t => {
+    const { host, f } = await markedSeries(t);
+    await action("open-episode", { videoId: "tt7:1:1" }); await flush();
+    const [key, raw] = [...localStorage.values].find(([key]) => key.startsWith("vortx.web.episode-choices."));
+    const rules = JSON.parse(raw);
+    if (changed === "include") rules.recap.skip = false;
+    localStorage.setItem(key, changed === "malformed" ? "invalid" : JSON.stringify(rules, null, 1));
+    await action("play-best"); firstFrame(f, 0, 1920, 1080);
+    const options = f.played[0].options;
+    assert.equal(options.nextAfterFinish?.() ?? null, expected ? `tt7:1:${expected}` : null);
+    options.onNextEpisode(); await flush();
+    assert.deepEqual(f.played.map(p => p.options.item.resumeId),
+      expected ? ["tt7:1:1", `tt7:1:${expected}`] : ["tt7:1:1"]);
+    if (expected !== 2) assert.equal(f.calls("tt7:1:2"), 0);
+  });
+}
 
 test("whole episode choices expire before a prepared advance after a storage change", async t => {
   const { host, f } = await markedSeries(t);
@@ -3583,7 +3621,7 @@ for (const shape of ["EA", "EB", "EC", "ED", "EE", "EF", "EG"]) {
 
 for (const claim of ["S01E02-E03", "S01E02E03", "S01E02 (S01E03)", "S01E02\nE03", "S01E03 (E02)", "E03v2",
   "Other.S01E02.2160p.English.mkv", "720p Ultra HD", "720p, HD Audio 7.1", "720p | DTS:X HD MA", "HD", "Full HD", "SD"]) {
-  test("contrary evidence still disqualifies a scoped reply (" + claim.replace("\n", " / ") + ")", async t => {
+  test("contrary evidence still disqualifies a scoped reply (" + claim.replaceAll("\n", " / ") + ")", async t => {
     const from = labelledMember("EF", 1), next = labelledMember("EF", 2), bad = labelledMember("EG", 3);
     bad.description = claim;
     if (["HD", "Full HD", "SD"].includes(claim)) bad.name = "[RD+]";
@@ -3648,7 +3686,32 @@ for (const mode of ["Next", "Previous", "drawer", "failed opening", "lower", "ot
   });
 }
 
-for (const mode of ["first", "second", "wrong sibling", "wrong show", "changed settings", "lost viewer", "expired", "duplicate"]) {
+for (const [field, cap] of [["maxQuality",720], ["maxFileSizeGB",1]]) {
+  test("only the running file can reopen when limits change mid-play (" + field + ")", async t => {
+    const from = releaseMember(1), active = releaseMember(2, "V1."), other = releaseMember(2, "V2.");
+    const f = await openNews(t, id => id.endsWith(":1") ? [addon(newsBase, from)] : id.endsWith(":3")
+      ? [addon(newsBase, releaseMember(3))] : f.refreshes.length ? [{...addon(newsBase),issue:"HTTP 503"}] : [addon(newsBase, active, other)]);
+    t.after(() => { globalThis.detailSettings = {}; });
+    episodeFrame(f).onNextEpisode("eof"); await flush();
+    const play = episodeFrame(f, 1, "en");
+    assert.equal(f.played[1].url, active.url);
+    const held = play.recoveryForEpisode(active.url);
+    assert.equal(held.current(),true);
+    globalThis.detailSettings = { [field]:cap };
+    assert.equal(play.badSourceAutoRetry(),true);
+    assert.equal(held.current(),true);
+    assert.equal(play.recoveryForEpisode(other.url).current(),false);
+    assert.equal(await held.next(2160,new AbortController().signal,()=>true),null);
+    assert.equal(held.reopen(active.url),true);
+    globalThis.detailSettings.hideWords = "Harbour";
+    assert.equal(held.current(), false);
+    globalThis.detailSettings = { [field]:cap };
+    f.account++;
+    assert.equal(held.current(),false);
+  });
+}
+
+for (const mode of ["first", "second", "wrong sibling", "wrong show", "direct only", "new size limit", "lost viewer", "expired", "duplicate"]) {
   test("a guarded episode can renew a signed sibling once (" + mode + ")", async t => {
     const from = releaseMember(1), first = releaseMember(2, "V1."), second = releaseMember(2, "V2."), third = releaseMember(3);
     const original = mode === "first" ? first : second;
@@ -3672,9 +3735,11 @@ for (const mode of ["first", "second", "wrong sibling", "wrong show", "changed s
     const next = () => owned.next(2160, new AbortController().signal, () => true);
     const request = next();
     if (mode === "lost viewer") f.account++;
-    if (mode === "changed settings") globalThis.detailSettings = { directLinksOnly:true };
+    if (mode === "direct only") globalThis.detailSettings = { directLinksOnly:true };
+    if (mode === "new size limit") globalThis.detailSettings = { maxFileSizeGB:1 };
     pending.resolve([addon(newsBase, fresh, ...(mode === "duplicate" ? [{...fresh, url:fresh.url + "&sig=another"}] : []))]);
-    const success = ["first", "second"].includes(mode);
+    // A direct file still qualifies under Direct only. A 3 GB copy never fits a new 1 GB limit.
+    const success = ["first", "second", "direct only"].includes(mode);
     assert.equal(await request, success ? fresh.url : null);
     assert.equal(await next(), null);
     assert.deepEqual(f.providers, [[newsBase]]);
@@ -3980,7 +4045,7 @@ for (const [field,claim,allowed = false] of [
   ["description","(2024) S01",true], ["description","Title: 3 GB",true],
 ]) {
   for (const mode of ["Next","drawer","EOF","My audio"]) {
-    test("edition check reads " + field + " before playback (" + claim.replace("\n"," ") + ", " + mode + ")", async t => {
+    test("edition check reads " + field + " before playback (" + claim.replaceAll("\n"," ") + ", " + mode + ")", async t => {
       const row = n => reviewFile(reviewName(n).replace("Harbour","The.Office"));
       const first = row(1), second = row(2);
       if (field === "watched title") {

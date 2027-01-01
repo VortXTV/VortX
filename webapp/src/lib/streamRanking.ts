@@ -229,8 +229,12 @@ function hasCacheSignal(s: Stream, text: string): boolean {
   if (!cacheMarker(text) && (!s.url || s.infoHash)) return false;
   // Positive claims require real release text. An explicit refusal, even in
   // a leaked formatter, must veto the bonus, inferred type and instant pick.
+  return !reportsCacheMiss(s, text);
+}
+
+export function reportsCacheMiss(s: Stream, text = qualityText(s)): boolean {
   const reported = reportedText(s, "\n");
-  return !negativeCacheClaim(text) && (reported === text || !negativeCacheClaim(reported));
+  return negativeCacheClaim(text) || (reported !== text && negativeCacheClaim(reported));
 }
 
 function cacheMarker(text: string): boolean {
@@ -1327,11 +1331,21 @@ export function matchesResumeFile(row: Stream, episode: Video | null, title?: st
 }
 
 // Random codes are not labels. Keep every readable folder and the file name.
-function withoutAddressCodes(path: string) {
+function withoutAddressCodes(path: string, row: Stream) {
   const end = path.lastIndexOf("/") + 1;
   const folders = path.slice(0, end).replace(/^(\/api\/v1\/proxy\/)[eu]\.[\w-]+={0,2}\.[\w-]+={0,2}\//, "$1_/")
     .replace(/\/(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?=\/)/gi, "/_");
-  return folders + path.slice(end);
+  const leaf = path.slice(end);
+  // An opaque delivery ID may start with E and a digit. Only the final ID
+  // can stand aside for a separately printed media file. Inspect that file,
+  // every other label and the readable folders below as usual.
+  const file = row.behaviorHints?.filename;
+  if (typeof file === "string" && /\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file) &&
+      [row.title, row.description].some(text => typeof text === "string" &&
+        text.split(/[\r\n]/).some(line => line.trim() === file)) &&
+      /^(?:[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:\.(?:mp4|m4v|webm|mov|mkv))?$/i.test(leaf))
+    return folders + "_";
+  return folders + leaf;
 }
 
 // Exempt only the catalogue name in this exact, independently numbered
@@ -1340,16 +1354,20 @@ export function catalogueLabels(row: Stream, episode?: Video | null, title?: str
   const keep = (value: string) => value;
   const file = row.behaviorHints?.filename;
   if (typeof title !== "string" || !title || typeof file !== "string" || !file || file.length > 1024 ||
-      !/\b(?:samples?|trailers?|preview|extras?|bonus|packs?|complete)\b/i.test(catalogueWords(title)) ||
+      (!/\b(?:samples?|trailers?|preview|extras?|bonus|packs?|complete)\b/i.test(catalogueWords(title)) &&
+        (episode || !/\be$/i.test(catalogueWords(title)))) ||
       !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file) || /[\\/\p{Cc}]/u.test(file)) return keep;
   const member = episode ? /^(.+?)[ ._-]+(?:s(\d{1,3})e(\d{1,4})|(\d{1,3})x(\d{1,4}))(?=[ ._])/i.exec(file) :
     /^(.+?)[ ._-]+(?:19|20)\d\d(?=[ ._])/.exec(file);
-  if (!member || catalogueWords(member[1]) !== catalogueWords(title) ||
-      (episode && (+(member[2] ?? member[4]) !== episode.season || +(member[3] ?? member[5]) !== episode.episode))) return keep;
+  if (!member || (episode && (+(member[2] ?? member[4]) !== episode.season ||
+      +(member[3] ?? member[5]) !== episode.episode))) return keep;
+  const prefix = episode && catalogueWords(member[1]) !== catalogueWords(title)
+    ? member[1].replace(/[ ._-]+(?:19|20)\d\d$/, "") : member[1];
+  if (catalogueWords(prefix) !== catalogueWords(title)) return keep;
   try {
     if (!row.url || decodeURIComponent(new URL(row.url).pathname.split("/").pop()!) !== file) return keep;
   } catch { return keep; }
-  const lower = file.toLowerCase(), rest = file.slice(member[1].length).toLowerCase();
+  const lower = file.toLowerCase(), rest = file.slice(prefix.length).toLowerCase();
   return (value: string) => value.toLowerCase().replaceAll(lower, () => rest);
 }
 
@@ -1401,10 +1419,13 @@ export function withoutCollectionHeadings(row: Stream, episode: Video | null): S
   const all = lines.flat();
   if (all.some(line => /\.(?:mp4|m4v|webm|mov|mkv|avi)\b/i.test(line) && !printed(line))) return row;
   const member = all.findIndex(printed);
-  if (member < 1) return row;
+  if (member < 0) return row;
+  // A separate pair of measurements is not a second file. Only ignore
+  // the pack total once the URL, printed member and file hint agree.
+  const packSize = /^(\s*(?:size:\s*)?\d+(?:\.\d+)?\s*[mg]i?b)\s*[,|·]\s*pack:?\s*\d+(?:\.\d+)?\s*[mgt]i?b(?=\s*$)/i;
   let index = 0;
   const [cleanTitle, description] = lines.map((field, i) => fields[i] == null ? fields[i] :
-    field.filter(line => index++ >= member || !heading(line)).join(""));
+    field.filter(line => index++ >= member || !heading(line)).map(line => line.replace(packSize, "$1")).join(""));
   return cleanTitle === row.title && description === row.description ? row : { ...row, title:cleanTitle, description };
 }
 
@@ -1438,16 +1459,17 @@ export function matchesDirectFile(row: Stream, episode: Video | null, use: "play
       const start = members[0].lastIndexOf("/") + 1;
       members[0] = addressCodeLabels(members[0].slice(0, start)) + members[0].slice(start);
     }
-    members[0] = withoutAddressCodes(members[0]);
+    members[0] = withoutAddressCodes(members[0], row);
     const listed = row.behaviorHints?.filename;
     const own = episode && typeof listed === "string" && new RegExp("[ ._-]s0*" + episode.season + "e0*" + episode.episode + "(?=[ ._])", "i").test(listed);
     // A heading may describe the collection that holds this exactly named
     // episode. Drop only a season range that includes it and a pack label.
     const headings = (value: string) => !own ? value : value.split("\n").map(line => line.includes(listed.toLowerCase()) || /e\d/.test(line) ? line :
       collectionHeading(line, episode.season!)).join("\n");
-    const text = headings(reportedText(withoutCollectionHeadings(row, episode), "\n")) + "\n" + members.join("\n").toLowerCase();
+    const text = catalogueLabels(row, episode, title)(headings(reportedText(withoutCollectionHeadings(row, episode), "\n")) +
+      "\n" + members.join("\n").toLowerCase());
     if (members.some(member => /\.(?:torrent|nzb|rar|zip|7z|tar|tgz)$/i.test(member.trim())) ||
-        bounded(catalogueLabels(row, episode, title)(text), "sample|trailer|preview|extras?|bonus|pack")) return false;
+        bounded(text, "sample|trailer|preview|extras?|bonus|pack")) return false;
     for (const match of text.matchAll(/(?<![a-z0-9])(?:season|s)[ ._-]*(\d+)(?![a-z0-9])/g)) {
       if (Number(match[1]) !== episode?.season) return false;
     }
@@ -1785,8 +1807,7 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string, s
   }).join("\n");
   if (bonus || bounded(tags, "samples?|trailers?|preview|extras?|bonus|pack|commentary")) return null;
   const languages = new Set(audioLanguageCodes(tags));
-  for (const [flag, code] of [["🇫🇷", "fr"], ["🇮🇹", "it"], ["🇩🇪", "de"], ["🇪🇸", "es"], ["🇯🇵", "ja"], ["🇵🇹", "pt"],
-    ["🇧🇷", "pt"], ["🇰🇷", "ko"], ["🇷🇺", "ru"], ["🇨🇳", "zh"]]) if (tags.includes(flag)) languages.add(code);
+  for (const [flag, code] of resumeFlags) if (tags.includes(flag)) languages.add(code);
   // A service can put the language badge before the height. Require the
   // entire prefix to be labels, so title words never become a track claim.
   const prefix = read((stream.name ?? "").toLowerCase()).split(TECHNICAL_TAGS_START_RE, 1)[0]
@@ -1803,6 +1824,14 @@ export function episodeFileFacts(stream: Stream, episode: Video, path: string, s
   return { languages, mixed, service };
 }
 
+export function conflictingResolutions(stream: Stream) {
+  const measures = measurementText(stream);
+  const sizes = new Set<string>();
+  for (const match of measures.matchAll(HEIGHT)) if (isHeight(measures, match)) sizes.add(match[1]);
+  if (bounded(measures, "4k|uhd")) sizes.add("2160");
+  return sizes.size > 1;
+}
+
 function continuityEvidence(stream: Stream, episode: Video | null | undefined, allowAbsent: boolean,
   use: "played" | "incoming", audioText?: (text: string) => string, action?: "advance") {
   if (hasArchive(stream)) return null;
@@ -1811,11 +1840,7 @@ function continuityEvidence(stream: Stream, episode: Video | null | undefined, a
   if (!tier) return null;
   if (stream.infoHash !== undefined && (typeof stream.infoHash !== "string" ||
     !/^[a-f0-9]{40}$/i.test(stream.infoHash) || !Number.isSafeInteger(stream.fileIdx) || stream.fileIdx! < 0)) return null;
-  const measures = measurementText(stream);
-  const sizes = new Set<string>();
-  for (const match of measures.matchAll(HEIGHT)) if (isHeight(measures, match)) sizes.add(match[1]);
-  if (bounded(text, "4k") || bounded(text, "uhd")) sizes.add("2160");
-  if (sizes.size > 1) return null;
+  if (conflictingResolutions(stream)) return null;
   const tags = streamTechnicalTags(stream, audioText ? text => withoutRowNoise(audioText(text)) : withoutRowNoise);
   if (isMultiLanguage(tags) || bounded(tags, "(?:hard|soft)?sub(?:s|bed|titles?)?|vostfr|korsub|legendado")) return null;
   if (bounded(text, "dub|dubbed") && isMultiLanguage(text)) return null;
@@ -1999,6 +2024,16 @@ export function spokenRowFacts(facts: SourceRowFacts): string {
 
 /** CAM / telesync / screener markers - hidden by the Safety filter (moderate+). */
 const CAM_RE = /(?<![a-z0-9])(?:cam|cam[ .\-_]?rip|hdcam|ts|telesync|tele[ .\-_]?cine|tc|hdts|scr|screener|workprint|wp)(?![a-z0-9])/;
+
+/** Only inspect the technical tags after the title and year or episode. */
+export function cinemaCopy(tags: string): boolean {
+  // These are only the technical tags. A WEB-DL label must not cancel
+  // out a separate CAM marker when looking for a replacement.
+  if (CAM_RE.test(tags)) return true;
+  const junk = junkClass(tags);
+  return junk !== null && junk !== "R5" && junk !== "Upscaled";
+}
+
 /** Outright fake / spam markers - hidden by the Safety filter at the strict level. */
 const FAKE_RE = /(?<![a-z0-9])(?:fake|spam|virus|password)(?![a-z0-9])/;
 
@@ -2139,11 +2174,11 @@ export function statedAudio(stream: Stream, separateSubtitles = false, episodeFi
   for (const field of [stream.name, stream.title, stream.description, stream.behaviorHints?.filename]) {
     if (typeof field !== "string") continue;
     const text = field.toLowerCase();
-    const audio = separateSubtitles ? withoutSecondaryLanguages(text) : text;
+    const audio = separateSubtitles ? withoutSecondaryLanguages(text.replace(/(?:💬|📝|📜|🔤|🔠|🗨)[^\r\n]*/gu, "")) : text;
     const clean = withoutRowNoise(episodeFields ? episodeFields(audio) : audio);
     const hasSubtitleList = SUBTITLE_LABEL.test(clean);
     for (const label of clean.split(/[·|•\n]+|(?=\b(?:audio|subs?|subtitles?)\s*:)/)) {
-      const text = label.trim();
+      const text = separateSubtitles ? label.replace(voiceDecorators, "") : label.trim();
       const start = text.search(RELEASE_START);
       const audio = text.search(AUDIO_LABEL);
       const tags = start < 0 ? text : text.slice(audio >= 0 ? Math.min(start, audio) : start);
@@ -2156,6 +2191,39 @@ export function statedAudio(stream: Stream, separateSubtitles = false, episodeFi
     }
   }
   return languages;
+}
+
+const voiceDecorators = /^[\s🌐🌍🌎🌏🔈🔉🔊🎧🎙🗣\uFE0F]+|[\s🌐🌍🌎🌏🔈🔉🔊🎧🎙🗣\uFE0F]+$/gu;
+const resumeFlags = new Map([
+  ["🇫🇷", "fr"], ["🇮🇹", "it"], ["🇩🇪", "de"], ["🇪🇸", "es"], ["🇯🇵", "ja"], ["🇵🇹", "pt"],
+  ["🇧🇷", "pt"], ["🇰🇷", "ko"], ["🇷🇺", "ru"], ["🇨🇳", "zh"],
+]);
+
+// Only for ranking a fresh Continue Watching listing. A compact flag or
+// group label is a hint, never evidence of a decoded or selected track.
+export function resumeAudio(row: Stream): ReadonlySet<string> {
+  const found = new Set(statedAudio(row, true));
+  function labels(text: string, group = false) {
+    // Require a complete list. A title like "It" is not a language,
+    // and a listing flag must not be lost beside a spelled-out name.
+    const list = text.replace(voiceDecorators, "").replace(/^(?:audio|languages?)\s*[:=]\s*/i, "");
+    const tokens = list.split(/[\s|,+&/·•⸱∙・]+/u).filter(Boolean);
+    if (!group && tokens.length === 1 && !/\p{Regional_Indicator}/u.test(list) && list === text.trim()) return;
+    const codes = tokens.map(token => resumeFlags.get(token) ?? episodeGroupLanguage(token));
+    if (!codes.includes(undefined)) for (const code of codes) if (code) found.add(code);
+  }
+  for (const field of [row.name, row.title, row.description]) {
+    if (typeof field !== "string") continue;
+    for (const line of field.split(/[\r\n]/)) {
+      const speech = line.split(/(?:💬|📝|📜|🔤|🔠|🗨|\b(?:subs?|subtitles?|captions?)\s*[:=])/iu, 1)[0];
+      if (!SUBTITLE_LABEL.test(speech)) labels(speech);
+    }
+  }
+  const group = row.behaviorHints?.bingeGroup;
+  if (!found.size && typeof group === "string") {
+    for (const field of group.split("|").slice(1)) labels(field, true);
+  }
+  return found;
 }
 
 export interface UnknownEffects {

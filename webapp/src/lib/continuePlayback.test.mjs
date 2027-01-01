@@ -5,6 +5,298 @@ import { deferred } from "./auth-adoption.fixtures.mjs";
 import { FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 import { tick, movie, series, media, setup, paired, better, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
+async function savedLookup(t, kind, other = [], initial) {
+  const meta = kind === "movie" ? movie : series;
+  const f = await rememberPlay(t, meta, initial ?? namedRow(meta === series, 1), "en");
+  const { options, url } = f.plays[0];
+  if (kind === "next")
+    f.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+  return setup(t, meta, kind === "next" ? "tt72:1:3" : undefined, false, null, null, f.local, undefined, [], other);
+}
+
+function slowWatched(t) {
+  const read = globalThis.fetch, calls = [];
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = (address, init) => {
+    const { hostname, pathname } = new URL(address);
+    if (hostname !== "fixture.invalid" || !pathname.includes("/stream/")) return read(address, init);
+    const reply = deferred();
+    calls.push({ signal: init.signal, answer: streams => reply.resolve(Response.json({ streams })),
+      fail: status => reply.resolve(new Response(null, { status })) });
+    return Promise.race([reply.promise, new Promise((_, reject) =>
+      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }))]);
+  };
+  t.after(() => { globalThis.fetch = read; });
+  return { calls, async wait(ms) { now += ms; t.mock.timers.tick(ms); await tick(); } };
+}
+
+for (const kind of ["movie", "series", "next"]) {
+  test("Request window · a lost first request still plays the watched team · " + kind, async t => {
+    const f = await savedLookup(t, kind);
+    const file = namedRow(kind !== "movie", 2, kind === "next" ? "Seaside.S01E03" : undefined);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    await wait(24_999);
+    assert.equal(calls.length, 1);
+    await wait(1);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].signal.aborted, false);
+    calls[1].answer([file]);
+    await tick();
+    assert.equal(calls[0].signal.aborted, true);
+    calls[0].answer([better]);
+    await tick();
+    assert.deepEqual(f.plays.map(play => play.url), [file.url]);
+    assert.equal(f.plays[0].options.startSeconds ?? 0, kind === "next" ? 0 : 43);
+  });
+}
+
+for (const result of ["empty", "error", "cancel"]) {
+  test("Request window · protects the first answer and cancellation · " + result, async t => {
+    const f = await savedLookup(t, "series");
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    await wait(25_000);
+    assert.equal(calls.length, 2);
+    if (result === "cancel") {
+      f.host.querySelector("[data-cancel-resume]").click();
+      assert.ok(calls.every(call => call.signal.aborted));
+    } else if (result === "empty") calls[1].answer([]);
+    else calls[1].fail(503);
+    await wait(7_000);
+    assert.equal(f.plays.length, 0);
+    calls[0].answer([namedRow(true, 2)]);
+    await tick();
+    assert.equal(f.plays.length, result === "cancel" ? 0 : 1);
+  });
+}
+
+for (const kind of ["movie", "series", "next"]) {
+  test("Other installation · a hung watched provider gets one shared deadline · " + kind, async t => {
+    const file = namedRow(kind !== "movie", 2, kind === "next" ? "Seaside.S01E03.REPACK" :
+      kind === "movie" ? "River.2024.REPACK" : "Seaside.S01E02.REPACK", "new", kind === "series" ? "-Else" : "-Crew");
+    const f = await savedLookup(t, kind, [[file]]);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    await wait(25_000);
+    await wait(24_999);
+    assert.equal(f.plays.length, 0);
+    await wait(1);
+    assert.equal(f.plays[0]?.url, file.url);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(call => call.signal.aborted));
+    assert.equal(f.providers.filter(p => p.hostname === "other0.invalid").length, 1);
+  });
+}
+
+for (const kind of ["movie", "series", "next"]) {
+  test("Other installation · five seconds of 503s do not lose the watched team · " + kind, async t => {
+    const next = kind === "next" ? "Seaside.S01E03" : undefined;
+    const alternative = namedRow(kind !== "movie", 3, next, "other", "-Else");
+    const own = namedRow(kind !== "movie", 1, next);
+    const f = await savedLookup(t, kind, [[alternative]]);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    for (const delay of [1000, 3000, 6000]) {
+      const count = calls.length;
+      calls[count - 1].fail(503);
+      await tick();
+      await wait(delay - 1);
+      assert.equal(f.plays.length, 0);
+      assert.equal(calls.length, count);
+      await wait(1);
+      assert.equal(calls.length, count + 1);
+    }
+    calls[3].answer([own]);
+    await tick();
+    assert.equal(f.plays[0]?.url, own.url);
+    assert.equal(f.providers.length, 1, "only the original installation was retried");
+  });
+}
+
+for (const mode of ["same team", "heard", "unheard"]) {
+  test("Other installation · Up Next after exhausted server errors · " + mode, async t => {
+    const alternate = namedRow(true, 3, "Seaside.S01E03.REPACK", "other", mode === "same team" ? "-Crew" : "-Else");
+    if (mode === "unheard") alternate.description = alternate.description.replace("English", "Italian");
+    const f = await savedLookup(t, "next", [[alternate]]);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    for (const delay of [1000, 3000, 6000, 0]) {
+      assert.equal(f.plays.length, 0);
+      calls.at(-1).fail(500);
+      await tick();
+      await wait(delay);
+    }
+    assert.equal(f.plays[0]?.url, mode === "unheard" ? undefined : alternate.url);
+    assert.equal(calls.length, 4);
+  });
+}
+
+for (const mode of ["late", "failed", "close", "route", "sources"]) {
+  test("Title press · a pending Resume cannot be won by a quick preview · " + mode, async t => {
+    const file = namedRow(false, 1), second = namedRow(false, 2, "River.2024.REPACK", "other", "-Else");
+    const f = await savedLookup(t, "movie", [[second]]);
+    const { calls, wait } = slowWatched(t);
+    location.hash = "#/detail/movie/" + movie.id;
+    await f.detail.openDetail(f.host, f.addons, movie.type, movie.id);
+    await wait(2_000);
+    const button = f.host.querySelector('[data-action="play-best"]');
+    assert.ok(button);
+    const pressed = f.detail.handleDetailClick(button);
+    await tick();
+    assert.equal(f.plays.length, 0);
+    if (mode === "close") f.detail.closeDetail();
+    if (mode === "route") location.hash = "#/library";
+    if (mode === "sources") await f.detail.handleDetailClick(f.host.querySelector('[data-action="toggle-sources"]'));
+    await wait(18_000);
+    if (mode === "failed") calls[0].fail(500);
+    else calls[0].answer([file]);
+    await pressed; await tick();
+    assert.equal(f.plays[0]?.url, mode === "failed" ? second.url : mode === "late" ? file.url : undefined);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test("Title press · a watched preview need not wait for an unrelated provider", async t => {
+  const pending = deferred();
+  const f = await savedLookup(t, "movie", [pending.promise]);
+  const own = namedRow(false, 1);
+  f.streams = [own];
+  location.hash = "#/detail/movie/" + movie.id;
+  await f.detail.openDetail(f.host, f.addons, movie.type, movie.id);
+  await tick();
+  try {
+    const button = f.host.querySelector('[data-action="play-best"]');
+    assert.ok(button);
+    void f.detail.handleDetailClick(button);
+    await tick();
+    assert.equal(f.plays[0]?.url, own.url);
+  } finally { pending.resolve([]); await tick(); }
+});
+
+function withHeight(row, tag) {
+  for (const key of ["url", "description", "name"])
+    row[key] = row[key].replace(/720p[. ]WEB-DL/, tag);
+  row.behaviorHints.filename = row.behaviorHints.filename.replace("720p.WEB-DL", tag);
+  return row;
+}
+
+for (const tag of ["HDTV", "SD", "DVDRip", "XviD"]) for (const declared of [true, false]) {
+  test("Saved height · prefer HD unless the watched series uses bare tags · " + tag + " " + declared, async t => {
+    const initial = namedRow(true, 1);
+    const f = await savedLookup(t, "next", [], declared ? initial : withHeight(initial, tag));
+    const own = withHeight(namedRow(true, 2, "Seaside.S01E03"), tag);
+    const hd = namedRow(true, 3, "Seaside.S01E03", "other", "-Else");
+    f.streams = [hd, own];
+    await f.click();
+    assert.equal(f.plays[0]?.url, declared ? hd.url : own.url);
+  });
+}
+
+test("Saved height · a measured but unlabelled episode can reopen a matching repack", async t => {
+  const f = await savedLookup(t, "series", [], withHeight(namedRow(true, 1), "HDTV"));
+  const key = f.store.cwSource(series.type, series.id, "tt72:1:2");
+  assert.match(key, /:h720u$/);
+  const repack = withHeight(namedRow(true, 2, "Seaside.S01E02.REPACK"), "HDTV");
+  f.streams = [repack];
+  await f.click();
+  assert.equal(f.plays[0]?.url, repack.url);
+});
+
+for (const status of [200, 401, 404, 403]) {
+  for (const copy of ["same team", "repack", "heard", "other language", "unknown"]) {
+    test("Up Next across providers · " + status + " " + copy, async t => {
+      const previous = await rememberPlay(t, series, namedRow(true, 1), "en");
+      const { options, url } = previous.plays[0];
+      previous.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+      const team = copy === "same team" || copy === "repack";
+      const next = namedRow(true, 2, "Seaside.S01E03" + (copy === "repack" ? ".REPACK" : ""), "other", team ? "-Crew" : "-Else");
+      if (copy === "unknown") delete next.description;
+      if (copy === "other language") next.description = next.description.replace("English", "Italian");
+      const second = team ? [namedRow(true, 3, "Seaside.S01E03", "other", "-Else"), next] : [next];
+      const f = await setup(t, series, "tt72:1:3", false, null, null, previous.local, undefined, [], [second]);
+      f.streams = [];
+      const read = globalThis.fetch;
+      let calls = 0;
+      globalThis.fetch = (address, init) => {
+        const { hostname, pathname } = new URL(address);
+        if (hostname === "fixture.invalid" && pathname.includes("/stream/")) {
+          calls++;
+          if (status !== 200) return Promise.resolve(new Response(null, { status }));
+        }
+        return read(address, init);
+      };
+      await f.click();
+      assert.equal(calls, 1, "do not retry an empty or refused installation");
+      const allowed = team || copy === "heard";
+      assert.equal(f.plays[0]?.url, allowed ? next.url : undefined);
+      if (allowed) assert.equal(f.plays[0].options.item.resumeId, "tt72:1:3");
+    });
+  }
+}
+
+for (const [label, team, allowed] of [
+  ["HDTV", "Crew", true], ["480p.DVDRip", "Crew", false], ["WEB-DL", "Crew", true],
+  ["480p.DVDRip", "Second", false], ["WEB-DL", "Second", true],
+]) {
+  test("Home Up Next checks the measured floor when the height is known · " + team + " " + label, async t => {
+    const previous = await rememberPlay(t, series, namedRow(true, 1), "en");
+    const { options, url } = previous.plays[0];
+    previous.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+    const f = await setup(t, series, "tt72:1:3", false, null, null, previous.local);
+    const candidate = namedRow(true, 2, "Seaside.S01E03", "pack", "-" + team);
+    for (const field of ["name", "description", "url"]) {
+      candidate[field] = candidate[field].replace(/720p[. ]WEB-DL/, label);
+    }
+    candidate.behaviorHints.filename = candidate.behaviorHints.filename.replace("720p.WEB-DL", label);
+    f.streams = [candidate];
+    await f.click();
+    assert.equal(f.plays[0]?.url, allowed ? candidate.url : undefined);
+  });
+}
+
+for (const variant of ["same team", "missing language", "other English", "only another language", "recap first", "Details", "last matching language"]) {
+  test("the Home Up Next card follows the last release after a restart · " + variant, async t => {
+    const previous = await rememberPlay(t, series, namedRow(true, 1), "en");
+    const { options, url } = previous.plays[0];
+    assert.equal(options.nextAfterFinish?.(), "tt72:1:3");
+    previous.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+    assert.equal(previous.store.cwPosition("tt72:1:3"), 0);
+    assert.equal(previous.store.cwSource(series.type, series.id, "tt72:1:2"), undefined);
+    assert.equal(previous.store.cwSource(series.type, series.id, "tt72:1:3"), undefined, "no old file on the fast path");
+    const f = await setup(t, series, "tt72:1:3", false, null, null, previous.local);
+    const copy = (slot, team, stem = "Seaside.S01E03") => namedRow(true, slot, stem, "pack", "-" + team);
+    const alternate = copy(2, "Second");
+    if (variant !== "same team") alternate.description = alternate.description.replace("English", "Italian");
+    const wanted = copy(3, variant === "other English" ? "Other" : "Crew");
+    if (variant === "missing language") delete wanted.description;
+    f.streams = [alternate, wanted];
+    if (variant === "only another language") f.streams.pop();
+    if (variant === "recap first") f.streams.unshift(copy(4, "Crew", "Seaside.S01E03.Recap"));
+    if (variant === "last matching language") wanted.description = wanted.description.replace("English", "Italian");
+    if (variant === "Details") {
+      location.hash = "#/detail/series/" + series.id;
+      await f.detail.openDetail(f.host, f.addons, series.type, series.id);
+      const button = f.host.querySelector('[data-action="open-episode"]');
+      assert.equal(button?.getAttribute("data-video-id"), "tt72:1:3");
+      await f.detail.handleDetailClick(button);
+      await tick();
+      await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-best"]'));
+      await tick();
+    } else await f.click();
+    if (variant === "only another language") assert.equal(f.plays.length, 0);
+    else {
+      assert.equal(f.plays[0]?.url, wanted.url);
+      assert.equal(f.plays[0].options.item.resumeId, "tt72:1:3");
+      assert.equal(f.plays[0].options.startSeconds ?? 0, 0);
+    }
+    assert.doesNotMatch(JSON.stringify([...f.local.values].filter(([k]) => k.startsWith("vortx.web.continue-next."))),
+      /Crew|media\.invalid|fixture\.invalid|English/);
+  });
+}
+
 test("a full Continue Watching shelf retains each six-part file choice through eviction", async t => {
   const f = await setup(t, movie);
   const item = i => ({ type:"movie", id:"tt" + (90000+i), name:"Film " + i });
@@ -134,6 +426,42 @@ for (const meta of [series,movie]) for (const shape of ["proxy","direct","playba
         /Crew|media\.invalid|auth|fixture\.invalid|Seaside|River|tt72/);
     });
   }
+}
+
+for (const meta of [series, movie]) for (const variant of [
+  "mirrors", "unlabelled", "multi", "flags", "group", "filename only", "file icon", "decorated list",
+]) {
+  test("a fresh press retains the file and prefers the heard language: " + meta.type + " " + variant, async t => {
+    const source = (token, team = "Crew", service = "RD", code = "English") => {
+      const filename = (meta === series ? "Seaside.S01E02" : "River.2024") + ".720p.WEB-DL.x264-" + team + ".mp4";
+      const indirect = variant === "filename only" || variant === "file icon";
+      const url = indirect ? "https://media.invalid/dl/" + token.repeat(24)
+        : "https://media.invalid/api/v1/proxy/e.auth." + token + "/" + filename;
+      const hints = { filename, bingeGroup: "addon|720p|WEB-DL" };
+      if (variant !== "mirrors") hints.videoSize = 876543210;
+      if (variant === "group") hints.bingeGroup += "|" + code;
+      let description = "Audio: " + code;
+      if (variant === "group" || token === "a" && variant === "unlabelled") description = "";
+      if (token === "a" && variant === "multi") description = "Audio: English, French";
+      if (variant === "flags") description = code === "English" ? "🇬🇧" : "🇮🇹";
+      if (variant === "decorated list" && token === "b") description = "🌐 English | Italian\nSubs: French";
+      if (variant === "file icon") description += "\n📁 " + filename;
+      return { name: "[" + service + "+] 720p WEB-DL", description, url, behaviorHints: hints };
+    };
+    const before = await rememberPlay(t, meta, source("a"));
+    if (variant.startsWith("file")) {
+      const { options, url } = before.plays[0];
+      assert.equal(options.continueSource(url).split(":").length, 7, "complete file identity is retained");
+    }
+    const f = await setup(t, meta, undefined, false, null, null, before.local);
+    const exact = variant === "mirrors" || variant.startsWith("file");
+    const wanted = source("b", exact ? "Crew" : "New");
+    f.streams = [variant === "mirrors" ? source("c", "Crew", "TB") : source("c", "Other", "RD", "Italian"), wanted];
+    await f.click();
+    assert.equal(f.plays[0]?.url, wanted.url);
+    assert.equal(f.plays[0].options.startSeconds, 43);
+    assert.ok(f.plays[0].options.continueSource(wanted.url));
+  });
 }
 
 for (const meta of [series,movie]) for (const change of [
@@ -624,7 +952,98 @@ test("Details, modifiers, context menus and removal never consume a resume actio
   assert.deepEqual(f.requests, []);
 });
 
-for (const mode of ["first", "second", "exhausted", "empty", "denied", "cancel", "profile", "route", "progress"]) {
+for (const meta of [series, movie]) for (const cancel of [false, true]) for (const seconds of [20, 32]) {
+  test("one Home press can wait " + seconds + " seconds for its provider: " + meta.type + ", cancel " + cancel, async t => {
+    const f = await setup(t, meta);
+    const pending = deferred(), read = globalThis.fetch;
+    const requests = [];
+    f.streams = pending.promise;
+    globalThis.fetch = (url, options) => {
+      if (new URL(url).pathname.includes("/stream/")) requests.push(options.signal);
+      return read(url, options);
+    };
+    t.after(() => { globalThis.fetch = read; });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await f.click();
+    t.mock.timers.tick(12000);
+    await tick();
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].aborted, false);
+    if (cancel) f.host.querySelector("[data-cancel-resume]").click();
+    t.mock.timers.tick(seconds * 1000 - 12000);
+    await tick();
+    pending.resolve([media]);
+    await tick();
+    assert.equal(requests.length, !cancel && seconds > 25 ? 2 : 1);
+    assert.equal(f.plays.length, cancel ? 0 : 1);
+    if (!cancel) assert.equal(f.plays[0].options.startSeconds, 31.25);
+  });
+}
+
+test("one reconfigured installation keeps the 50-second budget of the sole provider", async t => {
+  const before = await rememberPlay(t, series, paired("oldSecret"));
+  const f = await setup(t, series, undefined, false, null, null, before.local, "https://fixture.invalid/new/manifest.json");
+  const pending = deferred();
+  f.streams = pending.promise;
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await f.click();
+  now = 32_000;
+  t.mock.timers.tick(now);
+  await tick();
+  assert.equal(f.providers.length, 2);
+  assert.equal(f.providers[0].signal.aborted, false);
+  pending.resolve([paired("renewed")]);
+  await tick();
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0].options.startSeconds, 43);
+});
+
+test("a slow saved release gets one 50-second budget across a transient error and its retry", async t => {
+  const before = await rememberPlay(t, series, paired("oldSecret"));
+  const f = await setup(t, series, undefined, false, null, null, before.local);
+  const pending = deferred(), read = globalThis.fetch, requests = [];
+  f.streams = pending.promise;
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = (url, options) => {
+    if (new URL(url).pathname.includes("/stream/")) {
+      requests.push(options.signal);
+      if (requests.length === 1) {
+        now = 22_000;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+    }
+    return read(url, options);
+  };
+  t.after(() => { globalThis.fetch = read; });
+  await f.click();
+  now += 1000;
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(requests.length, 2);
+  now = 48_000;
+  t.mock.timers.tick(25_000);
+  await tick();
+  assert.equal(requests.length, 3);
+  now = 49_999;
+  t.mock.timers.tick(1999);
+  assert.equal(requests[1].aborted, false);
+  now++;
+  t.mock.timers.tick(1);
+  assert.equal(requests[1].aborted, true);
+  assert.equal(requests[2].aborted, true);
+  pending.resolve([paired("fresh")]);
+  await tick();
+  t.mock.timers.tick(60_000);
+  await tick();
+  assert.equal(requests.length, 3);
+  assert.deepEqual(f.plays, []);
+});
+
+for (const mode of ["first", "second", "third", "exhausted", "empty", "denied", "cancel", "profile", "route", "progress"]) {
   test("Home retries only a temporary missed listing for the same press (" + mode + ")", async t => {
     const f = await setup(t, series);
     const read = globalThis.fetch;
@@ -634,7 +1053,7 @@ for (const mode of ["first", "second", "exhausted", "empty", "denied", "cancel",
       requests++;
       if (mode === "empty") return Response.json({ streams: [] });
       if (mode === "denied") return Promise.resolve(new Response(null, { status: 403 }));
-      if (mode === "first" && requests === 2 || mode === "second" && requests === 3) {
+      if (mode === "first" && requests === 2 || mode === "second" && requests === 3 || mode === "third" && requests === 4) {
         return read(url, options);
       }
       return Promise.resolve(new Response(null, { status: 503 }));
@@ -652,8 +1071,8 @@ for (const mode of ["first", "second", "exhausted", "empty", "denied", "cancel",
       t.mock.timers.tick(wait);
       await tick();
     }
-    assert.equal(requests, mode === "first" ? 2 : ["second", "exhausted"].includes(mode) ? 3 : 1);
-    assert.equal(f.plays.length, ["first", "second"].includes(mode) ? 1 : 0);
+    assert.equal(requests, mode === "first" ? 2 : mode === "second" ? 3 : ["third", "exhausted"].includes(mode) ? 4 : 1);
+    assert.equal(f.plays.length, ["first", "second", "third"].includes(mode) ? 1 : 0);
     if (f.plays.length) assert.equal(f.plays[0].options.startSeconds, 31.25);
     if (mode === "exhausted") assert.equal(f.host.querySelector("[data-cancel-resume]"), null);
   });
@@ -692,6 +1111,37 @@ for (const change of ["progress", "profile", "route", "hidden", "removed source"
     if (change === "profile" || change === "removed source") {
       assert.equal(f.host.querySelector("[data-cancel-resume]"), null, "no dead pending control on a revoked listing");
     }
+  });
+}
+
+for (const meta of [series, movie]) for (const change of ["same", "backward", "finish", "replaced", "other", "slow"]) {
+  test("the waiting " + meta.type + " press reads local progress again (" + change + ")", async t => {
+    const pending = deferred();
+    const f = await setup(t, meta, undefined, false, null, null, undefined, undefined, [], [pending.promise]);
+    const file = meta === series ? better : media;
+    const resumeId = meta === series ? "tt72:1:2" : meta.id;
+    f.streams = [file];
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await f.click();
+    await tick();
+    assert.equal(f.plays.length, 0);
+    const newer = change === "backward" ? 12 : 44;
+    if (change !== "slow") {
+      const row = change === "other" ? { ...movie, id: "tt888" } : { ...meta, resumeId };
+      f.store.recordProgress(row, change === "finish" ? 119 : newer, 120,
+        () => true, change === "replaced" ? "3".repeat(64) : undefined);
+    }
+    if (change === "slow") t.mock.timers.tick(12_000);
+    else pending.resolve([]);
+    await tick();
+    await tick();
+    pending.resolve([]);
+    await tick();
+    if (change === "finish" || change === "replaced") return assert.equal(f.plays.length, 0);
+    assert.equal(f.plays.length, 1);
+    assert.equal(f.plays[0].url, file.url);
+    assert.equal(f.plays[0].options.startSeconds, change === "slow" || change === "other" ? 31.25 : newer);
+    assert.equal(f.plays[0].options.continuity.current(), true);
   });
 }
 
@@ -898,6 +1348,76 @@ test("primary metadata veto on another episode preserves the saved file and its 
   assert.equal(f.plays[0].url, f.streams[1].url);
   assert.equal(f.plays[0].options.startSeconds, 43);
 });
+
+test("local Up next honors an accepted account dismissal without publishing a false watch", async t => {
+  const f = await setup(t, series, "tt72:1:1", false, { position: 120000, duration: 260000 });
+  await f.click();
+  const played = f.plays[0].options.item;
+  f.store.recordProgress(played, 255, 260, undefined, undefined, f.plays[0].options.nextAfterFinish);
+  assert.deepEqual(f.store.continueWatching().map(r => [r.resumeId, r.position]), [["tt72:1:2", 0]]);
+  assert.deepEqual(f.store.webProgressEntries(), []);
+  const { projectNativeSync } = await import("./nativeSyncProjection.ts" + f.query);
+  const { nativeSync } = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url))).websiteAddonGolden;
+  const view = projectNativeSync({ nativeSync });
+  view.continueByProfile.owner = [];
+  view.watchRemovalsByProfile.owner = [{ id: series.id, type: "series", resumeId: series.id, aliases: [], removedAt: Date.now() + 100 }];
+  f.store.setNativeAccountProjection(view);
+  assert.deepEqual(f.store.continueWatching(), []);
+});
+
+for (const position of [246, 247, 248, 255, 260]) {
+  test("an aired successor becomes local Up next at the finish boundary: " + position, async t => {
+    const first = await setup(t, series, "tt72:1:1");
+    await first.click();
+    const played = first.plays[0].options.item;
+    first.store.recordProgress(played, position, 260, undefined, undefined, first.plays[0].options.nextAfterFinish);
+    const next = position >= 247;
+    const target = next ? "tt72:1:2" : played.resumeId;
+    assert.deepEqual(first.store.continueWatching().map(r => [r.resumeId, r.position]), [[target, next ? 0 : position]]);
+    assert.equal(first.store.cwPosition("tt72:1:2"), 0);
+    assert.deepEqual(first.store.webProgressEntries().map(r => r.v), next ? [] : [played.resumeId]);
+    if (next) assert.ok(first.store.completedEpisodeIds(series.id, [played.resumeId]).has(played.resumeId));
+    const second = await setup(t, series, undefined, false, null, null, first.local);
+    if (next) assert.match(second.card.textContent, /Up next/);
+    await second.click();
+    assert.deepEqual(second.plays.map(p => [p.options.item.resumeId, p.options.startSeconds]), [[target, next ? 0 : position]]);
+    if (next) {
+      second.store.clearProgress(series.id, series.type);
+      assert.deepEqual(second.store.continueWatching(), []);
+    }
+  });
+}
+
+test("local Up next keeps real spots and checks the episode listing again on press", async t => {
+  const first = await setup(t, series, "tt72:1:1");
+  await first.click();
+  const played = first.plays[0].options.item;
+  first.store.recordProgress(played, 255, 260, () => false, undefined, first.plays[0].options.nextAfterFinish);
+  assert.equal(first.store.continueWatching()[0].resumeId, played.resumeId);
+  first.store.recordProgress(played, 255, 260, undefined, undefined, first.plays[0].options.nextAfterFinish);
+  const second = await setup(t, episodeWith(2, { released: "2099-01-01" }), undefined, false, null, null, first.local);
+  await second.click();
+  assert.equal(second.plays.length, 0);
+  assert.ok(!second.requests.some(path => path.includes("/stream/")));
+  second.store.recordProgress({ ...series, resumeId: "tt72:1:2" }, 42, 260);
+  assert.deepEqual(second.store.continueWatching().map(r => [r.resumeId, r.position]), [["tt72:1:2", 42]]);
+});
+
+for (const change of ["future", "no next", "completed", "existing", "dismissed"]) {
+  test("local Up next respects a " + change + " successor or a dismissal", async t => {
+    const item = change === "future" ? episodeWith(3, { released: "2099-01-01" }) :
+      change === "no next" ? { ...series, videos: series.videos.slice(0, 2) } : series;
+    const f = await setup(t, item);
+    await f.click();
+    const played = f.plays[0].options.item;
+    if (change === "dismissed") f.store.clearProgress(series.id);
+    if (change === "completed" || change === "existing")
+      f.store.recordProgress({ ...series, resumeId: "tt72:1:3" }, change === "completed" ? 260 : 35, 260);
+    f.store.recordProgress(played, 260, 260, undefined, undefined, f.plays[0].options.nextAfterFinish);
+    assert.deepEqual(f.store.continueWatching().map(r => [r.resumeId, r.position]),
+      change === "existing" ? [["tt72:1:3", 35]] : []);
+  });
+}
 
 test("a legacy finished episode advances only to an adjacent aired episode", async t => {
   const f = await setup(t, series, "tt72:1:2", true, null,

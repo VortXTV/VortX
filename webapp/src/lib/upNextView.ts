@@ -74,13 +74,19 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
         clock.position < 0 || (!clock.interrupted && clock.position === 0) || clock.position > clock.duration + 0.25 ||
         (!clock.interrupted && !clock.ended && !clock.credits && !nearCredits(clock.position, clock.duration))) return clear();
     const early = clock.interrupted || (clock.ended && clock.position + 0.25 < clock.duration);
-    const card = model.read();
-    if (!card || (clock.ended && !early && card.autoplay && !held)) return clear();
+    const next = model.read();
+    // This clock already belongs to the mounted file. Losing the next episode
+    // can withdraw its artwork and actions without taking away this file's Retry.
+    if (!next && !(clock.interrupted && actions.retry && !actions.sourcesOnly)) return clear();
+    const card = next ?? { code: "", compact: true, autoplay: false, countdown: false };
+    if (clock.ended && !early && card.autoplay && !held) return clear();
+    if (!next && (document.activeElement === source || document.activeElement === play)) stay.focus();
+    source.hidden = play.hidden = !next;
     const auto = card.autoplay && !held && !early;
     const rate = clock.rate && Number.isFinite(clock.rate) && clock.rate > 0 ? clock.rate : 1;
     const remaining = Math.ceil((clock.duration - clock.position) / rate);
     root.classList.toggle("compact", card.compact);
-    setText(code, "Up next · " + card.code);
+    setText(code, next ? "Up next · " + card.code : "Playback stopped");
     setText(title, card.title ?? "");
     title.hidden = !card.title;
     setText(description, card.description ?? "");
@@ -124,9 +130,10 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
     refresh();
   }
   function activate(button: HTMLElement) {
+    if (button.hidden) return false;
     if (button === cancel) { actions.cancelFailureTimer?.(); return true; }
     if (button === stay && !retry) return dismiss();
-    if (root.hidden || !refresh(true)) return false;
+    if (root.hidden || !refresh(true) || button.hidden) return false;
     if (button === stay) {
       if (!retry) return false;
       if (actions.retry?.()) {
@@ -164,6 +171,7 @@ export function mountUpNext(host: HTMLElement, model: UpNext, actions: Actions) 
   }
   return {
     root, buttons, refresh, dismiss, key, clear,
+    retryFailed() { if (retry) dismissed = false; },
     held: () => held && !dismissed,
     visible: () => !root.hidden,
     dispose() { disposed = true; clear(); },
