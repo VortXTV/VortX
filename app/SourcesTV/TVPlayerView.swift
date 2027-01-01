@@ -1047,6 +1047,7 @@ struct TVPlayerView: View {
     // libmpv resume - avStartWatchdog is AVPlayer-only and the mid-play stall watchdog needs hasStartedPlaying,
     // which never flips here. This bounds it: reload the SAME source from 0 with a progress floor + a note.
     @State private var libmpvResumeWatchdog: Task<Void, Never>?
+    @State private var earlySeekOwner: PlayerLoadToken?
     private let libmpvResumeWatchdogSeconds: Double = 12
     // Remux-only start headroom (b170). Once the local HLS master survives AVFoundation's variant filter (the
     // -1002 fix in VortXRemuxHLSServer: a range-unlabeled lifeboat variant now always survives), a real first
@@ -1923,6 +1924,7 @@ struct TVPlayerView: View {
                               session == playbackSessionID, curURL == initialResumeLookup?.route, curMeta == m,
                               playbackMutationTarget == viewer, viewer.stillOwnsCurrentContext(core: core) else { return }
                         let step = initialResumeLookup?.step ?? 0
+                        if step != 0, !hasStartedPlaying { earlySeekOwner = coordinator.player?.activeLoadToken }
                         // With no saved spot the picture can already be moving. Apply the remote
                         // presses from there, including a rewind all the way to the beginning.
                         // A replacement may already be running near zero when the
@@ -3706,7 +3708,7 @@ struct TVPlayerView: View {
                     guard event.loadToken == coordinator.player?.activeLoadToken else { return }
                 }
                 let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: event.loadToken)
-                if assetSanityAccepted, hasStartedPlaying, privatePlayback == nil, !isTrailer, !isCurrentLiveStream, !isAVPlayerActive,
+                if assetSanityAccepted, hasStartedPlaying, privatePlayback == nil, !isTrailer, !isAVPlayerActive,
                    let load = coordinator.player?.activeLoadToken, load == event.loadToken, coordinator.audioDelay.canRecall(load, player: coordinator.player) {
                     refreshOutputDelay()
                 }
@@ -5272,15 +5274,22 @@ struct TVPlayerView: View {
     }
 
     private func refreshOutputDelay() {
-        guard !isCurrentLiveStream, let player = coordinator.player,
+        guard let player = coordinator.player,
               let load = player.activeLoadToken, let profile = soundProfile else { return }
+        if isCurrentLiveStream, liveNavigation != nil {
+            guard stationPlaybackActive else { return }
+            if let station = stationSession, canOpenStationHUD, station.canRestore, let tenths = station.settings.delay {
+                coordinator.audioDelay.stationOwnsDelay(load, corrected: tenths != 0)
+                return
+            }
+        }
         guard let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return }
         let delay = coordinator.audioDelay
         // Remember a speaker change even if this engine cannot apply a delay.
         delay.observeOutput(output.slot)
         guard !isAVPlayerActive else { return }
         delay.recall(output.seconds, session: playbackSessionID, load: load, player: player,
-                     viewer: playbackMutationTarget, core: core, revision: audioDelayRevision)
+                     viewer: playbackMutationTarget, core: core, revision: audioDelayRevision, live: isCurrentLiveStream)
     }
 
     private func refreshPlayerSound() {
@@ -8137,7 +8146,8 @@ struct TVPlayerView: View {
         var tried = exhaustedURLs
         if let dead = curURL { tried.insert(dead) }
         let hops = sourceHops + 1, left = pendingAdvance == nil ? curSourceStream : nil
-        let resume = recoveryResumeTarget(confirmedPositionOverride: resumeOverride)
+        let origin = recoveryResumeTarget(confirmedPositionOverride: resumeOverride)
+        let resume = resumeOverride == nil ? max(origin, untriedResume(on: newURL) ?? 0) : origin
         // A hop is an automatic replacement of the same title, not a new viewer choice. Preserve the explicit
         // subtitle intent before switchStream resets per-load state; autoSelectTracks re-applies it on the new
         // mount instead of silently returning to language preferences.
@@ -8289,11 +8299,13 @@ struct TVPlayerView: View {
               edit.issue(step, player: coordinator.player, viewer: playbackMutationTarget,
                          core: core, revision: audioDelayRevision) else { return }
         audioDelayRevision &+= 1
-        if !isCurrentLiveStream, privatePlayback == nil, !isTrailer {
+        if privatePlayback == nil, !isTrailer {
             let output = PlayerOutputDelay(profile: soundProfile?.outputDelaySlot)
             coordinator.audioDelay.observeOutput(output?.slot)
             coordinator.audioDelay.adjusted(edit.requestedSeconds(step), session: playbackSessionID,
-                                            load: coordinator.player?.activeLoadToken, overSaved: output?.seconds != nil)
+                                            load: coordinator.player?.activeLoadToken, overSaved: output?.seconds != nil,
+                                            live: isCurrentLiveStream)
+            if isCurrentLiveStream, canOpenStationHUD { stationSession?.delayApplied = true }
         }
         rememberStation(.delay(edit.requestedSeconds(step)))
     }
@@ -10454,6 +10466,17 @@ struct TVPlayerView: View {
         )
     }
 
+    // A second file can still reach the requested position. Never re-arm a
+    // failed seek on the same file, or use a saved progress floor as a seek.
+    private func untriedResume(on link: URL) -> Double? {
+        guard link != (curURL ?? url), !isCurrentLiveStream, !isTrailer,
+              let owner = coordinator.player?.activeLoadToken ?? terminalRetiredAssetSanityOwner,
+              let fallback = abandonedResumeRecovery, fallback.owner == owner,
+              let media = resumeMediaIdentity(for: owner), media == resumeMediaIdentity(sourceTargetMeta),
+              retiredResumePersistenceFloor?.media == media else { return nil }
+        return fallback.decision.untriedOnCopy
+    }
+
     /// The shared mid-play same-engine reload: replays the current mount at the live play head. Used by
     /// the stall ladder and by the buffered-retirement gate ahead of an AVPlayer-to-libmpv demote (B3).
     @discardableResult
@@ -11561,6 +11584,9 @@ struct TVPlayerView: View {
                 handleStartTimeout()
                 return
             }
+            // A skip is the viewer's explicit destination. Leave it to the ordinary
+            // load timeout, which honours incoming data and can find another link.
+            guard earlySeekOwner != armedToken else { return }
             // No first frame within the deadline: abandon the deferred byte-offset seek and reload from the
             // start. Keep a progress floor at the resume point so the stored Continue Watching position is never
             // regressed and the viewer can scrub forward on a warm pipeline. Mirrors the remux `.unreachable`
@@ -11569,11 +11595,14 @@ struct TVPlayerView: View {
             let floor = duration > 0 ? min(max(0, currentTarget), max(0, duration - 5)) : max(0, currentTarget)
             suppressedResumeFloor = max(suppressedResumeFloor ?? 0, floor)
             abandonedResumeRecovery = .init(owner: armedToken, decision: .init(
-                presentationSeconds: 0, persistenceFloorSeconds: suppressedResumeFloor ?? floor
+                presentationSeconds: 0, persistenceFloorSeconds: suppressedResumeFloor ?? floor,
+                untriedOnCopy: currentTarget
             ))
             if let media = resumeMediaIdentity(for: armedToken) {
                 retiredResumePersistenceFloor = .init(media: media, seconds: suppressedResumeFloor ?? floor)
             }
+            currentTime = 0   // demuxer bytes on the retry count from the beginning
+            inFlightSeekTarget = nil
             lastSaved = suppressedResumeFloor ?? floor
             resumeSeconds = nil   // reload from 0, not the offset that never framed
             showEngineNote("That resume point is unavailable for this source. Playing from the earliest available position.")
@@ -11600,6 +11629,7 @@ struct TVPlayerView: View {
 
     private func retireAbandonedResumeForUserSeek() {
         repeatedBuffering.reset()
+        if !hasStartedPlaying { earlySeekOwner = coordinator.player?.activeLoadToken }
         localNNTPStallRecovery.suspend()
         if let recovery = localNNTPShortResume,
            recovery.owner == coordinator.player?.activeLoadToken,
@@ -11693,6 +11723,7 @@ struct TVPlayerView: View {
                 initialResumeLookup = nil
                 if !hasStartedPlaying {
                     resumeSeconds = max(0, value)
+                    earlySeekOwner = coordinator.player?.activeLoadToken
                     currentTime = max(0, value)
                     if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
                         assetSanityRequestedResume = max(0, value)
@@ -12839,12 +12870,19 @@ struct TVPlayerView: View {
                 return
             }
             queueIncomingTransportIntent(paused: playbackDeadlineClock.isPaused)
-            guard let refreshedLoad = loadIntoPlayer(fresh.url, headers: nil, live: false, resumeOrigin: start,
+            let untried = untriedResume(on: fresh.url)
+            let opening = max(start, untried ?? 0)
+            guard let refreshedLoad = loadIntoPlayer(fresh.url, headers: nil, live: false, resumeOrigin: opening,
                                                      preservingAbandonedResume: true, recoveryOwner: load, audioRecoveryOwner: load) else {
                 presentTerminalLoadFailure()
                 return
             }
             guard coordinator.player?.activeLoadToken == refreshedLoad else { return }
+            if untried != nil {
+                abandonedResumeRecovery = nil
+                resumeSeconds = opening
+                resumeIsMidPlayRecovery = true
+            }
             appliedResume = false; appliedVolume = false; pendingLibmpvResumeSeek = nil
             curURL = fresh.url
             curSourceStream = fresh.stream

@@ -16,7 +16,7 @@ function method(source, marker) {
 }
 // Settings > Sync now and the slot bookkeeping it shares with the upload worker.
 const manualMarkers = [
-  'private func rememberAcceptedUpload(',
+  'private func rememberAcceptedUpload(', 'private func acceptJoinedUpload(',
   'func pushThisDeviceForSyncNow(', 'private func activeSyncOperation(',
   'private func awaitSyncCompletion(_ operationID: UUID, upTo ',
   'nonisolated private static func value<Value: Sendable>(of task: Task<Value, Never>, upTo ',
@@ -46,7 +46,7 @@ const worker = method(manager, 'func requestSyncSoon(progressOnly: Bool = false,
   .replaceAll('Task.sleep(nanoseconds:', 'FixtureSleep.sleep(nanoseconds:');
 assert.equal(worker.split('FixtureSleep.sleep(nanoseconds:').length, 2, 'the worker has one clock dependency');
 const workerMethods = [
-  ...slotMarkers, ...manualMarkers,
+  ...slotMarkers, ...manualMarkers, 'private func preserveUnreportedWrites(', 'private func flushBackgroundSync(',
   'func confirmOwnerAddonUpload(',
   'private func bindNativePushQueue(to capture: CredentialScopeRegistry.Capture) {',
   'private func drainNativeMutationPush() {',
@@ -78,7 +78,7 @@ assert(start >= 0 && start < initial && initial < seed && seed < pushed && pushe
 assert(manager.lastIndexOf('guard isCurrent(capture), frozen.sourceIsCurrent()', seed) > initial);
 assert(manager.lastIndexOf('guard self.isCurrent(capture), sent.sourceIsCurrent()', normal) > pushed);
 const fixture = readFileSync('app/Tests/AppleSyncRecoveryTests.swift', 'utf8')
-  .replace('        /* PRODUCTION_ACCEPTED_UPLOAD */', '        ' + accepted)
+  .replaceAll('        /* PRODUCTION_ACCEPTED_UPLOAD */', '        ' + accepted)
   .replace('    /* PRODUCTION_PUSH_QUEUE */', pushQueue)
   .replace('    /* PRODUCTION_METHODS */', methods.join('\n'))
   .replace('    /* PRODUCTION_WORKER_METHODS */', workerMethods.join('\n'))

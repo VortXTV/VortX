@@ -155,6 +155,7 @@ final class CoreBridge: ObservableObject {
     private let nativePlaybackReadLifetime = NativePlaybackReadLifetime()
     private let nativeMetadataAdmissionFence = VortxNativeMetadataAdmissionFence()
     private let nativeCallbackLifetime = NativeCallbackLifetime()
+    @MainActor private var nativeSourceMailbox: NativeSourceMailbox?
     @MainActor private var ownedMetadataSelection: VortxNativeCoreFacade.MetadataSelectionReceipt? {
         didSet { ownedStreamReuse = nil }
     }
@@ -2428,6 +2429,12 @@ final class CoreBridge: ObservableObject {
     /// once for a complete worker-thread library receipt.
     private let playerActiveSnapshotState = OSAllocatedUnfairLock(initialState: false)
 
+
+    // The facade queues the acceptance before releasing the pending write. The main
+    // actor delivers each batch synchronously, so check the facade before the mailbox.
+    @MainActor var nativeWriteAwaitingSync: Bool {
+        nativeFacade?.pendingLocalWrite == true || nativeSourceMailbox?.hasPendingWrite == true
+    }
 
     /// The native session writes playback position ticks at most every 30 s. Write a held-back position now:
     /// on pause, when the player closes, and when the app goes to the background or quits. `waitUpTo` blocks
@@ -8920,6 +8927,16 @@ extension CoreBridge {
             var draining = false
         }
         private let state = OSAllocatedUnfairLock(initialState: State())
+        var hasPendingWrite: Bool {
+            state.withLock { value in
+                value.pending.contains {
+                    switch $0.event.kind {
+                    case .mutationAccepted, .progressAccepted: true
+                    default: false
+                    }
+                }
+            }
+        }
         func append(_ envelope: Envelope) -> Bool {
             state.withLock { value in
                 value.pending.append(envelope)
@@ -9005,6 +9022,7 @@ extension CoreBridge {
         let player = playerActiveSnapshotState
         let contextNote = Self.xperienceContextChangedNote
         let mailbox = NativeSourceMailbox()
+        nativeSourceMailbox = mailbox
         return { event in
             // These are original scalar checks, never a recapture of a newer
             // producer/selection/task. Pre-install callbacks remain rejected.

@@ -6130,7 +6130,7 @@ struct PlayerScreen: View {
                         guard callbackBelongsToCommittedMedia(event.loadToken), !loadFailed else { return }
                     }
                     let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: event.loadToken)
-                    if assetSanityAccepted, hasStartedPlaying, privatePlayback == nil, !isTrailer, !effectivelyLive, !isAVPlayerActive,
+                    if assetSanityAccepted, hasStartedPlaying, privatePlayback == nil, !isTrailer, !isAVPlayerActive,
                        let load = coordinator.player?.activeLoadToken, load == event.loadToken, coordinator.audioDelay.canRecall(load, player: coordinator.player) {
                         refreshOutputDelay()
                     }
@@ -18933,15 +18933,22 @@ struct PlayerScreen: View {
     }
 
     private func refreshOutputDelay() {
-        guard !effectivelyLive, let player = coordinator.player,
+        guard let player = coordinator.player,
               let load = player.activeLoadToken, let profile = soundProfile else { return }
+        if effectivelyLive, liveNavigation != nil {
+            guard stationPlaybackActive else { return }
+            if let station = stationSession, canOpenStationHUD, station.canRestore, let tenths = station.settings.delay {
+                coordinator.audioDelay.stationOwnsDelay(load, corrected: tenths != 0)
+                return
+            }
+        }
         guard let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return }
         let delay = coordinator.audioDelay
         // Remember a speaker change even if this engine cannot apply a delay.
         delay.observeOutput(output.slot)
         guard !isAVPlayerActive else { return }
         delay.recall(output.seconds, session: playbackSessionID, load: load, player: player,
-                     viewer: playbackMutationTarget, core: core, revision: audioDelayRevision)
+                     viewer: playbackMutationTarget, core: core, revision: audioDelayRevision, live: effectivelyLive)
     }
 
     private func refreshPlayerSound() {
@@ -20054,11 +20061,13 @@ struct PlayerScreen: View {
               edit.issue(step, player: coordinator.player, viewer: playbackMutationTarget,
                          core: core, revision: audioDelayRevision) else { return }
         audioDelayRevision &+= 1
-        if !effectivelyLive, privatePlayback == nil, !isTrailer {
+        if privatePlayback == nil, !isTrailer {
             let output = PlayerOutputDelay(profile: soundProfile?.outputDelaySlot)
             coordinator.audioDelay.observeOutput(output?.slot)
             coordinator.audioDelay.adjusted(edit.requestedSeconds(step), session: playbackSessionID,
-                                            load: coordinator.player?.activeLoadToken, overSaved: output?.seconds != nil)
+                                            load: coordinator.player?.activeLoadToken, overSaved: output?.seconds != nil,
+                                            live: effectivelyLive)
+            if effectivelyLive, canOpenStationHUD { stationSession?.delayApplied = true }
         }
         rememberStation(.delay(edit.requestedSeconds(step)))
     }

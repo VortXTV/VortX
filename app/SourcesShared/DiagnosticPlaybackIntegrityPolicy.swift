@@ -796,6 +796,8 @@ enum DeferredResumeSeekReconciliationPolicy {
     struct Abandonment: Equatable, Sendable {
         let presentationSeconds: Double
         let persistenceFloorSeconds: Double
+        // A stalled open has not tried this destination. A seek that failed after a frame has.
+        var untriedOnCopy: Double? = nil
     }
     struct OwnedAbandonment<Owner: Equatable>: Equatable {
         let owner: Owner
@@ -869,7 +871,8 @@ enum DeferredResumeSeekReconciliationPolicy {
             ? recoveryOriginSeconds : current.decision.presentationSeconds
         return .init(owner: acceptedOwner, decision: .init(
             presentationSeconds: origin,
-            persistenceFloorSeconds: current.decision.persistenceFloorSeconds
+            persistenceFloorSeconds: current.decision.persistenceFloorSeconds,
+            untriedOnCopy: current.decision.untriedOnCopy
         ))
     }
 

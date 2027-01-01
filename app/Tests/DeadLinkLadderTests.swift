@@ -176,6 +176,9 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     var libmpvResumeWatchdog: Task<Void, Never>?
     var checkedSpeaker = false
     func refreshOutputDelay() { checkedSpeaker = pendingAdvance == nil && !switchingEpisode }
+    var earlySeekOwner: PlayerLoadToken?
+    var coldCopyTarget: Double?
+    func untriedResume(on link: URL) -> Double? { link == curURL ? nil : coldCopyTarget }
     var resumeTimers = 0
     func startLibmpvResumeWatchdog(target: Double) { resumeTimers += 1 }
     func resumeMediaIdentity(for owner: PlayerLoadToken?) -> Int? { nil }
@@ -625,6 +628,14 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             }
         }
         if HOST == "TV" {
+            for played in [0.0, 1300] {
+                let p = playing(answers: [fresh], alive: [fresh])
+                p.coldCopyTarget = 1200
+                p.currentTime = played
+                p.fail(dead)
+                await settle(p)
+                check(p.openedAt == [max(played, 1200)], "fresh address can try the original target or a later playhead")
+            }
             // A key press while libmpv opens must not be lost on the first clock tick.
             for known in [false, true] {
                 for taps in [[10.0], [10, 10], [10, -10], [-10]] {

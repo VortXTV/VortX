@@ -144,6 +144,12 @@ enum NativeForegroundSyncPolicy {
             return fresh
         }
 
+        /// The current export may already cover this request. A genuine edit still advances generation.
+        mutating func reserveFlush() {
+            hasPendingPush = true
+            urgentGeneration = generation
+        }
+
         mutating func request(progressOnly: Bool = false, at now: Date = Date()) {
             generation &+= 1
             hasPendingPush = true

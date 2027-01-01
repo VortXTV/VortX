@@ -372,6 +372,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let edition: EditionProgress?
     }
     private var heldOwnerProgress: HeldOwnerProgress?
+    // A local write may be waiting behind the same account merge that is about to upload.
+    private var pendingLocalWrites = 0
+    var pendingLocalWrite: Bool { lock.withLock { heldOwnerProgress != nil || pendingLocalWrites > 0 } }
     private var lastOwnerProgressCommit: TimeInterval?
     var authenticatedSourceArchive: Data? { lock.withLock { sourceArchive } }
     func migrationDraft(isCurrent: @escaping @Sendable () -> Bool = { true },
@@ -1348,6 +1351,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         if type == "report_progress" { heldOwnerProgress = nil }
         let predecessor = tasks["native_state"]
+        let localWrite = !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type)
+        if localWrite { pendingLocalWrites += 1 }
         let ticket = UUID(); generations["native_state"] = ticket
         let profileTransition = forceProfileTransition || ["switch_profile", "delete_profile", "merge_native_sync", "patch_profile", "rebind_profile_account"].contains(type)
         let syncMerge = profileTransition && type == "merge_native_sync"
@@ -1381,6 +1386,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             defer { queueMember.finish() }
             guard let self else { completion?(.failure(VortxNativeError.closed)); return }
+            defer { if localWrite { self.lock.withLock { self.pendingLocalWrites -= 1 } } }
             var transitionReleased = false
             defer { if profileTransition && !transitionReleased { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) } } }
             var durableCommitted = false
@@ -1501,7 +1507,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if let sample { self.clearRecoveredPosition(sample) }
                 if type == "report_progress", hostEdits.isEmpty, !websiteChanged, let progressAccepted = self.progressAccepted {
                     self.stageAccepted(progressOnly: true, legacy: progressAccepted)
-                } else if !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type) || !hostEdits.isEmpty || websiteChanged {
+                } else if localWrite || !hostEdits.isEmpty || websiteChanged {
                     self.stageAccepted(progressOnly: false, legacy: self.mutationAccepted)
                 }
                 completion?(.success(document))

@@ -122,7 +122,12 @@ const mutationACK = mutation.indexOf('self.stageAccepted(progressOnly: false, le
 const completion = mutation.indexOf('completion?(.success(document))', publicationGuard);
 assert(progressACK > publicationGuard && mutationACK > publicationGuard && completion > progressACK && completion > mutationACK);
 assert(mutation.includes('if type == "report_progress", hostEdits.isEmpty, !websiteChanged, let progressAccepted = self.progressAccepted {'));
-assert(mutation.includes('} else if !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type) || !hostEdits.isEmpty || websiteChanged {'));
+assert(mutation.includes('let localWrite = !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type)'));
+assert(mutation.includes('} else if localWrite || !hostEdits.isEmpty || websiteChanged {'));
+assert(mutation.indexOf('if localWrite { pendingLocalWrites += 1 }') > 0
+  && mutation.indexOf('if localWrite { pendingLocalWrites += 1 }') < mutation.indexOf('tasks["native_state"] = Task')
+  && mutation.includes('defer { if localWrite { self.lock.withLock { self.pendingLocalWrites -= 1 } } }'),
+  'local admission remains visible through accepted callback and all early exits');
 const declarations = [
   declaration('runtime', 'enum VortxNativeError:'),
   declaration('authority', 'protocol VortxMutationAuthority:'),

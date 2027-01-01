@@ -100,6 +100,7 @@ struct PlayerAudioDelayControl {
 final class PlayerAudioDelaySession {
     private var applied: PlayerLoadToken?
     private var manualSession: String?
+    private var liveAdjustment: Double?
     private var temporary: (origin: String?, seconds: Double)?
     private var manual: [String?: Double] = [:]
     private var hasOffset = false
@@ -166,10 +167,20 @@ final class PlayerAudioDelaySession {
         guard session != manualSession else { return }
         manualSession = session
         manual.removeAll()
+        liveAdjustment = nil
     }
 
-    func adjusted(_ seconds: Double, session: String, load: PlayerLoadToken?, overSaved: Bool) {
+    // A channel can own its delay, including an explicit zero. Let the
+    // station restore it when its audio track is ready.
+    func stationOwnsDelay(_ load: PlayerLoadToken, corrected: Bool) {
+        // A station's runtime change may outlive that file on a reused player.
+        if corrected { hasOffset = true; wroteAtRuntime = true }
+        applied = load
+    }
+
+    func adjusted(_ seconds: Double, session: String, load: PlayerLoadToken?, overSaved: Bool, live: Bool = false) {
         useSession(session)
+        if live { liveAdjustment = seconds }
         wroteAtRuntime = true
         if overSaved { manual[output] = seconds }
         else { temporary = (output, seconds) }
@@ -178,12 +189,13 @@ final class PlayerAudioDelaySession {
     }
 
     func recall(_ saved: Double?, session: String, load: PlayerLoadToken, player: any PlayerEngine,
-                 viewer: PlaybackMutationTarget, core: CoreBridge, revision: UInt64) {
+                 viewer: PlaybackMutationTarget, core: CoreBridge, revision: UInt64, live: Bool = false) {
         guard player.activeLoadToken == load else { return }
         useSession(session)
-        if saved != nil, let temporary, temporary.origin == output { didSave(temporary.seconds) }
+        if !live, saved != nil, let temporary, temporary.origin == output { didSave(temporary.seconds) }
         guard needsRecall(load) else { return }
-        let desired = manual[output] ?? saved ?? temporary?.seconds
+        let current = live ? liveAdjustment : manual[output]
+        let desired = current ?? saved ?? temporary?.seconds
         // libmpv may keep the previous file's offset on the next file. Leave a
         // fresh engine untouched when the viewer has never opted in.
         guard desired != nil || hasOffset else { applied = load; return }

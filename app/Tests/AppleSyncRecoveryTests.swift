@@ -146,6 +146,11 @@ private enum UploadFailure { case upgradeRequired }
 
 private typealias VortXSyncManager = Manager
 
+@MainActor private final class CoreBridge {
+    static let shared = CoreBridge()
+    var nativeWriteAwaitingSync = false
+}
+
 /// The production upload worker, manual Sync now, upload queue and slot bookkeeping, run against a
 /// scripted transport. FixtureSleep replaces only the worker's clock.
 @MainActor private final class WorkerHost {
@@ -182,6 +187,20 @@ private typealias VortXSyncManager = Manager
     private var transportWaiters: [CheckedContinuation<Void, Never>] = []
     var waits: Int { syncCompletionWaiters.values.reduce(0) { (total: Int, waiters: [UUID: CheckedContinuation<Void, Never>]) -> Int in total + waiters.count } }
     /// How many of the next uploads wait for the test to answer them, like a slow server.
+    enum Stage: CaseIterable { case checkpoint, merge, response, accepted }
+    var holdAt = Stage.response
+    var sentGenerations: [UInt64] = []
+
+    private func pause(_ stage: Stage) async {
+        guard stage == holdAt else { return }
+        if holdUploads > 0 {
+            holdUploads -= 1
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) -> Void in
+                transportWaiters.append(continuation)
+            }
+        }
+    }
+
     var holdUploads = 0
     var heldUploads: Int { transportWaiters.count }
     /// How many of the next uploads the server refuses, after any hold.
@@ -201,20 +220,30 @@ private typealias VortXSyncManager = Manager
         let operationID = UUID()
         activeSyncUp = (operationID, capture)
         defer { finishSyncUp(operationID) }
+        acceptedSyncUp = nil
+        let coveredGeneration = nativePushQueue.generation
         uploadsStarted += 1
-        if holdUploads > 0 {
-            holdUploads -= 1
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) -> Void in
-                transportWaiters.append(continuation)
-            }
-        }
-        guard isCurrent(capture) else { return false }
+        let capturedKey = dataKey
+        await pause(.checkpoint)
+        let snapshotGeneration = nativePushQueue.generation
+        await pause(.merge)
+        sentGenerations.append(snapshotGeneration)
+        await pause(.response)
+        guard isCurrent(capture), dataKey == capturedKey, !Task.isCancelled else { return false }
         if refuseUploads > 0 {
             refuseUploads -= 1
             return false
         }
         uploads += 1
+        /* PRODUCTION_ACCEPTED_UPLOAD */
+        await pause(.accepted)
         return true
+    }
+
+    func leave() async {
+        realtimeActive = false
+        preserveUnreportedWrites()
+        await flushBackgroundSync(capture: credentialAuthority.capture(), dataKey: dataKey)
     }
 
     func finishApplying() {
@@ -581,6 +610,116 @@ private typealias VortXSyncManager = Manager
     }
 
     /// The upload worker after a manual Sync now, and a replay of the owner's Mac log.
+    static func leaveChecks() async {
+        for stage in WorkerHost.Stage.allCases {
+            for edit in 0...2 {
+                let m = WorkerHost()
+                let viewer = m.credentialAuthority.capture()
+                m.holdAt = stage
+                m.holdUploads = 1
+                m.nativeMutationDidCommit(credentialCapture: viewer)
+                let worker = m.pendingSync!
+                await settle { FixtureSleep.sleepers == 1 }
+                if edit == 1 { m.nativeMutationDidCommit(credentialCapture: viewer) }
+                FixtureSleep.wakeAll()
+                await settle { m.heldUploads == 1 }
+                let initial = m.nativePushQueue.generation
+                let leaving = Task { await m.leave() }
+                await settle { m.waits == 1 }
+                let second = Task { await m.leave() }
+                await settle { m.waits == 2 }
+                expect(m.waits == 2 && m.nativePushQueue.generation == initial && m.nativeDurablePushPending,
+                       "two leases keep the pending save without inventing edits during \(stage)")
+                if edit == 2 {
+                    m.nativeMutationDidCommit(credentialCapture: viewer, progressOnly: true)
+                    m.holdUploads = 1
+                }
+                m.answerHeldUpload()
+                if edit == 2 {
+                    await settle { m.heldUploads == 1 && m.waits == 1 }
+                    expect(m.heldUploads == 1 && m.waits == 1 && m.nativeDurablePushPending,
+                           "both leases stay through the new position upload during \(stage)")
+                    m.answerHeldUpload()
+                }
+                await leaving.value
+                await second.value
+                await worker.value
+                expect(m.uploadsStarted == (edit == 2 ? 2 : 1) && m.uploads == m.uploadsStarted
+                    && m.sentGenerations.last == m.nativePushQueue.generation
+                    && !m.nativeDurablePushPending && !m.nativePushQueue.hasPendingPush,
+                       "only accepted current work satisfies the leases during \(stage), edit=\(edit)")
+            }
+        }
+
+        let missed = WorkerHost()
+        missed.holdUploads = 1
+        missed.holdAt = .accepted
+        missed.nativeMutationDidCommit(credentialCapture: missed.credentialAuthority.capture())
+        let active = missed.pendingSync!
+        await settle { FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await settle { missed.heldUploads == 1 }
+        let exit = Task { await missed.leave() }
+        await settle { missed.waits == 1 }
+        missed.dirtySettings["language"] = 2
+        missed.refuseUploads = 1
+        missed.answerHeldUpload()
+        await exit.value
+        await active.value
+        expect(missed.uploadsStarted == 2 && missed.nativePushQueue.hasPendingPush && missed.nativeDurablePushPending,
+               "if the first receipt misses an outstanding setting, a failed second attempt stays queued")
+        await missed.leave()
+        expect(missed.uploadsStarted == 3 && !missed.nativeDurablePushPending, "the next exit can retry that edit")
+        if let pending = missed.pendingSync {
+            await settle { FixtureSleep.sleepers > 0 || missed.pendingSync == nil }
+            FixtureSleep.wakeAll()
+            await pending.value
+        }
+
+        let cold = WorkerHost()
+        await cold.leave()
+        expect(cold.uploadsStarted == 1 && cold.uploads == 1, "without an active upload the final export still runs")
+
+        for change in ["success", "refusal", "interrupted", "viewer", "key", "return", "setting", "intent", "unreported"] {
+            let m = WorkerHost()
+            m.holdUploads = 1
+            if change == "refusal" { m.refuseUploads = 1 }
+            let direct = Task { await m.syncUp() }
+            await settle { m.heldUploads == 1 }
+            CoreBridge.shared.nativeWriteAwaitingSync = change == "unreported"
+            let leaving = Task { await m.leave() }
+            await settle { m.waits == 1 }
+            CoreBridge.shared.nativeWriteAwaitingSync = false
+            expect(m.waits == 1 && m.nativeDurablePushPending, "a direct upload also has a durable retry")
+            switch change {
+            case "interrupted": leaving.cancel()
+            case "viewer": m.credentialAuthority.generation += 1
+            case "key": m.dataKey = Data([9])
+            case "return": m.realtimeActive = true
+            case "setting": m.dirtySettings["language"] = 2
+            case "intent": m.pendingAddonOrderIntent = "pending"
+            default: break
+            }
+            if change == "interrupted" {
+                await leaving.value
+                expect(m.waits == 0 && m.nativeDurablePushPending, "expiration ends only this wait")
+            }
+            m.answerHeldUpload()
+            _ = await direct.value
+            await leaving.value
+            let stopped = ["interrupted", "viewer", "key"].contains(change)
+            let retry = ["refusal", "setting", "intent", "unreported"].contains(change)
+            expect(m.uploadsStarted == (retry ? 2 : 1) && m.nativeDurablePushPending == stopped,
+                   "a stale or interrupted lease cannot acknowledge the retry for \(change)")
+            let worker = m.pendingSync
+            if stopped { worker?.cancel() }
+            await settle { FixtureSleep.sleepers > 0 || m.pendingSync == nil }
+            FixtureSleep.wakeAll()
+            await worker?.value
+            expect(m.uploadsStarted == (retry ? 2 : 1), "no deferred duplicate after \(change)")
+        }
+    }
+
     static func workerChecks() async {
         // A local tick can land in the short interval that suppresses remote write echoes.
         // It still belongs to the playing episode and must not trigger a full sync mid-play.
@@ -909,6 +1048,7 @@ private typealias VortXSyncManager = Manager
         await manualSyncChecks()
         await ownerAddonChecks()
         await workerChecks()
+        await leaveChecks()
         await slowOwnUploadChecks()
         await diagnosticsChecks()
         print("Apple account recovery: \(checks) focused checks passed")

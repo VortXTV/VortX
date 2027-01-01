@@ -222,6 +222,20 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               && earlySeek.contains("if mountedOrigin {\n                appliedResume = true")
               && earlySeek.contains("coordinator.player?.seek(to: target)"),
               "relative taps retarget the mounted origin before the first frame, even when repeated")
+        let cold = body("private func startLibmpvResumeWatchdog(", "private func retireAbandonedResumeForUserSeek(")
+        let copy = body("private func untriedResume(", "/// The shared mid-play same-engine reload")
+        check(cold.contains("guard earlySeekOwner != armedToken else { return }")
+              && tv.contains("if !hasStartedPlaying { earlySeekOwner = coordinator.player?.activeLoadToken }"),
+              "the cold timer must not discard a jump made before the first picture")
+        check(cold.contains("currentTime = 0") && cold.contains("inFlightSeekTarget = nil")
+              && cold.contains("untriedOnCopy: currentTarget"),
+              "the fallback measures incoming data from zero and keeps the untried position")
+        check(copy.contains("link != (curURL ?? url)") && copy.contains("fallback.owner == owner")
+              && copy.contains("media == resumeMediaIdentity(sourceTargetMeta)")
+              && copy.contains("retiredResumePersistenceFloor?.media == media"),
+              "only another link for the same item can try the unopened position")
+        check(tv.contains("untriedResume(on: fresh.url)") && tv.contains("untriedResume(on: newURL)"),
+              "both a fresh address and a different release can reach the untried position")
         let watchdog = body("private func armPostFrameResumeSeekWatchdog(", "private func stopTrailerResume(")
         check(watchdog.contains("postFrameResumeSeekWatchdogTarget == target")
               && watchdog.contains("postFrameResumeSeekWatchdogOwner == owner")

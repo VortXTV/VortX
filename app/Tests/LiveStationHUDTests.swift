@@ -43,6 +43,11 @@ enum LiveStationHUDTests {
               LiveStationAiring.label("https://a.example/private") == nil &&
               LiveStationAiring.label("Sports token=example") == nil &&
               LiveStationAiring.label("Local News") == "Local News")
+        var neutral = LiveStationSettings()
+        neutral.update(.delay(0))
+        check("a station with a deliberate zero overrides a speaker delay", neutral.delay == 0)
+        neutral.update(.forget)
+        check("forgetting a station releases its own delay", neutral.delay == nil)
         let original = LiveStationSettings(language: "es-mx", delay: -3, size: "fill")
         let binding = prefs.binding
         func read(_ channel: LiveGuideChannel) -> LiveStationSettings? {

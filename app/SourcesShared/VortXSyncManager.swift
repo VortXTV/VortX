@@ -2906,6 +2906,32 @@ final class VortXSyncManager: ObservableObject {
         acceptedSyncUp = (operationID, generation)
     }
 
+    // A second caller may finish the exact acknowledgement before its worker resumes.
+    // Never reuse an upload if a newer edit or an outstanding local intent needs another export.
+    private func acceptJoinedUpload(_ operationID: UUID, capture: CredentialScopeRegistry.Capture,
+                                    queuedGeneration: UInt64?, initialStamps: [String: Double]) -> Bool {
+        let remainingStamps = dirtySettings
+        let workerPending = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
+            && queuedGeneration == nativePushQueue.generation
+        guard isSignedIn, let accepted = acceptedSyncUp,
+              accepted.id == operationID, accepted.generation == nativePushQueue.generation,
+              activeSyncOperation(for: capture) == nil,
+              workerPending || (!nativePushQueue.hasPendingPush && !nativeDurablePushPending),
+              pendingNativeMutationPush != capture, pendingLocalRosterPush != capture,
+              nativeLegacyWatchlistPending.isEmpty,
+              nativeUnsupportedSettings.allSatisfy({ remainingStamps[$0] != nil }),
+              remainingStamps.allSatisfy({ initialStamps[$0.key] == $0.value && !nativeSettingCanAdvance($0.key) }),
+              !isApplyingRemote, !accountFileRestoreBusy,
+              !hasPendingAccountDocApply(for: capture), !backupUploadReconnectRequired(for: capture),
+              pendingAddonOrderIntent == nil,
+              !nativePreferenceIntentsNeedReplay(), nativePreferenceIntentStatus == "idle" else { return false }
+        if workerPending {
+            nativePushQueue.acknowledge(accepted.generation, accepted: true)
+            nativeDurablePushPending = false
+        }
+        return true
+    }
+
     private func finishSyncUp(_ operationID: UUID) {
         if activeSyncUp?.id == operationID { activeSyncUp = nil }
         finishSyncWaiters(operationID)
@@ -7523,27 +7549,9 @@ final class VortXSyncManager: ObservableObject {
                 waited += clock.now - waitStarted
                 guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
                 if finished {
-                    // A waiter can resume before its worker acknowledges this exact generation.
-                    // Only finish that same acknowledgement. An import always publishes its own add-ons.
-                    let remainingStamps = dirtySettings
-                    let workerPending = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
-                        && queuedAtTap == nativePushQueue.generation
-                    if !reserveAddonUploadTime, !requestQueued, isSignedIn, let accepted = acceptedSyncUp,
-                       accepted.id == operationID, accepted.generation == nativePushQueue.generation,
-                       activeSyncOperation(for: capture) == nil,
-                       workerPending || (!nativePushQueue.hasPendingPush && !nativeDurablePushPending),
-                       pendingNativeMutationPush != capture, pendingLocalRosterPush != capture,
-                       nativeLegacyWatchlistPending.isEmpty,
-                       nativeUnsupportedSettings.allSatisfy({ remainingStamps[$0] != nil }),
-                       remainingStamps.allSatisfy({ stampsAtTap[$0.key] == $0.value && !nativeSettingCanAdvance($0.key) }),
-                       !isApplyingRemote, !accountFileRestoreBusy,
-                       !hasPendingAccountDocApply(for: capture), !backupUploadReconnectRequired(for: capture),
-                       pendingAddonOrderIntent == nil,
-                       !nativePreferenceIntentsNeedReplay(), nativePreferenceIntentStatus == "idle" {
-                        if workerPending {
-                            nativePushQueue.acknowledge(accepted.generation, accepted: true)
-                            nativeDurablePushPending = false
-                        }
+                    if !reserveAddonUploadTime, !requestQueued,
+                       acceptJoinedUpload(operationID, capture: capture, queuedGeneration: queuedAtTap,
+                                          initialStamps: stampsAtTap) {
                         outcome = .completed
                         break
                     }
@@ -7642,6 +7650,14 @@ final class VortXSyncManager: ObservableObject {
         return false
     }
 
+    // Progress can still be coalesced in the player or queued behind the active
+    // export. Its completion has not necessarily reached the push worker yet.
+    private func preserveUnreportedWrites() {
+        if activeSyncUp?.capture == credentialAuthority.capture(), CoreBridge.shared.nativeWriteAwaitingSync {
+            requestSyncSoon()
+        }
+    }
+
     /// Push this device's state when the app BACKGROUNDS, with a real time budget. A bare
     /// `Task { syncUp() }` on scenePhase == .background is an UNEXTENDED task the OS can suspend the instant
     /// the scene backgrounds, so a library removal / rewind made moments earlier can lose its 2-round-trip
@@ -7652,6 +7668,7 @@ final class VortXSyncManager: ObservableObject {
     func syncUpOnBackground() {
         // Write playback progress the native session is holding back before the app may be suspended. It
         // queues ahead of the push below, which therefore waits for it.
+        preserveUnreportedWrites()
         CoreBridge.shared.flushNativeProgress()
         let capture = credentialAuthority.capture()
         let capturedDataKey = dataKey
@@ -7703,6 +7720,7 @@ final class VortXSyncManager: ObservableObject {
     /// (`MacQuitUploadPolicy.uploadBound`), and whatever was not sent stays queued for the next launch.
     func uploadForQuit() async {
         // Queues ahead of the push below, which therefore waits for it.
+        preserveUnreportedWrites()
         CoreBridge.shared.flushNativeProgress()
         let capture = credentialAuthority.capture()
         await flushBackgroundSync(capture: capture, dataKey: dataKey)
@@ -7710,12 +7728,24 @@ final class VortXSyncManager: ObservableObject {
     #endif
 
     private func flushBackgroundSync(capture: CredentialScopeRegistry.Capture, dataKey capturedDataKey: Data?) async {
-        guard isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { return }
-        // Preserve the queued request when an older snapshot already owns the upload slot.
-        if activeSyncUp?.capture == capture { requestSyncSoon() }
         while isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled {
             if let active = activeSyncUp, active.capture == capture {
+                // Leaving adds a deadline, not an edit. Keep the retry durable without
+                // invalidating the snapshot that may already be sending this generation.
+                bindNativePushQueue(to: capture)
+                if !nativePushQueue.hasPendingPush {
+                    nativePushQueue.reserveFlush()
+                    requestSyncSoon(alreadyQueued: true)
+                }
+                let generation = nativePushQueue.generation
+                let stamps = dirtySettings
                 await awaitSyncCompletion(active.id)
+                guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { return }
+                if acceptJoinedUpload(active.id, capture: capture, queuedGeneration: generation,
+                                      initialStamps: stamps) { return }
+                // The worker may already have cleared its queue. Retain any unconfirmed
+                // work before trying again, even if the retry fails or is interrupted.
+                if !nativePushQueue.hasPendingPush { requestSyncSoon() }
                 continue
             }
             let generation = nativePushQueue.generation
