@@ -3348,7 +3348,7 @@ struct PlayerScreen: View {
     @State private var deadLinkSearch: AppleDirectSourceRefresh.Search?
     /// The file the viewer has been watching and the lines of its picture. It stays while copies take over, so every
     /// copy is measured by it, and is forgotten by a pick or another episode.
-    @State private var watchedFile: (row: CoreStream, height: Int, lines: Int)?
+    @State private var watchedFile: (row: CoreStream, height: Int, lines: Int, measured: CoreStream?)?
     @State private var refreshedMount: (identity: AppleDirectSourceRefresh.MountedSource, panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
     @State private var episodeSwitchGeneration = 0
     @State private var episodeResolveGeneration: Int?
@@ -5920,6 +5920,8 @@ struct PlayerScreen: View {
                     // then cleared here, not a real failure.
                     srcProbe("FIRST FRAME at pos=\(String(format: "%.1f", d))s (playback started, clearing overlays)")
                     hasStartedPlaying = true
+                    noteWatchedFile()
+                    if isReplacingDeadLink, pendingLibmpvResumeSeek != nil { appliedInitialResume = true }
                     trailerStarted()
                     directSourceRefresh.started(); deadLinkSearch = nil
                     airPlayAttempt = nil
@@ -7988,6 +7990,9 @@ struct PlayerScreen: View {
     private func resumeDeadLinkSearch() {
         guard let search = deadLinkSearch, isReplacingDeadLink, episodeResolveGeneration == nil, pendingAdvance == nil,
               !playbackExited, !hasStartedPlaying, !loadFailed else { return }
+        if let paused = search.pauseBeforePick {
+            playbackDeadlineClock.setPaused(paused, now: ProcessInfo.processInfo.systemUptime)
+        }
         deadLinkSearch = nil
         autoRetryTask?.cancel(); autoRetryTask = nil
         if search.isRetry {
@@ -7998,7 +8003,7 @@ struct PlayerScreen: View {
             if !refreshMountedSource(reason, timedOut: search.timedOut) {
                 leaveDeadLink(reason, at: retryResumeTarget(), timedOut: search.timedOut)
             }
-        } else if awaitCopy(isSlow: search.isSlow) {
+        } else if awaitCopy(isSlow: search.isSlow, deadline: search.copyDeadline) {
             deadLinkSearch?.isParked = search.isParked
         } else {
             presentTerminalLoadFailure()
@@ -8077,19 +8082,30 @@ struct PlayerScreen: View {
         return true
     }
 
+    private func beginEpisodeSearchClock() {
+        // The search has its own deadline. Withdrawing the pick restores the
+        // viewer's clock, including a Pause or Play pressed during the search.
+        if isReplacingDeadLink, deadLinkSearch?.pauseBeforePick == nil {
+            deadLinkSearch?.pauseBeforePick = playbackDeadlineClock.isPaused
+        }
+        playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
+    }
+
     private var isReplacingDeadLink: Bool {
         deadLinkSearch != nil && deadLinkSearch?.load == coordinator.player?.activeLoadToken
     }
 
     private func noteWatchedFile() {
         guard hasStartedPlaying, pendingAdvance == nil, !isTrailer, !isLive, let stream = curSourceStream else { return }
-        if watchedFile == nil { watchedFile = (stream, 0, 0) }
+        if watchedFile == nil { watchedFile = (stream, 0, 0, nil) }
         // A copy has its own lines, and an empty track list says nothing. It only stands in for a file that
         // never opened and whose row names no height.
-        guard sourceHops == 0 || stream == watchedFile?.row || watchedFile.map({
+        guard sourceHops == 0 || stream == watchedFile?.row || stream == watchedFile?.measured || watchedFile.map({
                   $0.height == 0 && StreamRanking.knownResolution(StreamRanking.signature($0.row)) == nil }) == true,
               let height = EpisodicAssetSanityPolicy.decodedFloor(width: videoWidth, height: videoHeight),
               height > watchedFile?.height ?? 0 else { return }
+        // An adaptive stream can start small. Only this stand-in may refine the measurement.
+        watchedFile?.measured = stream
         watchedFile?.height = height; watchedFile?.lines = videoHeight
     }
 
@@ -8262,7 +8278,20 @@ struct PlayerScreen: View {
     }
 
     /// What the add-on of this file still has, when no copy is proven to be of the watched release.
-    private func closestCopy() async -> (row: CoreStream, base: String)? {
+    private var copyGroups: [CoreStreamSourceGroup] {
+        guard privatePlayback == nil, pendingAdvance == nil, let meta = curMeta else { return [] }
+        if meta.season != nil, meta.episode != nil { return currentSourceGroups }
+        // Never borrow the film list of a page behind the player.
+        return isEpisodePlaybackContext ? [] : core.streamGroups(forStreamId: meta.videoId)
+    }
+
+    private func permitsCopy(_ row: CoreStream, refused: Set<URL>) -> Bool {
+        guard let url = playableURL(for: row), !languageRejectedStreams.contains(row.id) else { return false }
+        return url != curURL && !exhaustedURLs.contains(url) && !refused.contains(url)
+            && EpisodeRedirectVeto.permits(row.url, excluding: refused)
+    }
+
+    private func closestCopy(in groups: [CoreStreamSourceGroup]) async -> (row: CoreStream, base: String)? {
         guard pendingAdvance == nil, !curIsTorrent, let meta = curMeta, let stream = curSourceStream,
               let profile = ProfileStore.shared.activeID?.uuidString,
               let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
@@ -8271,9 +8300,6 @@ struct PlayerScreen: View {
         let episode = meta.season.flatMap { season in
             meta.episode.map { AppleCWSeriesEpisode(id: meta.videoId, season: season, episode: $0) }
         }
-        // A film is only looked for in its own list, never in that of the page behind the player.
-        guard episode != nil || !isEpisodePlaybackContext else { return nil }
-        let groups = episode == nil ? core.streamGroups(forStreamId: meta.videoId) : currentSourceGroups
         let refused = nextVideo.rejectedSources(episode: meta.videoId)
         return await AppleCWSourceChoice.copy(of: .init(
             row: watchedFile?.row ?? stream, title: meta.name, episodeTitle: catalogueTitle(for: meta.videoId), episode: episode, profile: profile, installation: installation,
@@ -8282,16 +8308,15 @@ struct PlayerScreen: View {
             height: watchedFile.flatMap { $0.height > 0 ? $0.height : nil } ?? EpisodicAssetSanityPolicy.decodedFloor(width: videoWidth, height: videoHeight) ?? 0,
             pin: sourcePin
         ), in: groups) { row in
-            guard let url = playableURL(for: row), !languageRejectedStreams.contains(row.id) else { return false }
-            return url != curURL && !exhaustedURLs.contains(url) && !refused.contains(url)
-                && EpisodeRedirectVeto.permits(row.url, excluding: refused)
+            permitsCopy(row, refused: refused)
         }
     }
 
     /// Nothing proven is left. The list can still be arriving after a Continue Watching start, and the add-on of this
     /// file can hold a copy that only its label keeps out. Without either the message follows. False when nothing can.
     /// `isSlow`: the source only started too slowly. `stopping`: it is stopped first, whatever it has shown.
-    private func awaitCopy(at position: Double? = nil, isSlow: Bool = false, stopping: Bool = false) -> Bool {
+    private func awaitCopy(at position: Double? = nil, isSlow: Bool = false, stopping: Bool = false,
+                           deadline: TimeInterval? = nil) -> Bool {
         guard downloadedPlayback == nil, sourceHops < maxSourceHops, curMeta != nil, !curIsTorrent, !isTrailer, !isLive,
               !awaitedFreshSources || pendingAdvance == nil, BadSourceAutoRetrySetting.isEnabled() else { return false }
         let isRunning = hasStartedPlaying || stopping
@@ -8299,7 +8324,7 @@ struct PlayerScreen: View {
             midPlayFailureResume = position
             hasStartedPlaying = false
         }
-        let rounds = awaitedFreshSources ? 1 : 16   // up to ~4s, once, for the list to arrive
+        let until = deadline ?? (ProcessInfo.processInfo.systemUptime + (awaitedFreshSources ? 0.25 : 4))
         awaitedFreshSources = true
         loadTimeout?.cancel()
         reconnectMsg = "Finding a fresh source…"
@@ -8307,8 +8332,9 @@ struct PlayerScreen: View {
         autoRetryTask?.cancel()
         let waitGeneration = resumeRetryGeneration
         let waitEpisode = episodeSwitchGeneration
+        let waitSource = sourceSwitchGeneration
         let waitMedia = coordinator.player?.activeLoadToken
-        deadLinkSearch = waitMedia.map { .init(load: $0, isParked: isRunning, isSlow: isSlow) }
+        deadLinkSearch = waitMedia.map { .init(load: $0, isParked: isRunning, isSlow: isSlow, copyDeadline: until) }
         if isRunning {
             if let mpv = coordinator.player as? MPVMetalViewController, let waitMedia { mpv.parkAfterTerminalFailure(owner: waitMedia) }
             else { coordinator.player?.pause() }
@@ -8316,24 +8342,33 @@ struct PlayerScreen: View {
         autoRetryTask = Task { @MainActor in
             @MainActor func isCurrent() -> Bool {
                 !Task.isCancelled && !playbackExited && !hasStartedPlaying && waitGeneration == resumeRetryGeneration
+                    && !loadFailed && waitSource == sourceSwitchGeneration
                     && waitEpisode == episodeSwitchGeneration && waitMedia == coordinator.player?.activeLoadToken
                     && playbackMutationTarget.stillOwnsCurrentContext(core: core)
             }
-            var searched = 0
-            for _ in 0 ..< rounds {
-                try? await Task.sleep(for: .milliseconds(250))
+            var searched: [CoreStreamSourceGroup]?
+            for poll in 0 ..< 16 {
+                let remaining = until - ProcessInfo.processInfo.systemUptime
+                // On withdrawal check the current list once even if the wait expired.
+                if remaining <= 0 && poll > 0 { break }
+                if remaining > 0 { try? await Task.sleep(for: .seconds(min(0.25, remaining))) }
                 guard isCurrent() else { return }
                 guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
-                let listed = currentSourceGroups.reduce(0) { $0 + $1.streams.count }
-                guard listed > 0 else { continue }
-                if hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
-                // Reading a long list takes a moment, so it is read again only when it changed.
-                guard listed != searched else { continue }
-                searched = listed
-                let copy = await closestCopy()
+                if currentSourceGroups.contains(where: { !$0.streams.isEmpty }),
+                   hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
+                // One answer can replace another without changing the row count. Rank the
+                // scoped snapshot once and make sure it is still current after the await.
+                let groups = copyGroups
+                guard groups.contains(where: { !$0.streams.isEmpty }), groups != searched else { continue }
+                searched = groups
+                let copy = await closestCopy(in: groups)
                 guard isCurrent() else { return }
-                if let copy, hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
+                guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
+                guard groups == copyGroups else { searched = nil; continue }
+                if let copy, permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
+                   hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
             }
+            guard isCurrent() else { return }
             reconnecting = false; deadLinkSearch = nil
             if isSlow, reopenSlowPick() { return }
             presentTerminalLoadFailure()
@@ -8422,9 +8457,14 @@ struct PlayerScreen: View {
         withAnimation { reconnecting = true }
         autoRetryTask?.cancel()
         if !isLive { deadLinkSearch = coordinator.player?.activeLoadToken.map { .init(load: $0, reason: loadErrorMsg, isRetry: true) } }
+        let retrySource = sourceSwitchGeneration, retryEpisode = episodeSwitchGeneration
+        let retryMedia = coordinator.player?.activeLoadToken
         autoRetryTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(backoff))
-            guard !Task.isCancelled, !hasStartedPlaying, !loadFailed else { return }
+            guard !Task.isCancelled, !playbackExited, !hasStartedPlaying, !loadFailed,
+                  retrySource == sourceSwitchGeneration, retryEpisode == episodeSwitchGeneration,
+                  retryMedia == coordinator.player?.activeLoadToken,
+                  playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
             deadLinkSearch = nil
             if !isLive, !BadSourceAutoRetrySetting.isEnabled() {
                 guard !playbackExited, playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
@@ -8614,6 +8654,7 @@ struct PlayerScreen: View {
         // A surface handoff may temporarily have no controller. The next mount still owes this input.
         localNNTPStallRecovery.suspend()
         recoveryPauseIntent = true
+        if deadLinkSearch?.pauseBeforePick != nil { deadLinkSearch?.pauseBeforePick = true }
         playbackDeadlineClock.setPaused(true, now: ProcessInfo.processInfo.systemUptime)
         coordinator.player?.pause()
     }
@@ -8624,6 +8665,7 @@ struct PlayerScreen: View {
         #endif
         // Keep an in-flight handoff: a later Pause before construction must also reach the new surface.
         recoveryPauseIntent = false
+        if deadLinkSearch?.pauseBeforePick != nil { deadLinkSearch?.pauseBeforePick = false }
         playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
         coordinator.player?.play()
     }
@@ -9579,6 +9621,8 @@ struct PlayerScreen: View {
             retireAbandonedResumeForUserSeek()
             failedResumeSeekRetry = nil
             midPlayFailureResume = target
+            assetSanityRequestedResume = target
+            pendingLibmpvResumeSeek = target
             suppressedResumeFloor = nil
             currentTime = target; lastReported = target
             if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
@@ -11620,7 +11664,7 @@ struct PlayerScreen: View {
         exhaustedURLs = tried
         sourceHops += 1
         // Every further copy is measured by the file this started with, also when that one never opened.
-        if watchedFile == nil, let left { watchedFile = (left, 0, 0) }
+        if watchedFile == nil, let left { watchedFile = (left, 0, 0, nil) }
         // It was chosen without the proof of the watched release, so it is not judged by that.
         if closest != nil { recoveringWatchedRelease = false; currentEpisodeIsInPlayerAdvance = false }
         midPlayRecoveryCount = 0   // a DIFFERENT source is a different mount: it earns its own mid-play budget
@@ -13538,7 +13582,7 @@ struct PlayerScreen: View {
         }
         episodeInventoryUnavailable = false
         if inheritedBudget == nil, nextSourceJoin?.isWaiting != true || nextSourceJoin?.episodeID != videoId {
-            playbackDeadlineClock.setPaused(false, now: ProcessInfo.processInfo.systemUptime)
+            beginEpisodeSearchClock()
         }
         cancelDirectResumeInventoryRefresh()
         clearPendingManualEpisodeNavigation(reason: "episode replacement")
@@ -13821,7 +13865,12 @@ struct PlayerScreen: View {
                     reconnecting = healthyPending
                     if !healthyPending {
                         if hasStartedPlaying { buffering = false }
-                        resumeDeadLinkSearch()
+                        if !hasStartedPlaying, !isReplacingDeadLink, !loadFailed {
+                            reconnecting = true
+                            startLoadTimeout()
+                        } else {
+                            resumeDeadLinkSearch()
+                        }
                     }
                 }
                 return

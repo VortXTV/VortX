@@ -10,9 +10,20 @@ enum WatchedRelease {
     struct Panel {}
     static func admitsDirectURL(_ url: URL) -> Bool { url.query == nil }
 }
+struct CoreStreamSourceGroup: Equatable { var streams: [String]; var id: Int }
 struct CoreStream: Equatable { var url: String?; var mediaServerPlaybackURL: URL? = nil }
-struct PlaybackMeta: Equatable { var usesSeriesLifecycle = true }
-struct Core {}
+struct PlaybackMeta: Equatable {
+    var usesSeriesLifecycle = true
+    var videoId = "running", season: Int? = 1, episode: Int? = 1
+}
+final class Core {
+    var film: [CoreStreamSourceGroup] = []
+    func streamGroups(forStreamId: String) -> [CoreStreamSourceGroup] { film }
+}
+struct NextVideo {
+    var refused = Set<URL>()
+    func rejectedSources(episode: String?) -> Set<URL> { refused }
+}
 @MainActor struct EpisodeSourceOwner {
     var isCurrent: Bool { true }; var installed: [(base: String, name: String)] { [] }
     init(core: Core, legacySources: [Int], legacyIsCurrent: () -> Bool) {}
@@ -27,7 +38,7 @@ struct Audio { func renewed(from: CoreStream, at: URL, to: CoreStream, url: URL,
 struct Receipt { var directNext: Int? }
 struct Pending { var issued = false; var debridRef: Ref?; var selectionReceipt: Receipt?; var url: URL?; var meta = Meta(); struct Meta { var videoId = "" } }
 struct Ref { var nativeUsenetLease: Lease? }; struct Lease { var isClosed = false }
-struct Target { @MainActor func stillOwnsCurrentContext(core: Core) -> Bool { true } }
+struct Target: Equatable { @MainActor func stillOwnsCurrentContext(core: Core) -> Bool { true } }
 final class Clock { var isPaused = false; func setPaused(_ paused: Bool, now: TimeInterval) { isPaused = paused } }
 /// The height that the name of a row carries.
 enum StreamRanking { static func signature(_ row: CoreStream) -> String { row.url ?? "" }
@@ -56,7 +67,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     var directSourceRefresh = AppleDirectSourceRefresh.Budget(), firstFrameRenderedAt: TimeInterval?
     var episodeSwitchGeneration = 0, sourceSwitchGeneration = 0, resumeRetryGeneration = 0, sourcePin: Int?, mountedInstallation: String?
     var resumeSeconds: Double?, resumeIsMidPlayRecovery = false, midPlayFailureResume: Double?, currentTime = 0.0
-    var videoWidth = 0, videoHeight = 0, deadLinkSearch: AppleDirectSourceRefresh.Search?, watchedFile: (row: CoreStream, height: Int, lines: Int)?
+    var videoWidth = 0, videoHeight = 0, deadLinkSearch: AppleDirectSourceRefresh.Search?, watchedFile: (row: CoreStream, height: Int, lines: Int, measured: CoreStream?)?
     /// What the chooser was given to measure a copy by, and the language each copy was asked to go on in.
     var measured: [String] = [], heard: [Int?] = []
     var inFlightSeekTarget: Double?, sourceResolutionTask: Task<Void, Never>?, recoveryDeadline: Task<Void, Never>?, trailerStopsEarly = false
@@ -74,7 +85,13 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     let maxMidPlayRecoveries = 3, maxAutoRetries = 2, maxSourceHops = 4, autoRetryBackoff = 0.005
     var pendingAdvance: Pending?, currentPickWasExplicit = false, currentPlaybackIsResume = false
     var downloadedPlayback: Int?, awaitedFreshSources = true
-    var currentSourceGroups: [(streams: [String], id: Int)] { [(copies + looser, 0)] }
+    var currentSourceGroups: [CoreStreamSourceGroup] { [.init(streams: copies + looser, id: 0)] }
+    var afterRanking: (() -> Void)?
+    var nextVideo = NextVideo(), privatePlayback: Int?
+    var isEpisodePlaybackContext: Bool { curMeta?.usesSeriesLifecycle == true }
+    func permitsCopy(_ row: CoreStream, refused: Set<URL>) -> Bool {
+        row.url.flatMap { URL(string: $0) }.map { !refused.contains($0) } == true
+    }
     var leftPlayback = false, playbackExited = false, isTrailer = false, curIsTorrent = false, isLive = false, curDebridRef: Ref?
     var isTorrentPlayback: Bool { false }; var isCurrentLiveStream: Bool { isLive }; var recordMeta: PlaybackMeta? { curMeta }
     // What an episode pick, a clip in place of the film and a jump change.
@@ -87,7 +104,13 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     func clearPendingManualEpisodeNavigation(reason: String) {}; func invalidateEpisodeResolution() {}; func invalidateLocalTrickplayCapture() {}
     func cancelAssetSanityObservationDeadline() {}
     // An account that still looks the start up, and a saved spot that this file could not reach.
-    var awaitingAccountResume = false, abandonedAt: Double?, inFlightSeekIssuedAt = 0.0
+    var abandonedAt: Double?, inFlightSeekIssuedAt = 0.0
+    var initialResumeLookup: (id: UUID, step: Double, route: URL?)?
+    var playbackSessionID = UUID(), appliedInitialResume = false
+    var sought: [Double] = [], startedTimeout = 0
+    func issueSeek(to target: Double, reason: String) { sought.append(target) }
+    func maybeResume() { if let resumeSeconds { sought.append(resumeSeconds) } }
+    func maybeRouteToDefaultExternalPlayer() {}
     func retireAbandonedResumeForUserSeek() { abandonedAt = nil }
     /// A picked source or a live channel whose openings hang, `hangs` times.
     var hangs = 0
@@ -110,7 +133,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     func terminalAction(for: PlayerLoadToken, kind: TerminalKind) -> TerminalAction { .handleCommitted }; func finishUnplayableTrailer() {}
     func clearPostFrameResumeSeekWatchdog() {}; func cancelPostFrameResumeSeekWatchdog() {}; func stopTrailerResume(target: Double, owner: PlayerLoadToken) {}
     func armLocalNNTPShortResume(target: Double) {}; func nudgeResume(to: Double, allowShortResume: Bool) {}
-    func queueIncomingTransportIntent(paused: Bool) {}; func invalidateSubtitlePresentationForReplacement() {}; func startLoadTimeout() {}
+    func queueIncomingTransportIntent(paused: Bool) {}; func invalidateSubtitlePresentationForReplacement() {}; func startLoadTimeout() { startedTimeout += 1 }
     func hydratePendingEpisodeAfterFailure(terminal: Bool) {}; func startDeferredEpisodeSourceHydration(for: String?) {}; func srcProbe(_ s: String) {}
     func recoverTrailer(at: Double) {}; func warmUpTorrent() {}; func scheduleLiveStreamReconnect(reason: String) {}
     func recoverCurrentNativeDebridLink(reason: String) -> Bool { false }; func safeFailureClass(_ s: String) -> String { s }
@@ -125,6 +148,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
                              audioRecoveryOwner: PlayerLoadToken?) -> PlayerLoadToken? { openedAt.append(resumeTarget); return open(u) }
     /// Every opening gets its own token and reports back a moment later, as the engines do.
     func open(_ u: URL) -> PlayerLoadToken? {
+        (self as? Player)?.bindInitialResume(to: u, live: isLive, continuing: true)
         let token = PlayerLoadToken()
         opened.append(u.lastPathComponent); coordinator.player?.activeLoadToken = token
         Task { @MainActor in
@@ -142,10 +166,11 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         autoRetryCount = 0; midPlayFailureResume = nil; reconnecting = false
     }
     /// The chooser has its own tests. Here it only answers a little later, as it does in the app.
-    func closestCopy() async -> (row: CoreStream, base: String)? {
+    func closestCopy(in groups: [CoreStreamSourceGroup]) async -> (row: CoreStream, base: String)? {
         looked += 1; measured.append((watchedFile?.row.url).flatMap { URL(string: $0)?.lastPathComponent } ?? "-")
         try? await Task.sleep(for: .milliseconds(5))
-        return looser.first { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString }.map { (.init(url: $0), "addon") }
+        defer { afterRanking?(); afterRanking = nil }
+        return groups.flatMap(\.streams).first { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString }.map { (.init(url: $0), "addon") }
     }
     func hopToNextSource(reason: String, resumeOverride: Double? = nil, allowBeyondFailureBudget: Bool = false, recordFailure: Bool = true,
                          closest: (row: CoreStream, base: String)? = nil) -> Bool {
@@ -155,7 +180,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         heard.append(captureSelectedAudioChoice()); noteLeft(pendingAdvance == nil ? curSourceStream : nil)
         sourceHops += 1; midPlayRecoveryCount = 0; autoRetryCount = 0; currentPickWasExplicit = false; sourceSwitchGeneration += 1
         curURL = URL(string: next)!; curSourceStream = .init(url: next); hasStartedPlaying = false; firstFrameRenderedAt = nil
-        resumeSeconds = at; midPlayFailureResume = at
+        if initialResumeLookup == nil { resumeSeconds = at; midPlayFailureResume = at }
         _ = open(curURL!)
         return true
     }
@@ -192,6 +217,48 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
 
     @MainActor static func main() async {
         let dead = "HTTP error 404 Not Found", refused = "HTTP error 403 Forbidden"
+        // A reply can replace a list in place, including while it is being ranked.
+        do {
+            let p = playing(looser: [a], alive: [b]); p.awaitedFreshSources = false
+            p.afterRanking = { p.looser = [b] }
+            _ = p.awaitCopy(); await settle(p)
+            check(p.opened == ["B.mkv"] && p.looked == 2, "the new singleton is read even at unchanged count")
+            let q = playing(looser: [b], alive: [b, c]); q.awaitedFreshSources = false
+            q.afterRanking = { q.looser = [c] }
+            _ = q.awaitCopy(); await settle(q)
+            check(q.opened == ["C.mkv"], "a withdrawn copy never opens")
+            let r = playing(looser: [b], alive: [b])
+            r.afterRanking = { BadSourceAutoRetrySetting.on = false }
+            _ = r.awaitCopy(); await settle(r)
+            check(r.opened.isEmpty && r.loadFailed, "retry can be switched off during ranking")
+            BadSourceAutoRetrySetting.on = true
+            let film = playing(looser: [a], alive: [b]); film.awaitedFreshSources = false
+            film.curMeta = PlaybackMeta(usesSeriesLifecycle: false, season: nil, episode: nil)
+            _ = film.awaitCopy()
+            try? await Task.sleep(for: .milliseconds(350))
+            film.core.film = [.init(streams: [b], id: 1)]
+            await settle(film)
+            check(film.opened == ["B.mkv"] && film.looked == 1, "a count on the page behind a film cannot mask its listing")
+            let veto = playing(looser: [b], alive: [b])
+            veto.afterRanking = { veto.nextVideo.refused.insert(URL(string: b)!) }
+            _ = veto.awaitCopy(); await settle(veto)
+            check(veto.opened.isEmpty && veto.loadFailed, "a rejected copy never opens")
+        }
+        do {
+            let p = playing(alive: [b]); p.awaitedFreshSources = false
+            p.playbackDeadlineClock.isPaused = true
+            _ = p.awaitCopy()
+            p.beginEpisodeSearchClock()
+            check(!p.playbackDeadlineClock.isPaused, "the search itself can time out")
+            try? await Task.sleep(for: .milliseconds(300))
+            p.pendingAdvance = Pending(); p.episodeSwitchGeneration += 1; p.autoRetryTask?.cancel()
+            check(p.keepMountedEpisode("running"), "the mounted episode stays")
+            check(p.playbackDeadlineClock.isPaused, "withdrawing a pick restores Pause")
+            try? await Task.sleep(for: .milliseconds(500)); p.looser = [b]
+            await settle(p)
+            check(p.opened == ["B.mkv"], "withdrawing Next preserves time for the listing to arrive")
+        }
+
         for reason in [dead, refused] {
             let p = playing(answers: [fresh], copies: [b], alive: [fresh, b]); p.fail(reason); await settle(p)
             check(p.hasStartedPlaying && p.opened == ["Fresh.mkv"] && p.asked == 1, "fresh link plays: \(reason) \(p.opened)")
@@ -380,9 +447,31 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             let p = playing(answers: [nil], looser: [b], alive: [b]); p.fail(refused); _ = p.jump(.absolute(1500)); p.holdIssuedSeek(at: 1500)
             check(p.inFlightSeekTarget == nil, "the search has the jump already"); await settle(p); check(at(p) == 1500, "and the copy starts there")
             let q = playing(); q.holdIssuedSeek(at: 900); check(q.inFlightSeekTarget == 900, "a playing file still waits for its jump")
-            let r = playing(answers: [nil]); r.hasStartedPlaying = false; r.resumeSeconds = nil; r.awaitingAccountResume = true; r.hasLookup = false; r.handleLoadFailure(dead)
-            check(!r.jump(.relative(10)) && r.resumeSeconds == nil, "ten seconds on wait for the account's answer")
-            check(r.jump(.absolute(900)) && r.resumeSeconds == 900, "another place does not"); r.autoRetryTask?.cancel()
+            let r = playing(answers: [nil]); r.hasStartedPlaying = false; r.resumeSeconds = nil; r.initialResumeLookup = (UUID(), 0, r.curURL); r.hasLookup = false; r.handleLoadFailure(dead)
+            check(r.jump(.relative(10)) && r.initialResumeLookup?.step == 10 && r.resumeSeconds == nil, "ten seconds on wait for the account's answer")
+            check(r.jump(.absolute(900)) && r.resumeSeconds == 900 && r.initialResumeLookup == nil, "another place does not"); r.autoRetryTask?.cancel()
+            for freshAddress in [false, true] {
+                for late in [false, true] {
+                    let key = UUID(), z = playing(answers: [freshAddress ? fresh : nil], looser: [b], alive: [b, fresh])
+                    z.currentTime = 0; z.hasStartedPlaying = false; z.firstFrameRenderedAt = nil; z.watchedFile = nil
+                    z.initialResumeLookup = (key, 0, z.curURL)
+                    z.handleLoadFailure(refused)
+                    check(z.jump(.relative(10)), "the step waits for the account")
+                    if late { await settle(z) }
+                    let prior = z.startedTimeout
+                    z.answer(1700, lookup: UUID())
+                    check(z.resumeSeconds == nil, "a retired request cannot move the episode")
+                    z.answer(1800, lookup: key)
+                    if late {
+                        check(z.sought == [1810], "the answer reached the replacement: \(z.sought)")
+                    } else {
+                        check(z.sought.isEmpty && z.startedTimeout == prior, "no seek or timer for the failed file")
+                        await settle(z)
+                    }
+                    check(z.curURL?.absoluteString == (freshAddress ? fresh : b) && at(z) == 1810,
+                          "the saved place follows the episode: fresh=\(freshAddress) late=\(late) \(z.opened) \(at(z))")
+                }
+            }
         }
         // The file that is stopped for a search is no pause of the viewer, and a pause of the viewer stays one.
         for viewerPaused in [false, true] {
@@ -397,7 +486,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             let p = playing(); p.videoWidth = 1920; p.videoHeight = 800; p.watchedFile = nil; p.tick(); p.curSourceStream = .init(url: b)
             check(p.caps().height == 800 && p.caps().lines == 800, "its own lines: \(p.caps())")
             p.watchedFile?.height = 1080; check(p.caps().height == 1080 && p.caps().lines == 800, "the name's height and its own lines: \(p.caps())")
-            p.watchedFile = (.init(url: "https://a.example.org/A.1080p.mkv"), 0, 0); check(p.caps().height == 1080 && p.caps().lines == 1080, "a file that never opened goes by its name")
+            p.watchedFile = (.init(url: "https://a.example.org/A.1080p.mkv"), 0, 0, nil); check(p.caps().height == 1080 && p.caps().lines == 1080, "a file that never opened goes by its name")
             p.currentPickWasExplicit = true; check(p.caps().height == nil && p.caps().lines == nil, "a picked source is the new measure")
         }
         // Openings that hang. A picked source keeps its further openings, also after it has played. So does a channel.
@@ -430,11 +519,14 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             let p = playing(looser: [b, c], alive: [c]); p.hasLookup = false; p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.watchedFile = nil
             p.autoRetryCount = 2; p.handleLoadFailure(dead); await settle(p)
             check(p.opened == ["B.mkv", "B.mkv", "B.mkv", "C.mkv"] && p.measured == ["-", "A.mkv"], "measured by the file it started with: \(p.measured) \(p.opened)")
+            p.videoHeight = 360; p.tick()
+            check(p.watchedFile?.row.url == a && p.watchedFile?.height == 360, "a name without a height: the copy on screen says how high it was: \(p.watchedFile?.height ?? -1)")
             p.videoHeight = 1080; p.tick()
-            check(p.watchedFile?.row.url == a && p.watchedFile?.height == 1080, "a name without a height: the copy on screen says how high it was: \(p.watchedFile?.height ?? -1)")
-            let seen = p.watchedFile?.height; p.videoHeight = 2160; p.tick(); check(p.watchedFile?.height == seen, "only the first one")
+            check(p.watchedFile?.height == 1080 && p.watchedFile?.lines == 1080, "the first adaptive copy may improve")
+            p.curSourceStream = .init(url: b); p.videoHeight = 2160; p.tick()
+            check(p.watchedFile?.height == 1080 && p.watchedFile?.lines == 1080, "a different copy cannot change the measurement")
             let named = "https://a.example.org/A.1080p.mkv", q = Player(); q.sourceHops = 1; q.curURL = URL(string: b)!; q.curSourceStream = .init(url: b)
-            q.watchedFile = (.init(url: named), 0, 0); q.videoHeight = 2160; q.firstFrame(); q.tick()
+            q.watchedFile = (.init(url: named), 0, 0, nil); q.videoHeight = 2160; q.firstFrame(); q.tick()
             check(q.watchedFile?.height == 0, "a name with a height needs no copy to measure it")
         }
         // The watched file came by a failed opening. It is measured all the same.

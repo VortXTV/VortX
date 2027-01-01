@@ -24,6 +24,8 @@ for host in TV Touch; do
         echo 'final class Player: PlayerBase {'
         sed -n '/^    private func leaveDeadLink(/,/^    }$/p; /^    private func refreshMountedSource(/,/^    }$/p
                 /^    private func handleMidPlayFailure(/,/^    }$/p; /^    private func handleLoadFailure(/,/^    }$/p
+                /^    private func beginEpisodeSearchClock(/,/^    }$/p
+                /^    private var copyGroups: /,/^    }$/p
                 /^    private func scheduleReconnect(/,/^    }$/p; /^    private func awaitCopy(/,/^    }$/p
                 /^    private var pickNeverPlayed: /p; /^    private var isReplacingDeadLink: /,/^    }$/p
                 /^    private func noteWatchedFile(/,/^    }$/p; /^    private func resumeDeadLinkSearch(/,/^    }$/p
@@ -37,15 +39,26 @@ for host in TV Touch; do
         echo '    }'
         if [[ "$host" == TV ]]; then
             sed -n '/^    private func holdIssuedSeek(/,/^    }$/p' "$source" | sed 's/private //'
+            sed -n '/^    private var awaitingAccountResume:/,/^    }$/p; /^    private func bindInitialResume(/,/^    }$/p' "$source" | sed 's/private //'
+            echo '    func answer(_ resumeSeconds: Double, lookup: UUID) {'
+            echo '        let session = playbackSessionID, m = curMeta, viewer = playbackMutationTarget'
+            echo '        defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }'
+            sed -n '/^                        guard !leftPlayback, !Task.isCancelled, initialResumeLookup?.id == lookup/,/^                        maybeRouteToDefaultExternalPlayer()$/p' "$source"
+            echo '    }'
             # The bar, the restart and a watch party note their jump only there.
             [[ $(grep -cE '^ +inFlightSeekTarget = (0|scrubTarget)( |$)' "$source") == 0 && $(grep -c 'holdIssuedSeek(at: ' "$source") == 4 ]]
         else
             echo '    func holdIssuedSeek(at target: Double) {}'
+            echo '    func bindInitialResume(to url: URL, live: Bool, continuing: Bool) {}'
+            echo '    func answer(_ resumeSeconds: Double, lookup: UUID) {}'
             # An episode that resolves to the running one keeps the timer of a link that is still opening.
             grep -qF 'if isOpening { startLoadTimeout() } else { resumeDeadLinkSearch() }' "$source"
         fi
         echo '    func jump(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {'
         sed -n '/^        \/\/ Nothing can be sought while another link is looked for/,/^        }$/p' "$source"
+        if [[ "$host" == TV ]]; then
+            sed -n '/^        if let pending = initialResumeLookup, awaitingAccountResume {/,/^        }$/p' "$source"
+        fi
         echo '        return false'
         echo '    }'
         # The engine says nothing about the position of a file that it has stopped for good.
@@ -55,7 +68,10 @@ for host in TV Touch; do
         echo '    func tick() {'
         echo '        if let mpv = coordinator.player as? MPVMetalViewController, mpv.parked != nil, mpv.parked == mpv.activeLoadToken { return }'
         sed -n '/^                \/\/ It was stopped for the search/,/^                noteWatchedFile()$/p' "$source"
-        echo '        if !hasStartedPlaying { firstFrame() }'
+        echo '        if !hasStartedPlaying {'
+        sed -n '/^                    hasStartedPlaying = true$/,/^                    if isReplacingDeadLink, pendingLibmpvResumeSeek != nil/p' "$source"
+        echo '            firstFrame()'
+        echo '        }'
         echo '    }'
         # The reload itself belongs to the engine. Its refusal of a one-use address is part of this ladder.
         echo '    func retryLoad(resetAutoRetries: Bool = true, replayingEpisode: Bool = false) {'

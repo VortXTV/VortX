@@ -238,7 +238,7 @@ private enum ExternalPlayerHandoffContractTests {
                        "initialResumeLookup = (lookup, 0, route)", "let resumeSeconds = await account.resumeOffset",
                        "initialResumeLookup?.id == lookup, awaitingAccountResume", "!loadFailed, !isCurrentLiveStream",
                        "session == playbackSessionID",
-                       "curURL == route, curMeta == m", "viewer.stillOwnsCurrentContext",
+                       "curURL == initialResumeLookup?.route, curMeta == m", "viewer.stillOwnsCurrentContext",
                        "let step = initialResumeLookup?.step ?? 0", "let requested = (relative ? currentTime : resumeSeconds) + step",
                        "let target = requested.isFinite ? max(0, requested) : 0", "self.resumeSeconds = target",
                        "maybeRouteToDefaultExternalPlayer()",

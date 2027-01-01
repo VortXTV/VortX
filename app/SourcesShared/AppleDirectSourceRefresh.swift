@@ -68,6 +68,9 @@ struct AppleDirectSourceRefresh: Sendable {
         var isSlow = false
         /// Nothing is looked for. The same link opens again after a short pause, `reason` says why.
         var isRetry = false
+        /// A withdrawn episode choice continues the original wait for the listing.
+        var copyDeadline: TimeInterval?
+        var pauseBeforePick: Bool?
     }
 
     let mediaType: String
