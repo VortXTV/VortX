@@ -26,7 +26,7 @@ import Foundation
     }
 
     /// The same owner-checked device namespace also contains per-output settings.
-    var outputDelaySlot: String? { current ? key : nil }
+    var outputDelaySlot: String? { canEdit && current ? key : nil }
 
     var current: Bool {
         guard canEdit == (ProfileStore.shared.active?.isKids == false), core.nativeNavigationTargetIsCurrent(owner),

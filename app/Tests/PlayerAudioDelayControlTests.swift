@@ -81,6 +81,12 @@ struct PlaybackMutationTarget: Equatable {
             precondition(body("refreshOutputDelay").contains("PlayerOutputDelay(profile: profile.outputDelaySlot)"))
             precondition(source.contains("delay.opening(output?.seconds, session:"))
             precondition(source.contains("choice.save()") && source.contains("coordinator.audioDelay.restoreDefault()"))
+            precondition(body("retryLoad").contains("coordinator.audioDelay.replayingEpisode = replayingEpisode"))
+            precondition(body("audioDelayDefaults").contains("coordinator.audioDelay.matchesOutput(output.slot)"))
+            precondition(body("audioDelayDefaults").contains("profile.canEdit"))
+            if path.hasSuffix("PlayerScreen.swift") {
+                precondition(source.contains("miniOutput.start { retireFloatingPlayback(); refreshFloatingPlayback(); refreshPlayerSound()"))
+            }
             print("PASS same-source audio recovery and output defaults in", path)
         }
     }
@@ -136,6 +142,13 @@ struct PlaybackMutationTarget: Equatable {
         precondition(!row()!.issue(.reset, player: player, viewer: viewer, core: core, revision: 1))
         precondition(player.writes == [0.7, 0.6, 0])
         print("PASS audio delay ownership, readback, earlier, later and reset")
+        for (limit, step) in [(60.0, PlayerAudioDelayControl.Step.later), (-60.0, .earlier)] {
+            player.seconds = limit
+            precondition(row()!.supports(limit) && !row()!.supports(row()!.requestedSeconds(step)))
+            precondition(!row()!.issue(step, player: player, viewer: viewer, core: core, revision: 1))
+        }
+        player.seconds = 0
+        precondition(player.writes == [0.7, 0.6, 0])
         let firstFrame = row()!
         precondition(firstFrame.requestedSeconds(.earlier) == -0.1 && firstFrame.requestedSeconds(.reset) == 0)
         precondition(!firstFrame.restore(-0.4, player: player, viewer: viewer, core: core, revision: 1, current: { false }))
@@ -214,7 +227,13 @@ struct PlaybackMutationTarget: Equatable {
         precondition(!start.needsRecall(file) && player.writes.count == prior, "opening already applied the saved offset")
         start.adjusted(-0.1, session: episode, load: file)
         player.seconds = -0.1
-        precondition(start.opening(-0.3, session: episode) == -0.1, "retry")
+        start.observeOutput(nil)
+        precondition(start.matchesOutput("speaker A") && !start.matchesOutput("TV"))
+        precondition(start.opening(-0.3, session: episode) == -0.1, "a route gap must preserve one-off timing")
+        start.replayingEpisode = true
+        precondition(start.opening(-0.3, session: episode) == -0.3, "replay reads the default before its new ID exists")
+        start.replayingEpisode = false
+        precondition(start.opening(-0.3, session: episode) == -0.1, "a refused replay leaves the one-off adjustment intact")
         precondition(start.opening(-0.3, session: nil) == -0.3, "uncommitted next episode")
         precondition(start.opening(-0.3, session: episode) == -0.1, "cancelled handoff")
         precondition(start.opening(-0.3, session: next) == -0.3)
@@ -238,9 +257,31 @@ struct PlaybackMutationTarget: Equatable {
         start.restoreDefault()
         observe(nil)
         precondition(player.seconds == 0, "clearing the last saved correction restores neutral timing")
+        let late = PlayerAudioDelaySession()
+        player.track = nil
+        precondition(!late.canRecall(file, player: player, now: 10))
+        player.track = 1
+        precondition(!late.canRecall(file, player: player, now: 10.5))
+        precondition(late.canRecall(file, player: player, now: 11))
+        late.observeOutput("before activation")
+        precondition(late.opening(0.5, session: episode) == 0.5)
+        late.observeOutput("actual output")
+        precondition(late.opening(-0.2, session: episode) == -0.2, "use the route at engine admission")
+        late.recall(-0.2, session: episode, load: file, player: player, viewer: viewer, core: core, revision: 1)
+        precondition(!late.canRecall(file, player: player, now: 12) && player.seconds == -0.2)
+        late.adjusted(0.3, session: episode, load: file)
+        let nextLoad = PlayerLoadToken()
+        player.activeLoadToken = nextLoad
+        late.recall(-0.2, session: episode, load: nextLoad, player: player, viewer: viewer, core: core, revision: 1)
+        precondition(player.seconds == 0.3 && !late.needsRecall(nextLoad))
         print("PASS delay at opening, retry, next, cancellation, restoring defaults and speaker changes without a new load")
         #if VORTX_AETHER_ENGINE
         let bridge = AetherEngineController()
+        let handoff = AetherEngineController()
+        late.recall(-0.2, session: episode, load: handoff.activeLoadToken!, player: handoff, viewer: viewer, core: core, revision: 1)
+        precondition(handoff.writes == [0.3], "an engine change stays on this episode")
+        let adjustment = PlayerAudioDelayControl(player: handoff, viewer: viewer, revision: 1)!
+        precondition(adjustment.supports(-2.0) && !adjustment.supports(-2.1))
         func playAether(_ offset: Double, session: String = "aether") {
             sound.recall(offset, session: session, load: bridge.activeLoadToken!, player: bridge,
                          viewer: viewer, core: core, revision: 4)

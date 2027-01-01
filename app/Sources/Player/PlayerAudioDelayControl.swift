@@ -39,6 +39,13 @@ struct PlayerAudioDelayControl {
         self.reading = reading
     }
 
+    func supports(_ value: Double) -> Bool {
+        #if VORTX_AETHER_ENGINE
+        if original is AetherEngineController { return (-2...2).contains(value) }
+        #endif
+        return (-60...60).contains(value)
+    }
+
     func requestedSeconds(_ step: Step) -> Double {
         let next: Double
         switch step {
@@ -66,11 +73,10 @@ struct PlayerAudioDelayControl {
 
     func restore(_ next: Double, player: (any PlayerEngine)?, viewer: PlaybackMutationTarget,
                  core: CoreBridge, revision: UInt64, current: @escaping () -> Bool) -> Bool {
-        guard next.isFinite, let player, current(),
+        guard supports(next), let player, current(),
               isCurrent(player: player, viewer: viewer, core: core, revision: revision) else { return false }
         #if VORTX_AETHER_ENGINE
         if let bridge = player as? AetherEngineController {
-            guard (-2...2).contains(next) else { return false }
             return bridge.requestAudioDelay(next, whileCurrent: { current() && viewer.stillOwnsCurrentContext(core: core) })
         }
         #endif
@@ -78,7 +84,7 @@ struct PlayerAudioDelayControl {
         return true
     }
 
-    private static func read(_ player: any PlayerEngine, _ load: PlayerLoadToken)
+    fileprivate static func read(_ player: any PlayerEngine, _ load: PlayerLoadToken)
         -> (entry: Int64, track: Int, seconds: Double)? {
         if let native = player as? MPVMetalViewController { return native.audioDelayReading(for: load) }
         #if VORTX_AETHER_ENGINE
@@ -100,6 +106,19 @@ final class PlayerAudioDelaySession {
     private var touchedByHand = false
 
     private var output: String?
+    private var lastProbe: (load: PlayerLoadToken, time: TimeInterval)?
+    var replayingEpisode = false
+
+    func matchesOutput(_ key: String) -> Bool { output == key }
+
+    /// The first picture can precede the audio track. Probe late audio at
+    /// most once a second without looking up profiles or routes on every tick.
+    func canRecall(_ load: PlayerLoadToken, player: (any PlayerEngine)?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard needsRecall(load), let player, player.activeLoadToken == load else { return false }
+        if let lastProbe, lastProbe.load == load, now - lastProbe.time < 1 { return false }
+        lastProbe = (load, now)
+        return PlayerAudioDelayControl.read(player, load) != nil
+    }
 
     /// File-scoped options reach libmpv before decoding and revert at EOF.
     static func fileOptions(_ base: String?, seconds: Double?) -> String? {
@@ -109,7 +128,8 @@ final class PlayerAudioDelaySession {
     }
 
     func observeOutput(_ key: String?) {
-        guard output != key else { return }
+        // An empty route during a display mode change is not a new speaker.
+        guard let key, output != key else { return }
         output = key
         restoreDefault()
     }
@@ -118,7 +138,7 @@ final class PlayerAudioDelaySession {
     /// accepted frame. Do not copy its manual adjustment to the next file,
     /// or lose it if the viewer cancels that switch.
     func opening(_ saved: Double?, session: String?) -> Double? {
-        let next = session == manual?.session ? manual?.seconds ?? saved : saved
+        let next = !replayingEpisode && session == manual?.session ? manual?.seconds ?? saved : saved
         if let next, next != 0 { hasOffset = true }
         return next ?? (hasOffset || touchedByHand ? 0 : nil)
     }
@@ -127,6 +147,7 @@ final class PlayerAudioDelaySession {
     func restoreDefault() {
         applied = nil
         manual = nil
+        lastProbe = nil
     }
 
     func needsRecall(_ load: PlayerLoadToken) -> Bool { applied != load }

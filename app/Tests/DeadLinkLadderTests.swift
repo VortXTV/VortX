@@ -10,7 +10,13 @@ enum WatchedRelease {
     struct Panel {}
     static func admitsDirectURL(_ url: URL) -> Bool { url.query == nil }
 }
-struct CoreStreamSourceGroup: Equatable { var streams: [String]; var id: Int }
+struct CoreStreamSourceGroup: Equatable {
+    var streams: [CoreStream]
+    var id: String
+    init(streams: [String], id: String) {
+        self.streams = streams.map { CoreStream(url: $0) }; self.id = id
+    }
+}
 struct CoreStream: Equatable { var url: String?; var mediaServerPlaybackURL: URL? = nil }
 struct PlaybackMeta: Equatable {
     var usesSeriesLifecycle = true
@@ -45,8 +51,21 @@ enum StreamRanking { static func signature(_ row: CoreStream) -> String { row.ur
     static func knownResolution(_ name: String) -> Int? { [2160, 1080, 720, 480].first { name.contains("\($0)p") } } }
 struct Starts { func restore(_ id: String, resume: Bool) {} }; struct Join { func withdraw() -> Bool { true } }
 struct Sanity { var rejected: PlayerLoadToken?; func isRejected(owner: PlayerLoadToken) -> Bool { rejected == owner } }
-@MainActor class Engine { var activeLoadToken: PlayerLoadToken?, stopped = false; func pause() { stopped = true } }
+typealias CoreBridge = Core
+typealias PlaybackMutationTarget = Target
+@MainActor protocol PlayerEngine: AnyObject {
+    var activeLoadToken: PlayerLoadToken? { get }
+    func setAudioDelay(_ seconds: Double)
+}
+@MainActor class Engine: PlayerEngine {
+    var activeLoadToken: PlayerLoadToken?, stopped = false, audioDelay = 0.0
+    func pause() { stopped = true }
+    func setAudioDelay(_ seconds: Double) { audioDelay = seconds }
+}
 @MainActor final class MPVMetalViewController: Engine {
+    func audioDelayReading(for load: PlayerLoadToken) -> (entry: Int64, track: Int, seconds: Double)? {
+        activeLoadToken == load ? (1, 1, audioDelay) : nil
+    }
     var parked: PlayerLoadToken?, requestedPauseIntent: Bool? = false
     func parkAfterTerminalFailure(owner: PlayerLoadToken) { stopped = true; parked = owner }
     func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) { stopped = true; parked = activeLoadToken }
@@ -58,6 +77,8 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
 @MainActor func withAnimation(_ body: () -> Void) { body() }
 
 @MainActor class PlayerBase {
+    let audioDelay = PlayerAudioDelaySession()
+    var openedWith: [Double?] = []
     // The world: which addresses still deliver, what the add-on answers, which copies are in the list.
     var alive: Set<String> = [], answers: [String?] = [], copies: [String] = [], looser: [String] = [], looked = 0, asked = 0, opened: [String] = [], openedAt: [Double] = [], ended: String?
     var aether = false
@@ -85,8 +106,9 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     let maxMidPlayRecoveries = 3, maxAutoRetries = 2, maxSourceHops = 4, autoRetryBackoff = 0.005
     var pendingAdvance: Pending?, currentPickWasExplicit = false, currentPlaybackIsResume = false
     var downloadedPlayback: Int?, awaitedFreshSources = true
-    var currentSourceGroups: [CoreStreamSourceGroup] { [.init(streams: copies + looser, id: 0)] }
-    var afterRanking: (() -> Void)?
+    var origin = "addon", arriving: [CoreStreamSourceGroup] = []
+    var currentSourceGroups: [CoreStreamSourceGroup] { [.init(streams: copies + looser, id: origin)] + arriving }
+    var afterRanking: (() -> Void)?, rankingDelay = 5
     var nextVideo = NextVideo(), privatePlayback: Int?
     var isEpisodePlaybackContext: Bool { curMeta?.usesSeriesLifecycle == true }
     func permitsCopy(_ row: CoreStream, refused: Set<URL>) -> Bool {
@@ -149,6 +171,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     /// Every opening gets its own token and reports back a moment later, as the engines do.
     func open(_ u: URL) -> PlayerLoadToken? {
         (self as? Player)?.bindInitialResume(to: u, live: isLive, continuing: true)
+        openedWith.append(audioDelay.opening(-0.2, session: playbackSessionID.uuidString))
         let token = PlayerLoadToken()
         opened.append(u.lastPathComponent); coordinator.player?.activeLoadToken = token
         Task { @MainActor in
@@ -168,9 +191,16 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     /// The chooser has its own tests. Here it only answers a little later, as it does in the app.
     func closestCopy(in groups: [CoreStreamSourceGroup]) async -> (row: CoreStream, base: String)? {
         looked += 1; measured.append((watchedFile?.row.url).flatMap { URL(string: $0)?.lastPathComponent } ?? "-")
-        try? await Task.sleep(for: .milliseconds(5))
-        defer { afterRanking?(); afterRanking = nil }
-        return groups.flatMap(\.streams).first { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString }.map { (.init(url: $0), "addon") }
+        try? await Task.sleep(for: .milliseconds(rankingDelay))
+        let change = afterRanking; afterRanking = nil; change?()
+        for group in groups {
+            for row in group.streams {
+                if let link = row.url, let url = URL(string: link), !exhaustedURLs.contains(url), url != curURL {
+                    return (row, group.id)
+                }
+            }
+        }
+        return nil
     }
     func hopToNextSource(reason: String, resumeOverride: Double? = nil, allowBeyondFailureBudget: Bool = false, recordFailure: Bool = true,
                          closest: (row: CoreStream, base: String)? = nil) -> Bool {
@@ -232,11 +262,24 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             _ = r.awaitCopy(); await settle(r)
             check(r.opened.isEmpty && r.loadFailed, "retry can be switched off during ranking")
             BadSourceAutoRetrySetting.on = true
+            let busy = playing(looser: [b], alive: [b])
+            busy.afterRanking = { busy.arriving.append(.init(streams: [c], id: "another")) }
+            _ = busy.awaitCopy(); await settle(busy)
+            check(busy.opened == ["B.mkv"] && busy.looked == 1, "another add-on cannot invalidate the chosen copy")
+            let moved = playing(looser: [b], alive: [b])
+            moved.afterRanking = { moved.origin = "other" }
+            _ = moved.awaitCopy(); await settle(moved)
+            check(moved.opened.isEmpty && moved.loadFailed, "the same URL from another add-on is not the admitted copy")
+            let slow = playing(looser: [a], alive: [c])
+            slow.rankingDelay = 510
+            slow.afterRanking = { slow.rankingDelay = 5; slow.looser = [c] }
+            _ = slow.awaitCopy(remainingPolls: 2); await settle(slow)
+            check(slow.opened == ["C.mkv"] && slow.looked == 2, "ranking time cannot spend the remaining network wait")
             let film = playing(looser: [a], alive: [b]); film.awaitedFreshSources = false
             film.curMeta = PlaybackMeta(usesSeriesLifecycle: false, season: nil, episode: nil)
             _ = film.awaitCopy()
             try? await Task.sleep(for: .milliseconds(350))
-            film.core.film = [.init(streams: [b], id: 1)]
+            film.core.film = [.init(streams: [b], id: "movie")]
             await settle(film)
             check(film.opened == ["B.mkv"] && film.looked == 1, "a count on the page behind a film cannot mask its listing")
             let veto = playing(looser: [b], alive: [b])
@@ -257,6 +300,18 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             try? await Task.sleep(for: .milliseconds(500)); p.looser = [b]
             await settle(p)
             check(p.opened == ["B.mkv"], "withdrawing Next preserves time for the listing to arrive")
+        }
+
+        for (answer, exact, closest, destination) in [(a, [], [], a), (fresh, [], [], fresh),
+                (nil, [b], [], b), (nil, [], [c], c)] as [(String?, [String], [String], String)] {
+            let p = playing(answers: [answer], copies: exact, looser: closest, alive: [destination])
+            p.audioDelay.observeOutput("speaker")
+            p.audioDelay.adjusted(0.3, session: p.playbackSessionID.uuidString, load: p.coordinator.player?.activeLoadToken)
+            p.fail(answer == nil ? refused : dead)
+            await settle(p)
+            check(p.hasStartedPlaying && p.curURL?.absoluteString == destination &&
+                  !p.openedWith.isEmpty && p.openedWith.allSatisfy { $0 == 0.3 },
+                  "a replacement retains the viewer's current correction: \(p.opened) \(p.openedWith)")
         }
 
         for reason in [dead, refused] {

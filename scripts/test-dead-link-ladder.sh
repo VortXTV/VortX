@@ -94,6 +94,6 @@ for host in TV Touch; do
         echo '}'
     } | sed 's/^    private func /    func /; s/^    private var /    var /' > "$out/$host.swift"
     xcrun swiftc -swift-version 6 -parse-as-library -module-cache-path "$out/cache" \
-        "$out/$host.swift" app/Tests/DeadLinkLadderTests.swift -o "$out/$host"
+        "$out/$host.swift" app/Sources/Player/PlayerAudioDelayControl.swift app/Tests/DeadLinkLadderTests.swift -o "$out/$host"
     "$out/$host"
 done

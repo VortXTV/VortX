@@ -3895,7 +3895,7 @@ struct PlayerScreen: View {
                                  routeLost: retireFloatingPlayback)
         }
         #if os(macOS)
-        .onAppear { miniOutput.start { retireFloatingPlayback(); refreshFloatingPlayback() } }
+        .onAppear { miniOutput.start { retireFloatingPlayback(); refreshFloatingPlayback(); refreshPlayerSound() } }
         .onDisappear {
             playerBrowser?.windowLease.retire()
             miniOutput.stop()
@@ -6131,7 +6131,7 @@ struct PlayerScreen: View {
                     }
                     let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: event.loadToken)
                     if assetSanityAccepted, hasStartedPlaying, privatePlayback == nil, !isTrailer, !effectivelyLive, !isAVPlayerActive,
-                       let load = coordinator.player?.activeLoadToken, load == event.loadToken, coordinator.audioDelay.needsRecall(load) {
+                       let load = coordinator.player?.activeLoadToken, load == event.loadToken, coordinator.audioDelay.canRecall(load, player: coordinator.player) {
                         refreshOutputDelay()
                     }
                     let automaticHistoryAllowed = assetSanityAccepted && automaticHistoryDuration(owner: event.loadToken) != nil
@@ -8003,7 +8003,7 @@ struct PlayerScreen: View {
             if !refreshMountedSource(reason, timedOut: search.timedOut) {
                 leaveDeadLink(reason, at: retryResumeTarget(), timedOut: search.timedOut)
             }
-        } else if awaitCopy(isSlow: search.isSlow, deadline: search.copyDeadline) {
+        } else if awaitCopy(isSlow: search.isSlow, remainingPolls: search.copyPolls) {
             deadLinkSearch?.isParked = search.isParked
         } else {
             presentTerminalLoadFailure()
@@ -8316,7 +8316,7 @@ struct PlayerScreen: View {
     /// file can hold a copy that only its label keeps out. Without either the message follows. False when nothing can.
     /// `isSlow`: the source only started too slowly. `stopping`: it is stopped first, whatever it has shown.
     private func awaitCopy(at position: Double? = nil, isSlow: Bool = false, stopping: Bool = false,
-                           deadline: TimeInterval? = nil) -> Bool {
+                           remainingPolls: Int? = nil) -> Bool {
         guard downloadedPlayback == nil, sourceHops < maxSourceHops, curMeta != nil, !curIsTorrent, !isTrailer, !isLive,
               !awaitedFreshSources || pendingAdvance == nil, BadSourceAutoRetrySetting.isEnabled() else { return false }
         let isRunning = hasStartedPlaying || stopping
@@ -8324,7 +8324,7 @@ struct PlayerScreen: View {
             midPlayFailureResume = position
             hasStartedPlaying = false
         }
-        let until = deadline ?? (ProcessInfo.processInfo.systemUptime + (awaitedFreshSources ? 0.25 : 4))
+        let polls = remainingPolls ?? (awaitedFreshSources ? 1 : 16)
         awaitedFreshSources = true
         loadTimeout?.cancel()
         reconnectMsg = "Finding a fresh source…"
@@ -8334,7 +8334,7 @@ struct PlayerScreen: View {
         let waitEpisode = episodeSwitchGeneration
         let waitSource = sourceSwitchGeneration
         let waitMedia = coordinator.player?.activeLoadToken
-        deadLinkSearch = waitMedia.map { .init(load: $0, isParked: isRunning, isSlow: isSlow, copyDeadline: until) }
+        deadLinkSearch = waitMedia.map { .init(load: $0, isParked: isRunning, isSlow: isSlow, copyPolls: polls) }
         if isRunning {
             if let mpv = coordinator.player as? MPVMetalViewController, let waitMedia { mpv.parkAfterTerminalFailure(owner: waitMedia) }
             else { coordinator.player?.pause() }
@@ -8347,25 +8347,28 @@ struct PlayerScreen: View {
                     && playbackMutationTarget.stillOwnsCurrentContext(core: core)
             }
             var searched: [CoreStreamSourceGroup]?
-            for poll in 0 ..< 16 {
-                let remaining = until - ProcessInfo.processInfo.systemUptime
-                // On withdrawal check the current list once even if the wait expired.
-                if remaining <= 0 && poll > 0 { break }
-                if remaining > 0 { try? await Task.sleep(for: .seconds(min(0.25, remaining))) }
+            // Recheck once on withdrawal even if all the waits were used.
+            for left in (0 ..< max(1, polls)).reversed() {
+                if polls > 0 { try? await Task.sleep(for: .milliseconds(250)) }
                 guard isCurrent() else { return }
+                deadLinkSearch?.copyPolls = left
                 guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
                 if currentSourceGroups.contains(where: { !$0.streams.isEmpty }),
                    hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
-                // One answer can replace another without changing the row count. Rank the
-                // scoped snapshot once and make sure it is still current after the await.
+                // One answer can replace another without changing the row count.
                 let groups = copyGroups
                 guard groups.contains(where: { !$0.streams.isEmpty }), groups != searched else { continue }
                 searched = groups
                 let copy = await closestCopy(in: groups)
                 guard isCurrent() else { return }
                 guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
-                guard groups == copyGroups else { searched = nil; continue }
-                if let copy, permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
+                guard let copy else { continue }
+                // Other add-ons may keep answering throughout the ranking.
+                guard copyGroups.contains(where: { $0.id == copy.base && $0.streams.contains(copy.row) }) else {
+                    searched = nil
+                    continue
+                }
+                if permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
                    hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
             }
             guard isCurrent() else { return }
@@ -8535,6 +8538,9 @@ struct PlayerScreen: View {
         #endif
         srcProbe("retryLoad reload-in-place (resetAutoRetries=\(resetAutoRetries)) host=\((curURL ?? url).host ?? "-")")
         let resume = replayingEpisode ? 0 : (trailerRetry?.position ?? retryResumeTarget())
+        // A replay starts a new session after the engine accepts the load.
+        coordinator.audioDelay.replayingEpisode = replayingEpisode
+        defer { coordinator.audioDelay.replayingEpisode = false }
         let recoveryOwner = coordinator.player?.activeLoadToken ?? terminalRetiredAssetSanityOwner
         withAnimation { loadFailed = false }
         bufferedTime = 0   // reload: clear the buffered-ahead band so the buffer-grace watchdog re-baselines against the new fill, not the previous source's edge
@@ -18902,8 +18908,12 @@ struct PlayerScreen: View {
 
     private func audioDelayDefaults(_ edit: PlayerAudioDelayControl) -> [Row] {
         guard !effectivelyLive, let profile = soundProfile, profile.canEdit,
-              let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return [] }
-        return output.choices(for: edit.seconds).map { choice in
+              let load = coordinator.player?.activeLoadToken, !coordinator.audioDelay.needsRecall(load),
+              let output = PlayerOutputDelay(profile: profile.outputDelaySlot),
+              coordinator.audioDelay.matchesOutput(output.slot) else { return [] }
+        let choices = output.choices(for: edit.seconds).filter { $0.clears || edit.supports($0.seconds) }
+        guard !choices.isEmpty else { return [] }
+        return [Row(label: String(localized: "This audio output"), isHeader: true)] + choices.map { choice in
             Row(label: choice.label, detail: choice.detail) {
                 guard !playbackExited, !castOwnsPlayback, acceptsPlayerCommand(withPanel: true),
                       profile.current, soundProfile != nil,
@@ -18919,9 +18929,10 @@ struct PlayerScreen: View {
     private func refreshOutputDelay() {
         guard !effectivelyLive, !isAVPlayerActive, let player = coordinator.player,
               let load = player.activeLoadToken, let profile = soundProfile else { return }
-        let output = PlayerOutputDelay(profile: profile.outputDelaySlot), delay = coordinator.audioDelay
-        delay.observeOutput(output?.slot)
-        delay.recall(output?.seconds, session: playbackSessionID, load: load, player: player,
+        guard let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return }
+        let delay = coordinator.audioDelay
+        delay.observeOutput(output.slot)
+        delay.recall(output.seconds, session: playbackSessionID, load: load, player: player,
                      viewer: playbackMutationTarget, core: core, revision: audioDelayRevision)
     }
 
@@ -19371,8 +19382,12 @@ struct PlayerScreen: View {
                                                   currentOutput: sameOutput) {
                 let now = String(format: "%+.1fs", edit.seconds)
                 rs.append(Row(label: edit.title, isHeader: true))
-                rs.append(Row(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
-                rs.append(Row(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(edit, .later) })
+                if edit.supports(edit.requestedSeconds(.earlier)) {
+                    rs.append(Row(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
+                }
+                if edit.supports(edit.requestedSeconds(.later)) {
+                    rs.append(Row(label: String(localized: "Later  +0.1s"), detail: now) { adjustAudioDelay(edit, .later) })
+                }
                 if edit.canReset {
                     rs.append(Row(label: String(localized: "Reset sync")) { adjustAudioDelay(edit, .reset) })
                 }
