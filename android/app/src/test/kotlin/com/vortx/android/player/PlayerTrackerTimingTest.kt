@@ -339,6 +339,60 @@ class PlayerTrackerTimingTest {
         }
     }
 
+    @Test fun aJumpToNextCountsOnlyThePointAlreadySeenFromNinetyFivePercent() {
+        val intent = PlaybackIntentState(viewerIntentRevision = 8L)
+        for (proof in listOf(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)) for (start in listOf(30_000L, 949_999L, 950_000L, 960_000L))
+        for (landed in listOf(false, true)) {
+            val steps = ViewerEndSeek()
+            val before = resume.copy(startupEvidence = proof, positionMs = start, seekLoad = 3L, seekRevision = 1L)
+            val first = before.copy(seekPending = true, seekTargetMs = 990_000L, seekRevision = 2L)
+            steps.issued(before, first, intent)
+            val middle = if (landed) first.copy(seekPending = false, positionMs = 990_000L, seekLandingMs = 990_000L) else first
+            steps.observe(middle)
+            val last = first.copy(seekRevision = 3L, seekTargetMs = before.durationMs)
+            steps.issued(middle, last, intent)
+            val end = last.copy(hasEnded = true)
+            assertTrue(steps.reached(end, end, intent))
+            var live = end.copy(seekLoad = 4L)
+            val writes = mutableListOf<PlayerProgressSnapshot>()
+            val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                { writes += it }, mountedState = { live }).also { it.viewerEndSeek = steps }
+            timeline.finishRequestedEnd(end)
+            live = end
+            timeline.protectStory(before.durationMs, 995.0)
+            timeline.finishRequestedEnd(end)
+            assertTrue(writes.isEmpty())
+            timeline.protectStory(before.durationMs, 900.0)
+            timeline.finishRequestedEnd(end)
+            timeline.finishRequestedEnd(end)
+            if (start >= 950_000L) assertEquals(listOf(PlayerProgressSnapshot("mount", start, before.durationMs)), writes)
+            else assertTrue(writes.isEmpty())
+        }
+    }
+
+    @Test fun pauseAndPlayBetweenEndSeeksDoNotTurnTheFirstLandingIntoWatchedTime() {
+        val intent = PlaybackIntentState(viewerIntentRevision = 8L)
+        val resumed = intent.copy(viewerIntentRevision = 10L)
+        for (proof in listOf(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)) {
+            val steps = ViewerEndSeek()
+            val before = resume.copy(startupEvidence = proof, positionMs = 30_000L, seekLoad = 3L, seekRevision = 1L)
+            val first = before.copy(seekPending = true, seekTargetMs = 998_000L, seekRevision = 2L)
+            steps.issued(before, first, intent)
+            val middle = first.copy(seekPending = false, positionMs = 998_000L, seekLandingMs = 998_000L)
+            steps.observe(middle.copy(isPaused = true))
+            steps.observe(middle)
+            assertTrue(steps.holdsProgress(middle))
+            val last = first.copy(seekRevision = 3L, seekTargetMs = before.durationMs)
+            steps.issued(middle, last, resumed)
+            val end = last.copy(hasEnded = true)
+            assertFalse(steps.reached(end, end, intent))
+            assertTrue(steps.reached(end, end, resumed))
+            assertEquals(null, steps.playedBeforeJump(end))
+        }
+    }
+
     @Test fun onlyTheViewerCommandToDurationMayNavigateFromAnUnsettledClockAtActualEof() {
         for (proof in listOf(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
             PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)) {

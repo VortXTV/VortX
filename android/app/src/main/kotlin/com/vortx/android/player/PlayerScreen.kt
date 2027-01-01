@@ -304,7 +304,8 @@ fun PlayerScreen(
     episodeEnd: EpisodeEndSession? = null,
     onEpisodeHandoffQueued: (sequence: Long) -> Unit = {},
     onAudioIntentChanged: (PlaybackAudioIntent) -> Unit = {},
-    onSourcePresented: (Playable, String, ((Playable) -> String?)?, (Playable, Episode) -> Boolean) -> Unit = { _, _, _, _ -> },
+    onSourcePresented: (Playable, String, ((Playable) -> String?)?, (Playable, Episode) -> Boolean,
+        ((Playable) -> String?)?) -> Unit = { _, _, _, _, _ -> },
     onBingeDimensions: (Playable, Int, Int) -> Unit = { _, _, _ -> },
     automaticSwitches: (List<StreamSource>) -> List<StreamSource> = { emptyList() },
     onEpisodeSources: (String) -> Unit = {},
@@ -624,9 +625,14 @@ fun PlayerScreen(
     // in-player slider stays reactive. Applied to the live engine at load (below); the slider / mute button
     // and the swipe gesture write through here and persist, so the level rides the same key Apple uses.
     val privateSound = playable.privateSession != null || currentPlayable.privateSession != null
-    val delayViewer = remember { if (privateSound) null else CaptionViewer.current(context) }
-    val outputDelay = remember(playbackSessionKey) {
-        newOutputDelaySession(context, delayViewer, currentPlayable.isLive, privateSound)
+    val delayViewer = remember(privateSound) { if (privateSound) null else CaptionViewer.current(context) }
+    val isolatedDelay = privateSound || currentPlayable.isLive || currentPlayable.isTrailer
+    val playerDelay = remember(originalPlaybackOwner, delayViewer, playbackSessionKey.takeIf { isolatedDelay }) {
+        PlayerDelay()
+    }
+    val delayItem = remember(playbackSessionKey) { playbackSessionKey.delayItem() }
+    val outputDelay = remember(playerDelay, delayItem) {
+        newOutputDelaySession(context, delayViewer, currentPlayable.isLive, privateSound, playerDelay)
     }
     val audioDelaySeconds = outputDelay.reading.seconds
     val soundRules = remember(originalPlaybackOwner) { currentSoundRules(context) }
@@ -820,7 +826,7 @@ fun PlayerScreen(
         val wantsMpv = !forceExoPlayer &&
             PlayerEngineRouter.choose(currentPlayable, enginePreference) == PlayerEngineRouter.Engine.MPV
         if (wantsMpv && liveEdits != null && !privateSound && original?.isActive == true) {
-            val station = liveChannels?.hud?.checkedView(currentPlayable)
+            val station = liveChannels?.hud?.checkedView(currentPlayable, delayOnly = true)
             if (station != null && station.current()) {
                 liveEdits.restore(station.saved, true).delayMs?.let { outputDelay.setStation(it / 1000.0) }
             }
@@ -1452,7 +1458,7 @@ fun PlayerScreen(
         // Drain a superseded offer as well, without touching the resolver that won.
         currentOnEpisodeHandoffQueued(request.sequence)
     }
-    val episodeAudio = remember(playbackSessionKey, engine) {
+    val episodeAudio = remember(playbackSessionKey) {
         if (!isLocalSession && currentPlayable.privateSession == null && currentPlayable.watchPartyVideoId != null &&
             currentPlayable.playbackContext?.isSeriesEpisode == true &&
             WatchedRelease.observeEpisodeAudio(sourceSwitchState.currentSource, currentPlayable.episodeTitle))
@@ -1639,6 +1645,7 @@ fun PlayerScreen(
             if (currentPlayable.isTrailer && currentPlayable.manualTrailerDelivery()?.refused() == true) return@LaunchedEffect
             playbackIntent.setSourceTerminal(false)
             engineSwitchResumeMs[0] = mountedSource.retryPosition(playerState.positionMs)
+            episodeAudio?.beforeEngineFallback()
             forceExoPlayer = true
         }
     }
@@ -3599,6 +3606,7 @@ fun PlayerScreen(
             }
             // Queue and episode callbacks can retire the owner before disposal can confirm the last tick.
             if (!lateCredits && !requestedEnd) progressTimeline.finish(s.positionMs, s.durationMs)
+            else if (requestedEnd) progressTimeline.finishRequestedEnd(s)
             // An explicit system window is permission for this source alone.
             if (pip.isInPip) {
                 engine.disarmNextEpisodePrefetch("picture")
@@ -3935,7 +3943,7 @@ fun PlayerScreen(
         return true
     }
 
-    DisposableEffect(episodeAudio) {
+    DisposableEffect(episodeAudio, engine) {
         episodeAudio?.attach {
             if (playerExitRequested || partyFollower() || engineHolder.get() !== engine ||
                 sourceSwitchState.playable !== currentPlayable || originalPlaybackOwner?.isActive != true ||
@@ -3965,7 +3973,8 @@ fun PlayerScreen(
                 episodeAudio?.observe(state)
                 val shown = mountedSource.presentedEpisodes
                 shown.record(currentPlayable, state.startupEvidence)
-                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::heardLanguage }, shown::contains)
+                currentOnSourcePresented(currentPlayable, castOwner, episodeAudio?.let { it::heardLanguage },
+                    shown::contains, episodeAudio?.let { it::repairLanguage })
                 true
             }
         }
@@ -5981,7 +5990,7 @@ private fun readOwnSubtitleFile(resolver: ContentResolver, uri: Uri): ViewerSubt
 
 /** Apple-compatible one-decimal delay grid, also canonicalizing negative zero after Reset. */
 internal fun adjustedPlayerDelay(current: Double, delta: Double): Double {
-    val adjusted = ((current + delta) * 10.0).roundToInt() / 10.0
+    val adjusted = ((current + delta).coerceIn(-60.0, 60.0) * 10.0).roundToInt() / 10.0
     return if (adjusted == -0.0) 0.0 else adjusted
 }
 

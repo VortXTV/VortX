@@ -290,6 +290,7 @@ class LiveHudTest {
     }
 
     @Test fun aRecentTapRechecksPublicationAndPolicyBeforeOneExitAndOnePinnedOpen() = runTest {
+        var snapshots = 0
         var installed = provider
         var enabled = true
         var admitted = true
@@ -305,6 +306,7 @@ class LiveHudTest {
             override fun admitClientHomeRows(rows: List<Catalog>, expectedOwner: ContinueWatchingOwner) =
                 Result.success(if (admitted && expectedOwner == viewer) rows else emptyList())
             override suspend fun addonManagementSnapshot(): Result<AddonManagementSnapshot> {
+                snapshots++
                 gate?.let { suspended.complete(Unit); it.await() }
                 return Result.success(AddonManagementSnapshot(listOf(installed.copy(isDisabled = !enabled))) { action ->
                     if (retained) action()
@@ -331,6 +333,20 @@ class LiveHudTest {
             change(raw, raw.getJSONObject("manifest"))
             return provider.copy(rawDescriptorJson = raw.toString())
         }
+        assertNull(route.initialDelay(playable))
+        assertEquals(0, snapshots)
+        assertTrue(live.changeHud(original, viewer, { true }) {
+            it.updated(next.hudIdentity(), LiveStationTuning(delayMs = 100))
+        })
+        assertNull(route.initialDelay(playable))
+        assertEquals(0, snapshots)
+        assertTrue(live.changeHud(original, viewer, { true }) {
+            it.updated(station.hudIdentity(), LiveStationTuning(delayMs = -60_000))
+        })
+        val tuning = requireNotNull(route.initialDelay(playable))
+        assertEquals(-60_000, tuning.saved.delayMs)
+        assertTrue(tuning.recents.isEmpty())
+        assertEquals(1, snapshots)
         val denied = listOf(
             installation { raw, _ -> raw.put("hidden", true) },
             installation { _, manifest -> manifest.put("allowPlayback", false) },
@@ -340,6 +356,7 @@ class LiveHudTest {
         )
         for (denial in denied) {
             installed = denial
+            assertNull(route.initialDelay(playable))
             assertNull(route.read(playable))
         }
         installed = installation { _, manifest -> manifest.put("allowRecording", false).put("allowMultiview", false) }
@@ -360,12 +377,15 @@ class LiveHudTest {
         assertFalse(switch().await())
         installed = provider
         enabled = false
+        assertNull(route.initialDelay(playable))
         assertFalse(switch().await())
         enabled = true
         admitted = false
+        assertNull(route.initialDelay(playable))
         assertFalse(switch().await())
         admitted = true
         retained = false
+        assertNull(route.initialDelay(playable))
         channels.confirmPlayback(playable, output, offered)
         assertFalse(visit.recorded)
         assertFalse(switch().await())
@@ -400,6 +420,7 @@ class LiveHudTest {
         val cleared = requireNotNull(sameVisit.read(playable))
         assertTrue(sameVisit.historyEnabled)
         assertFalse(sameVisit.canRemember)
+        assertNull(sameVisit.initialDelay(playable))
         assertFalse(cleared.save(LiveStationTuning(delayMs = 100)))
         assertFalse(offered.current())
         assertFalse(offered.save(LiveStationTuning(delayMs = 200)))

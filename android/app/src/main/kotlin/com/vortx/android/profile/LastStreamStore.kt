@@ -58,6 +58,11 @@ internal class LastStreamStore(
 
     enum class UpNextMatch { TEAM, FORMAT, OTHER, CONFLICT }
 
+    /** Hints for ordering new offers after the last file leaves a complete listing.
+     * As with the member proof, never save a link, release name or request parameters. */
+    data class CardFormat(val team: String?, val height: Int, val grade: Int?, val cut: String, val selectors: String)
+    data class CardRank(val release: Int, val format: Int = 0)
+
     data class Record(
         val mediaId: String,
         val mediaType: MediaType,
@@ -88,6 +93,7 @@ internal class LastStreamStore(
         val episodeContainer: String? = null,
         val copyFamily: String? = null,
         val copyName: String? = null,
+        val cardFormat: CardFormat? = null,
     ) {
         // A record from before the format was saved can borrow it only from
         // a current row that independently reproduces its full-edition digest.
@@ -248,9 +254,77 @@ internal class LastStreamStore(
         internal fun presentedMovieHint(row: StreamSource): Record? {
             if (!hasMovieEvidence || !matches(row) || !sameFile(row)) return null
             val member = movieKeyFor(row) ?: return null
-            val family = copyFamilyFor(row, playing = true) ?: return null
+            val family = copyFamilyFor(row, playing = true)
+            val format = cardFormatFor(row)
+            if (family == null && format == null) return null
             return copy(movieMember = member, copyFamily = family, copyName = digest(row.filename),
-                source = source.copy(videoSize = row.videoSize))
+                cardFormat = format, source = source.copy(videoSize = row.videoSize))
+        }
+
+        internal fun playingMovieRank(failed: StreamSource, row: StreamSource, title: String, kids: Boolean): Int? {
+            directCopyRank(row, playing = true)?.takeIf { it > 0 }?.let { return it }
+            // Other encodes can use a different codec or audio layout. Require both
+            // offers to identify the same title, release year and cut explicitly.
+            val name = SourceTitleMatch.normalized(title)
+            if (name.isBlank() || failed.bingeGroup.isNullOrBlank()) return null
+            fun year(file: String?): Int? {
+                val stem = SourceTitleMatch.normalized(file ?: return null)
+                if (!stem.startsWith("$name ")) return null
+                return stem.removePrefix("$name ").substringBefore(' ').takeIf { movieYear.matches(it) }?.toInt()
+            }
+            val date = year(failed.filename) ?: return null
+            if (year(row.filename) != date || mediaRef?.year?.let { it != date } == true) return null
+            return relistedCopyRank(row, true, kids, title, date)?.release?.takeIf { it in 1..2 }
+        }
+
+        internal fun relistedCopyRank(row: StreamSource, sameInstallation: Boolean, kids: Boolean,
+                                      catalogue: String, year: Int?): CardRank? {
+            if (!sameInstallation) {
+                if (kids) return null
+                // Each aggregator names its own groups, even when the actual file is identical.
+                if (sameDirectMember(if (hasMovieEvidence) row.copy(bingeGroup = source.bingeGroup) else row))
+                    return CardRank(0)
+            } else if (source.addon != row.addon || source.bingeGroup?.copyGroup() != row.bingeGroup?.copyGroup()) {
+                return null
+            }
+            val before = cardFormat
+            if (before == null || copyName == null) {
+                return if (sameInstallation && !kids) directCopyRank(row)?.let { CardRank(it) } else null
+            }
+            val file = row.filename ?: return null
+            if (copyName == digest(file))
+                return if (sameInstallation && directCopyRank(row) == 0) CardRank(0) else null
+            if (!row.isFeatureCandidate || row.liveEvidence || row.communityJsTransport || row.vortxProvider != null ||
+                row.isMediaServer || row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank() ||
+                StreamRanking.reportsCacheMiss(row) || StreamRanking.junkClass(file.lowercase()) != null ||
+                commentaryTrack.containsMatchIn(file) ||
+                episodeExtra.containsMatchIn(file) || movieExtra.containsMatchIn(file)) return null
+            val size = source.videoSize
+            val bytes = row.videoSize
+            if (size != null && size < 1024 || bytes != null && bytes < 1024 ||
+                size != null && bytes != null && (bytes < size / 2 || bytes - size > size)) return null
+            val next = cardFormatFor(row) ?: return null
+            val team = before.team != null && before.team == next.team
+            if (kids && !team || next.height < before.height || before.selectors != next.selectors) return null
+            val service = WatchedRelease.aliasService(row) ?: return null
+            val previous = WatchedRelease.aliasService(source) ?: return null
+            if (service.isNotEmpty() && previous.isNotEmpty() && previous != service && !StreamRanking.hasCachedBadge(row))
+                return null
+            // A different container is a different file. Validate it independently, keeping
+            // the same video, title, selectors and viewer. It cannot be used for in-play repair.
+            val offer = copy(source = row, movieContainer = null, episodeContainer = null)
+            if (mediaType == MediaType.MOVIE) {
+                if (!hasMovieEvidence || !namesFilm(file, catalogue, year ?: mediaRef?.year) ||
+                    offer.movieKeyFor(row) == null) return null
+            } else {
+                val ref = mediaRef ?: return null
+                if (!WatchedRelease.catalogueMember(row, catalogue) || offer.episodeKeyFor(row, videoKey ?: return null,
+                        ref.season ?: return null, ref.episode ?: return null) == null) return null
+            }
+            val cut = if (mediaType == MediaType.MOVIE && next.cut != before.cut) 2 else 0
+            val kind = if (before.grade == next.grade) 0 else 2
+            val container = if (file.movieExtension() == (movieContainer ?: episodeContainer)) 0 else 1
+            return CardRank(cut + if (team) 1 else 2, kind + container + if (bytes == null) 4 else 0)
         }
 
         // Ranking only, after a complete response from the same installation.
@@ -400,9 +474,14 @@ internal class LastStreamStore(
 
     // A selected track belongs to this installed episode, even when its provider
     // cannot prove an edition. Hearing another track is not a new selection.
-    private fun Record.chosenDialogue(value: String?): String? =
-        if (mediaType == MediaType.SERIES && videoKey != null && installation != null)
-            playbackAudioLanguage(value) ?: dialogue else null
+    private fun Record.chosenDialogue(value: String?, heard: String?): String? {
+        if (videoKey == null || installation == null) return null
+        return when (mediaType) {
+            MediaType.MOVIE -> playbackAudioLanguage(heard) ?: playbackAudioLanguage(value) ?: dialogue
+            MediaType.SERIES -> playbackAudioLanguage(value) ?: dialogue
+            else -> null
+        }
+    }
 
     fun saveReady(
         mediaId: String,
@@ -486,7 +565,7 @@ internal class LastStreamStore(
                         file.height, file.grade, name.year, false, StreamRanking.episodePicture(source.filename),
                         rankingTeam = file.team?.let { digest(source.addon, name.series, name.country, it) })
                 } else null
-        val chosen = saved.chosenDialogue(dialogue)
+        val chosen = saved.chosenDialogue(dialogue, heardLanguage)
         val rankingLanguage = chosen ?: playbackAudioLanguage(heardLanguage)
         val member = if (installation != null && mediaType == MediaType.SERIES && video != null &&
             season != null && episode != null && ref == null && !playable.isTorrent && !playable.communityJsTransport &&
@@ -497,8 +576,8 @@ internal class LastStreamStore(
             (playable.url == source.url || source.isUsenet)) saved.movieKeyFor(source) else null
         write(saved.copy(episodeMember = member, movieMember = movie, torrentMember = torrent ?: indexed,
             copyFamily = if (movie != null || member != null) copyFamilyFor(source) else null,
-            copyName = if ((movie != null || member != null) && !source.bingeGroup.isNullOrBlank() &&
-                !source.isUsenet) digest(source.filename) else null,
+            cardFormat = if (movie != null || member != null) cardFormatFor(source) else null,
+            copyName = if ((movie != null || member != null) && !source.isUsenet) digest(source.filename) else null,
             episodeContainer = member?.let { episodeContainerFor(source) },
             movieAddress = movie?.let { movieAddressFor(source) },
             movieContainer = movie?.let { source.filename?.movieExtension()
@@ -524,8 +603,15 @@ internal class LastStreamStore(
         val video = playable.watchPartyVideoId?.takeIf { it.isNotBlank() } ?: return null
         val key = digest(video)
         val installation = installationFor(groups, source, profile, key.takeIf { mediaType == MediaType.SERIES }) ?: return null
-        return releaseHint(mediaId, mediaType, playable, source, null, null, key, installation)
-            ?.takeIf { it.fileKey != null && it.releaseKey != null }
+        val hint = releaseHint(mediaId, mediaType, playable, source, null, null, key, installation)
+            ?.takeIf { it.releaseKey != null } ?: return null
+        if (hint.fileKey != null) return hint
+        // A mounted film can have a full filename and no byte count. Keep the
+        // same member and address proof used by saveReady, only for this retry.
+        if (mediaType != MediaType.MOVIE || source.videoSize != null || source.bingeGroup.isNullOrBlank() ||
+            cardFormatFor(source) == null) return null
+        return hint.copy(movieMember = hint.movieKeyFor(source) ?: return null,
+            movieAddress = movieAddressFor(source))
     }
 
     private fun releaseHint(
@@ -572,7 +658,7 @@ internal class LastStreamStore(
         if (receipt.mediaId != mediaId) return
         val current = load(mediaId, receipt.mediaType) ?: return
         if (receipt !== latestPosition) return
-        val chosen = current.chosenDialogue(dialogue)
+        val chosen = current.chosenDialogue(dialogue, heardLanguage)
         val rank = chosen ?: playbackAudioLanguage(heardLanguage) ?: current.format?.rankingLanguage
         write(current.copy(positionMs = positionMs.coerceAtLeast(0L), timestampMs = now,
             format = current.format?.copy(rankingLanguage = rank),
@@ -675,6 +761,15 @@ internal class LastStreamStore(
         record.episodeContainer?.let { put("episodeContainer", it) }
         record.copyFamily?.let { put("copyFamily", it) }
         record.copyName?.let { put("copyName", it) }
+        record.cardFormat?.let { format ->
+            put("cardFormat", JSONObject().apply {
+                format.team?.let { put("team", it) }
+                put("height", format.height)
+                put("grade", format.grade)
+                put("cut", format.cut)
+                put("selectors", format.selectors)
+            })
+        }
         record.movieMember?.let { put("movieMember", it) }
         record.movieAddress?.let { put("movieAddress", it) }
         record.movieContainer?.let { put("movieContainer", it) }
@@ -783,6 +878,10 @@ internal class LastStreamStore(
             episodeContainer = json.optStringOrNull("episodeContainer")?.takeIf { it in mediaExtensions },
             copyFamily = json.digestOrNull("copyFamily"),
             copyName = json.digestOrNull("copyName"),
+            cardFormat = json.optJSONObject("cardFormat")?.let {
+                CardFormat(it.digestOrNull("team"), it.getInt("height"), it.optIntOrNull("grade"),
+                    requireNotNull(it.digestOrNull("cut")), requireNotNull(it.digestOrNull("selectors")))
+            },
             movieMember = json.digestOrNull("movieMember"),
             movieAddress = json.digestOrNull("movieAddress"),
             movieContainer = json.optStringOrNull("movieContainer")?.takeIf { it in mediaExtensions },
@@ -1020,6 +1119,34 @@ internal class LastStreamStore(
         // Bind title, episode, cut, container, picture, encoding and file selectors.
         // Only a terminal release credit and a repack marker may vary.
         private val movieHeight = Regex("""[. _-](?:2160p|1080p|720p|576p|480p|4k)(?=[. _-])""")
+        private val commentaryTrack = Regex("""(?i)(?<![\p{L}\p{N}])commentary(?![\p{L}\p{N}])""")
+        private val cutName = Regex("""\b(?:extended|unrated|theatrical|director(?:s| s)? cut)\b""")
+
+        private fun cardFormatFor(row: StreamSource): CardFormat? {
+            val file = row.filename ?: return null
+            val link = row.url?.takeIf { it.startsWith("https://") && it == row.directPlaybackUrl("") }
+                ?.toHttpUrlOrNull() ?: return null
+            if (row.isUsenet || row.isTorrent || row.infoHash != null || row.fileIdx != null ||
+                row.fileMustInclude != null || row.requestHeaders.isNotEmpty() || file.movieExtension() == null) return null
+            val leaf = link.pathSegments.lastOrNull() ?: return null
+            if (leaf != file && !episodeToken.matches(leaf) && !playbackTicket.matches(link.encodedPath)) return null
+            val tags = StreamRanking.mediaFileTags(file)
+            val cut = cutName.findAll(SourceTitleMatch.normalized(file)).map { it.value }.sorted().joinToString()
+            return CardFormat(tags.team?.let { digest(it) }, tags.height ?: return null, tags.grade, digest(cut),
+                digest(fileSelectors(link) ?: return null))
+        }
+
+        private fun namesFilm(file: String, title: String, year: Int?): Boolean {
+            val name = SourceTitleMatch.normalized(title)
+            val full = SourceTitleMatch.normalized(file.substringBeforeLast('.'))
+            if (name.isBlank() || !full.startsWith("$name ")) return false
+            val tail = full.removePrefix("$name ")
+            val date = tail.substringBefore(' ').takeIf { movieYear.matches(it) }?.toInt()
+            if (date != null) return date == year
+            // No year on the file: the full title must reach the release marker, not a sequel's name.
+            return SourceTitleMatch.score(listOf(file), SourceTitleMatch.Target(title, year)) == 100
+        }
+
         private fun copyFamilyFor(row: StreamSource, playing: Boolean = false): String? {
             val group = row.bingeGroup?.takeIf { it.isNotBlank() } ?: return null
             val file = row.filename?.lowercase() ?: return null

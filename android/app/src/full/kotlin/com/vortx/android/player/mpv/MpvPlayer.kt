@@ -226,8 +226,10 @@ class MpvPlayer private constructor(
     private var terminalSourceGeneration = 0L
     private val terminalGate = MpvTerminalGate { hasEnded, hasError, isBuffering, terminal ->
         if (terminal) {
-            val current = _state.value
             val mounted = playingIdentity
+            if (hasEnded && !hasError && mounted != null && !_state.value.reachedMpvEnd(mounted) &&
+                recheckEnd(mounted, _state.value)) return@MpvTerminalGate
+            val current = _state.value
             val rejectedEnd = hasEnded && !current.canPublishMpvEnd(mounted)
             val verdict = EngineTerminalVerdict(hasEnded && !rejectedEnd, hasError || rejectedEnd,
                 isBuffering, terminalSourceGeneration)
@@ -241,6 +243,38 @@ class MpvPlayer private constructor(
             _state.update {
                 it.copy(hasEnded = hasEnded, hasError = hasError, isBuffering = isBuffering)
             }
+        }
+    }
+
+    private fun recheckEnd(mounted: Playable, before: PlayerState): Boolean {
+        if (mounted.playbackContext?.isSeriesEpisode != true || mounted.isLive || mounted.isTrailer ||
+            mounted.privateSession != null || mounted.headers.keys.any { it.trim().equals("Range", ignoreCase = true) } ||
+            before.isPaused || !before.hasEpisodeInputClock() || !before.hasPlaybackReceipt() ||
+            before.positionMs < 10_000L || terminalSourceGeneration != subtitleLoadGeneration.get()) return false
+        val generation = terminalSourceGeneration
+        val revision = before.seekRevision.takeUnless { it == before.seekLoad }
+        // A declared closing segment with complete input is the page's decision.
+        if (before.durationMs > 0L && metadataLoadIdentity.readToEnd(generation, revision)) return false
+        val previous = endCheck
+        if (previous != null) {
+            if (previous.confirms(before, mounted.expectedDurationMs, durationEvidence.missingTail)) {
+                _state.update { if (it.seekLoad == before.seekLoad && it.seekRevision == before.seekRevision)
+                    it.copy(durationMs = before.positionMs) else it }
+            }
+            return false
+        }
+        // A clean but premature EOF is also how a severed HTTP request can end. Reopen once,
+        // on the owning thread, without changing releases or interpreting it as lost audio.
+        val check = MpvEndCheck(before.positionMs, before.durationMs)
+        failureCoordinator.reset()
+        return mainHandler.post {
+            if (released.get() || originalPlaybackOwner?.isActive != true ||
+                subtitleLoadGeneration.get() != generation || playingIdentity !== mounted) return@post
+            val live = _state.value
+            if (live.hasError || live.hasEnded || live.engineFallbackReason != null ||
+                live.seekLoad != before.seekLoad || live.seekRevision != before.seekRevision) return@post
+            DiagnosticsLog.log("binge", "checking interrupted episode at ${before.positionMs / 1000}s")
+            load(mounted.copy(startPositionMs = check.resumeMs), check)
         }
     }
 
@@ -357,12 +391,15 @@ class MpvPlayer private constructor(
             metadataLoadIdentity.readToEnd(subtitleLoadGeneration.get(), end.seekRevision.takeUnless { it == end.seekLoad })
     }
 
+    @Volatile private var endCheck: MpvEndCheck? = null
     private var durationEvidence = MpvDurationEvidence()
     private var lastFileCheckMs = 0L
 
     // Called only on the active native clock. No additional requests, streams or observers.
     private fun observeEpisodeInput() {
         val current = _state.value
+        if (durationEvidence.missingTail && current.seekRevision == endCheck?.seekRevision && !current.seekPending)
+            durationEvidence.readTo(mpv.getPropertyString("stream-pos")?.toLongOrNull())
         val provisional = durationEvidence.provisionalMs
         val nearEnd = if (provisional > 0L) provisional - current.positionMs in -1_000L..30_000L
             else current.durationMs >= 600_000L && current.durationMs - current.positionMs in 0L..30_000L
@@ -372,16 +409,18 @@ class MpvPlayer private constructor(
         if ((provisional == 0L && mounted.playbackContext?.isSeriesEpisode != true) || mounted.isLive || mounted.isTrailer ||
             mounted.headers.keys.any { it.trim().equals("Range", ignoreCase = true) }) return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastFileCheckMs < 500L) return
+        // Even at 4x, sample the last two seconds more than once.
+        val interval = if (provisional > 0L && provisional - current.positionMs <= 3_000L) 100L else 500L
+        if (now - lastFileCheckMs < interval) return
         lastFileCheckMs = now
         try {
             val generation = subtitleLoadGeneration.get()
             metadataLoadIdentity.observeFileEnd(generation, ::currentPlayingEntryID, mpv::getPropertyString)
             if (provisional > 0L) {
                 val revision = current.seekRevision.takeUnless { it == current.seekLoad }
-                val complete = metadataLoadIdentity.readToEnd(generation, revision, requireAllBytes = true)
+                val complete = metadataLoadIdentity.readToEnd(generation, revision, requireFinalPacket = true)
                 durationEvidence.confirmEnd(current.positionMs, complete, mounted.expectedDurationMs)?.let { duration ->
-                    _state.update { it.copy(durationMs = duration) }
+                    _state.update { it.copy(durationMs = maxOf(duration, endCheck?.statedMs ?: 0L)) }
                 }
             }
         } catch (_: RuntimeException) {
@@ -767,8 +806,8 @@ class MpvPlayer private constructor(
                         val sample = (value * 1000).toLong()
                         durationEvidence.observe(sample, _state.value.positionMs)
                         _state.update {
-                            if (durationEvidence.provisionalMs > 0L) it.copy(durationMs = 0L)
-                            else it.copy(durationMs = it.observedDurationMs(sample))
+                            val length = if (durationEvidence.provisionalMs > 0L) 0L else it.observedDurationMs(sample)
+                            it.copy(durationMs = maxOf(length, endCheck?.statedMs ?: 0L))
                         }
                         if (durationEvidence.provisionalMs > 0L) observeEpisodeInput()
                     }
@@ -898,6 +937,15 @@ class MpvPlayer private constructor(
                 MPVLib.Event.FILE_LOADED -> {
                     val owner = synchronized(subtitleGenerationGate) {
                         metadataLoadIdentity.loaded()
+                        val generation = subtitleLoadGeneration.get()
+                        metadataLoadIdentity.capture(generation, currentPlayingEntryID())?.let { read ->
+                            val size = if (endCheck != null) mpv.getPropertyString("file-size")?.toLongOrNull() else null
+                            val sample = mpv.getPropertyDouble(PROP_DURATION)
+                            if (metadataLoadIdentity.accepts(read, generation, currentPlayingEntryID())) {
+                                durationEvidence.opened(size)
+                                if (sample != null && sample.isFinite()) durationEvidence.loadedDuration((sample * 1000).toLong())
+                            }
+                        }
                         probeLoadedVideoLocked()
                         reconcileSessionAudioPresetLocked()
                         currentLoadTimingLocked()
@@ -1012,7 +1060,9 @@ class MpvPlayer private constructor(
         mpv.addObserver(observer)
     }
 
-    override fun load(playable: Playable) {
+    override fun load(playable: Playable) = load(playable, null)
+
+    private fun load(playable: Playable, check: MpvEndCheck?) {
         if (volumeRejected || released.get() || originalPlaybackOwner?.isActive != true) return
         var retireAlignment: (() -> Unit)? = null
         val (loadGeneration, initialSubtitleSelection) = synchronized(subtitleGenerationGate) {
@@ -1031,6 +1081,7 @@ class MpvPlayer private constructor(
             synchronized(prefetchLock) { keptOpenPosition.reset() }
             metadataLoadIdentity.begin(generation)
             durationEvidence = MpvDurationEvidence()
+            endCheck = check
             lastFileCheckMs = 0L
             videoStartupProbe.cachePaused(false)
             // Stash before callbacks can race the command return. Only this entry's first real
@@ -1288,8 +1339,10 @@ class MpvPlayer private constructor(
         // is gated on a positive duration), which the later position advance never re-triggers.
         if (target <= RESUME_FLOOR_MS) return
         val durationMs = _state.value.durationMs
-        if (durationMs > 0L && target >= durationMs - RESUME_TAIL_GUARD_MS) return
+        val check = endCheck
+        if (check == null && durationMs > 0L && target >= durationMs - RESUME_TAIL_GUARD_MS) return
         issueSeek(target, relative = false)
+        if (check != null) check.seekRevision = _state.value.takeIf { it.seekPending && it.seekTargetMs == target }?.seekRevision
     }
 
     /** WHY audit 05.3: mpv keeps filling its forward cache while paused. Mirror Apple's delayed 48 MiB
@@ -1903,8 +1956,10 @@ class MpvPlayer private constructor(
                 // under it. The local native command can still do file IO or wait on the MPV core.
                 // The load's mount ledger is asked first: a file already mounted is selected again.
                 val key = SubtitleTimingMemory.addonSubtitleKey(source.url) ?: return@launch
+                // A same-load check can reattach a cached sidecar after an explicit Off.
+                val visible = endCheck == null || mpv.getPropertyString(PROP_SUB_VISIBILITY) != "no"
                 if (subtitleMounts.mount(subtitlePort, key, SubtitleMountBase.Original, local.absolutePath,
-                        local.length()) { true } == MpvSubtitleMounts.Result.Full) {
+                        local.length(), visible = visible) { true } == MpvSubtitleMounts.Result.Full) {
                     Log.w(TAG, "external subtitle skipped: no room in this load")
                 }
             }

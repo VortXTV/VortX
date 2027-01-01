@@ -193,6 +193,14 @@ class LiveViewModel internal constructor(
         return next.takeIf { it.board === from.board && it.owner == from.owner && admitsChannel(it, item) && valid() }
     }
 
+    internal suspend fun tuningInstallation(visit: LiveChannelVisit): AddonManagementSnapshot? {
+        if (visit.vm !== this || !visit.current() || visit.station.onDemand) return null
+        val snapshot = repo.addonManagementSnapshot().getOrNull() ?: return null
+        currentCoroutineContext().ensureActive()
+        if (!admitsChannel(visit, visit.item)) return null
+        return snapshot.takeIf { LiveBackupIndex.permitsTuning(visit, it.addons) && visit.current() }
+    }
+
     internal fun admitsChannel(visit: LiveChannelVisit, item: MetaItem): Boolean {
         if (visit.vm !== this || !visit.current()) return false
         if (visit.station.onDemand) {

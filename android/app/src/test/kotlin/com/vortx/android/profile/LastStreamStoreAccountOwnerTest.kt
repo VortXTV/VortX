@@ -301,7 +301,9 @@ class LastStreamStoreAccountOwnerTest {
             row("wrong", next.replace("Show.", "Show.1998.")), row("wrong", next.replace("Show.", "Show.UK."))))
             assertEquals(listOf("rival"), order(bad, rival))
         watch(first, year = 2024)
-        assertEquals(listOf("team", "rival"), order(rival, exact.copy(description = "Show (2022-2025) S01")))
+        // A series beginning in 2022 is not the 2024 series, even if still airing then.
+        assertEquals(listOf("rival"), order(rival, exact.copy(description = "Show (2022-2025) S01")))
+        assertEquals(listOf("team", "rival"), order(rival, exact.copy(description = "Show (2024-2025) S01")))
         watch(first.replace("Show.", "Show.US.2022."))
         assertTrue(order(exact).isEmpty())
         assertTrue(order(rival).isEmpty())
@@ -987,8 +989,33 @@ class LastStreamStoreAccountOwnerTest {
             proof.movieAlternates(old, listOf(group(rows)), listOf(group(shown)), group(rows), "en", "Example Film",
                 SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))) { blocked }
         assertEquals(listOf(other), copies(listOf(other)))
+        val encodedName = other.filename!!.replace("DDP5.1.H.264", "DTS.x264")
+        val encoded = other.copy(filename = encodedName, title = encodedName,
+            url = other.url!!.replace(other.filename!!, encodedName), videoSize = null)
+        assertEquals(listOf(encoded), copies(listOf(encoded)))
+        val missing = encoded.copy(nativePlaybackToken = "alt")
+        assertEquals(listOf(other, missing), copies(listOf(missing, other)))
+        val unknown = old.copy(videoSize = null)
+        val unmeasured = requireNotNull(store().directRetryHint("movie", MediaType.MOVIE, video, unknown,
+            listOf(group(listOf(unknown))), profile)?.presentedMovieHint(unknown))
+        val candidates = group(listOf(encoded))
+        assertEquals(listOf(encoded), unmeasured.movieAlternates(unknown, listOf(candidates),
+            listOf(candidates), candidates, null, "Example Film", SourcePrefsSnapshot.DEFAULT) { false })
+        for (name in listOf(encodedName.replace("2019","2001"), encodedName.replace("2019","2019.Extended"),
+            encodedName.replace("Film.","Film.2."))) {
+            val wrong = encoded.copy(filename = name, title = name, url = encoded.url!!.replace(encodedName, name))
+            assertTrue(name, copies(listOf(wrong)).isEmpty())
+        }
+        assertTrue(copies(listOf(encoded.copy(description = "🇩🇪"))).isEmpty())
         assertTrue(copies(listOf(other), emptyList()).isEmpty())
         assertTrue(copies(listOf(other), blocked = true).isEmpty())
+        val repack = row("FLUX", ".REPACK").copy(nativePlaybackToken = "fresh-pack")
+        fun kids(vararg rows: StreamSource) = proof.movieAlternates(old, listOf(group(rows.toList())),
+            listOf(group(rows.toList())), group(rows.toList()), "en", "Example Film",
+            SourcePrefsSnapshot.DEFAULT.copy(isKids = true, audioLanguages = listOf("en"))) { false }
+        assertEquals(listOf(repack), kids(other, repack))
+        assertTrue(kids(other).isEmpty())
+        assertTrue(kids(repack.copy(sourceInstallation = SourceInstallation())).isEmpty())
         assertTrue(copies(listOf(other, other), listOf(other)).isEmpty())
         for (wrong in listOf(row("NTb", quality = "720p"), row("NTb", ".Director.Cut"),
             other.copy(sourceInstallation = SourceInstallation()), other.copy(nativePlaybackToken = old.nativePlaybackToken),
@@ -1074,6 +1101,10 @@ class LastStreamStoreAccountOwnerTest {
             renewedDirectSource(saved, old, profile, groups(row), raw)
         assertTrue(pick(fresh) === fresh)
         assertTrue(pick(fresh, groups(expired, fresh)) === fresh)
+        val stable = fresh.copy(url = old.url)
+        assertSame(stable, pick(stable))
+        assertNull(pick(stable.copy(nativePlaybackToken = old.nativePlaybackToken)))
+        assertNull(pick(stable.copy(videoSize = sibling.videoSize)))
         assertNull(pick(old))
         assertNull(pick(expired))
         assertNull(pick(sibling))

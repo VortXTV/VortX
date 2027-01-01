@@ -384,8 +384,9 @@ class MpvExternalSubtitleTransportTest {
             assertFalse("the mounts must not write $it", mounts.contains(it))
         }
         assertEquals(1, Regex(Regex.escape("mpvPrimarySubtitleWrites(")).findAll(mounts).count())
-        assertTrue(mounts.substringAfter("private fun select(").contains("mpvPrimarySubtitleWrites(port.sid(), trackId, visible = true)"))
-        assertEquals(setOf("decision.trackId"),
+        assertTrue(mounts.contains("private fun select(port: MpvSubtitlePort, trackId: Int, visible: Boolean = true)"))
+        assertTrue(mounts.substringAfter("private fun select(").contains("mpvPrimarySubtitleWrites(port.sid(), trackId, visible)"))
+        assertEquals(setOf("decision.trackId", "decision.trackId, visible"),
             Regex("""select\(port, ([^)]+)\)""").findAll(mounts).map { it.groupValues[1] }.toSet())
     }
 

@@ -2443,13 +2443,16 @@ internal class NativeCatalogRepository(
 
     /** A remembered installation can take the first stream slot. The returned rows must
      * still pass the same live metadata, installation and release checks as any other play. */
-    internal fun continueEpisodeStreams(
-        id: String, episodeId: String, profile: String, installation: String, upNext: Boolean,
+    internal fun continueCardStreams(
+        type: MediaType, id: String, episodeId: String?, profile: String, installation: String?, upNext: Boolean,
+        onSoleProvider: () -> Unit,
     ): Flow<StreamLoadUpdate> = flow {
         focusedMovie.getAndSet(null)?.retire()
-        val context = sourceContext(MediaType.SERIES, id, episodeId, null, prepared = false)
+        val context = sourceContext(type, id, episodeId, null, prepared = false)
         check(context.read.owner.profileID == profile) { "Profile changed" }
-        sourceUpdates(context, resumeInstallation = installation, upNext = upNext).collect { emit(it) }
+        val sole = context.addons.singleOrNull()?.takeUnless { parental(context.read) }
+        if (sole != null) onSoleProvider()
+        sourceUpdates(context, resumeInstallation = installation, upNext = upNext, soleCardProvider = sole).collect { emit(it) }
     }.flowOn(Dispatchers.IO)
 
     internal fun liveStationStreams(
@@ -2598,7 +2601,7 @@ internal class NativeCatalogRepository(
     private fun sourceUpdates(context: SourceContext, shown: MetaDetail? = null,
                               opening: SeriesProof? = null, resumeInstallation: String? = null, upNext: Boolean = false,
                               wantedAddon: String? = null, movieDetail: CompletableDeferred<MetaDetail?>? = null,
-                              movieReady: MovieReady? = null): Flow<StreamLoadUpdate> = flow {
+                              movieReady: MovieReady? = null, soleCardProvider: VortxResourceAddon? = null): Flow<StreamLoadUpdate> = flow {
         synchronized(this@NativeCatalogRepository) {
             check(!context.started && !context.closed) { "Native source consumer already used" }
             context.started = true
@@ -2674,15 +2677,15 @@ internal class NativeCatalogRepository(
         // Resume needs one exact file. Up next can use other installations once
         // the watched one has answered, including when that answer was empty.
         val resumeStream = rememberedStream?.takeUnless { upNext }
-        val legs = addons.filterNot { it == skip }.map { NativeProviderLeg(metaRequest, it) } + addons.map { addon ->
-            val leg = sourceBatch.streamLeg(addon)
-            if (addon === rememberedStream) leg.copy(watchedEpisode = true) else leg
-        }
         val advanceStream = rememberedStream ?: context.advanceInstallation?.takeIf {
             type == MediaType.SERIES && !episodeId.isNullOrBlank() && !parental(read)
         }?.let { installation -> synchronized(this@NativeCatalogRepository) {
             addons.singleOrNull { retainedInstallation(it) === installation }
-        } }
+        } } ?: soleCardProvider
+        val legs = addons.filterNot { it == skip }.map { NativeProviderLeg(metaRequest, it) } + addons.map { addon ->
+            // Keep SourceBatch's movie leg so the winning request ID reaches projection.
+            sourceBatch.streamLeg(addon).also { it.watchedEpisode = addon === advanceStream }
+        }
         val tokens = mutableMapOf<List<Any?>, String>()
         var initializedBindings = false
         var checkedSelection = false
@@ -4376,7 +4379,7 @@ internal class NativeCatalogRepository(
             val prepared = withContext(Dispatchers.IO) {
                 if (!mounted()) return@withContext null
                 val answer = when (target) {
-                    is SourceRecovery.Target.Addon -> context.retryAddon(target, recovery, ::mounted)
+                    is SourceRecovery.Target.Addon -> context.retryAddon(target, recovery, playing != null, ::mounted)
                     is SourceRecovery.Target.Indexer -> nzbSourceAggregator?.retry(context.indexerResult, target.failure,
                         checkNotNull(recovery.search), ::mounted)?.let { it to 0L }
                 } ?: return@withContext null
@@ -4440,10 +4443,10 @@ internal class NativeCatalogRepository(
     }
 
     private suspend fun SourceContext.retryAddon(
-        target: SourceRecovery.Target.Addon, recovery: SourceRecovery, mounted: () -> Boolean,
+        target: SourceRecovery.Target.Addon, recovery: SourceRecovery, playing: Boolean, mounted: () -> Boolean,
     ): Pair<List<StreamGroup>, Long>? {
         val slot = "source-retry-$sourcePublicationId"
-        val leg = target.leg
+        val leg = if (playing) target.leg.copy(watchedEpisode = true) else target.leg
         val addon = leg.addon
         var ticket: java.util.UUID? = null
         var result: Pair<List<StreamGroup>, Long>? = null

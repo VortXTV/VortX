@@ -150,6 +150,57 @@ class ContinueWatchingPublicationTest {
         assertEquals(12_000L, testScheduler.currentTime)
     }
 
+    @Test fun aPlayedRepairCanFollowOneChangedListButNeverAReplacementViewer() {
+        val session = Any()
+        val owner = VortxNativeOwner(VortxAccountScope("fixture", "adult"), "adult", 7)
+        val original = NativeSourceSelection(session, owner)
+        fun retry(live: VortxNativeOwner, identity: Any = session, settings: Boolean = false,
+                  repeated: Boolean = false, played: Boolean = true) =
+            mayRelistPlayingFile(original, NativeSourceSelection(identity, live), settings, repeated, played)
+        val changed = owner.copy(selectionRevision = 1)
+        assertTrue(retry(changed))
+        assertTrue(retry(owner.copy(installationRevision = 1)))
+        assertTrue(retry(owner, settings = true))
+        assertFalse(retry(owner))
+        assertFalse(retry(changed, repeated = true))
+        assertFalse(retry(changed, played = false))
+        assertFalse(retry(changed.copy(profileID = "other"), settings = true))
+        assertFalse(retry(changed.copy(revision = 8), settings = true))
+        assertFalse(retry(changed, identity = Any(), settings = true))
+    }
+
+    @Test fun aCardWithoutARecordKeepsOneProviderPastTwentySecondsOnlyForThisPress() = runTest {
+        for (episode in listOf(null, "show:1:3")) for (event in listOf("single", "several", "left", "other")) {
+            val start = testScheduler.currentTime
+            val fence = SourceRequestFence("owner")
+            val active = MutableStateFlow(EpisodeSourceSettlement())
+            val complete = MutableStateFlow<SourceRequestFence.Token?>(null)
+            var single: SourceRequestFence.Token? = null
+            val pending = async {
+                awaitRememberedPublication<String>(null, active, complete, { fence.accepts(it, "owner") },
+                    soleProvider = { single != null && single === active.value.request }) { "ready" }
+            }
+            testScheduler.advanceTimeBy(100)
+            val current = fence.begin("owner", episode)
+            active.value = EpisodeSourceSettlement(current)
+            single = when (event) {
+                "several" -> null
+                "other" -> SourceRequestFence("owner").begin("owner", episode)
+                else -> current
+            }
+            if (event == "several" || event == "other") {
+                assertNull(pending.await())
+                assertEquals(EpisodeResolutionBudget.SOURCE_MS, testScheduler.currentTime - start)
+            } else {
+                testScheduler.advanceTimeBy(if (episode == null) 24_900L else 48_900L)
+                assertFalse(pending.isCompleted)
+                if (event == "left") active.value = EpisodeSourceSettlement(fence.begin("owner", episode))
+                complete.value = current
+                assertEquals(if (event == "left") null else current to "ready", pending.await())
+            }
+        }
+    }
+
     @Test fun resumeAndUpNextKeepTheOriginalPressWhileTheWatchedProviderIsStillReading() = runTest {
         for (answer in listOf(10_000L, 30_000L, 50_000L)) {
             val start = testScheduler.currentTime

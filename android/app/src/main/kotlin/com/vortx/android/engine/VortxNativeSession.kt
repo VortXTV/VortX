@@ -2515,7 +2515,7 @@ internal class VortxNativeSession private constructor(
                     }
                     try {
                         bridge.load("${scope.digest}:${owner.profileID}:${owner.revision}", leg.request, listOf(leg.addon),
-                            budgetMs = nativeProviderBudgetMs(leg.request.resource), maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES,
+                            budgetMs = leg.budgetMs, maxResponseBytes = NATIVE_PROVIDER_BODY_BYTES,
                             observeStreamRows = observeRows && NativeStreamRows.enabled(), permit = permit).also {
                             check(current(name, slot) && bridge.accepts(it)) { "Native request superseded" }
                         }

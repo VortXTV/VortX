@@ -1483,6 +1483,7 @@ internal fun PlayerChrome(
             }
             ControlSheet.AUDIO_SETTINGS -> ControlSelectionSheet(
                 title = "Audio Settings",
+                delayOutput = savedOutputDelay?.shown?.output,
                 options = audioSyncOptions(
                     available = audioDelayAvailable,
                     facts = soundFacts,
@@ -2330,6 +2331,12 @@ private class EpisodeMenu(
     val option: @Composable (PlayerEpisodeChoice) -> SheetOption,
 )
 
+internal enum class DelayRow {
+    EARLIER, LATER, RESET, SAVE_PERSONAL, SAVE_SHARED, FORGET_PERSONAL, FORGET_SHARED;
+
+    val adjusts get() = this == EARLIER || this == LATER
+}
+
 internal data class SheetOption(
     val label: String,
     val selected: Boolean,
@@ -2347,6 +2354,7 @@ internal data class SheetOption(
     // A guarded or asynchronous action can supply its own onPick while retaining this focus key.
     val opens: ControlSheet? = null,
     val isToggle: Boolean = false,
+    val delayRow: DelayRow? = null,
     val onPick: (() -> Unit)? = null,
 )
 
@@ -2862,13 +2870,15 @@ private fun audioSyncOptions(
         val now = "Requested ${formatDelay(delaySeconds)}"
         add(SheetOption("Sync", false, enabled = false, isHeader = true))
         add(SheetOption("Player delay · ${facts.delayLabel}", false, enabled = false, isStatus = true))
-        add(SheetOption("Earlier  -0.1s", false, detail = now, dismissOnPick = false) { onAdjust(-0.1) })
-        add(SheetOption("Later  +0.1s", false, detail = now, dismissOnPick = false) { onAdjust(0.1) })
+        add(SheetOption("Earlier  -0.1s", false, detail = now, dismissOnPick = false,
+            delayRow = DelayRow.EARLIER) { onAdjust(-0.1) })
+        add(SheetOption("Later  +0.1s", false, detail = now, dismissOnPick = false,
+            delayRow = DelayRow.LATER) { onAdjust(0.1) })
         if (delaySeconds != 0.0) {
-            add(SheetOption("Reset sync", false, dismissOnPick = false) { onAdjust(-delaySeconds) })
+            add(SheetOption("Reset sync", false, dismissOnPick = false,
+                delayRow = DelayRow.RESET) { onAdjust(-delaySeconds) })
         }
         if (savedDelay != null) {
-            val tv = LocalPlayerChromeIsTv.current
             val shown = savedDelay.shown
             val output = stringResource(if (shown.output?.key == "speaker") R.string.playback_info_speakers
                 else R.string.player_delay_bluetooth)
@@ -2876,13 +2886,16 @@ private fun audioSyncOptions(
             for (shared in listOf(false, true)) {
                 val scope = stringResource(if (shared) R.string.player_delay_all else R.string.player_delay_mine)
                 val saved = if (shared) shown.saved.shared else shown.saved.personal
-                if (shown.savableMs != null) add(SheetOption(
+                if (shown.saveValue(shared) != null) add(SheetOption(
                     stringResource(R.string.player_delay_save, formatDelay(shown.seconds), scope), false,
-                    detail = note, enabled = shown.savableMs != saved, dismissOnPick = tv,
+                    detail = note, dismissOnPick = false,
+                    delayRow = if (shared) DelayRow.SAVE_SHARED else DelayRow.SAVE_PERSONAL,
                     onPick = { savedDelay.save(shared) }))
                 if (saved != null) add(SheetOption(
                     stringResource(R.string.player_delay_forget, formatDelay(saved / 1000.0), scope), false,
-                    dismissOnPick = tv, onPick = { savedDelay.clear(shared) }))
+                    dismissOnPick = false,
+                    delayRow = if (shared) DelayRow.FORGET_SHARED else DelayRow.FORGET_PERSONAL,
+                    onPick = { savedDelay.clear(shared) }))
             }
         }
     } else {
@@ -3170,6 +3183,7 @@ private fun ControlSelectionSheet(
     accessory: (@Composable () -> Unit)? = null,
     episodeMenu: EpisodeMenu? = null,
     sourceFilter: Boolean = false,
+    delayOutput: DelayOutput? = null,
     onDismiss: () -> Unit,
 ) {
     val isTvPlayer = LocalPlayerChromeIsTv.current
@@ -3179,8 +3193,19 @@ private fun ControlSelectionSheet(
     val restore = page?.restore?.let { if (it == ControlSheet.BROWSE) ControlSheet.EPISODES else it }
     val returning = if (restore == null) -1 else options.indexOfFirst { it.enabled && it.opens == restore }
     val firstHeader = if (returning >= 0) returning else options.indexOfFirst(SheetOption::enabled)
+    val tvDelay = isTvPlayer && options.any { it.delayRow == DelayRow.LATER }
+    val firstOptionFocus = remember(title) { FocusRequester() }
+    val laterFocus = if (tvDelay) remember(title) { FocusRequester() } else null
+    val focusedDelay = if (tvDelay) remember(title) { mutableStateOf<DelayRow?>(null) } else null
+    fun focusLater() {
+        if (laterFocus != null && !runCatching { laterFocus.requestFocus() }.getOrDefault(false)) {
+            runCatching { firstOptionFocus.requestFocus() }
+        }
+    }
     fun pick(option: SheetOption) {
         if (sheets != null && sheets.page !== page) return
+        // Save can become Forget in the same slot. Move before the list changes.
+        if (tvDelay && option.delayRow?.adjusts == false) focusLater()
         val action = option.onPick
         if (action != null) action()
         else if (sheets != null && page != null && option.opens != null) sheets.openChild(page, option.opens)
@@ -3201,8 +3226,17 @@ private fun ControlSelectionSheet(
     val errorBacking = if (options.any { it.isFailure }) {
         Modifier.background(VortXGlass.scrimColor.copy(alpha = .86f), sheetShape)
     } else Modifier
-    val firstOptionFocus = remember(title) { FocusRequester() }
-    key(episodeMenu?.target) {
+    if (tvDelay) {
+        LaunchedEffect(title, firstEnabledIndex) {
+            withFrameNanos { }
+            runCatching { firstOptionFocus.requestFocus() }
+        }
+        val rows = options.mapNotNull { it.delayRow }
+        LaunchedEffect(delayOutput, rows) {
+            val focused = focusedDelay?.value
+            if (focused != null && !focused.adjusts) focusLater()
+        }
+    } else key(episodeMenu?.target) {
         LaunchedEffect(title, firstEnabledIndex, options.size) {
             if (episodeMenu?.target != null && firstEnabledIndex >= options.size) {
                 episodeScroll?.scrollToItem(firstEnabledIndex - options.size)
@@ -3297,14 +3331,17 @@ private fun ControlSelectionSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onFocusChanged { focused = it.isFocused }
+                        .onFocusChanged {
+                            focused = it.isFocused
+                            if (it.isFocused) focusedDelay?.value = option.delayRow
+                        }
                         .then(face)
                         .then(paging)
                         .then(
-                            if (index == firstEnabledIndex) {
-                                Modifier.focusRequester(firstOptionFocus)
-                            } else {
-                                Modifier
+                            when {
+                                index == firstEnabledIndex -> Modifier.focusRequester(firstOptionFocus)
+                                option.delayRow == DelayRow.LATER && laterFocus != null -> Modifier.focusRequester(laterFocus)
+                                else -> Modifier
                             },
                         )
                         .then(
@@ -3418,6 +3455,10 @@ private fun ControlSelectionSheet(
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = sourceScroll,
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     itemsIndexed(options) { index, option -> optionRow(index, option) }
+                }
+            } else if (tvDelay) {
+                options.forEachIndexed { index, option ->
+                    key(option.delayRow ?: index) { optionRow(index, option) }
                 }
             } else {
                 options.forEachIndexed { index, option -> optionRow(index, option) }

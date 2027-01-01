@@ -145,6 +145,13 @@ internal class ChosenEpisodeTorrent(
     }
 }
 
+/** Metadata only. This never authorizes submission or changes the selected provider. */
+internal class EpisodeArticleListing(
+    val source: StreamSource, val target: com.vortx.android.model.Episode, val premiere: Int?,
+) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<EpisodeArticleListing>
+}
+
 /** One episode press can submit one named NZB through its existing cloud-only route.
  * TorBox submits the whole NZB. Multi-file selectors may only read existing jobs. */
 internal class ChosenEpisodeUsenet private constructor(
@@ -155,7 +162,7 @@ internal class ChosenEpisodeUsenet private constructor(
     companion object Key : CoroutineContext.Key<ChosenEpisodeUsenet> {
         private val episodeTitle = Regex("""(?i).+[ ._-]s[0-9]{1,4}e[0-9]{1,4}[ ._-]+(?:2160|1080|720|480)p""")
 
-        private fun articleName(row: StreamSource, expected: DebridResolver.Episode): String? {
+        internal fun articleName(row: StreamSource, expected: DebridResolver.Episode): String? {
             fun complete(name: String) = name.substringAfterLast('.', "").lowercase() in mediaExtensions ||
                 WatchedRelease.completeEpisodeRelease(name, expected)
             val lines = listOfNotNull(row.title, row.description, row.quality)
@@ -316,10 +323,12 @@ private fun StreamSource.existingHash(service: DebridService): String? {
     return hash
 }
 
-private fun validExistingLink(address: String, name: String, episode: DebridResolver.Episode?): Boolean {
+private fun validExistingLink(address: String, name: String, episode: DebridResolver.Episode?,
+                              singleArticle: Boolean = false): Boolean {
     val link = WatchedRelease.episodeDelivery(address) ?: return false
     val uri = runCatching { URI(address) }.getOrNull() ?: return false
-    val projected = link.episodeDeliveryLabels()
+    val projected = if (singleArticle && episode != null) WatchedRelease.articleDeliveryLabels(link, episode, name)
+        else link.episodeDeliveryLabels()
     if (uri.rawUserInfo != null || !uri.host.equals(link.host, true) || link.pathSegments.last().isEmpty() ||
         link.pathSegments.any { part -> part.any { it.isISOControl() || it == '\\' || it == '/' } } ||
         projected.episodePathLabels().any { episodeFileClaim(it, episode ?: DebridResolver.Episode(-1, -1)) == false } ||
@@ -1999,24 +2008,30 @@ internal class DebridResolver(
                 }
 
                 // 3. A named pack member can distinguish two encodes of the same episode.
-                val candidates = if (pressed != null) mainVideos(files) else files
-                val single = candidates.count { it.isVideo } == 1
+                val main = mainVideos(files)
+                val single = main.size == 1
+                val listing = currentCoroutineContext()[EpisodeArticleListing]?.takeIf {
+                    episode == Episode(it.target.season, it.target.episode) && fileIdx == null && fileMustInclude == null &&
+                        it.source.fileIdx == null && it.source.fileMustInclude == null && nzbUrl in it.source.usenetUrls &&
+                        it.source.usenetKnownHash == knownHash && (pressed == null || pressed.source === it.source)
+                }
+                val named = pressed?.name ?: if (single && listing != null && episode != null)
+                    ChosenEpisodeUsenet.articleName(listing.source, episode) else null
                 val pick = if (pressed != null && !single) {
-                    selectExistingMember(files, pressed.name, null, episode).takeIf { it in candidates }
+                    selectExistingMember(files, pressed.name, null, episode).takeIf { it in main }
+                        ?: throw DebridException.NoMatchingFile
+                } else if (named != null) {
+                    DebridFileSelection.pick(main, episode = null, providerFileIdx = null)
                         ?: throw DebridException.NoMatchingFile
                 } else {
-                    pickUsenetFile(candidates, fileMustInclude, fileIdx, episode)
+                    pickUsenetFile(files, fileMustInclude, fileIdx, episode)
                         ?.takeIf { it.isVideo } ?: throw DebridException.NoMatchingFile
                 }
-                if (pressed != null) {
-                    // A different spelling is safe only for the one video in the
-                    // pressed article. A pack still needs the exact selected name.
-                    val listed = pressed.source.videoSize
-                    val tiny = listed != null && pick.size < 128L * 1024 * 1024 && pick.size <= (listed - 1) / 5
-                    if (episode == null || single && tiny ||
-                        !IndexedTorBoxResume.coversSeason(pick.name, episode.season) ||
-                        pressed.isSupplement(pick.shortName) ||
-                        !WatchedRelease.matchesArticleVideo(pressed.name, pick, episode, single) ||
+                if (named != null) {
+                    val posted = pressed?.source ?: requireNotNull(listing).source
+                    if (episode == null || !WatchedRelease.matchesArticleVideo(named, pick, episode, single,
+                            listing?.premiere, listing?.target?.title, posted.videoSize) ||
+                        pressed?.isSupplement(pick.shortName) == true ||
                         single && selectExistingMember(files, pick.shortName, null, episode) != pick)
                         throw DebridException.NoMatchingFile
                 }
@@ -2024,8 +2039,8 @@ internal class DebridResolver(
                 // 4. Request the direct stream URL. The ready callback runs once the link exists.
                 requestForOwner(owner) { usenetRequestDl(base, apiKey, id, pick.id) }
                     .also {
-                        if (pressed != null && !validExistingLink(it, pick.shortName, episode)) throw DebridException.NoMatchingFile
-                        rememberPlaying(owner, true, hash, episode, fileIdx, fileMustInclude, id, pick, single)
+                        if (named != null && !validExistingLink(it, pick.shortName, episode, single)) throw DebridException.NoMatchingFile
+                        rememberPlaying(owner, true, hash, episode, fileIdx, fileMustInclude, id, pick, main.singleOrNull() == pick)
                         wait?.onUpdate(TorBoxUsenetWait.Update.Ready)
                     }
             }

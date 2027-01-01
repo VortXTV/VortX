@@ -57,6 +57,79 @@ class MpvRuntimeSafetyTest {
     }
 
     @Test
+    fun aLongHeaderCanBeCorrectedByReadAheadWellBeforeTheLastPicture() {
+        for ((header, at) in listOf(697_880L to 678_629L, 692_980L to 676_546L, 695_046L to 676_500L)) {
+            val resume = MpvDurationEvidence()
+            resume.loadedDuration(header)
+            resume.observe(header, 676_000L)
+            resume.observe(700_034L, at)
+            assertEquals(0L, resume.provisionalMs)
+            for (corrected in listOf(at, header / 2)) {
+                val clock = MpvDurationEvidence()
+                clock.observe(header, 0L)
+                clock.observe(700_034L, corrected)
+                clock.observe(700_034L, 699_879L)
+                assertEquals(0L, clock.provisionalMs)
+            }
+        }
+    }
+
+    @Test
+    fun anUnboundedOrLateClockStillNeedsEvidenceOfTheEnd() {
+        for ((first, position) in listOf(692_980L to 689_000L, 90_000L to 0L, 692_980L to 633_000L)) {
+            val clock = MpvDurationEvidence()
+            clock.observe(first, position)
+            val sample = first + 2_500L
+            clock.observe(sample, if (position == 0L) first / 2 else first)
+            assertEquals(sample, clock.provisionalMs)
+            assertNull(clock.confirmEnd(sample, false))
+        }
+        val growing = MpvDurationEvidence()
+        growing.observe(692_980, 0)
+        repeat(15) { growing.observe(693_000L + it * 1_000L, 692_900L + it * 1_000L) }
+        assertEquals(707_000L, growing.provisionalMs)
+        assertNull(growing.confirmEnd(707_000, false))
+    }
+
+    @Test
+    fun aRepeatedCutWithoutAFileSizeCannotShortenAKnownEpisode() {
+        val input = MpvDurationEvidence()
+        input.opened(null)
+        val check = MpvEndCheck(676_000L, 0L).also { it.seekRevision = 6 }
+        val cut = PlayerState(seekLoad = 5, seekRevision = 6, seekLandingMs = check.resumeMs,
+            positionMs = 676_000L, durationMs = 700_000L)
+        assertFalse(check.confirms(cut, 700_000L, input.missingTail))
+        val known = MpvEndCheck(676_000L, 700_000L).also { it.seekRevision = 6 }
+        assertFalse(known.confirms(cut.copy(durationMs = 0L), 700_000L, input.missingTail))
+        assertFalse(known.confirms(cut.copy(durationMs = 676_000L), 0L, input.missingTail))
+        val tail = MpvEndCheck(693_000L, 700_000L).also { it.seekRevision = 6 }
+        val end = cut.copy(positionMs = 693_000L, seekLandingMs = tail.resumeMs)
+        assertTrue(tail.confirms(end, 700_000L, input.missingTail))
+        assertFalse(tail.confirms(end.copy(positionMs = 692_999L), 700_000L, input.missingTail))
+    }
+
+    @Test
+    fun onlyARepeatedEndAfterTheReopenedClockCanConfirmAnUnstatedLength() {
+        val check = MpvEndCheck(700_000L, 0L)
+        val end = PlayerState(seekLoad = 5, seekRevision = 6, seekLandingMs = check.resumeMs, positionMs = 700_000L)
+        assertFalse(check.confirms(end, 700_000L, false))
+        check.seekRevision = 6
+        assertTrue(check.confirms(end, 700_000L, false))
+        assertTrue(check.confirms(end.copy(positionMs = 702_000L), 700_000L, false))
+        assertFalse(check.confirms(end.copy(positionMs = 702_001L), 700_000L, false))
+        assertFalse(check.confirms(end.copy(seekRevision = 7), 700_000L, false))
+        assertFalse(check.confirms(end.copy(seekLandingMs = 700_000L), 700_000L, false))
+        assertFalse(check.confirms(end.copy(durationMs = 900_000L), 700_000L, false))
+        assertFalse(check.confirms(end, 900_000L, false))
+        val input = MpvDurationEvidence()
+        input.opened(100_000L)
+        input.readTo(96_500L)
+        assertFalse(check.confirms(end, 700_000L, input.missingTail))
+        input.readTo(99_995L)
+        assertTrue(check.confirms(end, 700_000L, input.missingTail))
+    }
+
+    @Test
     fun aStableLengthSurvivesRoundingAndAClearOnAFreshLoad() {
         val duration = MpvDurationEvidence()
         duration.observe(700_000L, 0L)

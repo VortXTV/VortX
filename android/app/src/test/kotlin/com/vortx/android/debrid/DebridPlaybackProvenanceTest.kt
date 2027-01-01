@@ -862,6 +862,30 @@ class DebridPlaybackProvenanceTest {
         }
     }
 
+    @Test fun animeArticleChecksSeasonFoldersSeparatelyFromTheNumberedMember() {
+        val name = "[SubsPlease] Dr. Stone S3 - 01 (1080p) [AB12CD34].mkv"
+        fun accepts(path: String, sole: Boolean) = com.vortx.android.engine.WatchedRelease.matchesArticleVideo(
+            name, DebridResolver.DebridFile(2, path, path.substringAfterLast('/').substringAfterLast('\\'), 500_000_000L),
+            DebridResolver.Episode(3, 1), soleVideo = sole)
+        for (sole in listOf(true, false)) {
+            assertTrue(accepts(name, sole))
+            assertTrue(accepts("Season 3/$name", sole))
+            assertFalse(accepts("Season 2/$name", sole))
+            assertFalse(accepts("S01-S02\\$name", sole))
+            assertFalse(accepts(name.replace(" - 01", " - 02"), sole))
+        }
+    }
+
+    @Test fun soleArticleDoesNotMistakeACodecOrHeightForAnEpisode() {
+        val name = "show.207.mkv"
+        val file = DebridResolver.DebridFile(2, name, name, 500_000_000L)
+        fun accepts(episode: Int) = com.vortx.android.engine.WatchedRelease.matchesArticleVideo(
+            "Show.S02E0$episode.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb", file,
+            DebridResolver.Episode(2, episode), soleVideo = true)
+        assertTrue(accepts(7))
+        assertFalse(accepts(8))
+    }
+
     @Test fun aSingleArticleIdentifiesTheEpisodeEvenWhenThePostIncludesRecoveryData() = runBlocking {
         val name = "Show.S02E07.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb"
         val cases = listOf(
@@ -869,17 +893,93 @@ class DebridPlaybackProvenanceTest {
             name.replace('.', ' ') + ".mkv" to 1000L, "$name.mp4" to 1000L,
             name.replace("NTb", "Other") + ".mkv" to 1000L,
             "Show S02E07 1080p AMZN WEB-DL DDP5.1 H.264-Other.mkv" to 1120L,
+            "ntb-show.s02e07.1080p.mkv" to 1000L,
+            "s02e07.mkv" to 1000L,
+            "Show (2020) - S02E07.mkv" to 1000L,
+            name.replace("1080p", "720p") + ".mkv" to 1000L,
+            "xqyrxzkdg.mkv" to 1000L,
+            "video.mkv" to 1000L,
+            "show.207.mkv" to 1000L,
+            "Show.S02E07.720p.WEB-DL.H.264.mkv" to 1000L,
+            "Show.S02E07.DDP5.1.H.265.mkv" to 1000L,
+            "ntb-show.s02e07.720.mkv" to 1000L,
+            "show.s02e07.h264.mkv" to 1000L,
+            "show.h.264.mkv" to 1000L,
+            "video.720.mkv" to 1000L,
         )
         val failures = mutableListOf<String>()
         for (listed in listOf(true, false)) for ((member, bytes) in cases) {
             val f = EpisodeArticleFixture(name, bytes)
             f.account.listed = listed
             f.account.file.put("name", member)
-            if (f.play().getOrNull() != f.account.link || f.renewal?.file?.shortName != member)
+            val result = kotlinx.coroutines.withContext(EpisodeArticleListing(f.source, f.target, 2020)) { f.play() }
+            if (result.getOrNull() != f.account.link || f.renewal?.file?.shortName != member)
                 failures += "$listed $member $bytes"
             assertEquals(if (listed) emptyList() else listOf("createusenetdownload"), f.account.writes)
         }
         assertTrue(failures.joinToString(), failures.isEmpty())
+    }
+
+    @Test fun aBoundSingleArticleUsesTheSameIdentityBeforeAReadOrAPressRequestsTheLink() = runBlocking {
+        val name = "Show.S02E07.1080p.WEB-DL.DDP5.1.H.264-NTb.mkv"
+        val allowed = listOf("S02E07.Title.1080p.mkv", "Show.S02.E07.mkv", "nn-s02e07-1080p.mkv",
+            "07.mkv", "E07.mkv", "207.mkv", "Show.207.1080p.web.h264-ntb.mkv",
+            "s02e07.mkv", "ntb-show.s02e07.1080p.mkv", "Show (2020) - S02E07.mkv",
+            "show.2020.s02e07.mkv", "video.mkv", "9f86d081884c7d659a2feaa0c55ad007.mkv")
+        val refused = listOf("Show.S02.E08.mkv", "Show.S03.E07.mkv", "abc.s02e07.mkv",
+            "08.mkv", "E08.mkv", "208.mkv", "show.208.mkv", "Other.S02E07.mkv",
+            "Other.Show.S02E07.mkv", "Show.UK.S02E07.mkv", "Show.2006.S02E07.mkv", "Show (2006) - S02E07.mkv",
+            "Other.207.1080p.web.h264-ntb.mkv", "Movie.2024.1080p.BluRay.x264-Team.mkv",
+            "Interview.mkv", "trailer.mkv", "Recap.mkv", "Show.S02E07E08.mkv", "Season 3/video.mkv")
+        val failures = mutableListOf<String>()
+        for (press in listOf(true, false)) for (member in allowed + refused) {
+            val f = EpisodeArticleFixture(name)
+            f.account.listed = !press
+            f.account.file.put("name", member)
+            val opened = kotlinx.coroutines.withContext(EpisodeArticleListing(f.source, f.target, 2020)) {
+                if (press) f.play() else runCatching { f.read() }
+            }
+            if ((opened.getOrNull() == f.account.link) != (member in allowed) ||
+                ("requestdl" in f.account.calls) != (member in allowed)) failures += "$press $member"
+            assertEquals(if (press) listOf("createusenetdownload") else emptyList(), f.account.writes)
+        }
+        assertTrue(failures.joinToString(), failures.isEmpty())
+    }
+
+    @Test fun anArchiveAbbreviationNeedsTheSeriesInitialsOrADash() = runBlocking {
+        val f = EpisodeArticleFixture("Alpha.Beta.Charlie.S02E07.1080p.WEB-DL.H.264-NTb.mkv")
+        f.account.file.put("name", "abc.s02e07.mkv")
+        assertEquals(f.account.link, f.play().getOrNull())
+    }
+
+    @Test fun bareArticleNumbersKeepTheirVerifiedCoordinatesInTheDeliveryPath() = runBlocking {
+        for (leaf in listOf("07.mkv", "E07.mkv", "207.mkv")) {
+            val f = EpisodeArticleFixture("Show.S02E07.1080p.WEB-DL.H.264-NTb.mkv")
+            f.account.file.put("name", leaf)
+            f.account.readyLink = "https://media.invalid/selected/$leaf"
+            assertEquals(leaf, f.account.readyLink, f.play().getOrNull())
+            val other = EpisodeArticleFixture("Show.S02E07.1080p.WEB-DL.H.264-NTb.mkv")
+            other.account.file.put("name", leaf)
+            other.account.readyLink = "https://media.invalid/selected/$leaf?episode=8"
+            assertTrue(leaf, other.play().isFailure)
+        }
+    }
+
+    @Test fun anOpaqueAutomaticMemberRequiresTheSameArticleAndCannotReplaceASelectedPackMember() = runBlocking {
+        val f = EpisodeArticleFixture("Show.S02E07.1080p.WEB-DL.H.264-NTb.mkv")
+        f.account.listed = true
+        f.account.file.put("name", "video.mkv")
+        assertTrue(runCatching { f.read() }.isFailure)
+        val other = f.source.copy(nzbUrl = "https://news.invalid/other.nzb")
+        kotlinx.coroutines.withContext(EpisodeArticleListing(other, f.target, 2020)) {
+            assertTrue(runCatching { f.read() }.isFailure)
+        }
+        f.account.row.getJSONArray("files").put(JSONObject().put("id", 8).put("name", "second.mkv").put("size", 1250))
+        kotlinx.coroutines.withContext(EpisodeArticleListing(f.source, f.target, 2020)) {
+            assertTrue(runCatching { f.read() }.isFailure)
+        }
+        assertFalse("requestdl" in f.account.calls)
+        assertTrue(f.account.writes.isEmpty())
     }
 
     @Test fun aPressedReleaseNameNeedsTheSingleSelectedVideoAndTheOriginalArticleGrant() = runBlocking {
@@ -893,7 +993,9 @@ class DebridPlaybackProvenanceTest {
         for (bad in listOf("Show.S02E07", "$name.nzb", "$name.exe", name.replace("E07", "E08"),
             name.replace("E07", "E07.Sample")))
             assertNull(bad, f.choice(f.source.copy(filename = bad)))
-        for (other in listOf(name, "$name.srt", "$name.Sample.mkv", name.replace("1080p", "720p") + ".mkv",
+        for (other in listOf(name, "$name.srt", "$name.Sample.mkv",
+            "s02e08.mkv", "s03e07.mkv", "video.preview.mkv", "show.208.mkv", "show.307.mkv",
+            "Season 3/video.mkv", "sample.mkv", "Show - 08.mkv",
             name.replace("E07", "E08") + ".mkv", name.replace("Show", "Other") + ".mkv")) {
             val mismatch = EpisodeArticleFixture(name)
             mismatch.account.file.put("name", other)
@@ -923,6 +1025,16 @@ class DebridPlaybackProvenanceTest {
         assertEquals(listOf("createusenetdownload"), f.account.writes)
     }
 
+    @Test fun aShortPostingCannotIdentifyAnAnonymousVideoOrAContradictoryEpisode() = runBlocking {
+        for (leaf in listOf("random.mkv", "07.mkv", "Other.S02E07.1080p-NTb.mkv", "Show.S02E08.1080p-NTb.mkv",
+            "Show.S02E07.720p-NTb.mkv", "Show.S02E07.Trailer.1080p-NTb.mkv")) {
+            val f = EpisodeArticleFixture()
+            f.account.file.put("name", leaf)
+            assertTrue(leaf, f.pick(f.source.copy(filename = null, title = "Show S02E07 1080p")).isFailure)
+            assertNull(f.renewal)
+        }
+    }
+
     @Test fun aPressedPostingCanNameItsMemberInTheTitleOrTextUnderAnAgreeingPack() = runBlocking {
         val name = "Show.S02E07.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb"
         for (form in listOf("title", "text", "season", "range", "spaced", "credit", "numbered")) {
@@ -937,7 +1049,7 @@ class DebridPlaybackProvenanceTest {
                 "spaced" -> f.source.copy(filename = name.replace('.', ' '))
                 else -> f.source.copy(filename = "$name.mkv", description = "Show.S02E07.Title.mkv")
             }
-            assertEquals(form, f.account.link, f.pick(row).getOrThrow())
+            assertEquals(form, f.account.link, f.pick(row).getOrNull())
             assertEquals(form, listOf("createusenetdownload"), f.account.writes)
             assertEquals(form, "$name.mkv", f.renewal?.file?.shortName)
         }

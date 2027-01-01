@@ -376,7 +376,9 @@ class WatchedChoiceTest {
             assertTrue(heading, accepted(row(2).copy(description = heading)).isEmpty())
             assertTrue(heading, accepted(row(2, "Ghosts.UK").copy(description = heading)).isEmpty())
         }
-        for (heading in listOf("Ghosts UK S01", "Ghosts AU S01", "Ghosts (2019) S01", "Ghosts S02"))
+        val outOfSeason = us.copy(description = "Ghosts S02")
+        assertEquals(listOf(outOfSeason), accepted(outOfSeason))
+        for (heading in listOf("Ghosts UK S01", "Ghosts AU S01", "Ghosts (2019) S01", "Ghosts S02E02"))
             assertTrue(heading, accepted(us.copy(description = heading)).isEmpty())
         val wrong = "Ghosts (2019) S01"
         assertTrue(admitted(us.copy(description = wrong), watched = row(1, "Ghosts.US").copy(description = wrong),
@@ -526,8 +528,13 @@ class WatchedChoiceTest {
         val show = detail.copy(name = "Ghosts (US)", releaseInfo = "2021")
         val before = row(1, "Ghosts.US")
         val checker = WatchedRelease.Companion.EpisodeLabelCheck(show, next)
+        val member = row(2, "Ghosts.US")
+        val display = member.copy(description = "Ghosts US S02-S03 + Extras\n" + member.filename)
+        for (manual in listOf(false, true))
+            assertEquals(listOf(member.id), admitted(display, watched = before, meta = show, manual = manual))
+        assertEquals(listOf(display), continueWatchingSources(null, display, listOf(display), 1080, next, episodeCheck = checker))
         for (description in listOf("Ghosts UK S01-S03 1080p OtherGroup", "Ghosts US (2015-2019) S01-S03",
-            "Ghosts US S02-S03 + Extras", "Ghosts US S03-S01", "Ghosts US S01-S03\nS01E03",
+            "Ghosts US S02-S03 + Extras 720p", "Ghosts US S03-S01", "Ghosts US S01-S03\nS01E03",
             "Ghosts US S01E03 1080p", "Ghosts US S01-S03 2160p", "Ghosts US (2024-2021) S01-S03")) {
             val candidate = row(2, "Ghosts.US").let { it.copy(description = description + "\n" + it.filename) }
             for (manual in listOf(false, true))

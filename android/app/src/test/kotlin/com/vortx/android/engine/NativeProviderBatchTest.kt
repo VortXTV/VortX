@@ -315,6 +315,39 @@ class NativeProviderBatchTest {
         }
     }
 
+    @Test fun onlyTheWatchedStreamGetsFiftySecondsAndRetriesAServiceOutage() = runBlocking {
+        for (type in listOf("movie", "series")) {
+            val transport = Transport(slow = emptySet(), enteredCount = 0)
+            var calls = 0
+            val outage = object : VortxResourceTransport by transport {
+                override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                    val reply = JSONObject(transport.load(requestJson, cancellation))
+                    val group = reply.getJSONArray("groups").getJSONObject(0)
+                    if (reply.getJSONObject("request").getString("resource") == "stream" &&
+                        group.getString("addonId") == "p1" && ++calls == 1) {
+                        group.put("status", "error").put("error", JSONObject().put("code", "http").put("status", 503))
+                        group.remove("content")
+                    }
+                    return reply.toString()
+                }
+            }
+            open(outage).use { session ->
+                val chosen = NativeProviderLeg(stream.copy(type = type), addon(1), watchedEpisode = true)
+                val all = listOf(legs(1, true).single(), legs(1).single(), chosen)
+                var last: NativeProviderUpdate? = null
+                session.loadProviders("resume", session.read().owner, all, advanceStream = chosen.addon) { update, _ ->
+                    last = update
+                }
+                assertEquals(2, calls)
+                assertEquals(listOf(20_000L, 40_000L, 50_000L, 50_000L), transport.wires.map { it.getLong("budgetMs") }.sorted())
+                val receipt = requireNotNull(last)
+                assertEquals(3, receipt.settled)
+                assertFalse(receipt.waitingForWatchedEpisode)
+                assertEquals(listOf("ready", "ready", "ready"), receipt.pages.map { it.groups.single().status })
+            }
+        }
+    }
+
     @Test fun `actual native wires retain metadata deadline while stream aggregation gets forty seconds`() = runBlocking {
         val transport = Transport(slow = emptySet(), enteredCount = 0)
         open(transport).use { session ->

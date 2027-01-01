@@ -234,8 +234,7 @@ private fun LastStreamStore.Record.resumeLanguage(prefs: SourcePrefsSnapshot, ke
             (prefs.audioLanguages.isEmpty() || prefs.audioLanguages.any { playbackAudioLanguage(it) == language })
     }
 
-/** A new, settled press can use the exact file elsewhere or another full
- * release from the original installation's group after the old file leaves.
+/** A settled card press prefers the same file across listings, then the same team.
  * A hidden live match on the original installation is never a missing reply. */
 internal fun relistedDirectSource(
     groups: List<StreamGroup>, raw: List<StreamGroup>, saved: LastStreamStore.Record, profile: String,
@@ -259,6 +258,8 @@ internal fun relistedDirectSource(
     val language = if (prefs.useAddonOrder) saved.dialogue else saved.dialogue ?: saved.format?.rankingLanguage
     var chosen: StreamSource? = null
     var rank = Int.MAX_VALUE
+    var formatRank = Int.MAX_VALUE
+    val year = SourceTitleMatch.year(detail.releaseInfo)
     for (shown in groups) {
         val key = LastStreamStore.installationKey(shown, profile) ?: continue
         if (!shown.base.startsWith("https://")) continue
@@ -269,21 +270,22 @@ internal fun relistedDirectSource(
             val token = row.nativePlaybackToken ?: continue
             if (tokens[token] != 1 || published[token] != row || addresses[row.url] != 1 ||
                 !row.currentContinueLink()) continue
-            val copy = if (key == prior) saved.directCopyRank(row) ?: continue
-                else if (saved.sameDirectMember(row)) 0 else continue
+            val copy = saved.relistedCopyRank(row, key == prior, prefs.isKids, detail.name, year) ?: continue
             val check = if (episode == null) null else resumeFileLabels(detail, episode, saved, row, false) ?: continue
+            if (check != null && copy.release > 0 && !check.confirmedEdition(row, saved.format?.year ?: saved.mediaRef?.year))
+                continue
             val voice = if (episode != null) WatchedRelease.upNextAudioRank(row, language, episode, prefs)
                 else WatchedRelease.upNextAudioRank(row, language, detail.name, prefs)
-            if (voice == null || copy > 0 && voice >= 2) continue
-            val preference = copy * 2 + voice
-            if (preference >= rank ||
+            if (voice == null || copy.release > 0 && voice >= 2) continue
+            val preference = copy.release * 3 + voice
+            if (preference > rank || preference == rank && copy.format >= formatRank ||
                 continueWatchingSources(row, null, emptyList(), floor, episode,
                     requireRemembered = true, episodeCheck = check).isEmpty()) continue
             chosen = row
             rank = preference
+            formatRank = copy.format
             if (rank == 0) return row
         }
-        if (prefs.useAddonOrder && chosen != null) break
     }
     return chosen
 }
@@ -442,6 +444,10 @@ private fun List<StreamSource>.wholeListOrder(
         val familiar = name != null && prior?.rememberedSeries(name.series, name.country, name.year?.let { it..it }) == true &&
             name.year == prior.format?.year
         val team = name != null && prior?.fallbackTeam(name, row) == true
+        // A known dub is a last resort only within the watched team. The viewer's
+        // configured language remains eligible even if the last file played another track.
+        if (!team && voice == 2 && WatchedRelease.upNextAudioRank(row, null, target, prefs) != 0)
+            return@mapNotNull null
         val group = !row.bingeGroup.isNullOrBlank() && row.bingeGroup == prior?.source?.bingeGroup
         val step = when {
             team && group -> 0

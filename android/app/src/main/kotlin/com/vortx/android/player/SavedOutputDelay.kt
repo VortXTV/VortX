@@ -18,6 +18,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.vortx.android.player.audio.AudioRoute
+import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.profile.ProfileStore
 import kotlin.math.roundToInt
 
 // Neither the connection id nor a route class identifies a saved speaker.
@@ -70,20 +72,41 @@ internal data class OutputDelays(val personal: Int? = null, val shared: Int? = n
 internal data class DelayReading(
     val output: DelayOutput? = null, val saved: OutputDelays = OutputDelays(), val seconds: Double = 0.0,
 ) {
-    val savableMs get() = seconds.takeIf { it in -10.0..10.0 }?.let { (it * 10).roundToInt() * 100 }
+    fun saveValue(shared: Boolean): Int? {
+        if (seconds !in -60.0..60.0) return null
+        val ms = (seconds * 10).roundToInt() * 100
+        return if (shared) ms.takeUnless { it == 0 || it == saved.shared }
+        else ms.takeUnless { it == saved.personal || it == (saved.shared ?: 0) }
+    }
 }
 
-/** One playback session. Retries keep a manual correction. Only an explicit press edits a device slot. */
+/** Held only by this viewer's open player. Never persisted or passed to another screen. */
+internal class PlayerDelay {
+    data class Adjustment(val origin: String?, val seconds: Double)
+    @Volatile var temporary: Adjustment? = null
+}
+
+// Reopening a link to the same item keeps this episode's override. Never use a display title.
+internal fun PlayerPlaybackSessionKey.delayItem(): Any {
+    if (playable.isLive || playable.isTrailer || playable.privateSession != null) return this
+    playable.playbackContext?.takeIf { it.contentId.isNotBlank() && it.videoId.isNotBlank() }?.let {
+        return listOf(it.owner, it.type, it.contentId, it.videoId, it.season, it.episode)
+    }
+    return playable.mediaRef?.takeIf { it.hasUsableId && (!it.isSeries || it.season != null && it.episode != null) }
+        ?.copy(title = null, year = null) ?: playable.watchPartyVideoId?.takeIf { it.isNotBlank() } ?: this
+}
+
+/** One item. Only an explicit press edits a device slot. */
 internal class OutputDelaySession(
     private val file: SharedPreferences?, private val viewer: CaptionViewer?, private val live: Boolean,
     private val currentViewer: () -> CaptionViewer?, private val route: () -> DelayOutput?,
+    private val player: PlayerDelay = PlayerDelay(),
+    private val listener: () -> CaptionViewer? = currentViewer,
 ) {
     // Keep temporary adjustments per output for this episode only. A connection ID
     // can distinguish unnamed routes in memory, but must never enter preferences.
     private val manual = mutableMapOf<String?, Double>()
     private var currentOutput: String? = null
-    private data class Adjustment(val origin: String?, val seconds: Double)
-    private var temporary: Adjustment? = null
     private var station: Double? = null
     var reading by mutableStateOf(DelayReading())
         private set
@@ -92,20 +115,30 @@ internal class OutputDelaySession(
         val preferences = file ?: return OutputDelays()
         if (key == null) return OutputDelays()
         fun read(scope: String) = runCatching { preferences.getInt(delayPrefix(scope) + key, Int.MIN_VALUE) }
-            .getOrNull()?.takeIf { it in -10_000..10_000 && it % 100 == 0 }
-        return OutputDelays(if (viewer?.personal == true) read(viewer.key) else null, read("shared"))
+            .getOrNull()?.takeIf { it in -60_000..60_000 && it % 100 == 0 }
+        return OutputDelays(if (viewer != null) read(viewer.key) else null, read("shared"))
     }
 
     private fun delayFor(values: OutputDelays): Double =
-        manual[currentOutput] ?: station ?: values.personalOrShared ?: temporary?.seconds ?: 0.0
+        manual[currentOutput] ?: station ?: values.personalOrShared ?: player.temporary?.seconds ?: 0.0
 
     // Called outside the player's native lock, including for mpv's own same-engine reopen.
     fun beforeLoad(): Double {
         // Kids have no CaptionViewer. They hear only the device default. Private mounts have no file.
-        val output = if (file != null && (viewer == null || viewer == currentViewer())) route() else null
+        // Playback can continue through a fresh selection receipt for the same account
+        // and profile. Editing either slot still requires the original full receipt.
+        val current = if (file != null && viewer != null) listener() else null
+        if (file != null && viewer != null && (viewer.key != current?.key ||
+                viewer.generation != current.generation || viewer.binding != current.binding)) {
+            reading = DelayReading()
+            return 0.0
+        }
+        val output = if (file != null) route() else null
         return synchronized(this) {
             if (!live && output != null) currentOutput = output.key ?: "connection.${output.connection}"
-            val values = saved(output?.key)
+            // A transient route gap is not a switch. Keep hearing the last value, but
+            // never offer a save until the current output can be confirmed again.
+            val values = if (output == null) reading.saved else saved(output.key)
             val seconds = delayFor(values)
             reading = DelayReading(output, values, seconds)
             seconds
@@ -130,7 +163,7 @@ internal class OutputDelaySession(
         if (live || reading.saved.personalOrShared != null || currentOutput in manual) {
             manual[currentOutput] = seconds
         } else {
-            temporary = Adjustment(currentOutput, seconds)
+            player.temporary = PlayerDelay.Adjustment(currentOutput, seconds)
         }
         reading = reading.copy(seconds = seconds)
         return seconds
@@ -153,12 +186,11 @@ internal class OutputDelaySession(
                         file.edit().remove(name).apply()
                         manual.remove(currentOutput)
                     } else {
-                        val next = shown.savableMs ?: return@synchronized false
-                        if (value == next) return@synchronized false
+                        val next = shown.saveValue(shared) ?: return@synchronized false
                         file.edit().putInt(name, next).apply()
                         manual[currentOutput] = shown.seconds
                     }
-                    if (temporary?.origin == currentOutput) temporary = null
+                    if (player.temporary?.origin == currentOutput) player.temporary = null
                     val values = saved(key)
                     reading = shown.copy(saved = values, seconds = delayFor(values))
                     true
@@ -177,12 +209,29 @@ internal class SavedOutputDelay(val shown: DelayReading, private val change: (Bo
     fun clear(shared: Boolean) = !retired && change(shared, true)
 }
 
+// A PIN protects the chooser. An adult who has unlocked this profile can set speaker
+// timing without acquiring any of the separate caption, add-on or account permissions.
+internal fun CaptionViewer.forOutputDelay(roster: AdmittedPickerRoster?, current: Any?): CaptionViewer {
+    if (personal || roster == null || !roster.launchConfirmed || roster.needsSelection ||
+        selection == null || selection !== current || mount !== roster.mount ||
+        generation != roster.account.generation || key != CaptionViewer.key(roster.account.id, roster.activeID)) return this
+    val profile = roster.profiles.singleOrNull { it.id == roster.activeID } ?: return this
+    return if (profile.hasPin && !profile.isKids &&
+        roster.sameViewer(mount, roster.account, roster.profiles, profile.id)) copy(personal = true) else this
+}
+
 internal fun newOutputDelaySession(
-    context: Context, viewer: CaptionViewer?, live: Boolean, privateSound: Boolean,
+    context: Context, viewer: CaptionViewer?, live: Boolean, privateSound: Boolean, player: PlayerDelay,
 ): OutputDelaySession {
     val app = context.applicationContext
-    return OutputDelaySession(if (privateSound) null else captionFile(app), viewer, live,
-        { CaptionViewer.current(app) }, { delayOutput(app) })
+    fun permitted(viewer: CaptionViewer?): CaptionViewer? {
+        if (viewer == null || viewer.personal) return viewer
+        val store = ProfileStore.sharedOrNull() ?: return viewer
+        return viewer.forOutputDelay(store.pickerRoster.value, store.preparedPlaybackAccess)
+    }
+    return OutputDelaySession(if (privateSound) null else captionFile(app), permitted(viewer), live,
+        { permitted(CaptionViewer.current(app)) }, { delayOutput(app) }, player,
+        { CaptionViewer.delayListener(app) })
 }
 
 @Composable

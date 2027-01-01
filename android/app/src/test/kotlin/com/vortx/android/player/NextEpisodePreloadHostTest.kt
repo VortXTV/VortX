@@ -92,8 +92,10 @@ class NextEpisodePreloadHostTest {
         val player = base.resolve("player/PlayerScreen.kt").readText()
         assertTrue("presented decoder receipt", "episodeAudio?.let { it::heardLanguage }" in player)
         assertTrue("dispose the engine reference", "episodeAudio?.detach()" in player)
+        assertTrue("retry can remember only this played file", "episodeAudio?.beforeEngineFallback()" in player)
+        assertTrue("repair stays separate from Next", "episodeAudio?.let { it::repairLanguage }" in player)
         for (path in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
-            assertTrue(path, "confirmPresentedSource(video, progressOwner, heardLanguage, hasShown)" in base.resolve(path).readText())
+            assertTrue(path, "confirmPresentedSource(video, progressOwner, heardLanguage, hasShown, repairLanguage)" in base.resolve(path).readText())
         }
         val gate = vm.substringAfter("fun preparationChoice(").substringBefore("fun canPrepareNextEpisode(")
         for (guard in listOf("automaticChoiceForAdvance(", "confirmedEnglish", "episodeAdvance", "progressOwner", "isKids"))

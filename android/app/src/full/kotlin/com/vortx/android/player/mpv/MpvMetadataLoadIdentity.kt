@@ -21,7 +21,7 @@ internal class MpvMetadataLoadIdentity {
     private var uncertain = false
     private var clockUncertain = false
     private var readThrough = false
-    private var readAllBytes = false
+    private var finalPacket = false
     private var discontinuity = false
     private var inputSeekRevision: Long? = null
 
@@ -94,11 +94,11 @@ internal class MpvMetadataLoadIdentity {
     // Correlate the same entry's native clock, declared duration and read cursor.
     // A demuxer cursor alone cannot establish completion of a truncated file.
     fun observeFileEnd(generation: Long, playing: () -> Long?, property: (String) -> String?) {
-        if (discontinuity || readThrough && readAllBytes) return
+        if (discontinuity || readThrough && finalPacket) return
         val read = capture(generation, playing()) ?: return
         val size = property("file-size")?.toLongOrNull() ?: return
         val position = property("stream-pos")?.toLongOrNull() ?: return
-        if (size <= 0L || position !in 1L..size || readThrough && position != size) return
+        if (size <= 0L || position !in 1L..size) return
         val duration = property("duration")?.toDoubleOrNull() ?: return
         val time = property("time-pos")?.toDoubleOrNull() ?: return
         val readAhead = property("demuxer-cache-time")?.toDoubleOrNull() ?: return
@@ -122,9 +122,15 @@ internal class MpvMetadataLoadIdentity {
             } else duration
             if (abs(mediaEnd - time) > MAX_END_SKEW || abs(mediaEnd - readAhead) > MAX_TRACK_END_SKEW) return
         }
+        // mpv reports the offset of the last packet sent to a decoder. A whole
+        // file can finish a few bytes before its nominal size, especially MKV.
+        // Only accept a gap with an exhausted demuxer and the final media clock.
+        val atTail = position == size || (!trailingIndex && !longerHeader &&
+            abs(duration - readAhead) <= MAX_TRACK_END_SKEW &&
+            MpvDemuxerCacheState.atEof(property("demuxer-cache-state")))
         if (accepts(read, generation, playing())) {
             readThrough = true
-            readAllBytes = position == size
+            finalPacket = atTail
         }
     }
 
@@ -174,9 +180,9 @@ internal class MpvMetadataLoadIdentity {
         return (hours.toInt() * 3600 + minutes.toInt() * 60 + seconds.toDouble()).takeIf { it > 0.0 }
     }
 
-    fun readToEnd(generation: Long, revision: Long? = null, requireAllBytes: Boolean = false) =
+    fun readToEnd(generation: Long, revision: Long? = null, requireFinalPacket: Boolean = false) =
         this.generation == generation && !uncertain && readThrough && inputSeekRevision == revision &&
-            (!requireAllBytes || readAllBytes)
+            (!requireFinalPacket || finalPacket)
 
     fun seek(revision: Long? = null) {
         if (loaded != null) {

@@ -140,7 +140,7 @@ class PreparedUpNextWiringContractTest {
         assertTrue(retry.contains("renewedDirectSource("))
         // A new address for the same file is not a choice between different releases.
         assertFalse(retry.contains("!in listOf(0, 1)"))
-        assertTrue(retry.contains("directRetry = video.copy(inheritedAudioIntent = if (films.isEmpty()) audio else"))
+        assertTrue(retry.contains("directRetry = video.copy(inheritedAudioIntent = if (films.isEmpty() || movieVoice == null) audio else"))
         assertTrue(retry.contains("PlaybackAudioIntent(movieVoice, PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)"))
         assertTrue(retry.contains("bingeMeasuredHeight = mount.height.takeIf { it > 0 }"))
         assertTrue(retry.contains("manualPick = false"))

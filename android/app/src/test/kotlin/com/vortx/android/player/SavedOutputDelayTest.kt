@@ -1,7 +1,12 @@
 package com.vortx.android.player
 
 import android.media.AudioDeviceInfo
+import com.vortx.android.model.MediaRef
+import com.vortx.android.model.Playable
+import com.vortx.android.profile.AdmittedPickerRoster
 import com.vortx.android.profile.LayoutMemoryPreferences
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.SessionOwnerSnapshot
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -24,6 +29,195 @@ class SavedOutputDelayTest {
     }) { assertFalse(inside); applied += it }
     private fun OutputDelaySession.panel() = checkNotNull(actions())
 
+    @Test fun adjustmentWithoutASavedValueSurvivesEpisodeChangesUntilThePlayerCloses() {
+        val player = PlayerDelay()
+        fun item() = OutputDelaySession(file, viewer, false, { viewer }, { route }, player)
+        val first = item()
+        first.beforeLoad()
+        first.adjust(-0.2)
+        repeat(3) {
+            assertEquals(-0.2, item().beforeLoad(), 0.0)
+        }
+        assertEquals(0.0, session().beforeLoad(), 0.0)
+        assertTrue(file.all.isEmpty())
+        viewer = second
+        assertEquals(0.0, first.beforeLoad(), 0.0)
+        assertEquals(0.0, session().beforeLoad(), 0.0)
+    }
+
+    @Test fun aSavedRouteUsesItsDefaultAgainOnNextAndLeavesTheOtherCorrectionAlone() {
+        val player = PlayerDelay()
+        fun item() = OutputDelaySession(file, viewer, false, { viewer }, { route }, player)
+        route = bluetooth
+        val saved = session()
+        saved.beforeLoad()
+        saved.adjust(0.4)
+        assertTrue(saved.panel().save(shared = true))
+        route = speaker
+        val first = item()
+        first.beforeLoad()
+        first.adjust(-0.2)
+        route = bluetooth
+        first.beforeLoad()
+        first.adjust(-0.4)
+        assertEquals(0.0, first.beforeLoad(), 0.0)
+        val next = item()
+        assertEquals(0.4, next.beforeLoad(), 0.0)
+        route = speaker
+        assertEquals(-0.2, next.beforeLoad(), 0.0)
+        assertTrue(next.panel().save(shared = false))
+        assertTrue(next.panel().clear(shared = false))
+        assertEquals(0.0, item().beforeLoad(), 0.0)
+        assertEquals(1, file.all.size)
+    }
+
+    @Test fun repairsKeepTheEpisodeKeyButNextAndChannelChangesReplaceIt() {
+        val ref = MediaRef(true, imdb = "tt123", season = 1, episode = 1)
+        val one = Playable("one", "show", mediaRef = ref)
+        val repair = one.copy(url = "new link", mediaRef = ref.copy(title = "episode"))
+        val next = repair.copy(mediaRef = ref.copy(episode = 2))
+        fun key(value: Playable, revision: Long) = PlayerPlaybackSessionKey(4L, value, revision).delayItem()
+        assertEquals(key(one, 0), key(repair, 1))
+        assertNotEquals(key(one, 0), key(next, 1))
+        val live = one.copy(isLive = true)
+        assertNotEquals(key(live, 0), key(live, 1))
+        val missing = one.copy(mediaRef = null)
+        assertNotEquals(key(missing, 0), key(missing, 1))
+    }
+
+    @Test fun aMergeCanRenewTheViewerReceiptWithoutChangingTheirSound() {
+        for (saved in listOf(false, true)) {
+            file.edit().clear().apply()
+            viewer = adult
+            val player = PlayerDelay()
+            fun item() = OutputDelaySession(file, adult, false, { viewer }, { route }, player)
+            val one = item()
+            one.beforeLoad()
+            one.adjust(-0.2)
+            if (saved) assertTrue(one.panel().save(shared = false))
+            val open = one.panel()
+            viewer = adult.copy(selection = Any(), personal = false)
+            assertEquals(-0.2, one.beforeLoad(), 0.0)
+            assertNull(one.actions())
+            viewer = adult.copy(selection = Any(), mount = Any())
+            assertEquals(-0.2, one.beforeLoad(), 0.0)
+            assertFalse(open.save(shared = true))
+            assertFalse(open.clear(shared = false))
+            assertNull(one.actions())
+            val next = item()
+            assertEquals(-0.2, next.beforeLoad(), 0.0)
+            assertEquals(-0.2, next.beforeLoad(), 0.0)
+            for (other in listOf(null, second, adult.copy(generation = 9), adult.copy(binding = "other"))) {
+                viewer = other
+                assertEquals(0.0, next.beforeLoad(), 0.0)
+                assertNull(next.actions())
+            }
+            assertEquals(if (saved) 1 else 0, file.all.size)
+        }
+    }
+
+    @Test fun unlockedAdultWithAPinKeepsBothDelaySlotsWithoutChangingCaptionAccess() {
+        val account = SessionOwnerSnapshot.Account("account", 7)
+        val main = UserProfile(id = "adult", name = "Main", avatar = "A", pin = "protected")
+        val other = UserProfile(id = "second", name = "Second", avatar = "B")
+        val stamp = Any()
+        fun roster(profile: UserProfile = main, confirmed: Boolean = true, pending: Boolean = false) =
+            AdmittedPickerRoster(checkNotNull(adult.mount), account, listOf(profile, other), profile.id,
+                selectionPending = pending, launchConfirmed = confirmed, viewerContinues = !confirmed)
+        val open = roster()
+        val captions = checkNotNull(CaptionViewer.resolve("account", account, open, main, stamp))
+        assertNull(CaptionViewer.resolve("account", account, roster(pending = true), main, stamp))
+        assertNull(CaptionViewer.resolve("account", account, roster(), main, null))
+        val unlocked = captions.forOutputDelay(open, stamp)
+        assertFalse(captions.personal)
+        assertTrue(unlocked.personal)
+        assertEquals(adult.key, unlocked.key)
+        val first = session()
+        first.beforeLoad()
+        first.adjust(0.3)
+        assertTrue(first.panel().save(shared = false))
+        viewer = unlocked
+        val here = session()
+        assertEquals(0.3, here.beforeLoad(), 0.0)
+        here.adjust(-0.2)
+        assertTrue(here.panel().save(shared = true))
+        here.adjust(0.1)
+        assertTrue(here.panel().save(shared = false))
+        assertEquals(0.2, session().beforeLoad(), 0.0)
+        val controls = here.panel()
+        for (lost in listOf(captions.forOutputDelay(open, Any()), captions.forOutputDelay(null, stamp),
+            captions.forOutputDelay(roster(confirmed = false), stamp), captions.forOutputDelay(roster(pending = true), stamp),
+            captions.forOutputDelay(roster(main.copy(isKids = true)), stamp),
+            captions.copy(generation = 8).forOutputDelay(open, stamp),
+            captions.copy(key = second.key).forOutputDelay(open, stamp))) {
+            assertFalse(lost.personal)
+            viewer = lost
+            assertFalse(controls.clear(shared = false))
+            val restricted = session()
+            assertNull(restricted.actions())
+        }
+        viewer = unlocked
+        val again = session()
+        assertEquals(0.2, again.beforeLoad(), 0.0)
+        assertTrue(again.panel().clear(shared = false))
+        assertEquals(0.1, session().beforeLoad(), 0.0)
+    }
+
+    @Test fun bothScopesHideRedundantSavesAndBrieflyMissingOutputKeepsTheCorrection() {
+        val start = session()
+        start.beforeLoad()
+        assertFalse(start.panel().save(shared = true))
+        assertFalse(start.panel().save(shared = false))
+        assertTrue(file.all.isEmpty())
+        start.adjust(-0.5)
+        assertTrue(start.panel().save(shared = true))
+        assertFalse(start.panel().save(shared = true))
+        assertFalse(start.panel().save(shared = false))
+        val active = session()
+        assertEquals(-0.5, active.beforeLoad(), 0.0)
+        route = null
+        repeat(3) {
+            assertEquals(-0.5, active.beforeLoad(), 0.0)
+            assertNull(active.actions())
+        }
+        route = bluetooth
+        assertEquals(0.0, active.beforeLoad(), 0.0)
+        route = speaker
+        assertEquals(-0.5, active.beforeLoad(), 0.0)
+        active.adjust(0.5)
+        assertFalse(active.panel().save(shared = true))
+        assertTrue(active.panel().save(shared = false))
+        assertEquals(0.0, session().beforeLoad(), 0.0)
+        viewer = second
+        assertEquals(-0.5, session().beforeLoad(), 0.0)
+    }
+
+    @Test fun anAdultCanHearTheSavedSettingDuringAReceiptGapWithoutEditAuthority() {
+        val first = session()
+        first.beforeLoad()
+        first.adjust(-0.4)
+        assertTrue(first.panel().save(shared = true))
+        first.adjust(0.6)
+        assertTrue(first.panel().save(shared = false))
+        viewer = adult.copy(personal = false, selection = Any())
+        val player = PlayerDelay()
+        val heard = viewer
+        repeat(2) {
+            val later = OutputDelaySession(file, heard, false, { viewer }, { route }, player)
+            assertEquals(0.2, later.beforeLoad(), 0.0)
+            assertNull(later.actions())
+            viewer = adult.copy(selection = Any(), mount = Any())
+            assertEquals(0.2, later.beforeLoad(), 0.0)
+            assertNull(later.actions())
+            for (lost in listOf(null, second, adult.copy(binding = "other"), adult.copy(generation = 8))) {
+                viewer = lost
+                assertEquals(0.0, later.beforeLoad(), 0.0)
+            }
+            viewer = heard
+        }
+        assertEquals(2, file.all.size)
+    }
+
     @Test fun personalZeroOverridesSharedAndForgettingOneScopeLeavesTheOther() {
         val first = session()
         assertEquals(0.0, first.beforeLoad(), 0.0)
@@ -41,9 +235,12 @@ class SavedOutputDelayTest {
         assertTrue(restored.panel().clear(shared = false))
         assertEquals(listOf(0.3), applied)
         assertEquals(0.3, session().beforeLoad(), 0.0)
+        // Saving exactly what this profile already inherits would pin a redundant override.
+        assertFalse(restored.panel().save(shared = false))
+        restored.adjust(-0.1)
         assertTrue(restored.panel().save(shared = false))
         assertTrue(restored.panel().clear(shared = true))
-        assertEquals(0.3, session().beforeLoad(), 0.0)
+        assertEquals(0.2, session().beforeLoad(), 0.0)
         viewer = second
         assertEquals(0.0, session().beforeLoad(), 0.0)
     }
@@ -180,7 +377,7 @@ class SavedOutputDelayTest {
         first.panel().save(shared = false)
         viewer = adult.copy(personal = false)
         val restricted = session()
-        assertEquals(-0.5, restricted.beforeLoad(), 0.0)
+        assertEquals(-0.3, restricted.beforeLoad(), 0.0)
         assertNull(restricted.actions())
         viewer = null
         val child = session()
@@ -293,12 +490,17 @@ class SavedOutputDelayTest {
         route = bluetooth
         val first = session()
         first.beforeLoad()
-        first.adjust(10.1)
-        assertFalse(first.panel().save(shared = false))
-        assertTrue(file.all.isEmpty())
-        first.adjust(-0.1)
+        assertEquals(10.1, first.adjust(10.1), 0.0)
+        assertTrue(first.panel().save(shared = true))
+        assertEquals(10.1, session().beforeLoad(), 0.0)
+        assertTrue(first.panel().clear(shared = true))
+        assertEquals(-60.0, first.adjust(-69.0), 0.0)
+        assertEquals(60.0, first.adjust(144.0), 0.0)
         assertTrue(first.panel().save(shared = false))
         val key = file.all.keys.single()
+        assertEquals(60.0, session().beforeLoad(), 0.0)
+        file.edit().putInt(key, 60_100).apply()
+        assertEquals(0.0, session().beforeLoad(), 0.0)
         assertFalse(key.contains("C8:03", true))
         assertFalse(key.contains("adult"))
         file.edit().putInt(key, 101).apply()

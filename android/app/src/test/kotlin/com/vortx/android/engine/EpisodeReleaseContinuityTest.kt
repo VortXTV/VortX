@@ -99,7 +99,7 @@ class EpisodeReleaseContinuityTest {
         }
     }
 
-    @Test fun aChildKeepsTheSameHostAndTeamWhenOnlyTheGroupLanguageLabelChanges() {
+    @Test fun aChildKeepsTheSameInstallationAndTeamWhenOnlyTheGroupLanguageLabelChanges() {
         val kids = prefs.copy(isKids = true)
         val family = "addon.id|1080p|WEB-DL"
         for (add in listOf(false, true)) for (manual in listOf(null, pick)) {
@@ -107,7 +107,10 @@ class EpisodeReleaseContinuityTest {
             val target = row(2, group = if (add) "$family|English" else family)
             assertEquals(listOf(target), select(origin, target, reading = kids, manual = manual))
             assertTrue(select(origin, target, reading = kids, manual = manual, prepare = true).isEmpty())
-            for (bad in listOf(target.copy(url = target.url!!.replace("media.invalid", "other.invalid")),
+            val relay = target.copy(url = target.url!!.replace("media.invalid", "other.invalid"))
+            assertEquals(listOf(relay), select(origin, relay, reading = kids, manual = manual))
+            for (bad in listOf(relay.copy(url = relay.url!!.replace("https:", "http:")),
+                relay.copy(url = relay.url!!.replace("other.invalid", "other.invalid:8443")),
                 target.copy(bingeGroup = "$family|German"), target.copy(description = "Lang: de"),
                 target.copy(title = "1080p NSFW"), target.copy(sourceInstallation = SourceInstallation()),
                 row(2, target.filename!!.replace("-NTb", "-Other"), group = target.bingeGroup!!)))
@@ -457,7 +460,9 @@ class EpisodeReleaseContinuityTest {
         }
         val original = row(1)
         val nextFile = row(2)
-        for (contradiction in listOf("Test Series UK S01", "Test Series S02", "Other S01E02", "Title: Other Show S01E02",
+        val pack = nextFile.copy(description = "Test Series S02\n" + nextFile.filename)
+        assertEquals(listOf(pack), select(original, pack))
+        for (contradiction in listOf("Test Series UK S01", "Test Series S02E02", "Other S01E02", "Title: Other Show S01E02",
             "Test Series S01E03", "Test Series UK (2019) S01", "Other Show S01E03 1080p WEB-DL", "Other Show S01 720p"))
             assertTrue(contradiction, select(original, nextFile.copy(description = "$contradiction\n" + nextFile.filename)).isEmpty())
         val translated = nextFile.copy(description = "Scissione S01\n" + nextFile.filename)
@@ -498,7 +503,7 @@ class EpisodeReleaseContinuityTest {
         assertTrue(missing.toString(), missing.isEmpty())
     }
 
-    @Test fun anInclusiveSeasonRangeOrListStillNeedsTheSelectedEpisodeInsideIt() {
+    @Test fun aDisplayedSeasonRangeOrListCannotContradictTheNumberedMember() {
         val missing = mutableSetOf<String>()
         for (season in 1..3) {
             val before = first.copy(id = "series:$season:1", season = season)
@@ -515,8 +520,9 @@ class EpisodeReleaseContinuityTest {
                     "Test Series S01-S03 COMPLETE", "Test Series S01 to S05", "Test Series S01 S02 S03",
                     "Test Series S01, S02, S03", "Test Series (Season 1 - 4)", "Seasons 1-4")) test(heading, true)
                 for (heading in listOf("Test Series S04-S06", "Test Series Season 4-9", "Test Series S04, S05",
-                    "Test Series S03-S01", "Test Series S01E03", "Test Series UK S01-S03")) test(heading, false)
-                test("Test Series S01, S03", season != 2)
+                    "Test Series S01, S03")) test(heading, true)
+                for (heading in listOf("Test Series S03-S01", "Test Series S01E03", "Test Series UK S01-S03",
+                    "Test Series UK S04-S06", "Test Series S04-S06 720p")) test(heading, false)
             }
         }
         assertTrue(missing.toString(), missing.isEmpty())
@@ -962,6 +968,7 @@ class EpisodeReleaseContinuityTest {
                 if ((result == listOf(offered)) != wanted) failures += label
             }
             for (line in listOf("Test Series S01 (Season 1)", "Test Series Season 1 Complete S01", "Season 1 (S01)",
+                "Test Series Season 2 (S02)", "Test Series S02 & S03", "Test Series S03~S04",
                 "Test Series S01 and S02", "Test Series S01 & S02 & S03", "Test Series S01~S03",
                 "Test Series (Apple TV+) S01", "Scissione S01", "Test Series MULTi S01", "Test Series iNTERNAL S01",
                 "Test Series The Complete Season 1", "Test Series S01 | Test.Series.S01.1080p.WEB-DL",
@@ -983,7 +990,7 @@ class EpisodeReleaseContinuityTest {
                 if (select(file(1), weak, clean, manual = manual, reading = reading).firstOrNull() != clean)
                     failures += "unfamiliar order $team"
             }
-            for (heading in listOf("Test Series Season 2 (S02)", "Test Series S02 & S03", "Test Series S03~S04",
+            for (heading in listOf("Test Series S02 & S03 720p", "Test Series UK S03~S04",
                 "Other Show S02E03", "Test Series S02E02", "Title: Other Show S01E02", "Test Series UK S01E02"))
                 expect(file(1), file(2).copy(description = heading), "wrong $heading", wanted = false)
         }
@@ -1180,8 +1187,9 @@ class EpisodeReleaseContinuityTest {
                 "Test Series S01-S02 1080p WEB-DL x265-Other", "Test Series S01-S03 (Batch)")) {
                 if (!accepts(label, manual)) misses += label
             }
-            for (label in listOf("Test Series (1999) S01-S02", "Test Series S02-S05",
-                "Test Series S02-S05 + Extras", "Test Series S01-S05 720p", "Test Series S01E03",
+            for (label in listOf("Test Series S02-S05", "Test Series S02-S05 + Extras"))
+                if (!accepts(label, manual)) misses += label
+            for (label in listOf("Test Series (1999) S01-S02", "Test Series S01-S05 720p", "Test Series S01E03",
                 "Test Series S01-S05\nAudio: German\nTest Series S01E03")) {
                 if (accepts(label, manual)) misses += "wrong $label"
             }
@@ -1198,11 +1206,11 @@ class EpisodeReleaseContinuityTest {
             val reading = prefs.copy(preferredAudioOnly = only)
             fun first(heading: String) = select(from, other, clip, row(2).copy(description = heading,
                 videoSize = 1_400_000_000L), manual = manual, reading = reading).firstOrNull()?.filename
-            for (heading in listOf("Test Series S01 1080p WEB-DL x265-Ghost",
+            for (heading in listOf("Test Series S01 1080p WEB-DL x265-Ghost", "Test Series S02 1080p WEB-DL x265-Ghost",
                 "Test.Series.S01.1080p.ATVP.WEB-DL.DDP5.1.x265-Ghost"))
                 assertEquals(heading, row(2).filename, first(heading))
             for (wrong in listOf("Other Series S01 1080p WEB-DL x265-Ghost",
-                "Test Series S02 1080p WEB-DL x265-Ghost", "Test.Series.S01E02.1080p.WEB-DL.x265-Ghost",
+                "Test Series S02 720p WEB-DL x265-Ghost", "Test.Series.S01E02.1080p.WEB-DL.x265-Ghost",
                 "Test.Series.S01E03.1080p.WEB-DL.x265-NTb"))
                 assertNotEquals(wrong, row(2).filename, first(wrong))
         }

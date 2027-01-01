@@ -19,7 +19,30 @@ import org.junit.Test
 
 /** Calls the actual production correlation primitive. Authored, UNRUN; no native playback claim. */
 class MpvMetadataLoadIdentityTest {
-    @Test fun headerlessMkvNeedsAllBytesOnTheSettledSeekBeforeItsDurationCanFinishTheEpisode() {
+    @Test fun headerlessFinalPacketNeedsDemuxerEofAndMatchingClockOnThisInput() {
+        fun proof(offset: Long, eof: Boolean, ahead: String = "699.988560", swap: Boolean = false): Boolean {
+            val gate = MpvMetadataLoadIdentity().apply {
+                begin(1); commandReturned(1, 41L); started(41L); loaded()
+            }
+            val facts = mapOf("file-size" to "32165106", "stream-pos" to offset.toString(),
+                "file-format" to "mkv", "duration" to "699.988560", "time-pos" to "698.667000",
+                "demuxer-cache-time" to ahead, "demuxer-cache-state" to """{"eof":$eof}""")
+            var entry = 41L
+            gate.observeFileEnd(1, { entry }) { key ->
+                if (swap && key == "demuxer-cache-state") entry++
+                facts[key]
+            }
+            gate.ended(eof = true)
+            return gate.readToEnd(1, requireFinalPacket = true)
+        }
+        assertTrue(proof(32165101, true))
+        assertFalse(proof(32165101, false))
+        assertFalse(proof(32165101, true, "698.0"))
+        assertFalse(proof(32165101, true, swap = true))
+        assertFalse(proof(32132940, true))
+    }
+
+    @Test fun headerlessMkvNeedsTheFinalPacketOnTheSettledSeekBeforeItsDurationCanFinishTheEpisode() {
         val evidence = MpvDurationEvidence()
         val input = MpvMetadataLoadIdentity().apply {
             begin(1); commandReturned(1, 41L); started(41L); this.loaded()
@@ -31,16 +54,17 @@ class MpvMetadataLoadIdentityTest {
                 "stream-pos" -> offset.toString()
                 "file-format" -> "matroska,webm"
                 "duration", "time-pos", "demuxer-cache-time" -> time.toString()
+                "demuxer-cache-state" -> null
                 else -> throw AssertionError(key)
             } }
-            return evidence.confirmEnd(time * 1000, input.readToEnd(1L, revision, requireAllBytes = true))
+            return evidence.confirmEnd(time * 1000, input.readToEnd(1L, revision, requireFinalPacket = true))
         }
         assertNull(sample(314L, 314000000L))
         assertNull(sample(699L, 699999999L))
         assertTrue(input.readToEnd(1L))
-        assertFalse(input.readToEnd(1L, requireAllBytes = true))
+        assertFalse(input.readToEnd(1L, requireFinalPacket = true))
         assertNull(sample(700L, 700000000L, 2L))
-        assertTrue(input.readToEnd(1L, requireAllBytes = true))
+        assertTrue(input.readToEnd(1L, requireFinalPacket = true))
         input.seek(3L)
         assertNull(sample(700L, 700000000L, 3L))
         input.settledSeek(1L, 3L)
@@ -67,6 +91,7 @@ class MpvMetadataLoadIdentityTest {
                     "time-pos" -> time
                     "demuxer-cache-time" -> readAhead
                     "duration" -> "1700"
+                    "demuxer-cache-state" -> null
                     else -> throw AssertionError(key)
                 }
             }
@@ -362,6 +387,7 @@ class MpvMetadataLoadIdentityTest {
             "time-pos" -> "1699.5"
             "demuxer-cache-time" -> "1699.5"
             "duration" -> "1700"
+            "demuxer-cache-state" -> null
             else -> error(key)
         } }
         gate.seek()

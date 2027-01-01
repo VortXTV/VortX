@@ -11,6 +11,28 @@ import com.vortx.android.player.playerEofTailMs
 // Owned by one load under the same gate as the clock and the file-end witness.
 internal class MpvDurationEvidence {
     private var firstMs = 0L
+    private var toleranceMs = 1_000L
+    var missingTail = false
+        private set
+    private var inputSize = 0L
+
+    fun opened(size: Long?) {
+        if (size != null && size > 0L) {
+            inputSize = size
+            missingTail = true
+        }
+    }
+
+    fun readTo(position: Long?) {
+        if (position != null && inputSize > 0L && position in (inputSize - inputSize / 1_000L)..inputSize)
+            missingTail = false
+    }
+
+    // A resume can deliver time-pos before the first duration event. A length read
+    // from the loaded file is independent of the playback position in that case.
+    fun loadedDuration(sampleMs: Long) {
+        if (sampleMs >= 600_000L && firstMs == 0L) observe(sampleMs, 0L)
+    }
     var provisionalMs = 0L
         private set
 
@@ -18,9 +40,14 @@ internal class MpvDurationEvidence {
         if (sampleMs <= 0L) return
         if (firstMs == 0L) {
             firstMs = sampleMs
+            // Demuxer read-ahead can correct a finite header well before the last frame.
+            // Only widen the tolerance for a long duration known far ahead of playback.
+            // Measure every change from that first sample, never from the last correction.
+            if (sampleMs >= 600_000L && sampleMs - positionMs >= 60_000L)
+                toleranceMs = minOf(10_000L, sampleMs / 50)
             // Sometimes the first positive duration arrives only as the connection ends.
             if (positionMs > 0L && positionMs >= sampleMs - playerEofTailMs(sampleMs)) provisionalMs = sampleMs
-        } else if (provisionalMs > 0L || sampleMs - firstMs > 1_000L) {
+        } else if (provisionalMs > 0L || sampleMs - firstMs > toleranceMs) {
             provisionalMs = sampleMs
         }
     }
@@ -31,12 +58,32 @@ internal class MpvDurationEvidence {
         if (expectedMs > 0L && positionMs < expectedMs - expectedMs / 10L) return null
         if (!readToEnd || duration <= 0L || duration - positionMs !in -1_000L..playerEofTailMs(duration)) return null
         firstMs = duration
+        toleranceMs = 1_000L
         provisionalMs = 0L
         return duration
     }
 }
 
 // Even if all outstanding checks succeed, an unverified EOF must enter recovery.
+/** One short replay can distinguish an outage from an end with no reliable length.
+ * Do not accept a second cut if bytes are missing or the renderer never moved. */
+internal class MpvEndCheck(private val stoppedMs: Long, val statedMs: Long) {
+    val resumeMs = stoppedMs - 2_000L
+    var seekRevision: Long? = null
+
+    fun confirms(state: PlayerState, expectedMs: Long, missingTail: Boolean): Boolean {
+        val landed = state.seekLandingMs ?: return false
+        // A repeated network cutoff can land at the same frame twice. A known length on
+        // either load still requires the ordinary closing window, even without a byte count.
+        val duration = maxOf(statedMs, state.durationMs)
+        return !missingTail && state.seekRevision == seekRevision &&
+            landed in (resumeMs - 2_000L)..stoppedMs && state.positionMs - landed >= 500L &&
+            state.positionMs in resumeMs..(stoppedMs + 2_000L) &&
+            (expectedMs <= 0L || state.positionMs >= expectedMs - expectedMs / 10L) &&
+            (duration <= 0L || state.positionMs >= duration - playerEofTailMs(duration))
+    }
+}
+
 internal fun PlayerState.canPublishMpvEnd(mounted: Playable?): Boolean =
     mounted != null && !mounted.isLive && (durationMs > 0L || mounted.isTrailer) &&
         startupEvidence != PlaybackStartupEvidence.AWAITING && (!seekPending || seekTargetMs != null) &&

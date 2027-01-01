@@ -169,7 +169,13 @@ internal data class CaptionViewer(
             return MessageDigest.getInstance("SHA-256").digest(scope.toByteArray()).joinToString("") { "%02x".format(it) }
         }
 
-        fun current(context: Context): CaptionViewer? {
+        fun current(context: Context): CaptionViewer? = selected(context, editing = true)
+
+        // A delay follows the selected viewer even when the add-on receipt is being
+        // renewed. This read never confers permission to edit any preference.
+        fun delayListener(context: Context): CaptionViewer? = selected(context, editing = false)
+
+        private fun selected(context: Context, editing: Boolean): CaptionViewer? {
             val manager = (context.applicationContext as? VortXApplication)?.syncManager ?: return null
             val current = manager.sessionOwnerPresentation.value
             val store = ProfileStore.sharedOrNull()
@@ -177,8 +183,8 @@ internal data class CaptionViewer(
             val roster = store?.pickerRoster?.value
             val viewer = resolve(LastStreamStore.confirmedOwner(), current, roster,
                 store?.activeProfile?.value, store?.preparedPlaybackAccess) ?: return null
-            return if (roster == null) viewer else viewer.copy(
-                personal = viewer.personal && store.isUnrestrictedAdult(roster),
+            return if (roster == null) viewer.copy(personal = editing && viewer.personal) else viewer.copy(
+                personal = editing && viewer.personal && store.isUnrestrictedAdult(roster),
                 binding = captionScopeDigest(store.activeKeychainAccount),
             )
         }
