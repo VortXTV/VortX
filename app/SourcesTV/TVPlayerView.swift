@@ -557,15 +557,16 @@ struct TVPlayerView: View {
         let label = stream.flatMap { StreamRanking.knownResolution(StreamRanking.signature($0)) }
         let file = stream.map(StreamRanking.episodeFile)
         // A copy that stepped in by itself can be larger. The next episode still only has to match what was watched.
-        let watched = currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile.flatMap {
-            $0.height > 0 ? $0.height : StreamRanking.knownResolution(StreamRanking.signature($0.row))
-        }
+        let first = currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile
+        let watched = first.flatMap { $0.height > 0 ? $0.height : StreamRanking.knownResolution(StreamRanking.signature($0.row)) }
+        // A wide picture has fewer lines than its name says, and its own next episode has no more.
+        let lines = first.flatMap { $0.lines > 0 ? $0.lines : nil } ?? watched
         func capped(_ height: Int?) -> Int? { height.map { min($0, watched ?? $0) } }
         guard SeriesSourceSticky.recordWatchedClass(
             seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,
             decodedResolution: capped(decoded), labelResolution: capped(label), addon: origin?.addon,
             bingeGroup: stream?.behaviorHints?.bingeGroup, installation: origin?.installation ?? "",
-            displayedHeight: capped(summary?.height), sourceGrade: file?.grade?.rawValue,
+            displayedHeight: (summary?.height).map { min($0, lines ?? $0) }, sourceGrade: file?.grade?.rawValue,
             releaseTeamKey: file?.teamKey, numberedFileKey: file?.numberedFileKey
         ) else { return }
         if incomingEpisodeChoice != nil { incomingEpisodeChoice = SeriesSourceSticky.currentSnapshot(for: key) }
@@ -1285,7 +1286,7 @@ struct TVPlayerView: View {
     @State private var deadLinkSearch: AppleDirectSourceRefresh.Search?
     /// The file the viewer has been watching and the lines of its picture. It stays while copies take over, so every
     /// copy is measured by it, and is forgotten by a pick or another episode.
-    @State private var watchedFile: (row: CoreStream, height: Int)?
+    @State private var watchedFile: (row: CoreStream, height: Int, lines: Int)?
     @State private var refreshedMount: (identity: AppleDirectSourceRefresh.MountedSource, panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
     @State private var episodeSwitchGeneration = 0
     /// Retains only the newest manual Next/Previous request while direct-resume metadata is still becoming
@@ -8094,7 +8095,7 @@ struct TVPlayerView: View {
         exhaustedURLs = tried
         sourceHops = hops
         // Every further copy is measured by the file this started with, also when that one never opened.
-        if watchedFile == nil, let left { watchedFile = (left, 0) }
+        if watchedFile == nil, let left { watchedFile = (left, 0, 0) }
         // It was chosen without the proof of the watched release, so it is not judged by that.
         if closest != nil { recoveringWatchedRelease = false; currentEpisodeIsInPlayerAdvance = false }
         resumeSeconds = resume
@@ -11576,7 +11577,8 @@ struct TVPlayerView: View {
         if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
         // Nothing can be sought while another link is looked for. That link or the copy starts at the new spot.
-        if isReplacingDeadLink, !hasStartedPlaying {
+        // A step from a spot that the account is still asked for is added to the answer, further below.
+        if isReplacingDeadLink, !hasStartedPlaying, !(intent.isRelative && awaitingAccountResume) {
             let target: Double
             switch DeferredResumeUserSeekPolicy.decision(intent: intent, pendingTarget: max(0, recoveryResumeTarget()), unsettledTarget: nil,
                                                          firstFrameRendered: false, duration: duration) {
@@ -11584,6 +11586,7 @@ struct TVPlayerView: View {
             case .startAtBeginning: target = 0
             case .normal, .ignore: return true
             }
+            retireAbandonedResumeForUserSeek()
             failedResumeSeekRetry = nil
             resumeSeconds = target; resumeIsMidPlayRecovery = true
             inFlightSeekTarget = nil
@@ -12594,11 +12597,14 @@ struct TVPlayerView: View {
 
     private func noteWatchedFile() {
         guard hasStartedPlaying, pendingAdvance == nil, !isTrailer, !isCurrentLiveStream, let stream = curSourceStream else { return }
-        if watchedFile == nil { watchedFile = (stream, 0) }
-        // A copy has its own lines, and an empty track list says nothing.
-        guard sourceHops == 0 || stream == watchedFile?.row, let height = EpisodicAssetSanityPolicy.decodedFloor(width: videoWidth, height: videoHeight),
+        if watchedFile == nil { watchedFile = (stream, 0, 0) }
+        // A copy has its own lines, and an empty track list says nothing. It only stands in for a file that
+        // never opened and whose row names no height.
+        guard sourceHops == 0 || stream == watchedFile?.row || watchedFile.map({
+                  $0.height == 0 && StreamRanking.knownResolution(StreamRanking.signature($0.row)) == nil }) == true,
+              let height = EpisodicAssetSanityPolicy.decodedFloor(width: videoWidth, height: videoHeight),
               height > watchedFile?.height ?? 0 else { return }
-        watchedFile?.height = height
+        watchedFile?.height = height; watchedFile?.lines = videoHeight
     }
 
     /// The add-on has no other address for this file, so playback goes on as with every other source: the same
@@ -19271,13 +19277,20 @@ struct TVPlayerView: View {
         }
     }
 
+    /// While another link is looked for nothing is sought. The jump already moved the start of that link, and a
+    /// target that no tick can settle would make it start at the old spot.
+    private func holdIssuedSeek(at target: Double) {
+        guard hasStartedPlaying || !isReplacingDeadLink else { return }
+        inFlightSeekTarget = target
+        inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+    }
+
     /// Jump back to the very start and keep playing.
     private func restart() {
         commitScrubIfNeeded()
         issueSeek(to: 0, reason: "restart")
         currentTime = 0; lastSaved = 0
-        inFlightSeekTarget = 0   // same guard as commitScrub: a stale tick must not undo the restart
-        inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+        holdIssuedSeek(at: 0)   // same guard as commitScrub: a stale tick must not undo the restart
         flashControls()
     }
 
@@ -19344,8 +19357,7 @@ struct TVPlayerView: View {
         issueSeek(to: scrubTarget, reason: "scrub")
         if scrubPreviewTarget != scrubTarget { dismissScrubPreview() }
         currentTime = scrubTarget
-        inFlightSeekTarget = scrubTarget   // stale pre-seek ticks must not clobber this commit
-        inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+        holdIssuedSeek(at: scrubTarget)   // stale pre-seek ticks must not clobber this commit
         // A paused mpv scrub can report a single late landing. Leave the previous save
         // intact until the owned callback can commit that actual position, even on rewind.
         if holdsSeekProgress(coordinator.player?.activeLoadToken) {
@@ -19601,8 +19613,7 @@ struct TVPlayerView: View {
             issueSeek(to: target, reason: "watch-party")
             guard currentWatchPartyContext()?.localOwnerGeneration == context.localOwnerGeneration else { return false }
             currentTime = target
-            inFlightSeekTarget = target
-            inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+            holdIssuedSeek(at: target)
             shareWatchPartyControl("seek", at: target)
         }
         return true
@@ -19622,8 +19633,7 @@ struct TVPlayerView: View {
             issueSeek(to: target, reason: control.action == "seek" ? "watch-party" : "watch-party-sync")
             guard currentWatchPartyContext()?.localOwnerGeneration == current.localOwnerGeneration else { return false }
             currentTime = target
-            inFlightSeekTarget = target
-            inFlightSeekIssuedAt = Date().timeIntervalSinceReferenceDate
+            holdIssuedSeek(at: target)
         }
         if control.action == "pause", !playbackDeadlineClock.isPaused {
             guard currentWatchPartyContext()?.localOwnerGeneration == current.localOwnerGeneration else { return false }

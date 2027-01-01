@@ -158,7 +158,7 @@ import Foundation
                          && anchor.contains("currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile.flatMap")
                          && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup")
                          && anchor.contains("installation: origin?.installation")
-                         && anchor.contains("displayedHeight: capped(summary?.height)"),
+                         && anchor.contains("displayedHeight: (summary?.height).map { min($0, lines ?? $0) }"),
                          "\(name) anchors the series to its actual installation, release and measured picture")
             precondition(anchor.contains("seriesItemAnchored = origin != nil")
                          && player.contains("WatchedRelease.mountedOrigin("),

@@ -3348,7 +3348,7 @@ struct PlayerScreen: View {
     @State private var deadLinkSearch: AppleDirectSourceRefresh.Search?
     /// The file the viewer has been watching and the lines of its picture. It stays while copies take over, so every
     /// copy is measured by it, and is forgotten by a pick or another episode.
-    @State private var watchedFile: (row: CoreStream, height: Int)?
+    @State private var watchedFile: (row: CoreStream, height: Int, lines: Int)?
     @State private var refreshedMount: (identity: AppleDirectSourceRefresh.MountedSource, panel: WatchedRelease.Panel, owner: EpisodeSourceOwner)?
     @State private var episodeSwitchGeneration = 0
     @State private var episodeResolveGeneration: Int?
@@ -8069,11 +8069,14 @@ struct PlayerScreen: View {
 
     private func noteWatchedFile() {
         guard hasStartedPlaying, pendingAdvance == nil, !isTrailer, !isLive, let stream = curSourceStream else { return }
-        if watchedFile == nil { watchedFile = (stream, 0) }
-        // A copy has its own lines, and an empty track list says nothing.
-        guard sourceHops == 0 || stream == watchedFile?.row, let height = EpisodicAssetSanityPolicy.decodedFloor(width: videoWidth, height: videoHeight),
+        if watchedFile == nil { watchedFile = (stream, 0, 0) }
+        // A copy has its own lines, and an empty track list says nothing. It only stands in for a file that
+        // never opened and whose row names no height.
+        guard sourceHops == 0 || stream == watchedFile?.row || watchedFile.map({
+                  $0.height == 0 && StreamRanking.knownResolution(StreamRanking.signature($0.row)) == nil }) == true,
+              let height = EpisodicAssetSanityPolicy.decodedFloor(width: videoWidth, height: videoHeight),
               height > watchedFile?.height ?? 0 else { return }
-        watchedFile?.height = height
+        watchedFile?.height = height; watchedFile?.lines = videoHeight
     }
 
     /// The add-on has no other address for this file, so playback goes on as with every other source: the same
@@ -9559,6 +9562,7 @@ struct PlayerScreen: View {
             case .startAtBeginning: target = 0
             case .normal, .ignore: return true
             }
+            retireAbandonedResumeForUserSeek()
             failedResumeSeekRetry = nil
             midPlayFailureResume = target
             suppressedResumeFloor = nil
@@ -11184,15 +11188,16 @@ struct PlayerScreen: View {
         let label = stream.flatMap { StreamRanking.knownResolution(StreamRanking.signature($0)) }
         let file = stream.map(StreamRanking.episodeFile)
         // A copy that stepped in by itself can be larger. The next episode still only has to match what was watched.
-        let watched = currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile.flatMap {
-            $0.height > 0 ? $0.height : StreamRanking.knownResolution(StreamRanking.signature($0.row))
-        }
+        let first = currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile
+        let watched = first.flatMap { $0.height > 0 ? $0.height : StreamRanking.knownResolution(StreamRanking.signature($0.row)) }
+        // A wide picture has fewer lines than its name says, and its own next episode has no more.
+        let lines = first.flatMap { $0.lines > 0 ? $0.lines : nil } ?? watched
         func capped(_ height: Int?) -> Int? { height.map { min($0, watched ?? $0) } }
         guard SeriesSourceSticky.recordWatchedClass(
             seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,
             decodedResolution: capped(decoded), labelResolution: capped(label), addon: origin?.addon,
             bingeGroup: stream?.behaviorHints?.bingeGroup, installation: origin?.installation ?? "",
-            displayedHeight: capped(summary?.height), sourceGrade: file?.grade?.rawValue,
+            displayedHeight: (summary?.height).map { min($0, lines ?? $0) }, sourceGrade: file?.grade?.rawValue,
             releaseTeamKey: file?.teamKey, numberedFileKey: file?.numberedFileKey
         ) else { return }
         if incomingEpisodeChoice != nil { incomingEpisodeChoice = SeriesSourceSticky.currentSnapshot(for: key) }
@@ -11601,7 +11606,7 @@ struct PlayerScreen: View {
         exhaustedURLs = tried
         sourceHops += 1
         // Every further copy is measured by the file this started with, also when that one never opened.
-        if watchedFile == nil, let left { watchedFile = (left, 0) }
+        if watchedFile == nil, let left { watchedFile = (left, 0, 0) }
         // It was chosen without the proof of the watched release, so it is not judged by that.
         if closest != nil { recoveringWatchedRelease = false; currentEpisodeIsInPlayerAdvance = false }
         midPlayRecoveryCount = 0   // a DIFFERENT source is a different mount: it earns its own mid-play budget
@@ -13425,8 +13430,11 @@ struct PlayerScreen: View {
               let owner = coordinator.player?.activeLoadToken, owner == committedLoadToken,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
         withAnimation { panel = nil }
-        // A search had started the clock. The file that stays may still be paused.
-        playbackDeadlineClock.setPaused(isPaused, now: ProcessInfo.processInfo.systemUptime)
+        // A search had started the clock. The file that stays may still be paused. A search for another link has
+        // stopped its file by itself, which is no wish of the viewer.
+        let paused = hasStartedPlaying ? isPaused
+            : (coordinator.player as? MPVMetalViewController)?.requestedPauseIntent ?? playbackDeadlineClock.isPaused
+        playbackDeadlineClock.setPaused(paused, now: ProcessInfo.processInfo.systemUptime)
         clearPendingManualEpisodeNavigation(reason: "keeping current episode")
         _ = nextSourceJoin?.withdraw()
         if episodeResolveGeneration != nil || pendingAdvance != nil {
@@ -13863,12 +13871,15 @@ struct PlayerScreen: View {
                     return
                 }
                 switchingEpisode = false
-                reconnecting = false; buffering = false
+                // The pick had taken the timer of a link that is still opening again.
+                let isOpening = es.meta.videoId == curMeta?.videoId && !hasStartedPlaying && !isReplacingDeadLink
+                reconnecting = isOpening; buffering = isOpening
                 if es.meta.videoId != curMeta?.videoId {
                     loadErrorMsg = "That episode resolved to the current episode's file."
                     presentTerminalLoadFailure()
                 } else {
                     failedEpisodeResolutionID = nil
+                    if isOpening { startLoadTimeout() } else { resumeDeadLinkSearch() }
                 }
                 return
             }

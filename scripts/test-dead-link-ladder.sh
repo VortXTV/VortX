@@ -31,6 +31,19 @@ for host in TV Touch; do
                 /^    private func handleRejectedEpisodicAsset(/,/^    }$/p
                 /^    private func handleExhaustedSeekEOFRecovery(/,/^    }$/p
                 /^    private func recoverFromUnsettledResume(/,/^    }$/p' "$source"
+        echo '    func caps() -> (height: Int?, lines: Int?) {'
+        sed -n '/^        let first = currentPickWasExplicit/,/^        let lines = first/p' "$source"
+        echo '        return (watched, lines)'
+        echo '    }'
+        if [[ "$host" == TV ]]; then
+            sed -n '/^    private func holdIssuedSeek(/,/^    }$/p' "$source" | sed 's/private //'
+            # The bar, the restart and a watch party note their jump only there.
+            [[ $(grep -cE '^ +inFlightSeekTarget = (0|scrubTarget)( |$)' "$source") == 0 && $(grep -c 'holdIssuedSeek(at: ' "$source") == 4 ]]
+        else
+            echo '    func holdIssuedSeek(at target: Double) {}'
+            # An episode that resolves to the running one keeps the timer of a link that is still opening.
+            grep -qF 'if isOpening { startLoadTimeout() } else { resumeDeadLinkSearch() }' "$source"
+        fi
         echo '    func jump(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {'
         sed -n '/^        \/\/ Nothing can be sought while another link is looked for/,/^        }$/p' "$source"
         echo '        return false'
