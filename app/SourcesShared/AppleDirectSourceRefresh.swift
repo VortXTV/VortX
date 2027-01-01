@@ -64,6 +64,10 @@ struct AppleDirectSourceRefresh: Sendable {
         var timedOut: String?
         /// The file could still run and was stopped for the search, so a late picture of it does not count.
         var isParked = false
+        /// The source only started too slowly. When it was picked by the viewer, its other openings are still due.
+        var isSlow = false
+        /// Nothing is looked for. The same link opens again after a short pause, `reason` says why.
+        var isRetry = false
     }
 
     let mediaType: String

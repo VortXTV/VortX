@@ -5,12 +5,12 @@ struct PlayerLoadToken: Equatable { let id = UUID() }
 @MainActor enum DiagnosticsLog { static func log(_ c: String, _ m: String) {} }
 enum BadSourceAutoRetrySetting { @MainActor static var on = true; @MainActor static func isEnabled() -> Bool { on } }
 enum DVPlaybackPolicy { static func isSourceCapabilityMismatch(_ m: String) -> Bool { false } }
-enum MediaServerResolve { static func playbackFailure(selected: URL?, active: URL?) -> String? { nil } }
+enum MediaServerResolve { static func playbackFailure(selected: URL?, active: URL?) -> String? { selected == nil ? nil : "This server file didn't load." } }
 enum WatchedRelease {
     struct Panel {}
     static func admitsDirectURL(_ url: URL) -> Bool { url.query == nil }
 }
-struct CoreStream: Equatable { var url: String?; var mediaServerPlaybackURL: URL? { nil } }
+struct CoreStream: Equatable { var url: String?; var mediaServerPlaybackURL: URL? = nil }
 struct PlaybackMeta: Equatable { var usesSeriesLifecycle = true }
 struct Core {}
 @MainActor struct EpisodeSourceOwner {
@@ -28,11 +28,14 @@ struct Receipt { var directNext: Int? }
 struct Pending { var issued = false; var debridRef: Ref?; var selectionReceipt: Receipt?; var url: URL?; var meta = Meta(); struct Meta { var videoId = "" } }
 struct Ref { var nativeUsenetLease: Lease? }; struct Lease { var isClosed = false }
 struct Target { @MainActor func stillOwnsCurrentContext(core: Core) -> Bool { true } }
-struct Clock { var isPaused = false }
+struct Clock { var isPaused = false; func setPaused(_ paused: Bool, now: TimeInterval) {} }
+struct Starts { func restore(_ id: String, resume: Bool) {} }; struct Join { func withdraw() -> Bool { true } }
+struct Sanity { var rejected: PlayerLoadToken?; func isRejected(owner: PlayerLoadToken) -> Bool { rejected == owner } }
 @MainActor class Engine { var activeLoadToken: PlayerLoadToken?, stopped = false; func pause() { stopped = true } }
 @MainActor final class MPVMetalViewController: Engine {
-    func parkAfterTerminalFailure(owner: PlayerLoadToken) { stopped = true }
-    func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) { stopped = true }
+    var parked: PlayerLoadToken?
+    func parkAfterTerminalFailure(owner: PlayerLoadToken) { stopped = true; parked = owner }
+    func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) { stopped = true; parked = activeLoadToken }
 }
 @MainActor struct Coordinator { var player: Engine? = MPVMetalViewController() }
 struct SeekEOFRecoveryExhaustion { var target = 1200.0, duration = 2400.0 }
@@ -42,7 +45,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
 
 @MainActor class PlayerBase {
     // The world: which addresses still deliver, what the add-on answers, which copies are in the list.
-    var alive: Set<String> = [], answers: [String?] = [], copies: [String] = [], looser: [String] = [], looked = 0, asked = 0, opened: [String] = [], ended: String?
+    var alive: Set<String> = [], answers: [String?] = [], copies: [String] = [], looser: [String] = [], looked = 0, asked = 0, opened: [String] = [], openedAt: [Double] = [], ended: String?
     var aether = false
     let core = Core(), playbackMutationTarget = Target(), playbackDeadlineClock = Clock()
     var coordinator = Coordinator(), mayRefreshMountedSource = true, hasLookup = true
@@ -70,7 +73,18 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     var downloadedPlayback: Int?, awaitedFreshSources = true
     var currentSourceGroups: [(streams: [String], id: Int)] { [(copies + looser, 0)] }
     var leftPlayback = false, playbackExited = false, isTrailer = false, curIsTorrent = false, isLive = false, curDebridRef: Ref?
-    var isTorrentPlayback: Bool { false }; var isCurrentLiveStream: Bool { false }; var recordMeta: PlaybackMeta? { curMeta }
+    var isTorrentPlayback: Bool { false }; var isCurrentLiveStream: Bool { isLive }; var recordMeta: PlaybackMeta? { curMeta }
+    // What an episode pick, a clip in place of the film and a jump change.
+    var hasUncommittedIssuedMedia = false, showOptions = false, panel: Int?
+    var committedLoadToken: PlayerLoadToken? { coordinator.player?.activeLoadToken }
+    var nextSourceJoin: Join?, failedEpisodeResolutionTarget: String?, failedEpisodeResolutionID: String?, incomingEpisodeChoice: Int?, episodeViewerRetry: Int?
+    var episodeStart = Starts(), completedEpisodeLoad: PlayerLoadToken?, episodeResolveGeneration: Int?, currentSkip: Range<Double>?, duration = 2400.0
+    var assetSanityAttempt = Sanity(), assetSanityRequestedResume = 0.0, assetSanityDeferredStartToken: PlayerLoadToken?
+    var canReplaceRejectedAsset: Bool { copies.contains { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString } }
+    func clearPendingManualEpisodeNavigation(reason: String) {}; func invalidateEpisodeResolution() {}; func invalidateLocalTrickplayCapture() {}
+    func cancelAssetSanityObservationDeadline() {}
+    /// A picked source or a live channel whose openings hang, `hangs` times.
+    var hangs = 0
     let decodedQualityGateApplies = true, effectivelyLive = false, isCurrentLiveStreamNow = false
 
     func mountedSourceRequest() -> (installation: String, request: AppleDirectSourceRefresh)? {
@@ -100,9 +114,9 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         aether = false; _ = open(curURL!); return true
     }
     func loadIntoPlayer(_ u: URL, headers: Int?, live: Bool, resumeOrigin: Double, preservingAbandonedResume: Bool, recoveryOwner: PlayerLoadToken?,
-                        audioRecoveryOwner: PlayerLoadToken?) -> PlayerLoadToken? { open(u) }
+                        audioRecoveryOwner: PlayerLoadToken?) -> PlayerLoadToken? { openedAt.append(resumeOrigin); return open(u) }
     func loadRetryIntoPlayer(_ u: URL, headers: Int?, live: Bool, resumeTarget: Double, recoveryOwner: PlayerLoadToken?,
-                             audioRecoveryOwner: PlayerLoadToken?) -> PlayerLoadToken? { open(u) }
+                             audioRecoveryOwner: PlayerLoadToken?) -> PlayerLoadToken? { openedAt.append(resumeTarget); return open(u) }
     /// Every opening gets its own token and reports back a moment later, as the engines do.
     func open(_ u: URL) -> PlayerLoadToken? {
         let token = PlayerLoadToken()
@@ -110,11 +124,14 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(3))
             guard coordinator.player?.activeLoadToken == token, !loadFailed else { return }
+            if hangs > 0 { hangs -= 1; timeout(); return }
             if alive.contains(u.absoluteString) { firstFrame() } else { fail("HTTP error 404 Not Found") }
         }
         return token
     }
+    func timeout() { fatalError("overridden") }; func noteLeft(_ left: CoreStream?) { fatalError("overridden") }
     func firstFrame() {
+        (coordinator.player as? MPVMetalViewController)?.parked = nil; bufferGraceUsed = 0
         hasStartedPlaying = true; directSourceRefresh.started(); deadLinkSearch = nil; pendingAudioReapply = nil; firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
         autoRetryCount = 0; midPlayFailureResume = nil; reconnecting = false
     }
@@ -124,19 +141,19 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         try? await Task.sleep(for: .milliseconds(5))
         return looser.first { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString }.map { (.init(url: $0), "addon") }
     }
-    func hopToNextSource(reason: String, resumeOverride: Double? = nil, recordFailure: Bool = true,
+    func hopToNextSource(reason: String, resumeOverride: Double? = nil, allowBeyondFailureBudget: Bool = false, recordFailure: Bool = true,
                          closest: (row: CoreStream, base: String)? = nil) -> Bool {
         guard sourceHops < maxSourceHops, let next = closest?.row.url ?? copies.first(where: { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString }) else { return false }
         let at = recoveryResumeTarget(confirmedPositionOverride: resumeOverride ?? (midPlayFailureResume ?? resumeSeconds))
         if let curURL { exhaustedURLs.insert(curURL) }
-        heard.append(captureSelectedAudioChoice())
+        heard.append(captureSelectedAudioChoice()); noteLeft(pendingAdvance == nil ? curSourceStream : nil)
         sourceHops += 1; midPlayRecoveryCount = 0; autoRetryCount = 0; currentPickWasExplicit = false; sourceSwitchGeneration += 1
         curURL = URL(string: next)!; curSourceStream = .init(url: next); hasStartedPlaying = false; firstFrameRenderedAt = nil
         resumeSeconds = at; midPlayFailureResume = at
         _ = open(curURL!)
         return true
     }
-    func reload() { hasStartedPlaying = false; firstFrameRenderedAt = nil; curSourceStream = .init(url: curURL!.absoluteString); _ = open(curURL!) }
+    func reload() { openedAt.append(midPlayFailureResume ?? resumeSeconds ?? -1); hasStartedPlaying = false; firstFrameRenderedAt = nil; _ = open(curURL!) }
     func fail(_ reason: String) { fatalError("overridden") }
 }
 
@@ -303,17 +320,99 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             q.recoverFromUnsettledResume(target: 900, owner: q.coordinator.player!.activeLoadToken!); await settle(q)
             check(q.ended?.hasPrefix("This source could not reach") == true && q.coordinator.player?.stopped == true, "without one the message: \(q.ended ?? "-")")
         }
-        // On the TV a pick stops the search. When it opens nothing, the search goes on.
-        if HOST == "TV" {
-            for (label, answers) in [("question", [nil, nil]), ("copy", [])] as [(String, [String?])] {
-                let p = playing(answers: answers, looser: [b], alive: [b]); p.hasLookup = label == "question"
-                if label == "question" { p.fail(refused) } else { _ = p.awaitCopy() }
-                p.sourceSwitchGeneration += 1; p.sourceResolutionTask = Task {}
-                try? await Task.sleep(for: .milliseconds(400))
-                check(p.opened.isEmpty && !p.loadFailed, "\(label): a pick stops the search")
-                p.sourceResolutionTask = nil; p.resumeDeadLinkSearch(); await settle(p)
-                check(p.hasStartedPlaying && p.opened == ["B.mkv"], "\(label): and a pick that opens nothing lets it go on: \(p.opened) \(p.ended ?? "")")
+        // A pick stops the search. When it opens nothing, or the viewer takes it back, the search goes on.
+        for (label, answers) in [("question", [nil, nil]), ("copy", []), ("pause before a reload", [nil])] as [(String, [String?])] {
+            func start(_ p: Player) async {
+                p.hasLookup = label == "question"
+                if label == "question" { p.fail(refused) } else if label == "copy" { _ = p.awaitCopy() } else { p.fail(dead) }
             }
+            let p = playing(answers: answers, looser: [b], alive: [b]); await start(p)
+            p.sourceSwitchGeneration += 1; p.resumeRetryGeneration += 1; p.sourceResolutionTask = Task {}; p.episodeResolveGeneration = 1
+            p.autoRetryTask?.cancel()
+            try? await Task.sleep(for: .milliseconds(400))
+            check(p.opened.isEmpty && !p.loadFailed, "\(label): a pick stops the search: \(p.opened)")
+            p.sourceResolutionTask = nil; p.episodeResolveGeneration = nil; p.resumeDeadLinkSearch(); await settle(p)
+            check(p.hasStartedPlaying && p.opened.last == "B.mkv" && at(p) == 600, "\(label): and a pick that opens nothing lets it go on: \(p.opened) \(p.ended ?? "")")
+            // Another episode, and then the one that was running again.
+            let q = playing(answers: answers, looser: [b], alive: [b]); await start(q)
+            q.episodeSwitchGeneration += 1; q.resumeRetryGeneration += 1; q.sourceSwitchGeneration += 1; q.autoRetryTask?.cancel()
+            q.pendingAdvance = Pending(); q.episodeResolveGeneration = 1; q.switchingEpisode = true
+            try? await Task.sleep(for: .milliseconds(50))
+            check(q.keepMountedEpisode("running"), "\(label): the running episode is kept")
+            await settle(q)
+            check(q.hasStartedPlaying && q.opened.last == "B.mkv" && at(q) == 600, "\(label): taken back, it goes on: \(q.opened) \(q.ended ?? "")")
+        }
+        // The pause before a reload starts again where it was, so the same link still gets both of its openings.
+        do {
+            let p = playing(); p.hasLookup = false; p.fail(dead); p.autoRetryTask?.cancel()
+            try? await Task.sleep(for: .milliseconds(30)); p.resumeDeadLinkSearch(); await settle(p)
+            check(p.opened == ["A.mkv", "A.mkv"] && p.loadFailed, "a pick does not use up an opening: \(p.opened)")
+        }
+        // A late picture of a file that was stopped after a jump does not end the search.
+        for (label, answers) in [("question", [nil]), ("copy", [])] as [(String, [String?])] {
+            let p = playing(answers: answers, looser: [b], alive: [b]); p.hasLookup = label == "question"
+            _ = p.handleExhaustedSeekEOFRecovery(.init(), loadToken: p.coordinator.player?.activeLoadToken); p.tick()
+            check(!p.hasStartedPlaying, "\(label): a jump that lands too late is no picture"); await settle(p)
+            check(p.hasStartedPlaying && p.opened == ["B.mkv"] && at(p) == 1200, "\(label): the copy starts where the jump went: \(p.opened) at \(at(p))")
+        }
+        // A jump during the search moves the spot where the next link starts.
+        for (label, intent, target) in [("ten seconds on", .relative(10), 610), ("another place", .absolute(1500), 1500), ("the start", .absolute(0), 0), ("past the end", .absolute(9000), 2399)] as [(String, DeferredResumeUserSeekPolicy.Intent, Double)] {
+            let p = playing(answers: [nil], looser: [b], alive: [b]); p.fail(refused)
+            check(p.jump(intent) && p.currentTime == target, "\(label): the jump is kept: \(p.currentTime)"); await settle(p)
+            check(p.opened == ["B.mkv"] && at(p) == target, "\(label): a copy starts there: \(at(p))")
+            let q = playing(answers: [fresh], alive: [fresh]); q.fail(dead); _ = q.jump(intent); await settle(q)
+            check(q.opened == ["Fresh.mkv"] && q.openedAt.last == target, "\(label): a fresh link starts there: \(q.openedAt)")
+            let r = playing(answers: [nil], alive: [a]); r.fail(dead); try? await Task.sleep(for: .milliseconds(1)); _ = r.jump(intent); await settle(r)
+            check(r.hasStartedPlaying && r.openedAt.last == target, "\(label): the same link starts there: \(r.openedAt)")
+        }
+        do { let p = playing(); check(!p.jump(.relative(10)), "a playing file is sought as ever") }
+        // Openings that hang. A picked source keeps its further openings, also after it has played. So does a channel.
+        do {
+            let p = playing(alive: [a]); p.currentPickWasExplicit = true; p.hasLookup = false; p.hangs = 1; p.maxBufferGraceExtensions = 3
+            p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.reload(); await settle(p)
+            check(p.hasStartedPlaying && p.opened == ["A.mkv", "A.mkv"], "a picked source that played opens again after it hung: \(p.opened) \(p.ended ?? "")")
+            let q = playing(); q.currentPickWasExplicit = true; q.hasLookup = false; q.hangs = 20; q.maxBufferGraceExtensions = 3
+            q.hasStartedPlaying = false; q.firstFrameRenderedAt = nil; q.reload(); await settle(q)
+            check(q.loadFailed && q.opened.count == 4, "and ends after three more: \(q.opened)")
+            let r = playing(looser: [b], alive: [a, b]); r.currentPickWasExplicit = true; r.hasLookup = false; r.hangs = 1
+            r.hasStartedPlaying = false; r.firstFrameRenderedAt = nil; r.reload(); await settle(r)
+            check(r.hasStartedPlaying && r.opened == ["A.mkv", "B.mkv"], "a copy goes first: \(r.opened)")
+            let s = playing(alive: [a]); s.hasLookup = false; s.hangs = 1; s.hasStartedPlaying = false; s.firstFrameRenderedAt = nil; s.reload(); await settle(s)
+            check(s.loadFailed && s.opened == ["A.mkv"], "a source nobody picked has no further openings: \(s.opened)")
+            let t = Player(); t.isLive = true; t.currentPickWasExplicit = true; t.hasLookup = false; t.mayRefreshMountedSource = false; t.maxBufferGraceExtensions = 3
+            t.curURL = URL(string: a)!; t.curSourceStream = .init(url: a); t.alive = [a]; t.coordinator.player?.activeLoadToken = PlayerLoadToken()
+            t.firstFrame(); t.tick(); check(t.watchedFile == nil, "a channel is no file that has copies")
+            t.hangs = 2; t.reload(); await settle(t)
+            check(t.hasStartedPlaying && t.opened == ["A.mkv", "A.mkv", "A.mkv"], "a channel opens again: \(t.opened) \(t.ended ?? "")")
+        }
+        // A file of the viewer's own server has no copies, so its own message follows at once.
+        do {
+            let p = playing(looser: [b], alive: [b]); p.currentPickWasExplicit = true; p.hasLookup = false; p.curSourceStream?.mediaServerPlaybackURL = URL(string: a)
+            p.fail(dead); await settle(p)
+            check(p.ended == "This server file didn't load." && p.looked == 0, "a server file says so: \(p.ended ?? "-") \(p.opened)")
+        }
+        // The first file never opened. It still is what every copy is measured by.
+        do {
+            let p = playing(looser: [b, c], alive: [c]); p.hasLookup = false; p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.watchedFile = nil
+            p.autoRetryCount = 2; p.handleLoadFailure(dead); await settle(p)
+            check(p.opened == ["B.mkv", "B.mkv", "B.mkv", "C.mkv"] && p.measured == ["-", "A.mkv"], "measured by the file it started with: \(p.measured) \(p.opened)")
+            p.videoHeight = 2160; p.tick(); check(p.watchedFile?.height == 0, "the picture of a copy says nothing about it")
+        }
+        // The watched file came by a failed opening. It is measured all the same.
+        do {
+            let p = Player(); p.sourceHops = 1; p.curURL = URL(string: a)!; p.curSourceStream = .init(url: a); p.videoHeight = 1080; p.firstFrame(); p.tick()
+            check(p.watchedFile?.height == 1080, "measured after a failed opening: \(p.watchedFile?.height ?? -1)")
+        }
+        // A short clip in place of the film. Another copy can still be the film.
+        for picked in [false, true] {
+            let p = playing(looser: [b], alive: [b]); p.currentPickWasExplicit = picked; p.hasLookup = false; p.assetSanityRequestedResume = 600
+            p.hasStartedPlaying = false; p.currentTime = 4; p.assetSanityAttempt.rejected = p.coordinator.player?.activeLoadToken
+            p.handleRejectedEpisodicAsset(loadToken: p.coordinator.player!.activeLoadToken!)
+            check(p.coordinator.player?.stopped == true && !p.loadFailed, "the clip is stopped"); p.tick(); await settle(p)
+            check(p.hasStartedPlaying && p.opened == ["B.mkv"] && at(p) == 600, "a copy instead of the clip: \(p.opened) at \(at(p)) \(p.ended ?? "")")
+            let q = playing(looser: [b], alive: [b]); q.currentPickWasExplicit = true; q.watchedFile = nil; q.hasStartedPlaying = false
+            q.assetSanityAttempt.rejected = q.coordinator.player?.activeLoadToken; q.handleRejectedEpisodicAsset(loadToken: q.coordinator.player!.activeLoadToken!)
+            check(q.ended?.hasPrefix("This source returned a stream") == true && q.opened.isEmpty, "a pick that only was a clip says so")
         }
         // Every copy dead, a viewer who left, retries switched off: it ends, and never goes round in circles.
         do {

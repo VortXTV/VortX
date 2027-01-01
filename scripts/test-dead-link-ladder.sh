@@ -17,22 +17,35 @@ for host in TV Touch; do
         sed -n '/^    static let playedLongEnough/p; /^    struct Budget {/,/^    }$/p; /^    struct Search {/,/^    }$/p; /^    static func denied(/,/^    }$/p; /^    static func transportFailure(/,/^    }$/p' "$refresh"
         echo '}'
         sed -n '/^enum SeekEOFRecoveryContinuationPolicy {/,/^}$/p' app/Sources/Player/CacheShedPolicy.swift
+        sed -n '/^enum DeferredResumeUserSeekPolicy {/,/^}$/p' app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
+        echo 'extension EpisodicAssetSanityPolicy {'
+        sed -n '/^    enum Recovery: Equatable {/,/^    }$/p; /^    static func recovery($/,/^    }$/p' app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
+        echo '}'
         echo 'final class Player: PlayerBase {'
         sed -n '/^    private func leaveDeadLink(/,/^    }$/p; /^    private func refreshMountedSource(/,/^    }$/p
                 /^    private func handleMidPlayFailure(/,/^    }$/p; /^    private func handleLoadFailure(/,/^    }$/p
                 /^    private func scheduleReconnect(/,/^    }$/p; /^    private func awaitCopy(/,/^    }$/p
                 /^    private var pickNeverPlayed: /p; /^    private var isReplacingDeadLink: /,/^    }$/p
                 /^    private func noteWatchedFile(/,/^    }$/p; /^    private func resumeDeadLinkSearch(/,/^    }$/p
+                /^    private func reopenSlowPick(/,/^    }$/p; /^    private func keepMountedEpisode(/,/^    }$/p
+                /^    private func handleRejectedEpisodicAsset(/,/^    }$/p
                 /^    private func handleExhaustedSeekEOFRecovery(/,/^    }$/p
                 /^    private func recoverFromUnsettledResume(/,/^    }$/p' "$source"
-        if [[ "$host" == Touch ]]; then echo '    func resumeDeadLinkSearch() {}'; fi
+        echo '    func jump(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {'
+        sed -n '/^        \/\/ Nothing can be sought while another link is looked for/,/^        }$/p' "$source"
+        echo '        return false'
+        echo '    }'
+        # The engine says nothing about the position of a file that it has stopped for good.
+        sed -n '/^    private nonisolated func emit(/,/^    }$/p' app/Sources/Player/MPVMetalViewController.swift |
+            grep -qF 'if name == MPVProperty.timePos, self.seekEOFTerminalPark.owner == capturedToken { return }'
         # A moment of playing time, as far as it decides whether the file counts as running again.
         echo '    func tick() {'
+        echo '        if let mpv = coordinator.player as? MPVMetalViewController, mpv.parked != nil, mpv.parked == mpv.activeLoadToken { return }'
         sed -n '/^                \/\/ It was stopped for the search/,/^                noteWatchedFile()$/p' "$source"
         echo '        if !hasStartedPlaying { firstFrame() }'
         echo '    }'
         # The reload itself belongs to the engine. Its refusal of a one-use address is part of this ladder.
-        echo '    func retryLoad(resetAutoRetries: Bool) {'
+        echo '    func retryLoad(resetAutoRetries: Bool = true, replayingEpisode: Bool = false) {'
         sed -n '/^    private func retryLoad(/,/^    }$/p' "$source" |
             sed -n '/^        let mountedRef = /,/^        if mountedRef?.nativeUsenetLease?.isClosed == true {/p' | sed '$d'
         echo '        reload()'
@@ -43,6 +56,10 @@ for host in TV Touch; do
         echo '        if hasStartedPlaying { handleMidPlayFailure(reason, loadToken: loadToken) } else { handleLoadFailure(reason) }'
         echo '    }'
         # From the question on. Before it only the slow start of a torrent or a remux is told apart.
+        echo '    override func timeout() { handleStartTimeout() }'
+        echo '    override func noteLeft(_ left: CoreStream?) {'
+        sed -n '/^        if watchedFile == nil, let left {/p' "$source"
+        echo '    }'
         echo '    private func handleStartTimeout() {'
         sed -n '/^        if refreshMountedSource("start timeout")/,/^    }$/p' "$source"
         echo '}'

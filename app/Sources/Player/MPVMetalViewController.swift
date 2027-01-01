@@ -7741,6 +7741,8 @@ final class MPVMetalViewController: PlatformViewController {
             // A contained preview can only deliver its error, never stale progress/completion.
             guard name == MPVProperty.endFileError
                 || !self.previewSeekStormHasFailed(owner: capturedToken) else { return }
+            // A slow jump can still land after the file was stopped for good. Its picture is no start.
+            if name == MPVProperty.timePos, self.seekEOFTerminalPark.owner == capturedToken { return }
             if let exhaustion = data as? SeekEOFRecoveryExhaustion,
                !self.seekEOFRecovery.acceptsExhaustion(exhaustion, owner: capturedToken) { return }
             if let position = data as? PlayerTimePositionEvent, let evidence = position.mpvSeekSettlement,

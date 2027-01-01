@@ -1075,14 +1075,14 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
         let player = try! String(contentsOf: root.appendingPathComponent("app/Sources/PlayerScreen.swift"), encoding: .utf8)
         let playerReset = player.components(separatedBy: "private func resetRuntimeForIssuedSourceSwitch").last!
             .components(separatedBy: "\n    private func ").first!
-        expect(playerReset.contains("if userInitiated {\n            directSourceRefresh = .init()\n            qualityFloorHopUsed = false"),
+        expect(playerReset.contains("if userInitiated {\n            directSourceRefresh = .init(); watchedFile = nil\n            qualityFloorHopUsed = false"),
                "iOS/macOS: only an advance or a manual pick resets the quality hop, never the hop itself")
         let tv = try! String(contentsOf: root.appendingPathComponent("app/SourcesTV/TVPlayerView.swift"), encoding: .utf8)
         let tvSourceReset = tv.components(separatedBy: "private func resetRuntimeForIssuedSourceSwitch").last!
             .components(separatedBy: "\n    private func ").first!
         let tvEpisodeReset = tv.components(separatedBy: "private func resetRuntimeForIssuedEpisode").last!
             .components(separatedBy: "\n    private func ").first!
-        expect(tvSourceReset.contains("if userInitiated {\n            directSourceRefresh = .init()\n            qualityFloorHopUsed = false")
+        expect(tvSourceReset.contains("if userInitiated {\n            directSourceRefresh = .init(); watchedFile = nil\n            qualityFloorHopUsed = false")
                && tvEpisodeReset.contains("qualityFloorHopUsed = false"),
                "tvOS: an advance or a manual pick resets the quality hop, never the hop itself")
         // LC-2: only an episode the player itself advanced to is a binge pick. Watch Now, Random Episode and

@@ -1526,6 +1526,19 @@ enum StreamRanking {
         return episodeAudioLanguages(in: [stream.name, stream.description, stream.behaviorHints?.filename]).contains(code)
     }
 
+    /// Whether a label says that the file has several languages, without having to name them.
+    static func labelsSeveralLanguages(_ stream: CoreStream) -> Bool {
+        [stream.name, stream.description, stream.behaviorHints?.filename].contains { text in
+            // "MULTi.SUBS" speaks of subtitles. It has to go before the word for them is taken out.
+            let audio = (text ?? "").lowercased().replacingOccurrences(
+                of: #"(?<![a-z0-9])(?:multi|dual)[ ._-]*sub[a-z]*"#, with: " ", options: .regularExpression)
+            return withoutSubtitleLabels(audio, pattern: episodeSubtitleLabelPattern).split(whereSeparator: \.isNewline)
+                .contains { boundedMatch(episodeAudioEvidence(String($0)), severalLanguages) }
+        }
+    }
+
+    private static let severalLanguages = #"multi(?:lang|audio)?|dual(?:audio)?"#
+
     private static func singleEpisodeAudio(in fields: [String?]) -> String? {
         let languages = episodeAudioLanguages(in: fields)
         return languages.count == 1 ? languages.first : nil
@@ -1539,7 +1552,7 @@ enum StreamRanking {
             for line in audio.split(whereSeparator: \.isNewline) {
                 if let tracks = declaredAudioTracks(in: line) { languages.formUnion(tracks); continue }
                 let tags = episodeAudioEvidence(String(line))
-                if boundedMatch(tags, #"multi(?:lang|audio)?|dual(?:audio)?"#) { return [] }
+                if boundedMatch(tags, severalLanguages) { return [] }
                 for word in tags.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
                     let key = String(word)
                     if let code = episodeAudioLabels[key] { languages.insert(code) }
