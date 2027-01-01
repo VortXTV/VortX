@@ -13515,6 +13515,7 @@ struct PlayerScreen: View {
             switchingEpisode = false
             reconnecting = false
             buffering = false
+            refreshOutputDelay()
             resumeDeadLinkSearch()   // the pick had stopped it
         }
         episodeStart.restore(id, resume: true)
@@ -18932,11 +18933,13 @@ struct PlayerScreen: View {
     }
 
     private func refreshOutputDelay() {
-        guard !effectivelyLive, !isAVPlayerActive, let player = coordinator.player,
+        guard !effectivelyLive, let player = coordinator.player,
               let load = player.activeLoadToken, let profile = soundProfile else { return }
         guard let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return }
         let delay = coordinator.audioDelay
+        // Remember a speaker change even if this engine cannot apply a delay.
         delay.observeOutput(output.slot)
+        guard !isAVPlayerActive else { return }
         delay.recall(output.seconds, session: playbackSessionID, load: load, player: player,
                      viewer: playbackMutationTarget, core: core, revision: audioDelayRevision)
     }

@@ -192,7 +192,8 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               && earlySeek.contains("startLoadTimeout()")
               && earlySeek.contains("resumeSeconds = max(0, value)")
               && tv.contains("let step = initialResumeLookup?.step ?? 0")
-              && tv.contains("let requested = (relative ? currentTime : resumeSeconds) + step"),
+              && tv.contains("let stopped = initialResumeLookup?.interruptedAt ?? 0")
+              && tv.contains("let requested = origin + step"),
               "before AV or Aether mounts, taps need an origin and a fresh load timeout")
         check(accepted.contains("bindInitialResume(to: url, live: live, continuing: continuingInitialPlayback || preservingAbandonedResume)")
               && tv.contains("continuingInitialPlayback: sameEpisode && !userInitiated && edition != .restart")
@@ -204,7 +205,9 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               && tv.contains("!loadFailed, !isCurrentLiveStream,")
               && tv.contains("session == playbackSessionID, curURL == initialResumeLookup?.route, curMeta == m,")
               && !tv.contains("!loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream")
-              && tv.contains("resumeSeconds == 0 && ((hasStartedPlaying && step != 0) || isReplacingDeadLink)")
+              && tv.contains("resumeSeconds == 0 && ((hasStartedPlaying && (step != 0 || stopped > currentTime)) || isReplacingDeadLink)")
+              && tv.contains("max(currentTime, stopped)")
+              && tv.contains("initialResumeLookup?.interruptedAt = resume")
               && tv.contains("issueSeek(to: target, reason: \"relative\")"),
               "a running title without a saved spot applies the accumulated taps to the playhead")
         check(earlySeek.contains("case .relative(let delta) = intent, !isCurrentLiveStream, pendingLibmpvResumeSeek == nil")

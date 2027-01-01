@@ -87,7 +87,17 @@ struct PlaybackMutationTarget: Equatable {
                 precondition(body("loadRetryIntoPlayer").contains("audioRecoveryOwner: audioRecoveryOwner"))
                 precondition(!body("reconcileAdvanceOnForeground").contains("audioRecoveryOwner:"))
             }
-            precondition(body("refreshOutputDelay").contains("PlayerOutputDelay(profile: profile.outputDelaySlot)"))
+            let refresh = body("refreshOutputDelay")
+            guard refresh.contains("PlayerOutputDelay(profile: profile.outputDelaySlot)"),
+                  let observation = refresh.range(of: "delay.observeOutput(output.slot)"),
+                  let supported = refresh.range(of: "guard !isAVPlayerActive"),
+                  let apply = refresh.range(of: "delay.recall("),
+                  observation.upperBound <= supported.lowerBound, supported.upperBound <= apply.lowerBound,
+                  let kept = body("keepMountedEpisode").range(of: "switchingEpisode = false"),
+                  body("keepMountedEpisode")[kept.upperBound...].contains("refreshOutputDelay()") else {
+                print("FAIL output change during a player switch or cancelled Next in", path)
+                exit(1)
+            }
             precondition(source.contains("delay.opening(output?.seconds, session:"))
             precondition(source.contains("choice.save()") && source.contains("coordinator.audioDelay.restoreDefault()"))
             precondition(body("retryLoad").contains("coordinator.audioDelay.replayingEpisode = replayingEpisode"))

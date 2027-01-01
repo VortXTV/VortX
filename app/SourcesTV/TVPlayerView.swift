@@ -768,7 +768,7 @@ struct TVPlayerView: View {
     @State private var libmpvStartupNudgeIssued = false
     @State private var trackerAttempt = TrackerResumeAttempt<PlayerLoadToken>()
     @State private var appliedResume = false
-    @State private var initialResumeLookup: (id: UUID, step: Double, route: URL?)?
+    @State private var initialResumeLookup: (id: UUID, step: Double, route: URL?, interruptedAt: Double?)?
     @State private var pendingAetherSeekProgressOwner: PlayerLoadToken?
     @State private var replayTools = PlayerReplayTools()
     @StateObject private var sceneCare = PlayerSceneCare()
@@ -1914,7 +1914,7 @@ struct TVPlayerView: View {
                     let session = playbackSessionID, route = curURL
                     let viewer = playbackMutationTarget
                     let lookup = UUID()
-                    initialResumeLookup = (lookup, 0, route)
+                    initialResumeLookup = (lookup, 0, route, nil)
                     Task { @MainActor in
                         defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }
                         let resumeSeconds = await account.resumeOffset(for: m)
@@ -1925,8 +1925,12 @@ struct TVPlayerView: View {
                         let step = initialResumeLookup?.step ?? 0
                         // With no saved spot the picture can already be moving. Apply the remote
                         // presses from there, including a rewind all the way to the beginning.
-                        let relative = resumeSeconds == 0 && ((hasStartedPlaying && step != 0) || isReplacingDeadLink)
-                        let requested = (relative ? currentTime : resumeSeconds) + step
+                        // A replacement may already be running near zero when the
+                        // account confirms there is no older spot to resume.
+                        let stopped = initialResumeLookup?.interruptedAt ?? 0
+                        let relative = resumeSeconds == 0 && ((hasStartedPlaying && (step != 0 || stopped > currentTime)) || isReplacingDeadLink)
+                        let origin = relative ? max(currentTime, stopped) : (resumeSeconds == 0 && !hasStartedPlaying ? stopped : resumeSeconds)
+                        let requested = origin + step
                         let target = requested.isFinite ? max(0, requested) : 0
                         self.resumeSeconds = target
                         if isReplacingDeadLink, !hasStartedPlaying {
@@ -5268,11 +5272,13 @@ struct TVPlayerView: View {
     }
 
     private func refreshOutputDelay() {
-        guard !isCurrentLiveStream, !isAVPlayerActive, let player = coordinator.player,
+        guard !isCurrentLiveStream, let player = coordinator.player,
               let load = player.activeLoadToken, let profile = soundProfile else { return }
         guard let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return }
         let delay = coordinator.audioDelay
+        // Remember a speaker change even if this engine cannot apply a delay.
         delay.observeOutput(output.slot)
+        guard !isAVPlayerActive else { return }
         delay.recall(output.seconds, session: playbackSessionID, load: load, player: player,
                      viewer: playbackMutationTarget, core: core, revision: audioDelayRevision)
     }
@@ -11702,10 +11708,15 @@ struct TVPlayerView: View {
         // Other players let maybeResume issue the first seek once the duration arrives.
         // A replacement can have a load token before libmpv can accept a seek.
         // Keep the viewer's new position for the duration and first-frame callbacks.
-        if case .absolute(let value) = intent, !hasStartedPlaying, !isCurrentLiveStream,
+        if !hasStartedPlaying, !isCurrentLiveStream, (!intent.isRelative || !isTrailer),
            pendingAdvance == nil, pendingLibmpvResumeSeek == nil,
            let mpv = coordinator.player as? MPVMetalViewController,
            let owner = mpv.activeLoadToken, assetSanityAttempt.owner == owner {
+            let value: Double
+            switch intent {
+            case .absolute(let seconds): value = seconds
+            case .relative(let delta): value = (resumeSeconds ?? 0) + delta
+            }
             guard value.isFinite else { return true }
             let target = max(0, value)
             retireAbandonedResumeForUserSeek()
@@ -11717,7 +11728,15 @@ struct TVPlayerView: View {
             suppressedResumeFloor = nil
             currentTime = target; lastSaved = target
             if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
-            maybeResume()
+            // The five-second cutoff applies to automatic resume, not a viewer's seek.
+            if target > 0 && target <= 5 {
+                appliedResume = true
+                resumeIsMidPlayRecovery = false
+                pendingLibmpvResumeSeek = target
+                startLibmpvResumeWatchdog(target: target)
+            } else {
+                maybeResume()
+            }
             return true
         }
         let mountedOrigin = isAetherEngineActive
@@ -12876,6 +12895,8 @@ struct TVPlayerView: View {
         if !awaitingAccountResume || resume > 60 {
             resumeSeconds = resume
             resumeIsMidPlayRecovery = true   // maybeResume must honor the live play head near the end
+        } else if resume > (initialResumeLookup?.interruptedAt ?? 0) {
+            initialResumeLookup?.interruptedAt = resume
         }
         hasStartedPlaying = false
         guard midPlayRecoveryCount <= maxMidPlayRecoveries else {
@@ -16968,6 +16989,7 @@ struct TVPlayerView: View {
             switchingEpisode = false
             reconnecting = false
             // A search never turned the loading sign on, so only the player may turn it off.
+            refreshOutputDelay()
             resumeDeadLinkSearch()   // the pick had stopped it
         }
         episodeStart.restore(id, resume: true)
