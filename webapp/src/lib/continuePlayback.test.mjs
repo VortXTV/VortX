@@ -5,6 +5,46 @@ import { deferred } from "./auth-adoption.fixtures.mjs";
 import { FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 import { tick, movie, series, media, setup, paired, better, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
+for (const variant of ["same team", "missing language", "other English", "only another language", "recap first", "Details", "last matching language"]) {
+  test("the Home Up Next card follows the last release after a restart · " + variant, async t => {
+    const previous = await rememberPlay(t, series, namedRow(true, 1), "en");
+    const { options, url } = previous.plays[0];
+    assert.equal(options.nextAfterFinish?.(), "tt72:1:3");
+    previous.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+    assert.equal(previous.store.cwPosition("tt72:1:3"), 0);
+    assert.equal(previous.store.cwSource(series.type, series.id, "tt72:1:2"), undefined);
+    assert.equal(previous.store.cwSource(series.type, series.id, "tt72:1:3"), undefined, "no old file on the fast path");
+    const f = await setup(t, series, "tt72:1:3", false, null, null, previous.local);
+    const copy = (slot, team, stem = "Seaside.S01E03") => namedRow(true, slot, stem, "pack", "-" + team);
+    const alternate = copy(2, "Second");
+    if (variant !== "same team") alternate.description = alternate.description.replace("English", "Italian");
+    const wanted = copy(3, variant === "other English" ? "Other" : "Crew");
+    if (variant === "missing language") delete wanted.description;
+    f.streams = [alternate, wanted];
+    if (variant === "only another language") f.streams.pop();
+    if (variant === "recap first") f.streams.unshift(copy(4, "Crew", "Seaside.S01E03.Recap"));
+    if (variant === "last matching language") wanted.description = wanted.description.replace("English", "Italian");
+    if (variant === "Details") {
+      location.hash = "#/detail/series/" + series.id;
+      await f.detail.openDetail(f.host, f.addons, series.type, series.id);
+      const button = f.host.querySelector('[data-action="open-episode"]');
+      assert.equal(button?.getAttribute("data-video-id"), "tt72:1:3");
+      await f.detail.handleDetailClick(button);
+      await tick();
+      await f.detail.handleDetailClick(f.host.querySelector('[data-action="play-best"]'));
+      await tick();
+    } else await f.click();
+    if (variant === "only another language") assert.equal(f.plays.length, 0);
+    else {
+      assert.equal(f.plays[0]?.url, wanted.url);
+      assert.equal(f.plays[0].options.item.resumeId, "tt72:1:3");
+      assert.equal(f.plays[0].options.startSeconds ?? 0, 0);
+    }
+    assert.doesNotMatch(JSON.stringify([...f.local.values].filter(([k]) => k.startsWith("vortx.web.continue-next."))),
+      /Crew|media\.invalid|fixture\.invalid|English/);
+  });
+}
+
 test("a full Continue Watching shelf retains each six-part file choice through eviction", async t => {
   const f = await setup(t, movie);
   const item = i => ({ type:"movie", id:"tt" + (90000+i), name:"Film " + i });

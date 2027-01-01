@@ -2169,7 +2169,7 @@ export function statedAudio(stream: Stream, separateSubtitles = false, episodeFi
   return languages;
 }
 
-const voiceDecorators = /^[\s🌐🔈🔊🎧🗣\uFE0F]+|[\s🌐🔈🔊🎧🗣\uFE0F]+$/gu;
+const voiceDecorators = /^[\s🌐🌍🌎🌏🔈🔉🔊🎧🎙🗣\uFE0F]+|[\s🌐🌍🌎🌏🔈🔉🔊🎧🎙🗣\uFE0F]+$/gu;
 const resumeFlags = new Map([
   ["🇫🇷", "fr"], ["🇮🇹", "it"], ["🇩🇪", "de"], ["🇪🇸", "es"], ["🇯🇵", "ja"], ["🇵🇹", "pt"],
   ["🇧🇷", "pt"], ["🇰🇷", "ko"], ["🇷🇺", "ru"], ["🇨🇳", "zh"],

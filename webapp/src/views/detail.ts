@@ -1059,8 +1059,8 @@ function ordinaryResume(owner: DetailState) {
     (!episode || (!owner.ambiguousEpisodes?.has(episode.id) && episodeHasAired(episode)));
 }
 
-function resumeFile(owner: DetailState) {
-  return ordinaryResume(owner) && cwSource(owner.type, owner.id, owner.openEpisode?.id ?? owner.id);
+function resumeFile(owner: DetailState, follows?: (previous: string) => boolean) {
+  return ordinaryResume(owner) && cwSource(owner.type, owner.id, owner.openEpisode?.id ?? owner.id, follows);
 }
 
 // This check belongs to automatic Watch and Resume only. The manual
@@ -1097,10 +1097,17 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
     retried = false): Stream | undefined {
   const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
   const owner = state;
-  const key = resume && owner && !owner.streamsLoading && owner.listingCurrent?.() && allowAutomaticPlayback() && resumeFile(owner);
+  let after: Video | undefined;
+  const key = resume && owner && !owner.streamsLoading && owner.listingCurrent?.() && allowAutomaticPlayback() &&
+    resumeFile(owner, id => {
+      const previous = owner.meta?.videos?.find(video => video.id === id);
+      if (!previous || !owner.openEpisode || nextEpisode(previous) !== owner.openEpisode) return false;
+      after = previous;
+      return true;
+    });
   const evidence = key ? resumeEvidence(key) : undefined;
   let eligible = automaticGroups(groups, owner?.openEpisode);
-  if (key && owner && evidence) {
+  if (key && owner && evidence && !after) {
     const matched = matchingResumeFile(owner, owner.groups, key, owner.openEpisode, eligible, snapshot);
     if (matched) return matched;
   }
@@ -1146,7 +1153,7 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
           // A denial or hidden row never grants this fallback.
           const unavailable = retried && reply && temporaryListing(reply);
           const tier = resumeTier(key, group.base, row, owner.openEpisode, owner.meta.name, owner.meta.releaseInfo,
-            !strict, other && !missing && !unavailable, preferredAudio);
+            !strict, other && !missing && !unavailable, preferredAudio, after);
           if (tier === undefined || tier > best) continue;
           if (tier === 0) return row;
           best = tier;
@@ -1167,10 +1174,10 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
       const known = new Set<Stream>();
       eligible = eligible.map(group => ({ ...group, streams: group.streams.filter(row => {
         if (!resumeSource(row, owner.openEpisode, snapshot, owner.meta?.name)) return false;
-        if (!language) return true;
+        if (!language && !evidence.heard) return true;
         const spoken = resumeAudio(row);
         if (!spoken.size) return true;
-        if (!spoken.has(language)) return false;
+        if (evidence.heard ? ![...spoken].some(evidence.heard) : !spoken.has(language)) return false;
         known.add(row);
         return true;
       }) }));
@@ -5648,9 +5655,13 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       const key = renewed ?? playedFile(groupsAtPlay, row, episode ?? null, Date.now(), "resume", meta.name);
       const base = groupsAtPlay.find(group => group.streams.includes(renewed ? repairs.get(url)?.selected ?? stream : row))?.transportUrl;
       const picture = frame?.row === row && !frame.hls && frame.current() ? frame : undefined;
-      return key && base ? rememberProvider(key, base,
-        resumeRelease(row, episode ?? null, meta.name, meta.releaseInfo, heard?.row === row ? heard.language() : undefined),
-        playingFloor(resolutionOf(row), picture?.width ?? 0, picture?.height ?? 0)) : undefined;
+      if (!key || !base) return;
+      const language = heard?.row === row ? heard.language() : undefined;
+      const release = resumeRelease(row, episode ?? null, meta.name, meta.releaseInfo, language);
+      const stated = !release && !language ? resumeAudio(row) : undefined;
+      return rememberProvider(key, base, release,
+        playingFloor(resolutionOf(row), picture?.width ?? 0, picture?.height ?? 0),
+        language || (stated?.size === 1 ? [...stated][0] : undefined));
     } : undefined,
     onSourceOutcome: privatePlayback ? undefined : (url, outcome, activeAudio) => {
       if (!current() || token !== currentPlayToken()) return;

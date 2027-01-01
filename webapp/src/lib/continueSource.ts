@@ -14,13 +14,19 @@ const providerKey = (base: string) => canonicalJSONHashSync(base, "continue-sour
 
 // Keep the exact file and original installation independent of the optional
 // release comparison. No provider configuration or URL goes to storage.
-export function rememberProvider(file: string, base: string, release?: string, floor?: number | null): string {
-  return file + ":" + providerKey(base) + (release ? ":" + release : "") + (floor ? ":h" + floor : "");
+export function rememberProvider(file: string, base: string, release?: string, floor?: number | null, language?: string): string {
+  // A file-only key can still remember what was heard. The tag cannot
+  // double as an edition digest or authorize a different provider.
+  const preference = release || (language && floor ? "a" + mark("audio", language) : "");
+  return file + ":" + providerKey(base) + (preference ? ":" + preference : "") + (floor ? ":h" + floor : "");
 }
 
 export function resumeEvidence(key: string) {
   const height = /:h(\d{3,4})$/.exec(key);
-  return { floor: height ? +height[1] : 0, named: key.split(":")[2]?.length === 64 };
+  const tag = key.split(":")[2] ?? "";
+  const audio = /^a([0-9a-f]{64})$/.exec(tag)?.[1];
+  return { floor: height ? +height[1] : 0, named: tag.length === 64,
+    heard: audio ? (language: string) => mark("audio", language) === audio : undefined };
 }
 
 // Compare the year attached to the title. Premiere dates can differ by a
@@ -386,7 +392,7 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   const subject = [name, releaseYear, episode?.season, episode?.episode];
   const previous = resolver ? JSON.stringify([...subject, link.origin, service]) : undefined;
   return { key, file, copy, credit, size, resolver, pack, opaque: last !== file, subject: JSON.stringify(subject), previous,
-    catalogueTitle: name === catalogueName, releaseYear,
+    name, catalogueTitle: name === catalogueName, releaseYear,
     languages: purpose === "resume" ? resumeAudio(row) : statedAudio(row, true), unusual };
 }
 
@@ -464,13 +470,22 @@ export function listedResumeFiles(groups: StreamGroup[], episode: Video | null, 
   const owners = groups.filter(group => provider(group.transportUrl));
   if (!owners.length) return allowed;
   const addresses = new Map<string, Stream[]>();
-  const routes = new Map<string, string>();
+  const routes = new Map<string, string>(), members = new Map<string, string>();
   for (const group of groups) for (const row of group.streams) {
     const name = row.behaviorHints?.filename;
     if (name && row.url?.includes("/resolve/")) {
       const path = directPath(row, episode, title);
       const route = path && resolverRoute(path);
-      if (route) routes.set(name, (routes.get(name) ?? route) === route ? route : "");
+      if (route) {
+        // Different packs can number the same file differently. Inside a
+        // pack both selectors must agree. Never combine services or accounts.
+        const parts = route.split("/");
+        const account = parts.slice(0, 4).join("/");
+        const pack = JSON.stringify([name, parts[4]]);
+        const same = (routes.get(name) ?? account) === account && (members.get(pack) ?? route) === route;
+        routes.set(name, same ? account : "");
+        members.set(pack, route);
+      }
     }
     const address = row.url && canonicalAddress(row.url);
     if (address) {
@@ -534,7 +549,7 @@ function savedVariant(subject: string, release: DirectRelease, episode: Video | 
 }
 
 export function resumeTier(key: string, base: string, row: Stream, episode: Video | null, title: string, year?: string,
-    allowOtherAudio = true, anotherProvider = false, preferred = "") {
+    allowOtherAudio = true, anotherProvider = false, preferred = "", after?: Video) {
   const [, , edition, audio, team, subject, height] = key.split(":");
   const release = directRelease(row, episode, title, year, "resume");
   if (!edition || !release || release.unusual) return;
@@ -547,10 +562,13 @@ export function resumeTier(key: string, base: string, row: Stream, episode: Vide
   }
   // Older choices were bound to their installation. A current named
   // release can also lack a height before the decoder reports a picture.
-  const sameSubject = (origin?: string) => mark("title", release.subject, origin) === subject ||
+  // The row proved the new episode in directRelease. Compare its series
+  // with the saved subject at the completed episode's coordinates.
+  const identity = after ? JSON.stringify([release.name, release.releaseYear, after.season, after.episode]) : release.subject;
+  const sameSubject = (origin?: string) => mark("title", identity, origin) === subject ||
     !!release.previous && mark("title", release.previous, origin) === subject;
   const legacyBase = !height && !sameSubject() ? base : undefined;
-  if (!subject || !sameSubject(legacyBase) && (!height || anotherProvider || !savedVariant(subject, release, episode, title))) return;
+  if (!subject || !sameSubject(legacyBase) && (!height || anotherProvider || !savedVariant(subject, release, after ?? episode, title))) return;
   const exact = mark("edition", file, legacyBase) === edition;
   if (!height && !legacyBase && !exact) return;
   const sameTeam = !!release.credit && mark("credit", release.credit, legacyBase) === team;

@@ -143,7 +143,7 @@ async function rememberPlay(t, meta, row, language) {
   options.onSourceOutcome(url, { kind: "played", width: 1280, height: 720 },
     language && { language, current: () => true });
   const source = options.continueSource(url);
-  assert.match(source, /^[0-9a-f]{64}(?::[0-9a-f]{64}){1,5}(?::h\d{3,4})?$/);
+  assert.match(source, /^[0-9a-f]{64}:[0-9a-f]{64}(?:(?::[0-9a-f]{64}){4}|:a[0-9a-f]{64})?(?::h\d{3,4})?$/);
   f.store.recordProgress(options.item, 43, 120, options.continuity.current, source);
   assert.equal(f.store.cwSource(meta.type, meta.id, options.item.resumeId), source);
   return f;

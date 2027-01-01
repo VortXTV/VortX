@@ -739,6 +739,8 @@ export interface CWEntry extends MetaItem {
   nativeAccepted?: boolean;
   /** Local Home projection of a real finish, with no progress of its own. */
   upNextAfter?: string;
+  /** Opaque release preference for this local successor, never a playable address. */
+  upNextSource?: string;
 }
 
 export interface CWTombstone {
@@ -1298,7 +1300,7 @@ function progressOwner(key: string) {
   return { owner, revision };
 }
 
-const sourceChoice = /^[0-9a-f]{64}(?::[0-9a-f]{64}){0,2}$|^[0-9a-f]{64}:[0-9a-f]{64}(?:(?::[0-9a-f]{64}){4})?(?::h(?:2160|1440|1080|720|576|540|480|360|240))?$/;
+const sourceChoice = /^[0-9a-f]{64}(?::[0-9a-f]{64}){0,2}$|^[0-9a-f]{64}:[0-9a-f]{64}(?:(?::[0-9a-f]{64}){4}|:a[0-9a-f]{64}(?=:h))?(?::h(?:2160|1440|1080|720|576|540|480|360|240))?$/;
 function sourceMemory(key: string, create = false) {
   const viewer = progressOwner(key);
   if (!viewer) return;
@@ -1310,7 +1312,7 @@ function sourceMemory(key: string, create = false) {
   const files: Record<string, string> = JSON.parse(raw ?? "{}");
   const digest = /^[0-9a-f]{64}$/;
   // Retain older one-, two-, three- and six-digest preferences. A new
-  // height can follow the file and provider or the complete named release.
+  // height can follow the file and provider, tagged audio or a named release.
   if (!files || typeof files !== "object" || Array.isArray(files) ||
     Object.entries(files).some(([id, value]) => !digest.test(id) || typeof value !== "string" || !sourceChoice.test(value))) return;
   const stamp = (row: CWEntry) => canonicalJSONHashSync([row.type, row.id, row.resumeId, row.updatedAt,
@@ -1332,16 +1334,25 @@ function sourceMemory(key: string, create = false) {
   };
 }
 
-export function cwSource(type: string, id: string, resumeId: string): string | undefined {
+export function cwSource(type: string, id: string, resumeId: string, follows?: (previous: string) => boolean): string | undefined {
   try {
     const target = mediaTarget();
     if (!target || target.kids || hasWatchClockWarning()) return;
     const temporary = heldProgress(target);
-    if (temporary) return temporary.rows.find(({ row }) => row.type === type && row.id === id && row.resumeId === resumeId)?.file;
-    const files = sourceMemory(target.key(CW_KEY));
-    if (!files) return;
-    const row = continueWatching().find(entry => entry.type === type && entry.id === id && entry.resumeId === resumeId);
-    return row && row.position > 0 && row.duration > 0 && row.position < row.duration * 0.95 ? files.read(row) : undefined;
+    const held = temporary?.rows.find(({ row }) => row.type === type && row.id === id && row.resumeId === resumeId);
+    if (temporary && !held) return;
+    const files = temporary ? undefined : sourceMemory(target.key(CW_KEY));
+    if (!temporary && !files && !follows) return;
+    const row = held?.row ?? continueWatching().find(entry => entry.type === type && entry.id === id && entry.resumeId === resumeId);
+    // Only the release ranking pass can reuse a finished episode's choice.
+    // A playhead lookup or a fast exact-link retry must never see it.
+    if (row?.upNextAfter) {
+      const file = held?.file ?? row.upNextSource;
+      return typeof file === "string" && sourceChoice.test(file) && follows?.(row.upNextAfter) ? file : undefined;
+    }
+    if (held) return held.file;
+    if (row && row.position > 0 && row.duration > 0 && row.position < row.duration * 0.95)
+      return files?.read(row);
   } catch { return; }
 }
 
@@ -1374,7 +1385,8 @@ export function recordProgress(
       rows.unshift({ row: { ...title, resumeId, position, duration },
         file: source && sourceChoice.test(source) ? source : undefined });
     } else if (next && next !== resumeId && episodeAddress(id, next)) {
-      rows.unshift({ row: { ...title, resumeId: next, position: 0, duration: 0, upNextAfter: resumeId } });
+      rows.unshift({ row: { ...title, resumeId: next, position: 0, duration: 0, upNextAfter: resumeId },
+        file: source && sourceChoice.test(source) ? source : undefined });
     }
     temporary.rows = rows.slice(0, 40);
   }
@@ -1411,6 +1423,7 @@ export function recordProgress(
       nextCards(target, current, { id: item.id, next: canOffer ? {
         id: item.id, type: item.type, name: item.name, poster: item.poster, resumeId: next,
         position: 0, duration: 0, updatedAt: removal.removedAt, upNextAfter: resumeId,
+        upNextSource: source && sourceChoice.test(source) ? source : undefined,
       } : undefined });
     } catch { /* A retiring listing cannot veto a real finish. */ }
     // A file import never triggers this path. Only an actual end and explicit consent can add a completion.

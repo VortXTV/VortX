@@ -301,11 +301,16 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
       assert.equal(account.applySyncDoc(doc), true);
     }
     assert.equal(store.cwPosition(item.resumeId), 57);
-    store.recordProgress(item, 95, 100, start, undefined, () => "tt4478:1:2");
+    store.recordProgress(item, 95, 100, start, file, () => "tt4478:1:2");
     assert.equal(store.cwPosition(item.resumeId), 0);
     assert.equal(store.cwSource("series", item.id, item.resumeId), undefined);
     assert.equal(store.continueWatching()[0].upNextAfter, item.resumeId);
-    assert.equal(store.continueWatching()[0].resumeId, "tt4478:1:2");
+    const next = "tt4478:1:2";
+    assert.equal(store.continueWatching()[0].resumeId, next);
+    assert.equal(store.cwSource("series", item.id, next), undefined, "a new episode has no exact-link retry");
+    assert.equal(store.cwSource("series", item.id, next, previous => previous === next), undefined);
+    assert.equal(store.cwSource("series", item.id, next, previous => previous === item.resumeId), file);
+    assert.equal(JSON.stringify(store.webProgressEntries()).includes(file), false, "the release stays local");
     assert.equal(store.webProgressTombstones().length > 0, !offline);
     store.clearProgress(item.id);
     assert.deepEqual(store.continueWatching(), []);

@@ -622,12 +622,73 @@ for (const variant of ["dated file", "episode in folder", "episode in file", "ep
   });
 }
 
+for (const meta of [series, movie]) {
+  for (const prefix of ["🌍", "🌎", "🌏", "🔉", "🎙️"]) {
+    test("a decorated audio list keeps both choices on resume " + meta.type + " " + prefix, async t => {
+      const first = namedRow(meta === series, 1);
+      first.description = prefix + " English | Italian\n💬 Spanish";
+      const before = await rememberPlay(t, meta, first);
+      const f = await setup(t, meta, undefined, false, null, null, before.local);
+      const alternate = namedRow(meta === series, 2, undefined, "pack", "-Other");
+      alternate.description = "Audio: Italian";
+      const wanted = namedRow(meta === series, 3, undefined, "pack", "-Second");
+      f.streams = [alternate, wanted];
+      await f.click();
+      assert.equal(f.plays[0]?.url, wanted.url);
+    });
+  }
+  for (const [name, code] of [["Spanish","es"], ["Korean","ko"]]) for (const heard of [false,true]) {
+    test("a file-only choice remembers original audio " + [meta.type, name, heard], async t => {
+      const row = slot => {
+        const item = namedRow(meta === series, slot);
+        delete item.behaviorHints.filename;
+        item.description = "Audio: " + name;
+        return item;
+      };
+      const first = row(1);
+      if (heard) first.description += " | English";
+      const before = await rememberPlay(t, meta, first, heard ? code : undefined);
+      const f = await setup(t, meta, undefined, false, null, null, before.local);
+      const alternate = row(2);
+      alternate.description = "Audio: English";
+      const wanted = row(3);
+      f.streams = [alternate, wanted];
+      await f.click();
+      assert.equal(f.plays[0]?.url, wanted.url);
+      assert.equal(f.plays[0].options.startSeconds, 43);
+      const values = [...f.local.values].filter(([key]) => key.startsWith("vortx.web.continue-source."));
+      assert.doesNotMatch(JSON.stringify(values), /Crew|media\.invalid|Korean|Spanish|:ko:|:es:/);
+    });
+  }
+  for (const conflict of ["none", "account", "service", "same pack"]) {
+    test("two resolver packs can serve a named member " + meta.type + " " + conflict, async t => {
+      const row = (hash, index, account = "cfg", service = "realdebrid") => {
+        const item = namedRow(meta === series, 1, undefined, "provider|" + hash.repeat(40));
+        item.url = "https://media.invalid/resolve/" + service + "/" + account + "/" + hash.repeat(40) +
+          "/null/" + index + "/" + item.behaviorHints.filename;
+        return item;
+      };
+      const before = await rememberPlay(t, meta, row("a", 0));
+      const f = await setup(t, meta, undefined, false, null, null, before.local);
+      f.streams = [row("b", 1), row(conflict === "same pack" ? "b" : "c", 2,
+        conflict === "account" ? "other" : "cfg", conflict === "service" ? "torbox" : "realdebrid")];
+      await f.click();
+      if (conflict === "none") {
+        assert.ok(f.streams.some(r => r.url === f.plays[0]?.url));
+        assert.equal(f.plays[0].options.startSeconds, 43);
+      } else assert.equal(f.plays.length, 0);
+    });
+  }
+}
+
 test("Continue Watching accepts only complete old and current source choices", async t => {
   const f = await setup(t,movie);
   const source = n => Array.from({length:n},(_,i)=>String(i+1).repeat(64)).join(":");
   let index = 0;
   for (const [count,tag,valid] of [[1,"",true],[2,"",true],[3,"",true],[6,"",true],
     [2,":h720",true],[6,":h2160",true],[3,":h720",false],[4,"",false],[5,"",false],
+    [2,":a" + "f".repeat(64) + ":h720",true],[2,":a" + "f".repeat(63) + ":h720",false],
+    [2,":a" + "f".repeat(64),false],[6,":a" + "f".repeat(64) + ":h720",false],
     [6,":h-1",false],[6,":h999",false],[6,":h720:h1080",false]]) {
     const item = {...movie,id:"tt9" + ++index}, choice = source(count) + tag;
     f.store.recordProgress(item,43,120,()=>true,choice);

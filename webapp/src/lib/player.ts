@@ -3398,7 +3398,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     }
     completed = true;
     if (movieEnd && !offered && playedMovie(video)) movieEnd();
-    recordProgress(item, video.duration, video.duration, admitted, undefined, nextAfterFinish);
+    recordProgress(item, video.duration, video.duration, admitted, source?.(), nextAfterFinish);
     if (offered || !admitted()) return;
     offered = true;
     advanceAfterEnded(admitted);
@@ -3420,7 +3420,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     if (completed || !atCredits || video.ended || video.readyState < 2 || !settled() ||
         video.currentTime < video.duration * 0.95 || !admitted() || !canRecord() || storyAhead()) return;
     completed = true;
-    recordProgress(item, video.currentTime, video.duration, admitted, undefined, nextAfterFinish);
+    recordProgress(item, video.currentTime, video.duration, admitted, source?.(), nextAfterFinish);
   };
 }
 
