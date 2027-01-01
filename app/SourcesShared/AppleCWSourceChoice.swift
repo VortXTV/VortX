@@ -184,8 +184,11 @@ struct AppleCWSourceChoice: Sendable {
             }
             guard tier != .pinned, !waits else { continue }
             let foreign = rows.filter { permitsForeign($0.row) }
-            for step in Step.allCases {
-                let last = await first(in: foreign, step, language: 0) { choice, entry in
+            // A press takes every step as it comes. A copy keeps to the watched height among these files too.
+            for (step, _, atHeight) in isCopy ? order.filter({ $0.language == 0 }) : Step.allCases.map({ ($0, 0, false) })
+            where !atHeight || floor > 0 {
+                let rows = atHeight ? foreign.filter { isAtFloor($0.row) } : foreign
+                let last = await first(in: rows, step, language: 0) { choice, entry in
                     choice.standing(of: entry.row, largest: largest) == wanted
                 }
                 if let last { return last }
@@ -392,6 +395,17 @@ struct AppleCWSourceChoice: Sendable {
         } != false || CWInstalledSource.spellsSeries(row, as: saved, installation: "")
     }
 
+    /// Whether a file is a clip that comes with an episode. For a copy the add-on's text tells it when there is no file name.
+    private func isClip(_ row: CoreStream) -> Bool {
+        var named = row
+        if isCopy, row.behaviorHints?.filename == nil, let name = Self.episodeName(row) {
+            var text = LastStreamStore.Entry.SourceRow(row)
+            text.filename = name
+            named = text.stream(["url": "https://name.invalid/"]) ?? row
+        }
+        return StreamRanking.isEpisodeSupplement(named, watched: size > 0 ? size : .max)
+    }
+
     /// The file name, or the last line of the add-on's text that carries an episode number. A pack is named before its file.
     private static func episodeName(_ row: CoreStream) -> String? {
         row.behaviorHints?.filename ?? [row.name, row.description].compactMap { $0 }
@@ -418,17 +432,23 @@ struct AppleCWSourceChoice: Sendable {
         let before = name != nil ? [own] : [own, saved?.sourceRow?.name, saved?.sourceRow?.description]
         // "The Interview" has such a word of its own. Its trailer has another one, and a talk with the cast has it twice.
         let usual = Self.clipWords(in: (before + [title]).compactMap { $0 })
-        if Self.clipWords(in: text).contains(where: { $0.value > usual[$0.key, default: 0] }) { return .wrong }
+        let extra = Self.clipWords(in: text).filter { $0.value > usual[$0.key, default: 0] }
+        // A name can carry the title in two languages, and then its word stands there twice before the year. That goes
+        // last. "Interview - The Interview (2014)" has nothing but the title and is a clip after all.
+        if !extra.isEmpty {
+            let behind = Self.clipWords(in: text.flatMap { $0.split(whereSeparator: \.isNewline) }.map(Self.afterYear))
+            if extra.keys.contains(where: { usual[$0] == nil || behind[$0] != nil }) { return .wrong }
+        }
         if let name, name.lowercased() == own?.lowercased() { return .sure }
         let played = Self.film(own, [saved?.sourceRow?.name, saved?.sourceRow?.description], known: known)
         guard let film = Self.film(name, [row.name, row.description], known: known) else {
             // Nothing tells which film this is. That is usual where the watched row did not say it either.
-            return played == nil ? .sure : ProfileStore.activeIsKids() ? .wrong : .unsure
+            return played == nil ? .sure : .unsure
         }
         // A new edition names its own year after that of the film, and a remake can be from that very year.
         let isOtherYear = film.year.flatMap { year in played?.year.map { abs(year - $0) > 1 } } ?? false
         // The watched file can carry a translated title, so either one will do.
-        if !isOtherYear, film.title == known || film.title == played?.title { return .sure }
+        if !isOtherYear, film.title == known || film.title == played?.title { return extra.isEmpty ? .sure : .wrong }
         // Further words can be an edition. Without the title, which the watched file did have, it is another film. A name
         // that carries no year and no technical word is often no name at all, so it only goes last.
         let isOther = isOtherYear || film.isTold && played?.isTold == true
@@ -448,15 +468,27 @@ struct AppleCWSourceChoice: Sendable {
         }
     }
 
+    /// What a line says behind its year, or the whole line when it has none.
+    private static func afterYear(_ line: Substring) -> String {
+        let year = line.range(of: #"(?<![0-9])(?:19|20)[0-9]{2}(?![0-9p])"#, options: .regularExpression)
+        return String(year.map { line[$0.upperBound...] } ?? line)
+    }
+
     private typealias Film = (title: Set<String>, year: Int?, isTold: Bool, isRelease: Bool)
+
+    /// The name of a file in a line of text: without a space, with the year in brackets, or with a team at the end.
+    /// "Added 2024 1080p WEB-DL" has a year and a height too, but names nothing.
+    private static let releaseLine = #"^\S+$|[\[(](?:19|20)[0-9]{2}[\])]|-(?!(?i:dl|rip|ray)\b)[A-Za-z0-9]+(?:\.[a-z0-9]{2,4})?$"#
 
     /// The film that a file is named after. Without a file name it is the line of the add-on's text that has the title
     /// and tells the most, or one that reads like the name of a release.
     private static func film(_ name: String?, _ texts: [String?], known: Set<String>) -> Film? {
         if let name { return film(name, known: known) }
-        let lines = texts.compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }.map { film(String($0), known: known) }
-        let named = lines.filter { $0.title.isSuperset(of: known) }
-        return named.first(where: \.isRelease) ?? named.first { $0.year != nil } ?? named.first ?? lines.first(where: \.isRelease)
+        let lines = texts.compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }
+            .map { $0.trimmingCharacters(in: .whitespaces) }.map { (text: $0, film: film($0, known: known)) }
+        let named = lines.map(\.film).filter { $0.title.isSuperset(of: known) }
+        return named.first(where: \.isRelease) ?? named.first { $0.year != nil } ?? named.first
+            ?? lines.first { $0.film.isRelease && $0.text.range(of: releaseLine, options: .regularExpression) != nil }?.film
     }
 
     /// What stands before the first year or technical word, and that year. Words of the title are neither. Without any
@@ -491,7 +523,7 @@ struct AppleCWSourceChoice: Sendable {
     private func read(_ row: CoreStream) -> Standing {
         guard AppleCWCard.acceptsMedia(row, episode: episode) else { return .wrong }
         guard let episode else { return isCopy ? standing(ofFilm: row) : .sure }
-        if !namedLikeClip, StreamRanking.isEpisodeSupplement(row, watched: size > 0 ? size : .max) { return .wrong }
+        if !namedLikeClip, isClip(row) { return .wrong }
         guard count.continues(row, offersOwnNumber: { false },
                               startsSeason: { CWInstalledSource.isFiled($0, underSeason: $1) }) else { return .wrong }
         // "Example - 02" from the team that writes "Example S2 - 01" belongs to the first season.
