@@ -304,23 +304,26 @@ extension AppleCWCard {
     }
 
     /// The best link that plays at once: no torrent, no newsgroup post, no media server and nothing marked as not cached.
+    /// The remembered group leads. Another language comes last: only once the wait is over, and with something
+    /// remembered only from that group.
     static func readyLink(in groups: [CoreStreamSourceGroup], episode: AppleCWSeriesEpisode?, continuity: String? = nil,
-                          binge: String? = nil, floor: Int = 0, pin: ResolvedPin?, cached: Set<String>) -> CoreStream? {
-        let ready = groups.map { group in
-            CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
-                $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.mediaServerSelectionID == nil
-                    && StreamRanking.isCachedSource($0) && acceptsMedia($0, episode: episode)
-                    && meetsHistoryFloor($0, floor: floor, remembered: false)
-            })
-        }
-        let own = binge.map { release in
-            ready.map { group in
-                CoreStreamSourceGroup(id: group.id, addon: group.addon,
-                                      streams: group.streams.filter { $0.behaviorHints?.bingeGroup == release })
+                          remembers: Bool = false, binge: String? = nil, heard: String? = nil, floor: Int = 0, waits: Bool,
+                          pin: ResolvedPin?, cached: Set<String>) -> CoreStream? {
+        func best(own: Bool, foreign: Bool) -> CoreStream? {
+            let rows = groups.map { group in
+                CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
+                    $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.mediaServerSelectionID == nil
+                        && (!own || $0.behaviorHints?.bingeGroup == binge)
+                        && StreamRanking.isCachedSource($0) && acceptsMedia($0, episode: episode)
+                        && meetsHistoryFloor($0, floor: floor, remembered: false)
+                        && namesOnlyOtherLanguages($0, heard: heard) == foreign
+                })
             }
-        } ?? []
-        return StreamRanking.best(own, continuity: continuity, binge: binge, pin: pin, debridCachedHashes: cached)
-            ?? StreamRanking.best(ready, continuity: continuity, pin: pin, debridCachedHashes: cached)
+            return StreamRanking.best(rows, continuity: continuity, pin: pin, debridCachedHashes: cached)
+        }
+        if let link = (binge == nil ? nil : best(own: true, foreign: false)) ?? best(own: false, foreign: false) { return link }
+        guard !waits, binge != nil || !remembers else { return nil }
+        return best(own: binge != nil, foreign: true)
     }
 
     /// While add-ons are still silent, a file that names only other languages can wait for one in the viewer's language.
@@ -1298,6 +1301,13 @@ enum AppleCWSourceResolver {
         // Synced history may have no local release yet. Use the same admitted Watch
         // offer as the manual button, with a single shared budget for the entire press.
         guard ContinuousClock.now < deadline else { return nil }
+        // Waiting for a better language ends before the press does, also when no other add-on answers.
+        let lastCall = deadline - .milliseconds(1_500)
+        let wake = Task { @MainActor in
+            try? await Task.sleep(until: lastCall, clock: .continuous)
+            if !Task.isCancelled { list.selectionUpdates.published() }
+        }
+        defer { wake.cancel() }
         for await _ in list.selectionUpdates.observe(timeout: ContinuousClock.now.duration(to: deadline)) {
             guard stillCurrent(), owns(), admitted(), exactFrame() else { return nil }
             let receipt = list.playbackReceipt(pin: pin)
@@ -1343,10 +1353,12 @@ enum AppleCWSourceResolver {
             } else if partial, remembers {
                 // The watched add-on is gone or was never recorded, so no silent one is known to hold that release.
                 selected = AppleCWCard.readyLink(in: groups, episode: target.episode, continuity: saved?.qualityText,
-                                                 binge: choice.bingeGroup, floor: floor, pin: pin, cached: providers.hashes)
+                                                 remembers: true, binge: choice.bingeGroup, heard: choice.audioLanguage, floor: floor,
+                                                 waits: ContinuousClock.now < lastCall, pin: pin, cached: providers.hashes)
             } else if !remembers, let best = list.best, best.isTorrent, providers.evidence(for: best) == nil {
                 // No service holds this torrent and this press never starts one from other people's devices.
-                selected = AppleCWCard.readyLink(in: groups, episode: target.episode, pin: pin, cached: providers.hashes)
+                selected = AppleCWCard.readyLink(in: groups, episode: target.episode, waits: partial && ContinuousClock.now < lastCall,
+                                                 pin: pin, cached: providers.hashes)
             } else if let best = list.best, !AppleCWCard.acceptsMedia(best, episode: target.episode) {
                 // A dead or mislabeled winner cannot authorize a different installation,
                 // release, server edition or peer transfer. Try its playable direct siblings.
@@ -1367,9 +1379,8 @@ enum AppleCWSourceResolver {
             } else {
                 selected = list.best
             }
-            if partial, selectedOrigin == nil, selected.map({ AppleCWCard.namesOnlyOtherLanguages($0, heard: choice.audioLanguage) }) ?? true {
-                continue
-            }
+            if partial, selectedOrigin == nil, selected.map({ ContinuousClock.now < lastCall
+                && AppleCWCard.namesOnlyOtherLanguages($0, heard: choice.audioLanguage) }) ?? true { continue }
             if partial { VXProbe.log("cw-resume", "starting before every add-on answered, remembered=\(remembers)") }
             guard let proposed = selected,
                   let automatic = ServerEditionPlayback.shared.automatic(proposed, candidates: groups.flatMap(\.streams),

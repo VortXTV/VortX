@@ -1297,7 +1297,7 @@ enum AppleCWSelectionTests {
             let waiting = link("sig=wait&exp=4102444800", name: "[RD download] 2160p Uncached", file: "Example.S01E02.2160p.WEB-DL.mkv")
             let wrong = link("sig=wrong&exp=4102444800", name: "[RD+] 2160p", file: "Example.S01E03.2160p.WEB-DL.mkv")
             func first(_ rows: [CoreStream]) -> CoreStream? {
-                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, pin: nil, cached: [])
+                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, waits: true, pin: nil, cached: [])
             }
             check(first([peer, post, waiting, wrong, ready]) == ready, "a ready link of the right episode, whatever ranks above it")
             check(first([peer, post, waiting, wrong]) == nil, "nothing ready opens the sources")
@@ -1320,8 +1320,22 @@ enum AppleCWSelectionTests {
             // Something is remembered, but not which add-on it came from.
             let follows = stream(["url": "https://cdn.invalid/own.mkv", "name": "[RD+] 1080p",
                                   "behaviorHints": ["filename": "Example.S01E02.1080p.WEB-DL.mkv", "bingeGroup": "own"]])
-            func known(_ rows: [CoreStream], floor: Int = 0) -> CoreStream? {
-                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, binge: "own", floor: floor, pin: nil, cached: [])
+            func known(_ rows: [CoreStream], binge: String? = "own", floor: Int = 0, waits: Bool = true) -> CoreStream? {
+                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, remembers: true, binge: binge, heard: "en",
+                                      floor: floor, waits: waits, pin: nil, cached: [])
+            }
+            let dubbed = stream(["url": "https://cdn.invalid/dub.mkv", "name": "[RD+] 1080p",
+                                 "behaviorHints": ["filename": "Example.S01E02.1080p.WEB-DL.iTALiAN.mkv", "bingeGroup": "own"]])
+            check(known([dubbed, ready], waits: false) == ready, "another team in the heard language before the own team in another one")
+            check(known([dubbed, italian]) == nil && known([dubbed, italian], waits: false) == dubbed,
+                  "the own group in another language plays when nothing better came")
+            check(known([italian], waits: false) == nil && known([italian], binge: nil, waits: false) == nil,
+                  "another team in another language stays refused")
+            let only = [group(other, [peer, italian])]
+            TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                check(AppleCWCard.readyLink(in: only, episode: episode, waits: true, pin: nil, cached: []) == nil
+                    && AppleCWCard.readyLink(in: only, episode: episode, waits: false, pin: nil, cached: []) == italian,
+                      "with nothing remembered the only ready file plays at the end")
             }
             check(known([better, ready, follows]) == follows, "the remembered group comes before a better picture")
             check(known([better, ready]) == better, "without it the best ready link")

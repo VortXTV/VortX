@@ -45,7 +45,10 @@ assert "selectionUpdates.observe(timeout: ContinuousClock.now.duration(to: deadl
 # The list decides before the press ends. From an incomplete list only a ready link starts, the remembered group first.
 assert "SourceListModel(settlementMaximumWait: AppleCWCard.listWait(left: ContinuousClock.now.duration(to: deadline)))" in general
 assert general.index("!proof.release.isEmpty {") < general.index("} else if partial, remembers {") < general.index("AppleCWCard.readyLink(") < general.index("selected = list.best")
-assert general.index("if partial, selectedOrigin == nil, selected.map(") < general.index("guard let proposed = selected")
+assert general.index("if partial, selectedOrigin == nil, selected.map({ ContinuousClock.now < lastCall") < general.index("guard let proposed = selected")
+# No reply after the last one still ends the wait for a better language.
+assert "let lastCall = deadline - .milliseconds(1_500)" in general and "defer { wake.cancel() }" in general
+assert general.index("list.selectionUpdates.published()") < general.index("for await _ in list.selectionUpdates.observe(")
 assert "continueWatchingRequestID == nil" in tv.split("HomeHeroTrailerLayer(model: heroTrailer,", 1)[1].split(".trailerAutoplayCovered", 1)[0]
 assert "continueWatchingRequestID != nil || player != nil" in other
 assert "continueWatchingRequestID != nil || downloadPlayer != nil" in other
