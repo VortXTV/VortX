@@ -483,8 +483,8 @@ import Foundation
                          && watched.contains("debridResolved: curDebridRef != nil")
                          && watched.contains("servedByTorrentEngine: currentTorrentHash != nil")
                          && watched.contains("explicit: currentPickWasExplicit,")
-                         && watched.contains("decodedResolution: decoded")
-                         && watched.contains("labelResolution: label"),
+                         && watched.contains("decodedResolution: capped(decoded)")
+                         && watched.contains("labelResolution: capped(label)"),
                          "the class comes from the rendered file, and only the viewer's own pick may record P2P over instant")
         }
         precondition(player.contains("initialSourceAddon"))
