@@ -38,17 +38,21 @@ for host in TV Touch; do
         echo '        return (watched, lines)'
         echo '    }'
         if [[ "$host" == TV ]]; then
-            sed -n '/^    private func holdIssuedSeek(/,/^    }$/p' "$source" | sed 's/private //'
+            sed -n '/^    private func holdIssuedSeek(/,/^    }$/p; /^    private func maybeResume(/,/^    }$/p' "$source" | sed 's/private //'
             sed -n '/^    private var awaitingAccountResume:/,/^    }$/p; /^    private func bindInitialResume(/,/^    }$/p' "$source" | sed 's/private //'
             echo '    func answer(_ resumeSeconds: Double, lookup: UUID) {'
             echo '        let session = playbackSessionID, m = curMeta, viewer = playbackMutationTarget'
             echo '        defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }'
             sed -n '/^                        guard !leftPlayback, !Task.isCancelled, initialResumeLookup?.id == lookup/,/^                        maybeRouteToDefaultExternalPlayer()$/p' "$source"
             echo '    }'
-            # The bar, the restart and a watch party note their jump only there.
+            # A later failure on another link or episode gets its own wait for returning add-ons.
+        sed -n '/^    private func resetRuntimeForIssuedSourceSwitch(/,/^    }$/p' "$source" | grep -F 'awaitedFreshSources = false' >/dev/null
+        grep -B 1 '^        pendingAdvance = PendingEpisodeAdvance(' "$source" | grep -F 'awaitedFreshSources = false' >/dev/null
+        # The bar, the restart and a watch party note their jump only there.
             [[ $(grep -cE '^ +inFlightSeekTarget = (0|scrubTarget)( |$)' "$source") == 0 && $(grep -c 'holdIssuedSeek(at: ' "$source") == 4 ]]
         else
             echo '    func holdIssuedSeek(at target: Double) {}'
+            echo '    func maybeResume() {}'
             echo '    func bindInitialResume(to url: URL, live: Bool, continuing: Bool) {}'
             echo '    func answer(_ resumeSeconds: Double, lookup: UUID) {}'
             # An episode that resolves to the running one keeps the timer of a link that is still opening.
@@ -71,6 +75,12 @@ for host in TV Touch; do
         echo '        if !hasStartedPlaying {'
         sed -n '/^                    hasStartedPlaying = true$/,/^                    if isReplacingDeadLink, pendingLibmpvResumeSeek != nil/p' "$source"
         echo '            firstFrame()'
+        if [[ "$host" == TV ]]; then
+            echo '            guard let owner = coordinator.player?.activeLoadToken else { return }'
+            echo '            let event = (loadToken: owner, seconds: currentTime)'
+            echo '            let d = event.seconds'
+            sed -n '/^                    if let t = pendingLibmpvResumeSeek {$/,/^                    }$/p' "$source"
+        fi
         echo '        }'
         echo '    }'
         # The reload itself belongs to the engine. Its refusal of a one-use address is part of this ladder.

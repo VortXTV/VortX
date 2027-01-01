@@ -8348,28 +8348,28 @@ struct PlayerScreen: View {
             }
             var searched: [CoreStreamSourceGroup]?
             // Recheck once on withdrawal even if all the waits were used.
-            for left in (0 ..< max(1, polls)).reversed() {
+            pollsLoop: for left in (0 ..< max(1, polls)).reversed() {
                 if polls > 0 { try? await Task.sleep(for: .milliseconds(250)) }
                 guard isCurrent() else { return }
                 deadLinkSearch?.copyPolls = left
                 guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
-                if currentSourceGroups.contains(where: { !$0.streams.isEmpty }),
-                   hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
-                // One answer can replace another without changing the row count.
-                let groups = copyGroups
-                guard groups.contains(where: { !$0.streams.isEmpty }), groups != searched else { continue }
-                searched = groups
-                let copy = await closestCopy(in: groups)
-                guard isCurrent() else { return }
-                guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
-                guard let copy else { continue }
-                // Other add-ons may keep answering throughout the ranking.
-                guard copyGroups.contains(where: { $0.id == copy.base && $0.streams.contains(copy.row) }) else {
-                    searched = nil
-                    continue
+                // A reply can replace the last candidate during ranking. Give that new
+                // list one immediate look without extending the network polling window.
+                for _ in 0..<2 {
+                    if currentSourceGroups.contains(where: { !$0.streams.isEmpty }),
+                       hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
+                    let groups = copyGroups
+                    guard groups.contains(where: { !$0.streams.isEmpty }), groups != searched else { break }
+                    searched = groups
+                    let copy = await closestCopy(in: groups)
+                    guard isCurrent() else { return }
+                    guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break pollsLoop }
+                    guard let copy, copyGroups.contains(where: { $0.id == copy.base && $0.streams.contains(copy.row) })
+                    else { continue }
+                    if permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
+                       hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
+                    break
                 }
-                if permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
-                   hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
             }
             guard isCurrent() else { return }
             reconnecting = false; deadLinkSearch = nil
@@ -18921,6 +18921,7 @@ struct PlayerScreen: View {
                                      core: core, revision: audioDelayRevision), choice.save() else { return }
                 audioDelayRevision &+= 1
                 if choice.clears { coordinator.audioDelay.restoreDefault() }
+                else { coordinator.audioDelay.didSave(edit.seconds) }
                 refreshPlayerSound()
             }
         }
@@ -20047,9 +20048,10 @@ struct PlayerScreen: View {
                          core: core, revision: audioDelayRevision) else { return }
         audioDelayRevision &+= 1
         if !effectivelyLive, privatePlayback == nil, !isTrailer {
-            coordinator.audioDelay.observeOutput(PlayerOutputDelay.currentKey())
+            let output = PlayerOutputDelay(profile: soundProfile?.outputDelaySlot)
+            coordinator.audioDelay.observeOutput(output?.slot)
             coordinator.audioDelay.adjusted(edit.requestedSeconds(step), session: playbackSessionID,
-                                            load: coordinator.player?.activeLoadToken)
+                                            load: coordinator.player?.activeLoadToken, overSaved: output?.seconds != nil)
         }
         rememberStation(.delay(edit.requestedSeconds(step)))
     }

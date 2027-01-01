@@ -1925,7 +1925,7 @@ struct TVPlayerView: View {
                         let step = initialResumeLookup?.step ?? 0
                         // With no saved spot the picture can already be moving. Apply the remote
                         // presses from there, including a rewind all the way to the beginning.
-                        let relative = resumeSeconds == 0 && hasStartedPlaying && step != 0
+                        let relative = resumeSeconds == 0 && ((hasStartedPlaying && step != 0) || isReplacingDeadLink)
                         let requested = (relative ? currentTime : resumeSeconds) + step
                         let target = requested.isFinite ? max(0, requested) : 0
                         self.resumeSeconds = target
@@ -5257,6 +5257,7 @@ struct TVPlayerView: View {
                                      core: core, revision: audioDelayRevision), choice.save() else { return }
                 audioDelayRevision &+= 1
                 if choice.clears { coordinator.audioDelay.restoreDefault() }
+                else { coordinator.audioDelay.didSave(edit.seconds) }
                 refreshPlayerSound()
             }
         }
@@ -7581,6 +7582,7 @@ struct TVPlayerView: View {
         localNNTPStallRecovery = .init()
         localNNTPShortResume = nil
         sourceHops = 0; exhaustedURLs = []
+        awaitedFreshSources = false
         nativeDebridFreshLinkRecovery.reset()
         if userInitiated {
             directSourceRefresh = .init(); watchedFile = nil
@@ -8278,9 +8280,10 @@ struct TVPlayerView: View {
                          core: core, revision: audioDelayRevision) else { return }
         audioDelayRevision &+= 1
         if !isCurrentLiveStream, privatePlayback == nil, !isTrailer {
-            coordinator.audioDelay.observeOutput(PlayerOutputDelay.currentKey())
+            let output = PlayerOutputDelay(profile: soundProfile?.outputDelaySlot)
+            coordinator.audioDelay.observeOutput(output?.slot)
             coordinator.audioDelay.adjusted(edit.requestedSeconds(step), session: playbackSessionID,
-                                            load: coordinator.player?.activeLoadToken)
+                                            load: coordinator.player?.activeLoadToken, overSaved: output?.seconds != nil)
         }
         rememberStation(.delay(edit.requestedSeconds(step)))
     }
@@ -11500,7 +11503,7 @@ struct TVPlayerView: View {
         guard let armedToken = coordinator.player?.activeLoadToken else { return }
         libmpvResumeWatchdog = Task { @MainActor in
             guard await waitForPlaybackTime(libmpvResumeWatchdogSeconds) else { return }
-            guard !Task.isCancelled, !hasStartedPlaying, !loadFailed,
+            guard !Task.isCancelled, !hasStartedPlaying, !loadFailed, !isReplacingDeadLink,
                   let currentTarget = pendingLibmpvResumeSeek,
                   coordinator.player?.activeLoadToken == armedToken else { return }
             if isTrailer { stopTrailerResume(target: currentTarget, owner: armedToken); return }
@@ -11528,7 +11531,7 @@ struct TVPlayerView: View {
                     "libmpv cold-resume no-frame -> one no-hold startup nudge; waiting 4s before source hop"
                 )
                 guard await waitForPlaybackTime(4) else { return }
-                guard !Task.isCancelled, !hasStartedPlaying, !loadFailed,
+                guard !Task.isCancelled, !hasStartedPlaying, !loadFailed, !isReplacingDeadLink,
                       coordinator.player?.activeLoadToken == armedToken else { return }
                 if TVLibMPVStartupNudgePolicy.decision(
                     recoveryRecorded: directAVNoFrameRecovery != nil,
@@ -12760,6 +12763,7 @@ struct TVPlayerView: View {
         directAVNoFrameRecovery = nil
         hasStartedPlaying = false; buffering = true; reconnecting = true
         autoRetryTask?.cancel()
+        libmpvResumeWatchdog?.cancel()
         deadLinkSearch = .init(load: load, reason: reason, timedOut: timedOut)
         DiagnosticsLog.log("player", "looking up a fresh link for the mounted release")
         autoRetryTask = Task { @MainActor in
@@ -12842,8 +12846,10 @@ struct TVPlayerView: View {
         // The failed file takes its track list with it.
         pendingAudioReapply = pendingAudioReapply ?? captureSelectedAudioChoice()
         if userPickedSubtitle { pendingSubtitleReapply = pendingSubtitleReapply ?? captureSubtitleChoice() }
-        resumeSeconds = resume
-        resumeIsMidPlayRecovery = true   // a live play head, not a stored offset: maybeResume must honor it near the end
+        if !awaitingAccountResume {
+            resumeSeconds = resume
+            resumeIsMidPlayRecovery = true   // maybeResume must honor the live play head near the end
+        }
         hasStartedPlaying = false
         guard midPlayRecoveryCount <= maxMidPlayRecoveries else {
             DiagnosticsLog.log(
@@ -12919,6 +12925,7 @@ struct TVPlayerView: View {
         let waitGeneration = sourceSwitchGeneration
         let waitEpisode = episodeSwitchGeneration
         let waitMedia = coordinator.player?.activeLoadToken
+        libmpvResumeWatchdog?.cancel()
         deadLinkSearch = waitMedia.map { .init(load: $0, isParked: isRunning, isSlow: isSlow, copyPolls: polls) }
         if isRunning {
             if let mpv = coordinator.player as? MPVMetalViewController, let waitMedia { mpv.parkAfterTerminalFailure(owner: waitMedia) }
@@ -12933,28 +12940,28 @@ struct TVPlayerView: View {
             }
             var searched: [CoreStreamSourceGroup]?
             // Recheck once on withdrawal even if all the waits were used.
-            for left in (0 ..< max(1, polls)).reversed() {
+            pollsLoop: for left in (0 ..< max(1, polls)).reversed() {
                 if polls > 0 { try? await Task.sleep(for: .milliseconds(250)) }
                 guard isCurrent() else { return }
                 deadLinkSearch?.copyPolls = left
                 guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
-                if currentSourceGroups.contains(where: { !$0.streams.isEmpty }),
-                   hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
-                // One answer can replace another without changing the row count.
-                let groups = copyGroups
-                guard groups.contains(where: { !$0.streams.isEmpty }), groups != searched else { continue }
-                searched = groups
-                let copy = await closestCopy(in: groups)
-                guard isCurrent() else { return }
-                guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
-                guard let copy else { continue }
-                // Other add-ons may keep answering throughout the ranking.
-                guard copyGroups.contains(where: { $0.id == copy.base && $0.streams.contains(copy.row) }) else {
-                    searched = nil
-                    continue
+                // A reply can replace the last candidate during ranking. Give that new
+                // list one immediate look without extending the network polling window.
+                for _ in 0..<2 {
+                    if currentSourceGroups.contains(where: { !$0.streams.isEmpty }),
+                       hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
+                    let groups = copyGroups
+                    guard groups.contains(where: { !$0.streams.isEmpty }), groups != searched else { break }
+                    searched = groups
+                    let copy = await closestCopy(in: groups)
+                    guard isCurrent() else { return }
+                    guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break pollsLoop }
+                    guard let copy, copyGroups.contains(where: { $0.id == copy.base && $0.streams.contains(copy.row) })
+                    else { continue }
+                    if permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
+                       hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
+                    break
                 }
-                if permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
-                   hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
             }
             guard isCurrent() else { return }
             reconnecting = false; deadLinkSearch = nil
@@ -16914,6 +16921,10 @@ struct TVPlayerView: View {
               let owner = coordinator.player?.activeLoadToken, owner == committedLoadToken,
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
         withAnimation { showOptions = false }
+        // A search ran its own clock. Restore the pause of the file the viewer kept.
+        let paused = hasStartedPlaying ? isPaused
+            : (coordinator.player as? MPVMetalViewController)?.requestedPauseIntent ?? playbackDeadlineClock.isPaused
+        playbackDeadlineClock.setPaused(paused, now: ProcessInfo.processInfo.systemUptime)
         clearPendingManualEpisodeNavigation(reason: "keeping current episode")
         _ = nextSourceJoin?.withdraw()
         if pendingAdvance != nil {
@@ -17185,6 +17196,7 @@ struct TVPlayerView: View {
         // forever. The advance is parked in `pendingAdvance` and published atomically at the incoming
         // file's first frame (timePos handler); until then every surface keeps naming the OUTGOING
         // episode, which is what is actually rendering, and the spinner line says what is loading.
+        awaitedFreshSources = false
         pendingAdvance = PendingEpisodeAdvance(
             meta: newMeta,
             retryVideo: v,
@@ -19056,7 +19068,6 @@ struct TVPlayerView: View {
     /// No-op for live: a live stream's "position" is just elapsed buffer wall-clock, so seeking into a
     /// stored offset is meaningless (and would jump into the past). Mirrors PlayerScreen's live guard.
     private func maybeResume() {
-        guard !isReplacingDeadLink || hasStartedPlaying else { return }
         guard !isCurrentLiveStream else { return }
         var duration = self.duration
         if let owner = recoveryPauseOwner, recoveryPauseIntent,
@@ -19192,7 +19203,8 @@ struct TVPlayerView: View {
             armPostFrameResumeSeekWatchdog(target: target, owner: owner)
         } else {
             pendingLibmpvResumeSeek = target
-            startLibmpvResumeWatchdog(target: target)
+            // The search already owns the deadline. Keep the seek if this file wins the race.
+            if !isReplacingDeadLink { startLibmpvResumeWatchdog(target: target) }
         }
         currentTime = target
         lastSaved = target

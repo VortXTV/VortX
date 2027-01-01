@@ -60,6 +60,11 @@ typealias PlaybackMutationTarget = Target
 @MainActor class Engine: PlayerEngine {
     var activeLoadToken: PlayerLoadToken?, stopped = false, audioDelay = 0.0
     func pause() { stopped = true }
+    var sought: [Double] = []
+    var diagnosticLane: String { "libmpv" }
+    func seekForResume(to target: Double) { sought.append(target) }
+    func seek(to target: Double) { sought.append(target) }
+    func ownsEditionResumeOrigin(seconds: Double) -> Bool { false }
     func setAudioDelay(_ seconds: Double) { audioDelay = seconds }
 }
 @MainActor final class MPVMetalViewController: Engine {
@@ -67,8 +72,24 @@ typealias PlaybackMutationTarget = Target
         activeLoadToken == load ? (1, 1, audioDelay) : nil
     }
     var parked: PlayerLoadToken?, requestedPauseIntent: Bool? = false
+    func seekForTrailerResume(to target: Double) { fatalError("unexpected trailer") }
+    func durationForPausedRecovery(owner: PlayerLoadToken) -> Double? { nil }
+    func seekForPausedRecovery(to target: Double, owner: PlayerLoadToken) -> Bool { false }
     func parkAfterTerminalFailure(owner: PlayerLoadToken) { stopped = true; parked = owner }
     func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) { stopped = true; parked = activeLoadToken }
+}
+// The TV ladder uses a direct libmpv link. Other resume lanes must stay idle.
+@MainActor final class AVPlayerEngineController: Engine { var achievedRemuxTimelineOriginSeconds: Double? { nil } }
+enum TVLocalNNTPShortResumePolicy {
+    static func admits(target: Double, duration: Double, ownedTarget: Double?, ownerMatches: Bool) -> Bool { false }
+}
+enum RemuxResumePolicy {
+    enum Action { case satisfied, hidePreroll, unreachable }
+    static func preStartSeek(target: Double, origin: Double) -> Action { fatalError("unexpected remux") }
+}
+enum DeferredResumeSeekReconciliationPolicy {
+    static func floorAfterAutomaticResume(currentFloor: Double?, abandonment: Int?, currentOwner: PlayerLoadToken?,
+        proposedFloor: Double?, retirement: Int?, currentMedia: Int?) -> Double? { fatalError("unexpected remux") }
 }
 @MainActor struct Coordinator { var player: Engine? = MPVMetalViewController() }
 struct SeekEOFRecoveryExhaustion { var target = 1200.0, duration = 2400.0 }
@@ -129,9 +150,19 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     var abandonedAt: Double?, inFlightSeekIssuedAt = 0.0
     var initialResumeLookup: (id: UUID, step: Double, route: URL?)?
     var playbackSessionID = UUID(), appliedInitialResume = false
-    var sought: [Double] = [], startedTimeout = 0
-    func issueSeek(to target: Double, reason: String) { sought.append(target) }
-    func maybeResume() { if let resumeSeconds { sought.append(resumeSeconds) } }
+    var sought: [Double] { coordinator.player?.sought ?? [] }
+    var startedTimeout = 0, recoveryPauseTarget = 0.0, recoveryPauseIntent = false
+    var recoveryPauseOwner: PlayerLoadToken?, localNNTPShortResume: (owner: PlayerLoadToken, target: Double)?
+    var retiredResumePersistenceFloor: Int?, permitsDecoderResumeSeek = true
+    func issueSeek(to target: Double, reason: String) { coordinator.player?.seek(to: target) }
+    func armPostFrameResumeSeekWatchdog(target: Double, owner: PlayerLoadToken) {}
+    var libmpvResumeWatchdog: Task<Void, Never>?
+    var resumeTimers = 0
+    func startLibmpvResumeWatchdog(target: Double) { resumeTimers += 1 }
+    func resumeMediaIdentity(for owner: PlayerLoadToken?) -> Int? { nil }
+    func confirmedRawPosition(owner: PlayerLoadToken) -> Double { currentTime }
+    func reconcileUnavailableResume(target: Double, actualPosition: Double, owner: PlayerLoadToken) { fatalError("unexpected unavailable resume") }
+    func showEngineNote(_ message: String) {}
     func maybeRouteToDefaultExternalPlayer() {}
     func retireAbandonedResumeForUserSeek() { abandonedAt = nil }
     /// A picked source or a live channel whose openings hang, `hangs` times.
@@ -193,7 +224,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         looked += 1; measured.append((watchedFile?.row.url).flatMap { URL(string: $0)?.lastPathComponent } ?? "-")
         try? await Task.sleep(for: .milliseconds(rankingDelay))
         let change = afterRanking; afterRanking = nil; change?()
-        for group in groups {
+        for group in groups where group.id == (curMeta?.episode == nil ? "movie" : "addon") {
             for row in group.streams {
                 if let link = row.url, let url = URL(string: link), !exhaustedURLs.contains(url), url != curURL {
                     return (row, group.id)
@@ -257,6 +288,19 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             q.afterRanking = { q.looser = [c] }
             _ = q.awaitCopy(); await settle(q)
             check(q.opened == ["C.mkv"], "a withdrawn copy never opens")
+            for first in [a, b] {
+                let last = playing(looser: [first], alive: [c])
+                last.afterRanking = { last.looser = [c] }
+                _ = last.awaitCopy(remainingPolls: 1); await settle(last)
+                check(last.opened == ["C.mkv"] && last.looked == 2, "the last poll reranks a changed list without sleeping")
+            }
+            let changing = playing(looser: [b], alive: [b, c])
+            changing.afterRanking = {
+                changing.looser = [c]
+                changing.afterRanking = { changing.looser = [b] }
+            }
+            _ = changing.awaitCopy(remainingPolls: 0); await settle(changing)
+            check(changing.loadFailed && changing.opened.isEmpty && changing.looked == 2, "reranking is bounded even on the last poll")
             let r = playing(looser: [b], alive: [b])
             r.afterRanking = { BadSourceAutoRetrySetting.on = false }
             _ = r.awaitCopy(); await settle(r)
@@ -287,6 +331,15 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             _ = veto.awaitCopy(); await settle(veto)
             check(veto.opened.isEmpty && veto.loadFailed, "a rejected copy never opens")
         }
+        for paused in [true, false] {
+            let p = playing()
+            p.isPaused = paused
+            p.playbackDeadlineClock.isPaused = paused
+            p.beginEpisodeSearchClock()
+            p.pendingAdvance = Pending()
+            check(p.keepMountedEpisode("running") && p.playbackDeadlineClock.isPaused == paused,
+                  "withdrawing a normal episode search restores the mounted clock, paused=\(paused)")
+        }
         do {
             let p = playing(alive: [b]); p.awaitedFreshSources = false
             p.playbackDeadlineClock.isPaused = true
@@ -306,7 +359,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
                 (nil, [b], [], b), (nil, [], [c], c)] as [(String?, [String], [String], String)] {
             let p = playing(answers: [answer], copies: exact, looser: closest, alive: [destination])
             p.audioDelay.observeOutput("speaker")
-            p.audioDelay.adjusted(0.3, session: p.playbackSessionID.uuidString, load: p.coordinator.player?.activeLoadToken)
+            p.audioDelay.adjusted(0.3, session: p.playbackSessionID.uuidString, load: p.coordinator.player?.activeLoadToken, overSaved: false)
             p.fail(answer == nil ? refused : dead)
             await settle(p)
             check(p.hasStartedPlaying && p.curURL?.absoluteString == destination &&
@@ -505,6 +558,44 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             let r = playing(answers: [nil]); r.hasStartedPlaying = false; r.resumeSeconds = nil; r.initialResumeLookup = (UUID(), 0, r.curURL); r.hasLookup = false; r.handleLoadFailure(dead)
             check(r.jump(.relative(10)) && r.initialResumeLookup?.step == 10 && r.resumeSeconds == nil, "ten seconds on wait for the account's answer")
             check(r.jump(.absolute(900)) && r.resumeSeconds == 900 && r.initialResumeLookup == nil, "another place does not"); r.autoRetryTask?.cancel()
+            // The slow original can still deliver duration, then a first picture, while either search is running.
+            for lookup in [false, true] {
+                let slow = Player(), token = PlayerLoadToken()
+                slow.curURL = URL(string: a); slow.curSourceStream = .init(url: a); slow.coordinator.player?.activeLoadToken = token
+                slow.duration = 0; slow.resumeSeconds = 600; slow.hasLookup = lookup
+                let timer = Task { @MainActor in }
+                slow.libmpvResumeWatchdog = timer
+                slow.handleStartTimeout()
+                check(timer.isCancelled, "the search owns the deadline instead of the old resume timer")
+                check(slow.isReplacingDeadLink && (slow.deadLinkSearch?.copyPolls == nil) == lookup, "the search started, lookup=\(lookup)")
+                slow.duration = 2400; slow.maybeResume()
+                check(slow.resumeTimers == 0, "a late duration does not start a competing resume timer")
+                check(slow.pendingLibmpvResumeSeek == 600 && slow.sought.isEmpty, "duration defers the saved spot until a picture")
+                slow.tick(); slow.tick()
+                check(slow.appliedResume && slow.pendingLibmpvResumeSeek == nil && slow.sought == [600] &&
+                      slow.coordinator.player?.activeLoadToken == token && slow.opened.isEmpty,
+                      "the slow original resumes exactly once, lookup=\(lookup): \(slow.sought)")
+                slow.autoRetryTask?.cancel()
+            }
+            do {
+                let key = UUID(), early = playing(minutes: 4.0 / 60, answers: [fresh], alive: [fresh])
+                early.currentTime = 4; early.initialResumeLookup = (key, 0, early.curURL)
+                early.fail(dead)
+                check(early.midPlayRecoveryCount == 1 && early.resumeSeconds == nil, "a 404 four seconds in keeps the pending account lookup")
+                check(early.jump(.relative(10)) && early.initialResumeLookup?.step == 10, "the step still belongs to the account answer")
+                await settle(early)
+                early.answer(1800, lookup: key)
+                check(early.opened == ["Fresh.mkv"] && early.sought == [1810], "the replacement receives the saved spot plus the step: \(early.sought)")
+            }
+            for step in [0.0, 10.0, -10.0] {
+                let key = UUID(), late = playing(minutes: 20.0 / 60, answers: [fresh], alive: [fresh])
+                late.currentTime = 20; late.initialResumeLookup = (key, step, late.curURL)
+                late.fail(dead)
+                late.answer(0, lookup: key)
+                check(late.sought.isEmpty && late.resumeSeconds == 20 + step, "an empty account answer keeps the picture at 20 s plus the step \(step)")
+                await settle(late)
+                check(late.opened == ["Fresh.mkv"] && at(late) == 20 + step, "the replacement after an empty answer opens at \(20 + step), got \(at(late))")
+            }
             for freshAddress in [false, true] {
                 for late in [false, true] {
                     let key = UUID(), z = playing(answers: [freshAddress ? fresh : nil], looser: [b], alive: [b, fresh])
