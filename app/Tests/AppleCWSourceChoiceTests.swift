@@ -261,6 +261,14 @@ enum AppleCWSourceChoiceTests {
             if standing < 2 { check(film(told, [row, fine]) == fine && film(told, [fine, row]) == fine, "the watched film before text \(words.debugDescription)") }
         }
         check(film(text("BluRay x265", "1"), [text("WEB-DL x264", "2")]) != nil, "texts that never name the film")
+        for words in ["Added 2024 1080p WEB-DL", "Added 2024 1080p\n4 GB", "Seeds 1950 1080p WEB"] {
+            check(film(told, [text(words, "2")]) != nil && film(told, [text(words, "2"), fine]) == fine, "a line with a date is no other film: \(words.debugDescription)")
+        }
+        check(film(told, [text("Different.Movie.2004.1080p.BluRay.x264-SPARKS", "2")]) == nil && film(told, [text("📄 Different Movie 2004 1080p BluRay x264-SPARKS", "2")]) == nil, "the name of another release is one")
+        let twice = at("one", "L'Interview.qui.tue.The.Interview.2014.MULTi.1080p.BluRay.x264-LOST.mkv", group: "a", size: 10 * giga)
+        check(film(chat, [twice], titled: "The Interview") == twice && film(chat, [twice, again], titled: "The Interview") == again, "the title in two languages is no clip, and goes last")
+        let inFront = at("one", "Interview - The Interview (2014) 1080p.mkv", group: "a", size: 10 * giga)
+        check(film(chat, [inFront, chatted], titled: "The Interview") == chatted && film(chat, [inFront], titled: "The Interview") == nil, "a clip in front of the title")
         check(film(told, [at("one", "Example.2019.1080p.BluRay.x264-NTb.mkv", group: "a")]) == nil && film(told, [at("one", "Example.1999.1080p.BluRay.x264-NTb.mkv", group: "a")]) != nil, "a file name against the text of the watched row")
 
         // The same for an episode. Another show can have the same number.
@@ -275,6 +283,11 @@ enum AppleCWSourceChoiceTests {
             check(series(seen, [at("one", "Different.Show.S01E02.1080p.WEB-DL.H.264-NTb.mkv")]) == nil, "a file name of another show: \(form.debugDescription)")
         }
         check(series(text("1080p WEB-DL", "1"), [text("1080p WEB-DL x265", "2")]) != nil, "texts that never name the show")
+        for words in ["Example.S01E02.Featurette.1080p.WEB-DL.H.264-NTb", "Example S01E02 Behind the Scenes 1080p", "Example Season 1 Pack\nExample.S01E02.Deleted.Scenes.1080p.mkv"] {
+            let seen = text("Example.S01E02.1080p.WEB-DL.H.264-NTb", "1"), good = text("Example.S01E02.1080p.WEB-DL.H.264-FLUX", "good"), clip = text(words, "clip")
+            check(series(seen, [clip]) == nil && series(seen, [clip, good]) == good && series(seen, [good, clip]) == good, "a clip that only the text names: \(words.debugDescription)")
+        }
+        check(series(text("Example.S01E02.1080p.WEB-DL.H.264-NTb", "1"), [text("Example S01E02 1080p WEB-DL\n+ Extras and Featurettes", "2")]) != nil, "a pack with extras is no clip")
         check(series(text("Example.S01E02.1080p.WEB-DL.H.264-NTb", "1"), [text("1080p WEB-DL x265", "2")]) != nil, "a text that says nothing is no other show")
 
         // A short name of a service that is not known otherwise. Nobody says that the service already has the file.
@@ -319,6 +332,15 @@ enum AppleCWSourceChoiceTests {
                 let bigger = at("one", "\(name).2160p.WEB-DL.H.265-NTb.mkv", group: groups[0], label: "[RD+] 2160p", size: 7 * giga)
                 check(pick(seen, [equal, bigger]) == bigger, "\(name): the watched team before another one, as everywhere")
             }
+            // Nobody knows what was heard, and every file is labelled with a language the viewer does not prefer.
+            for label in ["FRENCH", "GERMAN", "iTALiAN"] {
+                let seen = at("seen", "\(name).\(label).1080p.WEB-DL.H.264-NTb.mkv", group: "a", size: 3 * giga)
+                let equal = at("equal", "\(name).\(label).1080p.WEB-DL.H.264-FLUX.mkv", group: "b", size: 3 * giga)
+                let huge = at("huge", "\(name).\(label).2160p.UHD.BluRay.REMUX.HEVC-XYZ.mkv", group: "c", label: "[RD+] 4k", size: 60 * giga)
+                func unheard(_ rows: [CoreStream]) -> CoreStream? { kind ? film(seen, rows, heard: nil) : series(seen, rows, heard: nil) }
+                check(unheard([huge, equal]) == equal && unheard([equal, huge]) == equal, "\(name).\(label): the watched height when the language was never known")
+                check(unheard([huge]) == huge, "\(name).\(label): the larger one when nothing else is there")
+            }
             // Some add-ons write the height only into their own text.
             func told(_ text: String, _ path: String, _ file: String? = nil) -> CoreStream {
                 var hints: [String: Any] = ["bingeGroup": path]; hints["filename"] = file
@@ -362,6 +384,10 @@ enum AppleCWSourceChoiceTests {
         check(series(show, [stranger, moved]) == moved, "a child goes on with the watched file from another host")
         check(series(show, [stranger]) == nil, "but not with another team from there")
         check(series(show, [right]) == right, "another team from the same host")
+        let named = at("one", "Example.1999.1080p.BluRay.x264-NTb.mkv", group: "a")
+        func silent(_ text: String) -> CoreStream { stream(["name": "[RD+] 1080p", "description": text, "url": "https://one.invalid/silent", "behaviorHints": ["bingeGroup": "a"]]) }
+        check(film(named, [silent("BluRay 1080p x264\n10 GB")]) != nil, "a child goes on with a copy whose text says nothing")
+        check(film(named, [silent("Different Movie (2019) (1080p BluRay x265)")]) == nil && film(named, [silent("Example 2 (1999) (1080p BluRay x265)")]) == nil, "but never with another film")
         check(series(show, [wrong]) == nil && series(foreign, [wrong]) == nil, "never another show for a child")
         check(series(show, [at("two", "Different.Show.S01E02.1080p.WEB-DL.H.264-NTb.mkv")]) == nil, "nor from another host")
         check(film(movie, [at("two", "Different.Movie.2020.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga)]) == nil, "never another film for a child")
