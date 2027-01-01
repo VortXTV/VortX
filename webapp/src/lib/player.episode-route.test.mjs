@@ -2576,7 +2576,11 @@ for (const action of ["Next","end","drawer"]) for (const outage of [3,6,14,28]) 
     assert.ok(player.isPlayerOpen());
     assert.ok(tried.some(([s]) => s >= outage));
     assert.ok(tried.every(([s,team]) => team === "watched" || s>=15), "do not leave a working team after a brief outage");
-    assert.equal(video().src,outage < 15 ? first.url : other.url);
+    assert.equal(video().src,first.url);
+    if (outage === 28) {
+      assert.ok(tried.some(([,team]) => team === "other"), "try a sibling while the file is unreachable");
+      assert.equal(tried.at(-1)[1],"watched");
+    }
     video().dispatchEvent(new FakeEvent("loadedmetadata"));
     assert.equal(playing().currentTime,45);
   });
@@ -4483,8 +4487,16 @@ for (const n of [0,1,2]) for (const change of ["size", "language", "rank", "bloc
       { preferredAudioOnly:false, audioLang:"de" } : change === "rank" ?
         { preferredQuality:preferredQuality === 720 ? 1080 : 720 } : { maxFileSizeGB:1 });
     await interrupt(300);
-    if (change === "blocked") assert.equal(route.opens.length,n === 2 ? 2 : 1);
-    else assert.equal(video()?.src,candidate.url);
+    if (change === "blocked") {
+      // A lower limit prevents a new selection. An already running Next
+      // episode can still reopen its own address, preserving its position.
+      assert.equal(route.opens.length,n === 2 ? 3 : 1);
+      if (n === 2) {
+        assert.equal(video()?.src,recoveryFile(n,"proxy mp4","old").url);
+        video().dispatchEvent(new FakeEvent("loadedmetadata"));
+        assert.equal(playing().currentTime,300);
+      }
+    } else assert.equal(video()?.src,candidate.url);
   });
 }
 

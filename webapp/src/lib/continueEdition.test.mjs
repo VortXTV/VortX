@@ -339,11 +339,12 @@ for (const meta of [series, movie]) for (const state of ["temporary", "persisten
     if (state === "same release" || state === "denied") assert.equal(f.plays[0]?.url, other.url);
     else assert.equal(f.plays.length, 0);
     if (state === "viewer") f.local.setItem("vortx.web.activeProfile.v1", "other");
-    for (const delay of [1500,5000]) {
+    for (const delay of [1000, 3000, 6000]) {
+      if (backup) assert.equal(f.plays.length, 0, "the watched installation still has a retry");
       t.mock.timers.tick(delay);
       await tick();
     }
-    assert.equal(requests, state === "untagged" ? 3 : state === "temporary" || backup ? 2 : 1);
+    assert.equal(requests, backup ? 4 : state === "temporary" ? 2 : 1);
     assert.equal(others, 1);
     if (state === "temporary" || state === "persistent") {
       assert.equal(f.plays[0]?.url, backup ? other.url : preferred.url);
@@ -799,6 +800,7 @@ test("Continue Watching accepts only complete old and current source choices", a
     [2,":h720",true],[6,":h2160",true],[3,":h720",false],[4,"",false],[5,"",false],
     [2,":a" + "f".repeat(64) + ":h720",true],[2,":a" + "f".repeat(63) + ":h720",false],
     [2,":a" + "f".repeat(64),false],[6,":a" + "f".repeat(64) + ":h720",false],
+    [2,":h720u",true],[6,":h1080u",true],[6,":h720uu",false],[6,":h999u",false],[6,":u",false],
     [6,":h-1",false],[6,":h999",false],[6,":h720:h1080",false]]) {
     const item = {...movie,id:"tt9" + ++index}, choice = source(count) + tag;
     f.store.recordProgress(item,43,120,()=>true,choice);

@@ -324,6 +324,12 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
       }
       const later = store.captureProgressAdmission(undefined, true);
       assert.equal(later(), true, "can also start between replies");
+      const episode = { id:"tt4981", name:"In flight", type:"series", resumeId:"tt4981:1:3" };
+      if (kind === "Kids") {
+        store.recordProgress(episode, 116, 260, later);
+        assert.deepEqual(store.webProgressEntries(), []);
+        assert.equal([...local.keys()].some(key => key.startsWith("vortx.web.waiting-progress.")), false);
+      }
       let repaints = 0;
       const changed = () => { repaints++; };
       window.addEventListener("vortx:profile-changed", changed);
@@ -373,6 +379,12 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
       if (kind === "Kids") {
         assert.equal(later.childPlayback?.(), true);
         assert.equal(repaints, 1, "request a new stream list after confirming the same child");
+        assert.equal(store.cwPosition(episode.resumeId), 116, "the same child keeps the held play");
+        now++;
+        store.recordProgress(episode, 121, 260, later);
+        assert.equal(store.cwPosition(episode.resumeId), 121, "a confirmed tick belongs to the child");
+        assert.deepEqual(store.webProgressEntries(), []);
+        assert.deepEqual(store.continueWatching(), []);
         await account.hydrateFromAccount(account.currentSession());
         assert.equal(later.childPlayback?.(), true);
       }
@@ -389,6 +401,14 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
         assert.equal(store.cwPosition("tt4981:1:3"), 0, "neither the provisional nor the bound position belongs to the owner");
         assert.equal(store.cwPosition("tt4982"), 0);
         assert.equal(store.continueWatching().some(row => row.resumeId === "tt4983:1:2"), false);
+      }
+      if (kind === "Kids") {
+        await reloadAccountGraph(s);
+        await serverFor(s, doc);
+        await account.hydrateFromAccount(account.currentSession());
+        assert.equal(store.cwPosition(episode.resumeId), 121, "the child can resume after reloading");
+        assert.deepEqual(store.webProgressEntries(), []);
+        assert.deepEqual(store.continueWatching(), []);
       }
       await account.signOut();
       assert.equal(play(), false, "sign-out retires the grant");

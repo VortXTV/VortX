@@ -3621,7 +3621,7 @@ for (const shape of ["EA", "EB", "EC", "ED", "EE", "EF", "EG"]) {
 
 for (const claim of ["S01E02-E03", "S01E02E03", "S01E02 (S01E03)", "S01E02\nE03", "S01E03 (E02)", "E03v2",
   "Other.S01E02.2160p.English.mkv", "720p Ultra HD", "720p, HD Audio 7.1", "720p | DTS:X HD MA", "HD", "Full HD", "SD"]) {
-  test("contrary evidence still disqualifies a scoped reply (" + claim.replace("\n", " / ") + ")", async t => {
+  test("contrary evidence still disqualifies a scoped reply (" + claim.replaceAll("\n", " / ") + ")", async t => {
     const from = labelledMember("EF", 1), next = labelledMember("EF", 2), bad = labelledMember("EG", 3);
     bad.description = claim;
     if (["HD", "Full HD", "SD"].includes(claim)) bad.name = "[RD+]";
@@ -3683,6 +3683,31 @@ for (const mode of ["Next", "Previous", "drawer", "failed opening", "lower", "ot
     const allowed = ["Next", "Previous", "drawer", "failed opening"].includes(mode);
     assert.equal(f.played[2]?.url, allowed ? target.url : undefined);
     if (allowed) assert.equal(f.played[2].options.continuity.minimumHeight, 2160);
+  });
+}
+
+for (const [field, cap] of [["maxQuality",720], ["maxFileSizeGB",1]]) {
+  test("only the running file can reopen when limits change mid-play (" + field + ")", async t => {
+    const from = releaseMember(1), active = releaseMember(2, "V1."), other = releaseMember(2, "V2.");
+    const f = await openNews(t, id => id.endsWith(":1") ? [addon(newsBase, from)] : id.endsWith(":3")
+      ? [addon(newsBase, releaseMember(3))] : f.refreshes.length ? [{...addon(newsBase),issue:"HTTP 503"}] : [addon(newsBase, active, other)]);
+    t.after(() => { globalThis.detailSettings = {}; });
+    episodeFrame(f).onNextEpisode("eof"); await flush();
+    const play = episodeFrame(f, 1, "en");
+    assert.equal(f.played[1].url, active.url);
+    const held = play.recoveryForEpisode(active.url);
+    assert.equal(held.current(),true);
+    globalThis.detailSettings = { [field]:cap };
+    assert.equal(play.badSourceAutoRetry(),true);
+    assert.equal(held.current(),true);
+    assert.equal(play.recoveryForEpisode(other.url).current(),false);
+    assert.equal(await held.next(2160,new AbortController().signal,()=>true),null);
+    assert.equal(held.reopen(active.url),true);
+    globalThis.detailSettings.hideWords = "Harbour";
+    assert.equal(held.current(), false);
+    globalThis.detailSettings = { [field]:cap };
+    f.account++;
+    assert.equal(held.current(),false);
   });
 }
 
@@ -4020,7 +4045,7 @@ for (const [field,claim,allowed = false] of [
   ["description","(2024) S01",true], ["description","Title: 3 GB",true],
 ]) {
   for (const mode of ["Next","drawer","EOF","My audio"]) {
-    test("edition check reads " + field + " before playback (" + claim.replace("\n"," ") + ", " + mode + ")", async t => {
+    test("edition check reads " + field + " before playback (" + claim.replaceAll("\n"," ") + ", " + mode + ")", async t => {
       const row = n => reviewFile(reviewName(n).replace("Harbour","The.Office"));
       const first = row(1), second = row(2);
       if (field === "watched title") {

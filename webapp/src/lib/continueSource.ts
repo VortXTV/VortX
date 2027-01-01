@@ -15,18 +15,18 @@ const providerKey = (base: string) => canonicalJSONHashSync(base, "continue-sour
 
 // Keep the exact file and original installation independent of the optional
 // release comparison. No provider configuration or URL goes to storage.
-export function rememberProvider(file: string, base: string, release?: string, floor?: number | null, language?: string): string {
+export function rememberProvider(file: string, base: string, release?: string, floor?: number | null, language?: string, unlabelled = false): string {
   // A file-only key can still remember what was heard. The tag cannot
   // double as an edition digest or authorize a different provider.
   const preference = release || (language && floor ? "a" + mark("audio", language) : "");
-  return file + ":" + providerKey(base) + (preference ? ":" + preference : "") + (floor ? ":h" + floor : "");
+  return file + ":" + providerKey(base) + (preference ? ":" + preference : "") + (floor ? ":h" + floor + (unlabelled ? "u" : "") : "");
 }
 
 export function resumeEvidence(key: string) {
-  const height = /:h(\d{3,4})$/.exec(key);
+  const height = /:h(\d{3,4})(u?)$/.exec(key);
   const tag = key.split(":")[2] ?? "";
   const audio = /^a([0-9a-f]{64})$/.exec(tag)?.[1];
-  return { floor: height ? +height[1] : 0, named: tag.length === 64,
+  return { floor: height ? +height[1] : 0, unlabelled: height?.[2] === "u", named: tag.length === 64,
     heard: audio ? (language: string) => mark("audio", language) === audio : undefined };
 }
 
@@ -328,6 +328,11 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
     credit && match === " " + credit ? "" : match);
   const suffix = caption ? (" " + stem + " ").replace(" " + caption + " ", " ") : stem;
   if (extra.test(suffix)) return;
+  // The catalogue can omit an episode title such as "The Cam". Keep explicit
+  // camera tags, and require a normal source after the height before trimming it.
+  const technical = episode && purpose === "resume" && /\b(?:\d{3,4}p|4k|uhd)\b.*\b(?:web(?:dl|rip)?|blu ?ray|hdtv|bdrip)\b/.exec(suffix);
+  const tags = technical && !/\b(?:hd ?(?:cam(?:rip)?|ts|tc)|hq ?cam(?:rip)?)\b/.test(suffix.slice(0, technical.index))
+    ? suffix.slice(technical.index) : suffix;
   const headings = new Set([name, leaf]);
   if (dated) headings.add(name + " " + dated);
   if (episode) headings.add(name + " " + rest.split(" ", dated ? 2 : 1).join(" "));
@@ -406,7 +411,7 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   const previous = resolver ? JSON.stringify([...subject, link.origin, service]) : undefined;
   return { key, file, copy, credit, size, resolver, pack, opaque: last !== file, subject: JSON.stringify(subject), previous,
     name, catalogueTitle: name === catalogueName, releaseYear, catalogue: catalogue || undefined, dated,
-    camera: cinemaCopy(suffix),
+    camera: cinemaCopy(tags),
     languages: purpose === "resume" ? resumeAudio(row) : statedAudio(row, true), unusual };
 }
 
@@ -416,8 +421,8 @@ const releaseCredit = (file: string) => {
   const stem = file.replace(/\.[^.]+$/, "");
   const tagged = /(?:-|[\s._])((?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45]|\d+p)\b)[a-z0-9][a-z0-9_]{1,39})\[[a-z0-9][a-z0-9_-]{1,39}\]$/i.exec(stem)?.[1];
   if (tagged) return tagged.toLowerCase();
-  return /(?:-|\[)(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45]|\d+p)\]?\.)[a-z0-9][a-z0-9_]{1,39}\]?\.[a-z0-9]+$/i
-    .exec(file)?.[0].slice(1).split(".")[0].replace("]", "").toLowerCase();
+  return /(?:-|\[)(?!(?:dl|rip|ray|hdr|sdr|uhd|avc|hevc|av1|atmos|aac|[hx]26[45]|\d+p)\]?\.)([a-z0-9][a-z0-9_]{1,39})\]?\.[a-z0-9]+$/i
+    .exec(file)?.[1].toLowerCase();
 };
 
 function memberTextConflict(row: Stream, episode: Video | null) {
@@ -738,6 +743,7 @@ export function directFileRecovery(input: {
     reopen(url: string) {
       if ((!unchanged && !unavailable && !retainedOnly) || pending || mountedUrl !== url || !current() || sourceExpired(new URL(url), Date.now(), episode)) return false;
       unchanged = unavailable = retainedOnly = false;
+      if (!runningOnly) lastOpening = url;
       return true;
     },
     // Only the player can confirm sustained playback on the most recent

@@ -137,7 +137,8 @@ for (const race of ["pending PIN", "both replies", "Back", "changed owner", "bef
 
 for (const first of ["before", "after", "seek", "revoked", "drawer", "clamped", "seeked", "legacy remote", "legacy PIN",
   "newer after seek", "legacy newer after seek", "offline", "offline secondary", "offline seek", "offline revoke",
-  "offline changed selection", "offline changed binding"]) {
+  "offline changed selection", "offline changed binding", "leave ahead", "legacy leave ahead",
+  "leave hidden", "legacy leave hidden", "leave full", "legacy leave full", "leave pagehide", "legacy leave pagehide", "legacy PIN leave"]) {
   test("Watch before the account arrives keeps the right episode position · " + first, async t => {
     const viewer = session();
     const doc = JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url))).cases[0].document;
@@ -154,7 +155,7 @@ for (const first of ["before", "after", "seek", "revoked", "drawer", "clamped", 
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true, locks: new Locks() } });
     globalThis.fetch = async () => Response.json({}, { status: 404 });
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const legacy = first.startsWith("legacy"), protectedViewer = first === "legacy PIN";
+    const legacy = first.startsWith("legacy"), protectedViewer = first.startsWith("legacy PIN");
     const incoming = legacy ? { vortx: { profiles: [{ id: "home", name: "Viewer", main: true, locked: protectedViewer,
       pinHash: protectedViewer ? "fixture-only" : "", settings: { isKids: false } }], updatedAt: 10 } } : doc;
     const warm = await reload(viewer);
@@ -206,6 +207,65 @@ for (const first of ["before", "after", "seek", "revoked", "drawer", "clamped", 
     fire("loadedmetadata");
     fire("playing");
     const tickAt = (ms, at) => { now += ms; video.currentTime = at; fire("timeupdate"); };
+    if (first.includes("leave")) {
+      const lockedMain = /PIN/.test(first);
+      const hidden = first.endsWith("hidden");
+      const exit = hidden || first.endsWith("pagehide");
+      const refused = first.endsWith("full");
+      if (refused) {
+        const write = localStorage.setItem.bind(localStorage);
+        t.mock.method(localStorage, "setItem", (key, value) => {
+          if (key.startsWith("vortx.web.waiting-progress.")) throw new Error("full");
+          write(key, value);
+        });
+      }
+      const advanced = first.endsWith("ahead");
+      tickAt(5000, 113);
+      video.currentTime = 116;
+      if (refused) {
+        assert.equal(store.cwPosition(resumeId), 113);
+        player.close();
+        assert.equal(store.cwPosition(resumeId), 116, "closing keeps the in-memory spot");
+        assert.deepEqual(store.webProgressEntries(), []);
+        return;
+      }
+      if (hidden) {
+        const prior = Object.getOwnPropertyDescriptor(document, "visibilityState");
+        try {
+          Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+          document.dispatchEvent(new FakeEvent("visibilitychange"));
+        } finally {
+          if (prior) Object.defineProperty(document, "visibilityState", prior);
+          else delete document.visibilityState;
+        }
+      } else if (exit) window.dispatchEvent(new Event("pagehide"));
+      // Capture storage before Back can help either lifecycle event.
+      const snapshot = localStorage.getItem.bind(localStorage);
+      const keys = Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
+      const copy = keys.map(key => [key, snapshot(key)]);
+      player.close();
+      if (exit) {
+        globalThis.localStorage = new Storage();
+        for (const [key, value] of copy) localStorage.setItem(key, value);
+      }
+      const back = await reload(viewer);
+      const wanted = lockedMain ? 0 : 116;
+      assert.equal(back.store.cwPosition(resumeId), wanted, "remember only the admitted browser viewer");
+      assert.equal(back.store.homeProfile(viewer.account.id).playbackHistory()[0]?.position ?? 0, wanted);
+      assert.deepEqual(back.store.webProgressEntries(), [], "no upload before the account reply");
+      if (lockedMain) return;
+      if (!advanced) {
+        if (legacy) incoming.webProgress.owner[0].t = 80;
+        else doc.nativeSync.watches[owner].log[resumeId].resume_ms = 80000;
+      }
+      assert.equal(back.account.applySyncDoc(structuredClone(incoming)), true);
+      await tick();
+      assert.equal(back.store.cwPosition(resumeId), advanced ? 125 : 116);
+      assert.equal(back.store.webProgressEntries().find(row => row.v === resumeId)?.t, advanced ? 125 : 80);
+      back.store.clearProgress(item.id, item.type);
+      assert.equal((await reload(viewer)).store.cwPosition(resumeId), 0);
+      return;
+    }
     if (offline) {
       assert.equal(video.currentTime, 140);
       const seek = first === "offline seek";
@@ -257,7 +317,8 @@ for (const first of ["before", "after", "seek", "revoked", "drawer", "clamped", 
       return;
     }
     const expected = first === "seek" ? 15 : 125;
-    assert.equal(video.currentTime, revoked || protectedViewer ? 5 : expected);
+    // A clamped skip still counts as interaction but cannot replace the higher saved position.
+    assert.equal(video.currentTime, revoked || protectedViewer ? 5 : first === "clamped" ? 6 : expected);
     assert.equal(store.cwPosition(resumeId), revoked ? 0 : expected);
     if (first === "seek") return;
     if (first === "seeked") fire("seeked");
@@ -269,5 +330,476 @@ for (const first of ["before", "after", "seek", "revoked", "drawer", "clamped", 
     fire("seeked");
     tickAt(6000, 131);
     assert.equal(store.webProgressEntries().find(row => row.v === resumeId)?.t, 131);
+  });
+}
+
+// Returning viewers use the last admitted local selection until the account answers.
+async function savedViewer(t, kind, film = false, kids = false) {
+  const viewer = session(), second = kind === "second";
+  const item = film ? { ...movie, resumeId: movie.id } :
+    { id: series.id, type: series.type, name: series.name, resumeId: series.videos[2].id };
+  const row = (id, main, isKids) => ({ id, name: id, main, locked: false, pinHash: "",
+    settings: { isKids, playback: { audioLang: "en" } } });
+  const profiles = [row("primary", true, !second && kids)];
+  if (second) profiles.push(row("secondary", false, kids));
+  const native = kind === "native";
+  const doc = native ? JSON.parse(readFileSync(new URL("./fixtures/native-sync-carrier.json", import.meta.url))).cases[0].document
+    : kind === "web" ? { addons: [] } : { vortx: { profiles, updatedAt: 10 } };
+  if (native) doc.nativeSync.scope = doc.nativeHostPreferences.scope = "account." + viewer.account.id;
+  if (kind === "app" || second) doc.vortx.roster = profiles.map(p =>
+    ({ id: p.id, name: p.name, main: p.main, pin: p.pinHash, isKids: p.settings.isKids }));
+  globalThis.localStorage = new Storage();
+  globalThis.sessionStorage = new Storage();
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true, locks: new Locks() } });
+  globalThis.fetch = async () => Response.json({}, { status: 503 });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const advance = ms => { now += ms; };
+  const apply = realm => assert.ok(realm.account.applySyncDoc(structuredClone(doc)));
+  const answer = (at, atTime = now) => {
+    if (native) {
+      const id = item.resumeId, atSec = Math.floor(atTime / 1000);
+      doc.nativeSync.watches[doc.nativeSync.ownerProfileId] = {
+        log: { [id]: { resume_at: atSec, resume_ms: at * 1000, watched_at: 0, times_watched: 0, reset_at: 0, removed_at: 0 } },
+        contexts: { [id]: { metaId: item.id, videoId: id, name: item.name, type: item.type, durationMs: 260000, updatedAt: atSec } },
+      };
+      return;
+    }
+    const saved = [{ ...item, v: item.resumeId, t: at, d: 260, lastWatched: atTime }];
+    doc.webProgress = second ? { byProfile: { secondary: saved } } : { owner: saved };
+  };
+  const warm = await reload(viewer);
+  apply(warm);
+  if (second) warm.profiles.setActiveProfile("secondary");
+  assert.equal(warm.profiles.activeProfile().kids === true, kids);
+  const start = async () => {
+    const next = await reload(viewer);
+    if (!native) assert.equal(next.profiles.activeProfileId(), warm.profiles.activeProfileId());
+    return next;
+  };
+  return { item, warm, apply, answer, advance, start, doc, viewer };
+}
+
+async function openingVideo(t, realm, item, failure, options) {
+  const player = await import("./player.ts" + realm.query);
+  t.after(() => player.close());
+  Object.assign(window, { setInterval: () => 1, clearInterval() {} });
+  document.body.innerHTML = '<div id="player" class="hidden"></div>';
+  const create = document.createElement.bind(document);
+  const makeVideo = () => Object.assign(create("video"), {
+    duration: 260, currentTime: 0, volume: 1, paused: false, ended: false, seeking: false, playbackRate: 1,
+    readyState: 4, videoWidth: 1280, videoHeight: 720, buffered: { length: 0 }, textTracks: [],
+    canPlayType: () => "", load() {}, async play() {}, pause() {},
+  });
+  let video;
+  document.createElement = tag => tag === "video" ? video = makeVideo() : create(tag);
+  const fire = name => video.dispatchEvent(new FakeEvent(name));
+  const files = ["https://media.invalid/file.mp4", "https://media.invalid/copy.mp4"];
+  await player.play(files[0], item.name, { item, fallbacks: failure ? files : undefined, ...options });
+  if (failure) {
+    const failed = video;
+    if (failure === "playing") {
+      video.currentSrc = video.src;
+      fire("loadedmetadata");
+      fire("playing");
+      video.currentTime = 2;
+      fire("timeupdate");
+    }
+    fire("error");
+    await tick();
+    assert.notEqual(video, failed);
+    assert.equal(video.src, files[1]);
+  }
+  video.currentSrc = video.src;
+  fire("loadedmetadata");
+  fire("playing");
+  return { player, video, fire };
+}
+
+// A switch retires the old Detail selection before the next play mounts.
+for (const kind of ["app", "legacy", "second", "web", "native"]) {
+  for (const action of ["Next", "drawer", "end"]) {
+    test("the first account reply during E3 keeps the E2 handoff · " + kind + " " + action, async t => {
+      const f = await savedViewer(t, kind), play = await f.start();
+      const first = { ...f.item, resumeId: series.videos[1].id };
+      let current = true, picked;
+      const select = episode => { current = false; picked = episode.id; };
+      const { video, player, fire } = await openingVideo(t, play, first, undefined, {
+        continuity: { current: () => current, minimumHeight: null, minimumFloor: null, automatic: () => true,
+          measured() {}, audioChanged() {}, choose: () => assert.fail("unexpected source choice") },
+        onNextEpisode: () => select(series.videos[2]),
+        browse: { item: series, episode: series.videos[1], episodes: () => series.videos, current: () => current,
+          sources: () => [], watched: () => new Set(), related: async () => [], metadataKey: () => "", play: select },
+      });
+      f.advance(104000);
+      video.currentTime = 104;
+      fire("timeupdate");
+      f.advance(3000);
+      video.currentTime = 107;
+      const host = document.getElementById("player");
+      if (action === "end") {
+        Object.assign(video, { currentTime: video.duration, ended: true });
+        fire("ended");
+      } else if (action === "drawer") {
+        const element = Object.getPrototypeOf(host);
+        element.append = function (...nodes) { for (const node of nodes) this.appendChild(node); };
+        element.replaceChildren = function (...nodes) { this.textContent = ""; this.append(...nodes); };
+        host.querySelector("#pl-browse").click();
+        const card = host.querySelectorAll(".pb-episode")[2];
+        card.onclick();
+        if (card.isConnected) card.onclick();
+      } else host.querySelector("#pl-next").click();
+      assert.equal(picked, f.item.resumeId);
+      assert.deepEqual(play.store.webProgressEntries(), []);
+      await player.play("https://media.invalid/e3.mp4", series.name, { item: f.item, episodeStart: action === "drawer" ? "drawer" : "next" });
+      const third = host.querySelector("video");
+      assert.notEqual(video, third);
+      third.currentSrc = third.src;
+      fire("loadedmetadata");
+      fire("playing");
+      f.advance(8000);
+      third.currentTime = 8;
+      fire("timeupdate");
+      f.apply(play);
+      await tick();
+      f.advance(6000);
+      third.currentTime = 14;
+      fire("timeupdate");
+      player.close();
+      const expected = action === "end" ? 0 : 107;
+      assert.equal(play.store.cwPosition(f.item.resumeId), 14, "E3 can still save after confirmation");
+      assert.equal(play.store.webProgressEntries().some(row => row.v === first.resumeId), false, "no E2 upload");
+      const back = await f.start();
+      f.apply(back);
+      assert.equal(back.store.cwPosition(f.item.resumeId), 14);
+      assert.equal(back.store.cwPosition(first.resumeId), expected, "E2 on reload");
+      assert.equal(back.store.completedEpisodeIds(first.id, [first.resumeId]).has(first.resumeId), action === "end");
+    });
+  }
+  test("a silent account keeps the starting clock and the advanced spot · " + kind, async t => {
+    const f = await savedViewer(t, kind);
+    const { item } = f;
+    f.warm.store.recordProgress(item, 39, 260, f.warm.store.captureProgressAdmission(item, true));
+    // The previous play was already acknowledged. A queued native upload
+    // would take precedence over the TV response for a different reason.
+    for (const key of localStorage.values.keys()) if (key.startsWith("vortx.web.sync-intents.")) localStorage.removeItem(key);
+    const original = f.warm.store.continueWatching().find(row => row.resumeId === item.resumeId);
+    f.advance(5000);
+    const play = await f.start();
+    const { video, player, fire } = await openingVideo(t, play, item);
+    assert.equal(video.currentTime, 39);
+    fire("seeked");
+    f.advance(51000);
+    video.currentTime = 90;
+    fire("timeupdate");
+    f.advance(3000);
+    video.currentTime = 93;
+    window.dispatchEvent(new Event("pagehide"));
+    video.currentTime = 81; // A stale decoder sample must not undo the later spot.
+    player.close();
+    const back = await f.start();
+    assert.equal(back.store.cwPosition(item.resumeId), 93);
+    assert.equal(back.store.continueWatching().find(row => row.resumeId === item.resumeId).updatedAt, original.updatedAt);
+    assert.equal(back.store.webProgressEntries().find(row => row.v === item.resumeId)?.t, kind === "native" ? undefined : 39);
+    f.answer(130, original.updatedAt + 5000);
+    f.apply(back);
+    assert.equal(back.store.cwPosition(item.resumeId), 130);
+  });
+  test("an episode finished before the account replies keeps its mark and Up next · " + kind, async t => {
+    const f = await savedViewer(t, kind);
+    const { item } = f, next = series.id + ":1:4", file = "a".repeat(64);
+    f.warm.store.recordProgress(item, 39, 260, f.warm.store.captureProgressAdmission(item, true));
+    f.advance(5000);
+    const play = await f.start();
+    const { video, player, fire } = await openingVideo(t, play, item, undefined, {
+      nextAfterFinish: () => next, continueSource: () => file,
+    });
+    fire("seeked");
+    f.advance(221000);
+    Object.assign(video, { currentTime: video.duration, ended: true });
+    fire("ended");
+    player.close();
+    const check = ({ store }) => {
+      assert.equal(store.completedEpisodeIds(item.id, [item.resumeId]).has(item.resumeId), true, "watched");
+      assert.equal(store.cwPosition(item.resumeId), 0);
+      assert.equal(store.continueWatching().find(row => row.id === item.id)?.upNextAfter, item.resumeId);
+      assert.equal(store.cwSource(item.type, item.id, next), undefined);
+      assert.equal(store.cwSource(item.type, item.id, next, previous => previous === item.resumeId), file);
+      assert.deepEqual(store.webProgressTombstones(), []);
+      assert.equal(store.webProgressEntries().some(row => row.v === next), false);
+    };
+    check(play);
+    const back = await f.start();
+    check(back);
+    f.apply(back);
+    check(back);
+    f.advance(5000);
+    const third = { ...item, resumeId: next };
+    back.store.recordProgress(third, 35, 260, back.store.captureProgressAdmission(third, true));
+    assert.equal(back.store.continueWatching().find(row => row.id === item.id)?.position, 35);
+    assert.equal(back.store.completedEpisodeIds(item.id, [item.resumeId]).has(item.resumeId), true);
+  });
+}
+
+for (const [kind, film, after, elapsed] of [
+  ["app", false, false, 20], ["app", true, false, 60], ["legacy", true, false, 20],
+  ["app", false, true, 20], ["legacy", true, true, 60],
+  ["app", false, false, 116], ["legacy", false, false, 116], ["second", false, false, 116],
+  ["web", false, false, 116], ["app", true, false, 116], ["app", false, true, 116], ["legacy", false, true, 116],
+]) {
+  test("Back before sync keeps a new local spot · " + [kind, film ? "film" : "E3", after, elapsed].join(" "), async t => {
+    const f = await savedViewer(t, kind, film), play = await f.start();
+    const { video, player, fire } = await openingVideo(t, play, f.item);
+    f.advance(5000);
+    video.currentTime = elapsed - 3;
+    fire("timeupdate");
+    video.currentTime = elapsed;
+    player.close();
+    if (after) {
+      f.advance(2000);
+      f.apply(play);
+      await tick();
+      f.advance(12000);
+    }
+    const back = await f.start();
+    assert.equal(back.store.cwPosition(f.item.resumeId), elapsed);
+    assert.equal(back.store.continueWatching().find(row => row.resumeId === f.item.resumeId)?.position, elapsed);
+    assert.deepEqual(back.store.homeProfile(f.viewer.account.id).history(), []);
+    assert.deepEqual(back.store.webProgressEntries(), []);
+    f.apply(back);
+    assert.equal(back.store.cwPosition(f.item.resumeId), elapsed);
+    assert.deepEqual(back.store.webProgressEntries(), [], "the local fallback cannot upload a play");
+  });
+}
+
+for (const kind of ["app", "legacy", "second"]) {
+  for (const childFirst of [false, true]) {
+    test("a role change keeps separate positions · " + kind + " child first " + childFirst, async t => {
+      const f = await savedViewer(t, kind, false, childFirst);
+      const save = (realm, at) => {
+        realm.store.recordProgress(f.item, at, 260, realm.store.captureProgressAdmission(f.item, true));
+        assert.equal(realm.store.cwPosition(f.item.resumeId), at);
+        f.answer(at);
+        f.advance(1000);
+      };
+      const swap = async (kids, expected) => {
+        const slot = kind === "second" ? 1 : 0;
+        f.doc.vortx.profiles[slot].settings.isKids = kids;
+        if (f.doc.vortx.roster) f.doc.vortx.roster[slot].isKids = kids;
+        const next = await f.start();
+        f.apply(next);
+        assert.equal(!!next.profiles.activeProfile().kids, kids);
+        assert.equal(next.store.cwPosition(f.item.resumeId), expected);
+        if (kids) {
+          assert.deepEqual(next.store.continueWatching(), []);
+          assert.deepEqual(next.store.webProgressEntries(), []);
+        }
+        return next;
+      };
+      save(f.warm, 110);
+      const other = await swap(!childFirst, 0);
+      save(other, 60);
+      await swap(childFirst, 110);
+      f.answer(130);
+      await swap(childFirst, 130);
+    });
+  }
+}
+
+for (const [kind, film, elapsed, action] of [
+  ["app", false, 2], ["app", true, 6], ["legacy", false, 29], ["legacy", true, 31],
+  ["second", false, 30], ["app", false, 6, "click"], ["legacy", true, 6, "rewind"],
+  ["app", false, 6, "offline"],
+]) {
+  test("an older spot here yields to the TV · " + [kind, film ? "film" : "E3", elapsed, action].join(" "), async t => {
+    const f = await savedViewer(t, kind, film);
+    f.warm.store.recordProgress(f.item, 39, 260, f.warm.store.captureProgressAdmission(f.item, true));
+    f.advance(5000);
+    f.answer(130);
+    const play = await f.start();
+    const { video, player, fire } = await openingVideo(t, play, f.item);
+    assert.equal(video.currentTime, 39);
+    fire("seeked");
+    f.advance(elapsed * 1000);
+    video.currentTime = 39 + elapsed;
+    fire("timeupdate");
+    if (action === "click" || action === "rewind") document.getElementById("player").dispatchEvent(new FakeEvent("click"));
+    if (action === "offline") {
+      player.close();
+      const back = await f.start();
+      assert.equal(back.store.cwPosition(f.item.resumeId), 45);
+      f.apply(back);
+      assert.equal(back.store.cwPosition(f.item.resumeId), 130);
+      return;
+    }
+    f.apply(play);
+    await tick();
+    const early = elapsed <= 30 && !action;
+    assert.equal(video.currentTime, early ? 130 : 39 + elapsed);
+    assert.equal(play.store.cwPosition(f.item.resumeId), 130);
+    if (action === "rewind") {
+      document.getElementById("pl-rew").dispatchEvent(new FakeEvent("click"));
+      fire("seeked");
+      assert.equal(play.store.cwPosition(f.item.resumeId), 35);
+      return;
+    }
+    f.advance(6000);
+    video.currentTime = 50 + elapsed;
+    fire("timeupdate");
+    assert.equal(play.store.cwPosition(f.item.resumeId), 130);
+    f.advance(6000);
+    video.currentTime = 135;
+    fire("timeupdate");
+    assert.equal(play.store.cwPosition(f.item.resumeId), 135);
+  });
+}
+
+for (const [kind, failure] of [["native", "dead"], ["app", "dead"], ["app", "playing"]]) {
+  test("the account answers after the first file failed · " + kind + " " + failure, async t => {
+    const f = await savedViewer(t, kind, kind === "app");
+    f.answer(100);
+    const play = await f.start();
+    const { video, fire } = await openingVideo(t, play, f.item, failure);
+    const before = failure === "dead" ? 6 : 12;
+    f.advance(before * 1000);
+    video.currentTime = before;
+    fire("timeupdate");
+    f.apply(play);
+    await tick();
+    assert.equal(video.currentTime, failure === "dead" ? 100 : before);
+    f.advance(10000);
+    video.currentTime = before + 10;
+    fire("timeupdate");
+    assert.equal(play.store.cwPosition(f.item.resumeId), 100);
+  });
+}
+
+for (const [kind, film, change] of [
+  ["app", false], ["app", true], ["legacy", false], ["legacy", true], ["second", false],
+  ["legacy", false, "received"], ["app", false, "previous file"], ["app", true, "during"],
+  ["app", false, "new PIN"], ["legacy", true, "new main"], ["second", false, "switch"],
+  ["app", false, "position"], ["legacy", true, "account"], ["app", false, "binding"],
+]) {
+  test("Home before sync requires the last acknowledged play · " + [kind, film, change].join(" "), async t => {
+    const f = await savedViewer(t, kind, film), meta = film ? movie : series;
+    const transportUrl = "https://fixture.invalid/manifest.json";
+    const manifest = { id: "demo", name: "Installed", version: "1.0.0", resources: ["meta", "stream"], types: [meta.type], catalogs: [] };
+    localStorage.setItem("vortx.web.addons.v1", JSON.stringify([transportUrl]));
+    f.doc.vortx.addons = [{ transportUrl }];
+    f.apply(f.warm);
+    const old = change === "previous file";
+    if (change === "received") {
+      f.answer(39);
+      f.apply(f.warm);
+    } else f.warm.store.recordProgress(f.item, 39, 260, f.warm.store.captureProgressAdmission(f.item, true),
+      old ? "a".repeat(64) : undefined);
+    for (const key of localStorage.values.keys()) {
+      if (old && key.startsWith("vortx.web.continue-ack.")) localStorage.removeItem(key);
+    }
+    assert.equal(f.warm.store.cwPosition(f.item.resumeId), 39);
+    if (change === "position") {
+      const key = "vortx.web.cw.v1";
+      const rows = JSON.parse(localStorage.getItem(key));
+      rows[0].position++;
+      localStorage.setItem(key, JSON.stringify(rows));
+    }
+    if (change === "binding") {
+      const key = "vortx.web.profiles.v1";
+      const roster = JSON.parse(localStorage.getItem(key));
+      roster[0].recommendationSlot = "a".repeat(64);
+      localStorage.setItem(key, JSON.stringify(roster));
+    }
+    const viewer = change === "account" ? session("another") : f.viewer;
+    const { query, store, account, profiles } = await reload(viewer);
+    const profile = store.homeProfile(viewer.account.id);
+    assert.deepEqual(profile?.history() ?? [], [], "no recommendations before confirmation");
+    if (["position", "account", "binding"].includes(change)) {
+      assert.deepEqual(profile?.playbackHistory() ?? [], []);
+      return;
+    }
+    if (old) {
+      assert.equal(store.cwSource(meta.type, meta.id, f.item.resumeId), "a".repeat(64));
+      assert.equal(profile.playbackHistory()[0].position, 39);
+      return;
+    }
+    const board = await import("../views/board.ts" + query);
+    const detail = await import("../views/detail.ts" + query);
+    document.body.innerHTML = '<main id="main"></main><div id="detail-host"></div>';
+    const main = document.getElementById("main"), host = document.getElementById("detail-host");
+    location.hash = "#/";
+    location.href = location.origin + "/#/";
+    globalThis.plays = [];
+    const revoked = ["new PIN", "new main", "switch"].includes(change);
+    let delivered = false;
+    const row = namedRow(!film, 1, film ? "River.2024" : "Seaside.S01E03");
+    globalThis.fetch = async input => {
+      const { pathname } = new URL(input);
+      if (pathname === "/manifest.json") return Response.json(manifest);
+      if (pathname.includes("/meta/")) return Response.json({ meta });
+      if (pathname.includes("/stream/")) {
+        if ((change === "during" || revoked) && !delivered) {
+          delivered = true;
+          if (change === "new PIN") {
+            Object.assign(f.doc.vortx.profiles[0], { locked: true, pinHash: "fixture-only" });
+            f.doc.vortx.roster[0].pin = "fixture-only";
+          }
+          if (change === "new main") f.doc.vortx.profiles[0].id = "another";
+          if (change === "switch") profiles.setActiveProfile(profiles.profiles()[0].id);
+          f.apply({ account });
+        }
+        return Response.json({ streams: [row] });
+      }
+      return Response.json({}, { status: 503 });
+    };
+    const addons = [{ transportUrl, manifest }];
+    const order = board.renderBoardShell(main, addons);
+    t.after(() => { board.disposeFeatured(); detail.closeDetail(); });
+    let opening;
+    await board.loadBoard(addons, order, visit => {
+      location.hash = "#/detail/" + meta.type + "/" + meta.id;
+      opening = detail.openDetail(host, addons, meta.type, meta.id, undefined, undefined, undefined, undefined, visit);
+    });
+    const link = document.getElementById("home-viewing").querySelector("a.poster");
+    assert.ok(link);
+    link.querySelector(".poster-name").dispatchEvent(new FakeEvent("click", { bubbles: true, button: 0 }));
+    await opening;
+    await tick();
+    if (change === "during" || revoked) assert.equal(delivered, true, "answer during the first file lookup");
+    if (revoked) {
+      assert.equal(plays.length, 0);
+      return;
+    }
+    assert.equal(plays.length, 1);
+    assert.equal(plays[0].url, row.url);
+    assert.equal(plays[0].options.continuity.requiredStart, 39);
+    assert.equal(plays[0].options.item.resumeId ?? meta.id, f.item.resumeId);
+  });
+}
+
+for (const kind of ["app", "legacy", "second", "web"]) {
+  test("leaving a new film before sync cannot hide a series file or its successor · " + kind, async t => {
+    const f = await savedViewer(t, kind);
+    const source = "a".repeat(64), episode = f.item.resumeId, next = series.id + ":1:4";
+    f.warm.store.recordProgress(f.item, 80, 260, f.warm.store.captureProgressAdmission(f.item, true), source);
+    assert.equal(f.warm.store.cwSource(series.type, series.id, episode), source);
+    f.answer(80);
+    const play = await f.start();
+    const { video, player, fire } = await openingVideo(t, play, movie);
+    f.advance(2000);
+    video.currentTime = 2;
+    fire("timeupdate");
+    player.close();
+    f.advance(4000);
+    f.apply(play);
+    await tick();
+    const { store } = play;
+    assert.equal(store.cwSource(series.type, series.id, episode), source, "Resume must keep last night's release");
+    const admit = store.captureProgressAdmission(f.item, true);
+    f.advance(1000);
+    store.recordProgress(f.item, 260, 260, admit, source, () => next);
+    assert.equal(store.continueWatching().find(row => row.resumeId === next)?.upNextAfter, episode);
+    assert.equal(store.cwSource(series.type, series.id, next, previous => previous === episode), source);
+    assert.equal(store.cwPosition(movie.id), 2);
   });
 }

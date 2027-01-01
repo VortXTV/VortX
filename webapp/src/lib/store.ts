@@ -567,9 +567,16 @@ export function homeProfile(accountId?: string) {
     // shared browser history available for recommendations.
     playbackHistory(): CWEntry[] {
       const temporary = heldProgress(target);
-      if (!temporary) return this.history();
       const locks = liveLocks();
-      const rows = withLocalProgress(temporary, rawCW(target, undefined, undefined, locks));
+      let saved = this.history();
+      if (temporary?.current.retainedPlayback) saved = rawCW(target, undefined, undefined, locks);
+      else if (!profile && accountId && !awaitingNative?.()) {
+        const acknowledged = acknowledgedPlays(key(CW_KEY));
+        const confirmed = new Map(saved.map(row => [row.resumeId, progressProof(row)]));
+        saved = rawCW(target, undefined, undefined, locks).filter(row =>
+          confirmed.get(row.resumeId) === progressProof(row) || acknowledged?.(row));
+      }
+      const rows = displaySpots(target, temporary, saved);
       return foldContinueWatching(rows, cwIdentity).filter(locks.allowsTitle);
     },
     history(): CWEntry[] {
@@ -866,6 +873,36 @@ function rememberHomeProgress(key: string, rows: CWEntry[]): void {
     if (proofs.size > 40) proofs.delete(proofs.keys().next().value!);
   }
   homeProgress.set(key, { viewer, proofs });
+  if (sessionOwner().session) acknowledgedPlays(key, rows);
+}
+
+// A shared browser row alone cannot start an account's Home card on reload.
+// Remember only fingerprints of admitted rows, outside the history and sync stores.
+function acknowledgedPlays(key: string, accepted?: CWEntry[]) {
+  try {
+    if (mediaTarget()?.key(CW_KEY) !== key || awaitingNative?.()) return;
+    const viewer = progressOwner(key, accepted ? "update" : "read");
+    if (!viewer || viewer.playbackOnly) return;
+    const name = "vortx.web.continue-ack.v1." + viewer.owner;
+    const raw = localStorage.getItem(name);
+    const pairs: [string, string][] = raw && raw.length <= 6000 ? JSON.parse(raw) : [];
+    if (!Array.isArray(pairs) || pairs.length > 40 || pairs.some(pair => !Array.isArray(pair) ||
+        pair.length !== 2 || pair.some(v => typeof v !== "string" || !/^[0-9a-f]{64}$/.test(v)))) return;
+    const known = new Map(pairs);
+    const id = (row: CWEntry) => canonicalJSONHashSync(row.resumeId, "acknowledged-play-v1");
+    if (!accepted) {
+      // Older installations may have a file digest for this exact position.
+      const files = sourceMemory(key);
+      return (row: CWEntry) => known.get(id(row)) === progressProof(row) || !!files?.read(row);
+    }
+    for (const row of accepted.slice(0, 40)) {
+      const stamp = id(row);
+      known.delete(stamp);
+      known.set(stamp, progressProof(row));
+    }
+    if (canDisplaySavedPosters(viewer.revision) && localStorage.getItem(name) === raw)
+      localStorage.setItem(name, JSON.stringify([...known].slice(-40)));
+  } catch { /* Without the receipt the card still opens Details. */ }
 }
 
 /** Files have a separate, device-only collection. Nothing in a file becomes a playback,
@@ -1040,6 +1077,7 @@ function nextCards(target: ProgressTarget, current: CWEntry[], update?: { id: st
 type HeldProgress = {
   id: string; current: ViewerAdmission; rows: { row: CWEntry; file?: string; sought?: boolean }[];
   awaitingProjection?: boolean;
+  starting?: CWEntry;
   savedKey?: string | null;
   hidden?: Map<string, number>;
 };
@@ -1124,21 +1162,129 @@ function savedPlaybackRows(temporary: HeldProgress): CWEntry[] {
   } catch { return []; }
 }
 
+// Only the playback UI reads these unconfirmed positions. Account sync, history
+// and recommendations continue to use rawCW. A later admitted play supersedes
+// the browser copy. No provisional tick may publish a progress edit on its own.
+const waitingSources = new WeakMap<CWEntry, string>();
+type WaitingSpot = HeldProgress["rows"][number] & { next?: string };
+function waitingSpots(target: ProgressTarget, edit?: {
+  remove: (row: CWEntry) => boolean; put?: WaitingSpot;
+}): WaitingSpot[] {
+  try {
+    const { session, mode, revision } = sessionOwner();
+    if (!session || mode !== "persisted" || session.dataKey?.length !== 32 || !canDisplaySavedPosters(revision) ||
+        target.kids || nativeBlockedScope) return [];
+    const selected = profileStore.selectedStorageProfile(false, "playback");
+    if (!selected || selected.id !== target.id || selected.kids || selected.binding !== target.binding) return [];
+    const scope = "account." + session.account.id.toLowerCase();
+    let viewer: unknown;
+    if (target.profile && target.binding && selected.nativeScope === scope) {
+      const saved = profileStore.savedNativePlayback(scope);
+      if (!saved || (saved.id ? saved.id !== target.id : !selected.owner) ||
+          saved.identity !== profileStore.nativePlaybackIdentity(scope, target.id, target.binding)) return [];
+      viewer = [saved.id, saved.identity];
+    } else if (awaitingNative?.()) {
+      const pending = heldProgress(target);
+      if (!pending?.awaitingProjection || !pending.current() || pending.current.retainedPlayback || pending.current.childPlayback) return [];
+      const saved = profileStore.savedNativePlayback(scope);
+      if (!saved) return [];
+      viewer = [saved.id, saved.identity];
+    } else {
+      const roster = profileStore.profiles(), row = roster.find(entry => entry.id === target.id);
+      if (selected.nativeScope || !row || row.playbackOnly || row.recommendationSlot === "retired" ||
+          roster[0]?.badgeAccount !== canonicalJSONHashSync(session.account.id, "badge-account-v1")) return [];
+      viewer = [row.id, selected.owner, row.recommendationSlot ?? null, row.playbackMain ?? null];
+    }
+    const key = "vortx.web.waiting-progress.v1." + canonicalJSONHashSync(
+      [session.account.id, Array.from(session.dataKey), viewer], "waiting-playback-v1");
+    const raw = localStorage.getItem(key);
+    if (!raw && !edit?.put) return [];
+    const rows: WaitingSpot[] = [];
+    if (raw && raw.length <= 256 * 1024) {
+      const decoded = JSON.parse(raw);
+      if (!Array.isArray(decoded) || decoded.length > 40) return [];
+      const markers = target.profile
+        ? [...readCWTombstones(target.key(CW_TOMBSTONE_KEY)), ...syncedRemovals(nativeProjection!, target.id)]
+        : readCWTombstones(target.key(CW_TOMBSTONE_KEY));
+      const removals = target.profile ? nativePending().progress[target.scope]?.tombstones ?? [] : [];
+      for (const spot of decoded) {
+        if (!spot?.row) continue;
+        const { id, type, name, resumeId, position, duration, updatedAt } = spot.row;
+        const finished = type === "series" && episodeAddress(id, resumeId) && position === duration && duration > 0;
+        if (!id || typeof id !== "string" || typeof name !== "string" || !resumeId || typeof resumeId !== "string" ||
+            !(type === "series" || (type === "movie" && resumeId === id)) || !Number.isFinite(updatedAt) ||
+            !Number.isFinite(position) || !Number.isFinite(duration) || position < 0 || (!finished && position >= duration * 0.95)) continue;
+        const row = { id, type, name, resumeId, position, duration, updatedAt };
+        if (isTombstoned(row, markers) || isTombstoned(row, removals, true)) continue;
+        if (edit?.remove(row)) {
+          // A second exit signal can carry an older decoder sample.
+          const put = edit.put?.row;
+          if (!finished && put && put.position < put.duration &&
+              (updatedAt > put.updatedAt || position > put.position)) return [];
+          continue;
+        }
+        const file = typeof spot.file === "string" && sourceChoice.test(spot.file) ? spot.file : undefined;
+        if (file) waitingSources.set(row, file);
+        const next = finished && spot.next !== resumeId && episodeAddress(id, spot.next) ? spot.next : undefined;
+        const card = next && { ...row, resumeId: next };
+        rows.push({ row, file, sought: spot.sought === true,
+          next: card && !edit?.remove(card) && !isTombstoned(card, markers) && !isTombstoned(card, removals, true) ? next : undefined });
+      }
+    }
+    if (edit && canDisplaySavedPosters(revision) && localStorage.getItem(key) === raw) {
+      if (edit.put) {
+        const { row: { poster, ...row }, file, sought, next } = edit.put;
+        rows.unshift({ row, file, sought, next });
+      }
+      const next = JSON.stringify(rows.slice(0, 40));
+      if (!rows.length) localStorage.removeItem(key);
+      else if (next.length <= 256 * 1024 && next !== raw) localStorage.setItem(key, next);
+    }
+    return rows;
+  } catch { return []; }
+}
+
+function displaySpots(target: ProgressTarget | null, temporary: HeldProgress | undefined, saved: CWEntry[]) {
+  if (!target || (temporary && !temporary.current())) return [];
+  if (temporary?.awaitingProjection && awaitingNative?.()) saved = savedPlaybackRows(temporary);
+  const waiting = waitingSpots(target);
+  if (waiting.length) {
+    // A local finish only changes playback UI. It cannot remove another
+    // device's later rewatch or create a zero-second watch in account sync.
+    const active = waiting.filter(({ row }) => row.position < row.duration);
+    for (const { row, next, file } of waiting) {
+      if (row.position !== row.duration) continue;
+      saved = saved.filter(other => playedKey(other) !== playedKey(row) || other.updatedAt > row.updatedAt);
+      if (!next || hasWatchClockWarning() || waiting.some(other => other.row.resumeId === next) ||
+          saved.some(other => other.id === row.id && other.type === row.type && other.updatedAt > row.updatedAt)) continue;
+      active.push({ row: { ...row, resumeId: next, position: 0, duration: 0,
+        upNextAfter: row.resumeId, upNextSource: file } });
+    }
+    saved = mergeSpots(active, saved, true);
+  }
+  return temporary ? withLocalProgress(temporary, saved) : saved;
+}
+
 // Keep all resume points. Only the final rail folds episodes into one card per
 // series. An unconfirmed finish can hide a spot here but cannot write a tombstone.
 function withLocalProgress(temporary: HeldProgress, saved: CWEntry[]): CWEntry[] {
   if (!temporary.current()) return [];
-  if (temporary.awaitingProjection && awaitingNative?.()) saved = savedPlaybackRows(temporary);
   const usable = saved.filter(row => {
     const hidden = temporary.hidden?.get(playedKey(row));
     return hidden === undefined || temporary.awaitingProjection && row.updatedAt > hidden;
   });
+  return mergeSpots(temporary.rows, usable, temporary.awaitingProjection);
+}
+
+function mergeSpots(rows: HeldProgress["rows"], usable: CWEntry[], awaitingProjection = false) {
   const spots = new Set(usable.filter(row => row.position > 0).map(playedKey));
   // A provisional clock started without the account's position. Only a
   // deliberate seek can move that exact title backwards on confirmation.
-  const local = temporary.rows.filter(({ row, sought }) =>
-    (!row.upNextAfter || !spots.has(playedKey(row))) && (!temporary.awaitingProjection ||
-      !usable.some(other => playedKey(other) === playedKey(row) && (other.updatedAt >= row.updatedAt ||
+  const local = rows.filter(({ row, sought }) =>
+    (!row.upNextAfter || !spots.has(playedKey(row))) && (!awaitingProjection ||
+      !usable.some(other => playedKey(other) === playedKey(row) && (other.updatedAt > row.updatedAt ||
+        (other.updatedAt === row.updatedAt && (other.id !== row.id || other.resumeId !== row.resumeId ||
+          other.type !== row.type || !sought && other.position >= row.position)) ||
         (!sought && other.id === row.id && other.type === row.type && other.resumeId === row.resumeId &&
           other.position > row.position))))).map(({ row }) => row);
   const seen = new Set(local.map(playedKey));
@@ -1159,14 +1305,15 @@ function episodeProgress(target = mediaTarget(), requested?: (row: CWEntry) => b
     const locks = liveLocks();
     return withLocalProgress(temporary, own).filter(row => childTitle(row) && requested(row) && locks.allowsTitle(row));
   }
-  const saved = rawCW(target);
-  return temporary ? withLocalProgress(temporary, saved) : saved;
+  return displaySpots(target, temporary, rawCW(target));
 }
 
 function visibleProgress(target: ProgressTarget, rows: CWEntry[]) {
   const temporary = heldProgress(target);
-  const visible = temporary ? withLocalProgress(temporary, rows) : rows;
-  if (temporary && !target.profile) return visible;
+  const visible = displaySpots(target, temporary, rows);
+  // An unfinished play held before sync belongs only to that title.
+  // After confirmation it cannot hide other series' verified successors.
+  if (temporary && !target.profile && !(temporary.awaitingProjection && temporary.current.confirmed?.())) return visible;
   const next = nextCards(target, visible);
   return next.length ? [...visible, ...next].sort((a, b) => b.updatedAt - a.updatedAt) : visible;
 }
@@ -1244,6 +1391,9 @@ export function completedEpisodeIds(seriesId: string, resumeIds: readonly string
   const target = mediaTarget();
   if (!target || target.kids || !seriesId) return new Set();
   const result = playedEpisodeIds(target, seriesId, resumeIds).ids;
+  for (const { row } of waitingSpots(target)) {
+    if (row.id === seriesId && row.position === row.duration && resumeIds.includes(row.resumeId)) result.add(row.resumeId);
+  }
   // A mark is for display. Preserve the actual playback evidence used by Series Mixes.
   if (!acceptMark) return result;
   try {
@@ -1320,24 +1470,28 @@ export function captureProgressAdmission(item?: { id: string; type: string; resu
     const exact = (row: CWEntry) => row.id === id && row.type === type && row.resumeId === resumeId;
     const native = awaitingNative?.();
     const local = native ? null : mediaTarget();
-    // Legacy Watch can already use a saved local row. If it has none,
-    // its opening tick must not win over a position still in transit.
-    if (local && !local.profile && !local.kids && !rawCW(local).some(exact)) {
+    // A returning browser can start with a local spot even when another
+    // device is further on. Keep ticks local until the first answer.
+    if (local && !local.profile && !local.kids) {
       const temporary = heldProgress(local);
       if (!temporary || temporary.current()) {
         held = { ...(temporary ?? { id: local.id, rows: [] }), current: admitted, awaitingProjection: true };
       }
     }
-    if (native || (held?.current === admitted && !admitted.retainedPlayback)) return Object.assign(admitted, {
-      confirmedPosition() {
-        if (!admitted.confirmed?.()) return;
-        const target = mediaTarget();
-        if (!target || target.kids || (native && !target.profile)) return 0;
-        // A newer sync can update the rail, but never retarget a viewer seek that already landed.
-        if (heldProgress(target)?.rows.some(({ row, sought }) => sought && exact(row))) return 0;
-        return episodeProgress().find(exact)?.position ?? 0;
-      },
-    });
+    if (native || (held?.current === admitted && !admitted.retainedPlayback)) {
+      const pending = heldProgress();
+      if (pending?.awaitingProjection) pending.starting = episodeProgress().find(exact);
+      return Object.assign(admitted, {
+        confirmedPosition() {
+          if (!admitted.confirmed?.()) return;
+          const target = mediaTarget();
+          if (!target || target.kids || (native && !target.profile)) return 0;
+          // A newer sync can update the rail, but never retarget a viewer seek that already landed.
+          if (heldProgress(target)?.rows.some(({ row, sought }) => sought && exact(row))) return 0;
+          return episodeProgress().find(exact)?.position ?? 0;
+        },
+      });
+    }
   }
   if (item?.type !== "movie" || (item.resumeId ?? item.id) !== item.id) return admitted;
   try {
@@ -1448,6 +1602,16 @@ function progressOwner(key: string, source?: SourceMemoryMode) {
   const viewer = sourcePreferenceProfile(session?.account.id);
   if (!viewer || !canDisplaySavedPosters(revision) || (session && session.dataKey?.length !== 32)) return;
   let slot = profileStore.ownProgressSlot(viewer.id);
+  // A read may use the last unrestricted app binding before the first
+  // document arrives. Writes and account permissions still need a live grant.
+  if (slot === null && source === "read" && session && !viewer.nativeScope && !awaitingNative?.() &&
+      key === scopedBaseKey(CW_KEY, viewer.owner ? "" : viewer.id)) {
+    const roster = profileStore.profiles(), row = roster.find(entry => entry.id === viewer.id);
+    const play = progressAdmission?.(true);
+    if (row && !row.playbackOnly && !row.restricted && row.recommendationSlot !== "retired" &&
+        roster[0]?.badgeAccount === canonicalJSONHashSync(session.account.id, "badge-account-v1") &&
+        play?.confirmed && !play.confirmed() && play()) slot = row.recommendationSlot ?? "";
+  }
   const playbackOnly = slot === null;
   if (playbackOnly) {
     if (!source || !session || viewer.nativeScope || awaitingNative?.() ||
@@ -1467,7 +1631,7 @@ function progressOwner(key: string, source?: SourceMemoryMode) {
   return { owner, revision, playbackOnly };
 }
 
-const sourceChoice = /^[0-9a-f]{64}(?::[0-9a-f]{64}){0,2}$|^[0-9a-f]{64}:[0-9a-f]{64}(?:(?::[0-9a-f]{64}){4}(?::v[0-9a-f]{64})?|:a[0-9a-f]{64}(?=:h))?(?::h(?:2160|1440|1080|720|576|540|480|360|240))?$/;
+const sourceChoice = /^[0-9a-f]{64}(?::[0-9a-f]{64}){0,2}$|^[0-9a-f]{64}:[0-9a-f]{64}(?:(?::[0-9a-f]{64}){4}(?::v[0-9a-f]{64})?|:a[0-9a-f]{64}(?=:h))?(?::h(?:2160|1440|1080|720|576|540|480|360|240)u?)?$/;
 function sourceMemory(key: string, mode: SourceMemoryMode = "read") {
   const viewer = progressOwner(key, mode);
   if (!viewer) return;
@@ -1509,8 +1673,14 @@ export function cwSource(type: string, id: string, resumeId: string, follows?: (
     const temporary = heldProgress(target);
     const local = temporary?.rows.find(({ row }) => row.type === type && row.id === id && row.resumeId === resumeId);
     const held = local && (!target.profile || episodeProgress().includes(local.row)) ? local : undefined;
+    if (!held) {
+      const row = episodeProgress(target).find(entry => entry.type === type && entry.id === id && entry.resumeId === resumeId);
+      if (row && waitingSources.has(row)) return waitingSources.get(row);
+      if (row?.upNextAfter && row.upNextSource) return follows?.(row.upNextAfter) ? row.upNextSource : undefined;
+    }
     const files = held ? undefined : sourceMemory(target.key(CW_KEY));
-    if (temporary && !target.profile && !held && !files?.playbackOnly) return;
+    if (temporary && !target.profile && !held && !files?.playbackOnly &&
+        (!temporary.awaitingProjection || awaitingNative?.())) return;
     if (!held && !files && !follows) return;
     const row = held?.row ?? continueWatching().find(entry => entry.type === type && entry.id === id && entry.resumeId === resumeId);
     // Only the release ranking pass can reuse a finished episode's choice.
@@ -1535,6 +1705,7 @@ export function recordProgress(
   source?: string,
   nextAfterFinish?: () => string | undefined,
   confirmedSeek = false,
+  leaving = false,
 ): void {
   // Opening clocks report zero before a resume settles. Only a confirmed
   // viewer seek can deliberately replace a saved position with zero.
@@ -1569,7 +1740,12 @@ export function recordProgress(
       (!row.upNextAfter || row.id !== id || row.type !== type));
     if (finished) (temporary.hidden ??= new Map()).set(played, Date.now());
     else temporary.hidden?.delete(played);
-    const title = { id, type, name, poster, updatedAt: Date.now() };
+    const start = temporary.starting;
+    const prior = !finished && start && !start.upNextAfter && start.id === id && start.type === type &&
+      start.resumeId === resumeId ? start : undefined;
+    // A tentative clock can move the viewer forward but cannot date an
+    // existing row later than another device's activity during the outage.
+    const title = { id, type, name, poster, updatedAt: prior?.updatedAt ?? Date.now() };
     if (!finished && (position > 0 || confirmedSeek)) {
       rows.unshift({ row: { ...title, resumeId, position, duration },
         sought: confirmedSeek || temporary.rows.some(old => old.sought && old.row.id === id &&
@@ -1581,7 +1757,16 @@ export function recordProgress(
         file: source && sourceChoice.test(source) ? source : undefined });
     }
     temporary.rows = rows.slice(0, 40);
-    if (temporary.awaitingProjection) return;
+    if (temporary.awaitingProjection) {
+      if ((leaving || finished) && !temporary.current.retainedPlayback && !temporary.current.childPlayback) {
+        const end = finished && type === "series" && episodeAddress(id, resumeId);
+        const put = end ? { row: { ...title, resumeId, position: duration, duration },
+          file: source && sourceChoice.test(source) ? source : undefined,
+          next: rows[0]?.row.upNextAfter === resumeId ? next : undefined } : finished ? undefined : rows[0];
+        if (!prior || position >= prior.position) waitingSpots(target, { remove: row => playedKey(row) === played, put });
+      }
+      return;
+    }
   }
   if (awaitingNative?.()) return;
   if (target.kids && sessionOwner().session) {
@@ -1610,6 +1795,8 @@ export function recordProgress(
   // but only a live account grant can journal progress for that profile.
   if (canRecordProgress?.(target.id) === false) return;
   const { key, scope, binding } = target;
+  const played = playedKey({ type: item.type, resumeId: item.resumeId ?? item.id });
+  waitingSpots(target, { remove: row => playedKey(row) === played });
   const resumeId = item.resumeId ?? item.id;
   const resumeKey = canonicalPlaybackIdentity(resumeId, item.type);
   const finished = position / duration >= 0.95;
@@ -1630,7 +1817,7 @@ export function recordProgress(
     const removal = { keys: [...removalKeys], removedAt: Date.now() };
     persistCW(key(CW_KEY), current.filter((row) => !isTombstoned(row, [removal])));
     writeCWTombstone(key(CW_TOMBSTONE_KEY), removalKeys, removal.removedAt);
-    if (episode.size && (!temporary || target.profile)) try {
+    if (episode.size && (!temporary || target.profile || temporary.awaitingProjection && temporary.current.confirmed?.())) try {
       const next = nextAfterFinish?.();
       const canOffer = next && next !== resumeId && episodeAddress(item.id, resumeId) && episodeAddress(item.id, next) &&
         !current.some(row => row.type === item.type && row.id === item.id && row.resumeId === next) &&
@@ -1706,6 +1893,8 @@ export function clearProgress(id: string, type?: string): void {
     ? rows.find(entry => entry.id === id) ?? rows.find(entry => entry.id.trim().toLowerCase() === id.trim().toLowerCase())
     : rows.find(entry => entry.type === type && entry.id === id);
   if (!visible) return;
+  const removedLocal = titleRemovalKeys(cwIdentity(visible), [...entries, visible]);
+  waitingSpots(target, { remove: row => identityKeysIntersect(removedLocal, continueWatchingIdentityKeys(cwIdentity(row))) });
   if (temporary) {
     const saved = temporary.awaitingProjection && awaitingNative?.() ? savedPlaybackRows(temporary) : entries;
     const known = [...saved, ...temporary.rows.map(({ row }) => row)];
@@ -1814,6 +2003,10 @@ function childTitle(row: Pick<CWEntry, "id" | "type" | "resumeId">): boolean {
     row.type === "series" && episodeAddress(row.id, row.resumeId);
 }
 
+function childProgressKey(account: string, scope: string, main?: string) {
+  return "vortx.web.kids-progress.v1." + canonicalJSONHashSync([account, scope, main ?? null], "kids-progress-v1");
+}
+
 // Sync can receive an inactive child's rows. Keep them apart from legacy
 // adult and PIN slots even when the local owner ID or an overlay ID is reused.
 function progressKeys(scope: string, childOnly = false) {
@@ -1824,8 +2017,7 @@ function progressKeys(scope: string, childOnly = false) {
     if (row?.kids) {
       if (!row.playbackOnly || (scope ? row === roster[0] : !row.playbackMain) ||
           roster[0]?.badgeAccount !== canonicalJSONHashSync(session.account.id, "badge-account-v1")) return;
-      const slot = canonicalJSONHashSync([session.account.id, scope, row.playbackMain ?? null], "kids-progress-v1");
-      const key = "vortx.web.kids-progress.v1." + slot;
+      const key = childProgressKey(session.account.id, scope, row.playbackMain);
       return { key, tombstoneKey: key + ".removed" };
     }
   }
@@ -1875,7 +2067,28 @@ export function mergeLibraryForScope(scope: string, items: unknown): boolean {
 /** Merge a profile's synced continue-watching into its scoped key (union by resumeId, fresher wins). */
 export function mergeContinueWatchingForScope(scope: string, entries: CWEntry[], afterAdmission?: (() => void)[]): boolean {
   const keys = progressKeys(scope);
-  return !!keys && mergeContinueWatchingAt(keys.key, keys.tombstoneKey, entries, afterAdmission);
+  if (!keys) return false;
+  // The account has one row per profile, even after a Kids change. Don't
+  // copy a known position across roles. A fresh TV position can still win.
+  const session = sessionOwner().session;
+  if (session && entries.length && !profileStore.hasNativeProfiles()) {
+    const roster = profileStore.profiles();
+    const row = scope ? roster.find(candidate => candidate.id === scope) : roster[0];
+    if (row && roster[0]?.badgeAccount === canonicalJSONHashSync(session.account.id, "badge-account-v1")) {
+      const other: CWEntry[] = [];
+      if (row.kids) {
+        const grown = new Set([scope ? CW_KEY + "." + scope : CW_KEY, scopedBaseKey(CW_KEY, scope)]);
+        for (const key of grown) other.push(...readCWKey(key, CW_TOMBSTONE_KEY + key.slice(CW_KEY.length)));
+      } else {
+        const main = scope ? undefined : row.playbackMain ?? row.recommendationSlot;
+        const key = childProgressKey(session.account.id, scope, main);
+        other.push(...readCWKey(key, key + ".removed"));
+      }
+      if (other.length) entries = entries.filter(entry => entry && !other.some(prior =>
+        prior.type === entry.type && prior.resumeId === entry.resumeId && prior.updatedAt >= entry.updatedAt));
+    }
+  }
+  return mergeContinueWatchingAt(keys.key, keys.tombstoneKey, entries, afterAdmission);
 }
 
 /** Merge remote timestamped removals before live hydration, then prune any now-covered local rows. */

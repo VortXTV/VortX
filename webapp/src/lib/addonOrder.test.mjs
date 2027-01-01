@@ -3269,18 +3269,18 @@ for (const type of ["movie", "series"]) {
     if (type === "series") await opened;
     const lookup = type === "series" ? handleDetailClick(find('[data-action="open-episode"]')) : opened;
     await slow.advance(32_000);
-    assert.equal(slow.signals.length, 1);
+    assert.equal(slow.signals.length, 2);
     assert.equal(slow.signals[0].aborted, false);
     slow.release();
     await lookup; await tick();
     await handleDetailClick(find('[data-action="play-best"]'));
     assert.deepEqual(episodePlays[0]?.fallbacks, [direct("alpha", type === "series" ? 1 : undefined).url]);
-    assert.equal(slow.signals.length, 1);
+    assert.equal(slow.signals.length, 2);
   });
 }
 
 for (const reason of ["manual", "eof", "choose"]) {
-  test("Slow listing prepared for Next shares one 32-second request · " + reason, async t => {
+  test("Slow listing prepared for Next shares one 50-second window · " + reason, async t => {
     const providers = reason === "manual" ? [A] : base;
     allow(providers);
     const play = await watchFirstEpisode(providers);
@@ -3299,7 +3299,7 @@ for (const reason of ["manual", "eof", "choose"]) {
       assert.equal(episodePlays.length, 1);
       assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
     } else assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
-    assert.equal(slow.signals.length, 1);
+    assert.equal(slow.signals.length, 2);
   });
 }
 
@@ -3325,7 +3325,8 @@ for (const reason of ["manual", "eof"]) {
     assert.equal(slow.signals[0].aborted, false);
     await slow.advance(1);
     assert.equal(slow.signals[0].aborted, true);
-    assert.equal(slow.signals.length, 1);
+    assert.equal(slow.signals.length, 2);
+    assert.equal(slow.signals[1].aborted, true);
     assert.deepEqual(misses, [undefined]);
     assert.equal(episodePlays.length, 1);
     if (reason === "eof") assert.ok(find('[data-action="refresh-sources"]'));

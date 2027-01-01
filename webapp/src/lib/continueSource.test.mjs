@@ -137,6 +137,20 @@ test("a movie can renew its mounted address again after verified progress", asyn
   assert.equal(await repair.next(2160,signal,()=>true),make("two").url);
 });
 
+test("after a long outage only the confirmed mounted file can enter later retries", async () => {
+  const selected = file("first","2160p");
+  const repair = directFileRecovery({
+    selected, episode, groups:[{transportUrl:base,streams:[selected]}],
+    current:()=>true, allowed:()=>true, accept:()=>{},
+    refresh:async()=>[{transportUrl:base,streams:[],issue:"HTTP 503"}],
+  });
+  assert.equal(await repair.next(2160,new AbortController().signal,()=>true), null);
+  assert.equal(repair.reopen(selected.url),true);
+  assert.equal(repair.opening(selected.url),true);
+  assert.equal(repair.opening(selected.url + "other"),false);
+  assert.equal(repair.reopen(selected.url),false);
+});
+
 test("an opaque running address can reopen only itself, never a new link or an opening", async () => {
   const code = "e5" + "a".repeat(30);
   for (const tail of [code, "6f1b2c3d-e509-4a6b-8c7d-9e0f1a2b3c4d", "cd400424-a2d0-4994-890a-7972921de279",
@@ -650,6 +664,24 @@ test("a dated show can name a pack or clip without hiding a real one", async () 
     assert.equal(directRelease(row, episode, name, "1971", "resume"), undefined);
     assert.equal(matchesDirectFile(row, episode, "renewal", undefined, "Other"), false);
   }
+});
+
+test("Camera title · unknown episode captions before a normal source are not camera labels", async () => {
+  const { rememberProvider, resumeTier, resumeRelease } = await import("./continueSource.ts");
+  const base = "https://fixture.invalid/manifest.json";
+  const saved = (file, video, title) => rememberProvider("file", base,
+    resumeRelease(resumeCopy(file + ".1080p.WEB-DL.x264-Crew"), video, title, "2023", "en"), 1080);
+  const clear = saved("Show.S01E02", episode, "Show");
+  const tier = label => resumeTier(clear, base, resumeCopy("Show.S01E02." + label + ".x264-Other"), episode, "Show", "2023");
+  for (const word of ["The.Cam", "Cam.Girl", "TS", "TC", "The.Screener", "PDVD", "Workprint"]) {
+    assert.equal(tier(word + ".1080p.WEB-DL"), 4, word);
+    assert.equal(tier("1080p.WEB-DL." + word), undefined, word);
+  }
+  for (const label of ["HDCAM", "HDTS", "HDTC", "HQCAM"])
+    assert.equal(tier(label + ".1080p.WEB-DL"), undefined, label);
+  assert.equal(tier("The.Cam.1080p"), undefined);
+  assert.equal(resumeTier(saved("Film.2023", null, "Film"), base,
+    resumeCopy("Film.2023.The.Cam.1080p.WEB-DL.x264-Other"), null, "Film", "2023"), undefined);
 });
 
 test("camera copies of other teams require a camera recording on the watched release", async () => {

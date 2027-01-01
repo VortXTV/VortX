@@ -38,7 +38,9 @@ function resumeVisit(entry: CWEntry, viewer: NonNullable<Viewer>): ResumeVisit |
       position < 0 || duration < 0 || (duration && position > duration) ||
       (nativeAccepted ? !hasNativeAccountProjection() : !upNextAfter && (!position || !duration)) ||
       (type === "movie" && resumeId !== id)) return;
-  const admitted = captureProgressAdmission();
+  // The tap owns a playback grant. Like Watch, it can cross the same
+  // viewer's first sync without acquiring profile or history permissions.
+  const admitted = captureProgressAdmission(undefined, true);
   const action = continueOptions(options(viewer).row).action;
   if (action === "details") return;
   const file = cwSource(type, id, resumeId);

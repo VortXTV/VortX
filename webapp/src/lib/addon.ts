@@ -1046,6 +1046,37 @@ interface StreamListing extends ResourceRead, PlaybackIdentity {
   continuingUntil?: number;
 }
 
+// A lost request and its second attempt share one deadline and one result.
+// Keep the original alive while its replacement is in flight.
+async function continuingStreams(listing: StreamListing, until: number,
+  read: (input: ResourceRead) => Promise<StreamResponse>): Promise<StreamResponse> {
+  if (until - performance.now() <= 25_000) return read(listing);
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  listing.signal?.addEventListener("abort", cancel, { once: true });
+  const ask = (again: boolean) => read({ ...listing, signal: controller.signal, refind: again || listing.refind,
+    get foreground() { return listing.foreground; } });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const first = ask(false);
+    const result = await Promise.race([first.then(data => ({ data })),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 25_000); })]);
+    if (result) return result.data;
+    if (controller.signal.aborted || !listing.current() || performance.now() >= until) return await first;
+    const usable = async (answer: Promise<StreamResponse>) => {
+      const data = await answer;
+      if (!Array.isArray(data?.streams) || !data.streams.some(isStreamRow)) throw new ProviderError("No sources");
+      return data;
+    };
+    try { return await Promise.any([usable(first), usable(ask(true))]); }
+    catch { return await first; }
+  } finally {
+    clearTimeout(timer);
+    listing.signal?.removeEventListener("abort", cancel);
+    cancel();
+  }
+}
+
 /** Keep the success-only projection for standalone callers. A mounted listing also receives
  *  empty and failed installations, in the original order, for explicit single-provider retry. */
 export async function fetchStreams(addons: Addon[], type: string, id: string,
@@ -1101,7 +1132,10 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
         hidden ||= redirected || !stationHeaders(headers);
       } : undefined;
       const inspect = observe ? (strict: boolean) => { blocked ||= !strict; hidden ||= !strict; } : undefined;
-      let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline, generation, observe, inspect);
+      const ask = (read?: ResourceRead) =>
+        resourceJson<StreamResponse>(url(requestID), active, read, deadline, generation, observe, inspect);
+      let data = continuing && listing && !observe && (type === "movie" || type === "series")
+        ? await continuingStreams(listing, until, ask) : await ask(listing);
       // Some installations advertise both IDs but only populate the catalog one.
       if (requestID !== id && Array.isArray(data?.streams) && !data.streams.length && active() &&
           supportsResource(addon, "stream", type, id)) {

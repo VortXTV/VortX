@@ -383,7 +383,7 @@ test("cached TorBox checks the selected name, index and upload before using a re
   const encoded = encodeURIComponent(right.behaviorHints.filename);
   const contrary = [cachedTorbox(2,{inner:encoded.replace("Crew","Other")}),
     cachedTorbox(2,{inner:encoded.replace("Harbour","Another")}), cachedTorbox(2,{inner:encoded.replace("E02","E03")}),
-    cachedTorbox(2,{inner:encoded.replace("%20","+")}), cachedTorbox(2,{inner:encoded.replace("%20","%2520")}),
+    cachedTorbox(2,{inner:encoded.replaceAll("%20","+")}), cachedTorbox(2,{inner:encoded.replaceAll("%20","%2520")}),
     cachedTorbox(2,{index:"x"}), cachedTorbox(2,{index:"-1"}), cachedTorbox(2,{digest:"3".repeat(40)}),
     cachedTorbox(2,{index:"999999999999999999"}), cachedTorbox(2,{slot:"other"}), cachedTorbox(2,{provider:"realdebrid"}),
     {...right,url:right.url.replace("media.invalid","another.invalid")}];

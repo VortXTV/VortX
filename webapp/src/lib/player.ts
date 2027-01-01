@@ -209,6 +209,8 @@ export interface PlayOptions {
     minimumFloor: number | null;
     language?: string;
     allowUnknownAudio?: boolean;
+    /** Recheck changed preferences for each alternative, preserving the playing file. */
+    allowsSource?: (url: string) => boolean;
     /** Only on a verified episode member. "last" already declares a different main language. */
     audioFallback?: (url: string) => "last" | "eligible" | undefined;
     /** The admitted member has the release team of the episode we watched. */
@@ -355,6 +357,7 @@ let episodeChain: {
   proven?: { url: string; floor: number; height: number; network?: NetworkReturn };
   // Only temporarily failed, individually admitted files enter the next round.
   opening?: { pending: NetworkReturn[]; next: NetworkReturn[]; freshListing: boolean };
+  interrupted?: NetworkReturn;
   slow?: string;
   returned: boolean;
   renewals: Map<string, FileRecovery>;
@@ -377,6 +380,11 @@ let keptSpot: number | undefined;
 // A saved position is a hint until the opening succeeds. A viewer seek or
 // an explicit link must never be mistaken for one when a new file opens.
 let localOpening: number | undefined;
+// A late account response must protect the saved spot without retargeting
+// either the current picture or a replacement file.
+let lateSpot: number | undefined;
+// The account can answer after this play has already changed files.
+let pendingSpot: { read: () => number | undefined; from: number; stay: boolean } | undefined;
 let requiredHeight: number | null = null;
 let requiredFloor = 0;
 let playedHeight: number | null = null;
@@ -507,7 +515,8 @@ export async function play(url: string, title: string, opts: PlayOptions = {}): 
   const startAt = sessionFallbacks.indexOf(url);
   sessionIndex = startAt >= 0 ? startAt : 0;
   sessionStallFloor = null;
-  keptSpot = localOpening = undefined;
+  lateSpot = keptSpot = localOpening = undefined;
+  pendingSpot = undefined;
   lowerOffered = false;
   requiredHeight = opts.continuity?.minimumHeight ?? null;
   requiredFloor = opts.continuity?.minimumFloor ?? 0;
@@ -732,6 +741,7 @@ async function mountAndLoad(
       if (episodeChain) {
         episodeChain.slow = undefined;
         episodeChain.opening = undefined;
+        episodeChain.interrupted = undefined;
         // A newer clock must never inherit an earlier file's reconnect.
         if (episodeChain.proven?.network) episodeChain.proven = undefined;
       }
@@ -943,6 +953,7 @@ async function mountAndLoad(
   let waitingForEpisode: AbortController | undefined;
   let endMisses = 0;
   let rearmEnd: (() => void) | undefined;
+  let saveBeforeEpisode: (() => void) | undefined;
   const cancelWait = () => {
     if (!waitingForEpisode) return;
     waitingForEpisode.abort();
@@ -1081,6 +1092,9 @@ async function mountAndLoad(
     if (!waitingForEpisode && episodeAdvance !== "requested") previousAdvance = episodeAdvance;
     cancelWait();
     if (!retry) endMisses = 0;
+    // Detail retires this selection as soon as the new episode is requested.
+    // Save the settled clock while this viewer and file still own it.
+    saveBeforeEpisode?.();
     episodeAdvance = "requested";
     temporary.cancel();
     start();
@@ -1155,14 +1169,24 @@ async function mountAndLoad(
   // before the first request so a failed range or a zero tick cannot erase it.
   const firstFile = initialSource && !channel && !protectedPlay && !opts.providerBound && !opts.episodeStart &&
     start === undefined && guard && fileRecovery && !playlist && ownsPlay();
-  // A returning native viewer may press Watch before the first account
-  // document. Only that mounted play can resume once its binding is verified.
-  let confirmedPosition = initialSource && !channel && !protectedPlay && !opts.providerBound && !opts.privatePlayback &&
-    opts.episodeStart !== "next" && !drawerResume && start === undefined && sessionStartSeconds === null
-    ? sessionProgressAdmission.confirmedPosition : undefined;
-  const localSpot = (firstFile || confirmedPosition) && item && sessionStartSeconds === null ? cwPosition(item.resumeId ?? item.id) : 0;
-  if (Number.isFinite(localSpot) && localSpot > 5) localOpening = localSpot;
-  const opening = firstFile || confirmedPosition ? { time: sessionStartSeconds ?? localOpening, confirmed: false } : undefined;
+  // Read the local starting point once. Never restart the 30-second window
+  // or turn a deliberate link, Next, or a recovery offset into a new Resume.
+  // A Home press supplies both the initial time and a required time. A
+  // shared link or a manual file change supplies just one of those.
+  const card = start !== undefined && start > 0 && sessionStartSeconds === start;
+  if (initialSource && !channel && !protectedPlay && !opts.providerBound && !opts.privatePlayback &&
+      opts.episodeStart !== "next" && (card || start === undefined && sessionStartSeconds === null) &&
+      sessionProgressAdmission.confirmedPosition) {
+    pendingSpot = { read: sessionProgressAdmission.confirmedPosition, from: card ? start : 0, stay: false };
+  }
+  const question = pendingSpot;
+  const localSpot = (firstFile || initialSource && question) && item && sessionStartSeconds === null
+    ? cwPosition(item.resumeId ?? item.id) : 0;
+  if (Number.isFinite(localSpot) && localSpot > 5) {
+    localOpening = localSpot;
+    if (question) question.from = localSpot;
+  }
+  const opening = firstFile || question ? { time: sessionStartSeconds ?? localOpening, confirmed: false } : undefined;
   if (opening) {
     const landed = () => {
       if (opening.time !== undefined && !vid.error && !vid.seeking && vid.readyState > 0 &&
@@ -1172,15 +1196,29 @@ async function mountAndLoad(
     };
     vid.addEventListener("seeked", landed);
     vid.addEventListener("timeupdate", landed);
-    if (confirmedPosition && subAbort) {
+    if (question && subAbort) {
+      const stay = () => { question.stay = true; };
+      const listen = { capture: true, once: true, signal: subAbort.signal };
+      host.addEventListener("pointerdown", stay, listen);
+      host.addEventListener("click", stay, listen);
+      document.addEventListener("keydown", stay, listen);
+      // Headset controls can pause the media without any DOM input. A failed
+      // element also pauses during handoff and still needs its original spot.
+      vid.addEventListener("pause", () => {
+        if (ownsPlay() && vid.readyState >= 1 && !vid.ended && !vid.error) stay();
+      }, { signal: subAbort.signal });
       const resume = () => {
-        if (!confirmedPosition || !ownsPlay() || vid.error || vid.ended || vid.seeking || vid.readyState < 1) return;
-        const pos = confirmedPosition();
+        if (question !== pendingSpot || !positioned || !ownsPlay() || vid.error || vid.ended || vid.seeking || vid.readyState < 1) return;
+        const pos = question.read();
         if (pos === undefined) return;
-        confirmedPosition = undefined;
+        pendingSpot = undefined;
         if (!Number.isFinite(pos) || pos <= 5 || pos <= vid.currentTime ||
             (progressSeek?.time !== undefined && progressSeek.current() &&
               Math.abs(vid.currentTime - progressSeek.time) <= 0.25)) return;
+        if (question.stay || vid.currentTime - question.from > 30) {
+          lateSpot = pos;
+          return;
+        }
         // Guard against stale ticks and a decoder that cannot reach the spot.
         opening.confirmed = true;
         opening.time = localOpening = pos;
@@ -1219,9 +1257,10 @@ async function mountAndLoad(
   }
   const localTitle = !protectedPlay && !opts.providerBound && !opts.privatePlayback && !channel && !!replayId &&
       (replayType === "movie" || (replayType === "series" && !!replayEpisode && replayEpisode !== replayId));
-  const progressSeek: ProgressSeek | undefined = localTitle && !playlist ? {
+  const progressSeek: ProgressSeek | undefined = localTitle && (!playlist || question || lateSpot !== undefined) ? {
     current: () => !vid.srcObject && !vid.mediaKeys && !!vid.src && vid.currentSrc === vid.src &&
-      vid.src === new URL(url, globalThis.location?.href).href,
+      (playlist && hls ? hls.media === vid && hls.url === url && attachedPicture === vid.src :
+        vid.src === new URL(url, globalThis.location?.href).href),
   } : undefined;
   controller = mountControls(host, vid, {
     title,
@@ -1283,20 +1322,28 @@ async function mountAndLoad(
     canSeek: ownsPlay,
     shortcutsAllowed: () => !dismissLower && episodeAdvance !== "requested",
     onResumeFailedSource: recovery?.resume,
-    onPauseFailedSource: recovery ? () => { recovery.pause(); cancelManualWait(); } : undefined,
+    onPauseFailedSource: recovery ? () => {
+      if (question && ownsPlay()) question.stay = true;
+      recovery.pause();
+      cancelManualWait();
+    } : undefined,
     reconnectPaused: recovery?.paused,
     onReconnectSkip: recovery ? delta => {
       const moved = recovery.skip(delta);
-      if (moved) { keptSpot = localOpening = undefined; cancelManualWait(); }
+      if (moved) {
+        if (question && ownsPlay()) question.stay = true;
+        keptSpot = localOpening = undefined;
+        cancelManualWait();
+      }
       return moved;
     } : undefined,
     // Only a deliberate control movement can retarget an outstanding repair
     // seek. A decoder clamp or an unsolicited seeked event still has to match.
-    onViewerSeek: progressSeek || recovery || drawerResume || confirmedPosition || (automaticRetry && start !== undefined) ? time => {
+    onViewerSeek: progressSeek || recovery || drawerResume || question || (automaticRetry && start !== undefined) ? time => {
       if (ownsPlay()) localOpening = undefined;
       recovery?.viewerSeek(time);
       if (ownsPlay() && Number.isFinite(time) && time >= 0 && time < vid.duration) {
-        if (!progressSeek) confirmedPosition = undefined;
+        if (question) question.stay = true;
         if (opening?.time !== undefined) {
           opening.confirmed = false;
           opening.time = time;
@@ -1631,6 +1678,12 @@ async function mountAndLoad(
         }
         manualAfterMiss = undefined;
       }
+      if (lateSpot !== undefined && !vid.ended) {
+        const landed = progressSeek?.time !== undefined && progressSeek.current() &&
+          Math.abs(vid.currentTime - progressSeek.time) <= 0.25;
+        if (!landed && vid.currentTime < lateSpot) return false;
+        if (!vid.seeking && !vid.error && vid.readyState >= 2) lateSpot = undefined;
+      }
       return (opening?.time === undefined && !missedResume) || vid.ended;
     };
     if (!opts.episodeStart) wireResume(vid, channel || opts.providerBound ? undefined : opts.item, ownsPlay,
@@ -1642,7 +1695,8 @@ async function mountAndLoad(
         refreshTiming?.(true);
         return vid.currentTime < protectedUntil;
       }, sessionProgressAdmission.movieEnd ?? null, fileForProgress,
-      time => { motion = time === undefined ? undefined : { time, at: Date.now() }; }, progressSeek, reset => { rearmEnd = reset; }, opts.nextAfterFinish);
+      time => { motion = time === undefined ? undefined : { time, at: Date.now() }; }, progressSeek,
+      (reset, save) => { rearmEnd = reset; saveBeforeEpisode = save; }, opts.nextAfterFinish);
   }
   wireKeyboard(host, vid, selectSubtitle, ownsPlay, changingEpisode, nextEpisode);
   wireMobileAudio(vid, ownsPlay);
@@ -2248,7 +2302,7 @@ async function mountAndLoad(
       }
       instance.loadSource(url);
       instance.attachMedia(vid);
-      if (capture || livePanel || timeSink) attachedPicture = vid.src;
+      if (capture || livePanel || timeSink || progressSeek) attachedPicture = vid.src;
       controller.setHls(instance); // wire the Quality + Audio-track menus from this source's levels
       // Share a fixed budget across fatal network and media errors on this source.
       // Reattachment can emit playing again without advancing a single frame.
@@ -2640,6 +2694,12 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     if (delay === 0 || !round.next.length) return false;
     at = delay === undefined ? round.next[0].at : at + delay;
     const later = delay === undefined ? 5000 : delay === 5000 ? 10000 : 0;
+    // The last working file leads each round of temporary failures. A refusal,
+    // expiry or failed eligibility check retires it just like every other row.
+    if (chain?.interrupted) {
+      round.next.unshift(chain.interrupted);
+      chain.interrupted = undefined;
+    }
     round.pending = round.next;
     round.next = [];
     while (round.pending.length) {
@@ -2769,6 +2829,9 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
           chain.opening = undefined;
           chain.slow = undefined;
           chain.returned = false;
+          if (direct.opening?.(url) && !direct.expired()) {
+            chain.interrupted = { url, file: direct, at: Date.now(), offset: viewerTime ?? offset ?? networkReturn.spot, opening: true };
+          }
         }
         return choose(loading, undefined, wait > 0);
       } else if (wait && transient && offset !== null && offset >= 0 && allowed()) {
@@ -3035,6 +3098,7 @@ function advanceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
       sessionStallFloor === null ? picture : Math.max(sessionStallFloor, picture ?? 0);
     // Expiry or a conflicting listing can invalidate one copy while another opens.
     const admitted = (url: string) => {
+      if (guard?.allowsSource?.(url) === false) return;
       if ((settled?.refusal || settled?.teamOnly) && guard?.sameTeam && !guard.sameTeam(url)) return;
       if (guard?.copies || settled?.refusal) {
         const file = sessionOptions.recoveryForEpisode?.(url);
@@ -3124,6 +3188,7 @@ function replaceSource(host: HTMLElement, reason: "decode" | "silent" | "manual"
   const nextUrl = sessionFallbacks[sessionIndex];
   const myToken = playToken;
 
+  if (pendingSpot && (reason === "manual" || resumeAt > 0)) pendingSpot.stay = true;
   if (reason !== "manual" && sessionProgressAdmission()) guard?.replacing?.();
   // Tear down just the media (chrome/hls/subs/listeners), keep the overlay open, then rebuild on a new video.
   teardownMedia(host);
@@ -3471,12 +3536,11 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
   canRecord: () => boolean = () => true, storyAhead: () => boolean = () => false,
   movieEnd: (() => void) | null = captureProgressAdmission(item).movieEnd ?? null,
   source?: () => string | undefined, motion?: (time?: number) => void, seek?: ProgressSeek,
-  onDeferredEnd?: (reset: () => void) => void, nextAfterFinish?: () => string | undefined): () => void {
+  onProgressReady?: (reset: () => void, save: () => void) => void, nextAfterFinish?: () => string | undefined): () => void {
   let last = 0;
   let offered = false;
   let completed = false;
   let atCredits = false;
-  onDeferredEnd?.(() => { completed = offered = atCredits = false; });
   const movingEnd = item.type === "series" && sessionOptions.onNextEpisode && !sessionOptions.protection
     ? movingEpisodeEnd(video) : undefined;
   const settled = () => !video.error && !video.seeking && Number.isFinite(video.duration) && video.duration > 0 &&
@@ -3484,12 +3548,13 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
 
   video.addEventListener("seeking", () => { atCredits = false; motion?.(); });
   if (motion) video.addEventListener("pause", () => { if (!video.error) motion(); });
-  const update = (afterSeek = false) => {
+  const update = (afterSeek = false, leaving = false) => {
     if (afterSeek && seek?.time === undefined) return;
     if (!admitted() || !canRecord() || video.ended || !settled()) return;
     if (seek?.time !== undefined && !seek.current()) return;
     const landed = seek?.time !== undefined && Math.abs(video.currentTime - seek.time) <= 0.25;
-    if (afterSeek && !landed) return;
+    if ((afterSeek || (leaving && seek?.time !== undefined)) && !landed) return;
+    if (leaving && (completed || video.readyState < 2)) return;
     atCredits = video.currentTime >= video.duration * 0.95;
     // Jumping into the credits isn't evidence of watching them. Wait for
     // the clock to move off the target or for an actual end.
@@ -3503,11 +3568,11 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
       return;
     }
     const now = Date.now();
-    if (!completed && !landed && now - last < 5000) return;
+    if (!leaving && !completed && !landed && now - last < 5000) return;
     // Replay on the very same element starts a new resume point, without reopening the Next prompt.
     completed = false;
     last = now;
-    recordProgress(item, video.currentTime, video.duration, admitted, source?.(), nextAfterFinish, landed);
+    recordProgress(item, video.currentTime, video.duration, admitted, source?.(), nextAfterFinish, landed, leaving);
   };
   video.addEventListener("timeupdate", () => update());
   const finish = () => {
@@ -3540,7 +3605,18 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     endedWhileSeeking = false;
     queueMicrotask(() => { if (video.currentTime + 0.25 >= video.duration) finish(); });
   });
+  // Backgrounding the tab and Back can come between the five-second samples.
+  const confirmed = sessionProgressAdmission.confirmed;
+  const flush = () => { if (confirmed && !confirmed() && !atCredits) update(false, true); };
+  onProgressReady?.(() => { completed = offered = atCredits = false; }, flush);
+  if (confirmed && subAbort) {
+    window.addEventListener("pagehide", flush, { signal: subAbort.signal });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flush();
+    }, { signal: subAbort.signal });
+  }
   return () => {
+    flush();
     if (completed || !atCredits || video.ended || video.readyState < 2 || !settled() ||
         video.currentTime < video.duration * 0.95 || !admitted() || !canRecord() || storyAhead()) return;
     completed = true;
@@ -4668,7 +4744,9 @@ export function playerGamepadTarget(): HTMLElement | null {
 }
 
 export function handlePlayerGamepad(event: ControllerInputEvent): boolean {
-  return isPlayerOpen() && !!playerGamepadTarget() && !!controller?.gamepad(event);
+  if (!isPlayerOpen() || !playerGamepadTarget()) return false;
+  if (pendingSpot) pendingSpot.stay = true;
+  return !!controller?.gamepad(event);
 }
 
 /** Close the innermost open surface of the live player (the subtitle ear bar, a Timing view, a menu), as Escape

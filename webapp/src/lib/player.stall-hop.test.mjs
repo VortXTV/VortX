@@ -14,12 +14,12 @@ const mocks = {
       static Events = { MEDIA_ATTACHED: "attached", ERROR: "error" };
       static isSupported() { return true; }
       constructor() { this.handlers = new Map(); globalThis.__playerStallHop.hls.push(this); }
-      loadSource(url) { this.url = url; } attachMedia(video) { this.media = this.video = video; }
+      loadSource(url) { this.url = url; } attachMedia(video) { this.media = this.video = video; video.src = "blob:https://media.test/local"; }
       levels = [];
       on(event, handler) { this.handlers.set(event, handler); } startLoad() {} recoverMediaError() {} destroy() {}
     }`,
   "./dom": "export const el = () => globalThis.__playerStallHop.host;",
-  "./store": "export const cwPosition = () => globalThis.__playerStallHop.saved ?? 0; export const recordProgress = () => {}; export const captureProgressAdmission = () => () => true;",
+  "./store": "export const cwPosition = () => globalThis.__playerStallHop.saved ?? 0; export const recordProgress = (_, at) => globalThis.__playerStallHop.progress?.push(at); export const captureProgressAdmission = () => Object.assign(() => true, { confirmedPosition: globalThis.__playerStallHop.confirmedPosition });",
   "./settings": "export const onBrowserPermissionsChange = () => () => {}; export const getSettings = () => ({ skipStep: 10, subtitlesMode: 'off', subtitleLang: '' });",
   "./desktop": "export const nativePlaybackOwned = () => false;",
   "./nativePlayer": "export const releaseNative = () => {};",
@@ -66,11 +66,11 @@ class Node extends EventTarget {
   setAttribute(name, value) { this.attributes[name] = value; }
 }
 const classes = new Set(["hidden"]);
-state.host = { children: [], classList: { add: (value) => classes.add(value), remove: (value) => classes.delete(value), contains: (value) => classes.has(value) },
+state.host = Object.assign(new EventTarget(), { children: [], classList: { add: (value) => classes.add(value), remove: (value) => classes.delete(value), contains: (value) => classes.has(value) },
   setAttribute() {}, appendChild(child) { this.children.push(child); },
   querySelector(selector) { return selector === "video" ? this.children.find((child) => child.kind === "video") ?? null : null; },
-  addEventListener() {}, removeEventListener() {}, set innerHTML(_html) { this.children = []; },
-};
+});
+Object.defineProperty(state.host, "innerHTML", { set() { this.children = []; } });
 globalThis.HTMLElement = class extends EventTarget {};
 globalThis.document = new EventTarget();
 document.createElement = (tag) => {
@@ -113,6 +113,8 @@ function withClock(run) {
     } finally {
       player.close();
       delete state.saved;
+      delete state.progress;
+      delete state.confirmedPosition;
       mock.timers.reset();
     }
   };
@@ -428,6 +430,50 @@ test("offline waits without spending the preparation request, then mobile can pr
     globalThis.localStorage = prior;
   }
 }));
+
+for (const action of ["early", "late", "press", "key", "rewind", "replacement"]) {
+  test("an account spot preserves the viewer's choice on " + action, withClock(async () => {
+    let answer;
+    state.confirmedPosition = () => answer;
+    state.progress = [];
+    const item = { id: "tt77", type: "movie", name: "Movie" };
+    await player.play(CHAIN[0], "Movie", { item, fallbacks: CHAIN });
+    const video = current();
+    video.readyState = 4;
+    video.currentSrc = video.src;
+    video.dispatchEvent(new Event("loadedmetadata"));
+    const at = action === "early" ? 30 : action === "press" || action === "key" ? 5 : 31;
+    video.currentTime = at;
+    if (action === "press") state.host.dispatchEvent(new Event("pointerdown"));
+    if (action === "key") document.dispatchEvent(new Event("keydown"));
+    answer = 100;
+    window.dispatchEvent(new Event("vortx:playback-viewer-checked"));
+    assert.equal(video.currentTime, action === "early" ? 100 : at);
+    if (action === "replacement") {
+      video.dispatchEvent(new Event("error"));
+      await settle();
+      assert.notEqual(current(), video);
+      current().readyState = 4;
+      current().dispatchEvent(new Event("loadedmetadata"));
+      assert.equal(current().currentTime, at);
+    }
+    const move = (time) => {
+      current().currentTime = time;
+      mock.timers.tick(6 * S);
+      current().dispatchEvent(new Event("timeupdate"));
+    };
+    move(40);
+    assert.deepEqual(state.progress, [], "leave the higher spot intact");
+    if (action === "rewind") {
+      state.controls.at(-1).ctx.onViewerSeek(20);
+      move(20);
+      assert.deepEqual(state.progress, [20]);
+    } else {
+      move(101);
+      assert.deepEqual(state.progress, [101]);
+    }
+  }));
+}
 
 test("the next episode is asked for once at forty percent and once more near the credits", withClock(async () => {
   let calls = 0;
@@ -1900,6 +1946,50 @@ test("later interruptions consume remaining siblings and then give the best prov
   assert.deepEqual(choices, [undefined], "a failed return cannot loop through the list again");
 }));
 
+for (const seconds of [18, 25, 90]) test("an interruption prefers the watched file after a long outage of " + seconds, withClock(async () => {
+  const links = [CHAIN[0], CHAIN[2]];
+  const { options, choices } = siblingOptions(links, { sameTeam: url => url === links[0] });
+  options.episodeStart = "next";
+  const files = new Map(links.map(url => [url, {
+    current: () => true, expired: () => false, opening: address => address === url, reopen: address => address === url,
+    next: async () => null,
+  }]));
+  options.directRecovery = files.get(links[0]);
+  options.recoveryForEpisode = url => files.get(url);
+  await player.play(links[0], "Episode", options);
+  current().currentSrc = current().src;
+  loadedNews(current());
+  playFor(90);
+  const start = Date.now();
+  const seen = [];
+  let last;
+  for (let tick = 0; tick <= 450 && !choices.length; tick++) {
+    const video = current();
+    if (last !== video) {
+      last = video;
+      const age = (Date.now() - start) / 1000;
+      seen.push([age, links.indexOf(video.src)]);
+      video.currentSrc = video.src;
+      if (age >= seconds) { loadedNews(video); break; }
+      video.error = { code: 4, message: "HTTP 503" };
+      video.dispatchEvent(new Event("error"));
+      await settle();
+      continue;
+    }
+    mock.timers.tick(100);
+    await settle();
+  }
+  if (seconds === 90) {
+    assert.equal(links.indexOf(current().src), 1, JSON.stringify(seen));
+    assert.deepEqual(seen.map(([, i]) => i), [0,0,0,1,0,1,0,1,0,1]);
+  } else {
+    assert.ok(seen.at(-1)[0] >= seconds, JSON.stringify(seen));
+    assert.equal(links.indexOf(current().src), 0, JSON.stringify(seen));
+    assert.equal(current().currentTime, 90);
+    assert.deepEqual(choices, []);
+  }
+}));
+
 test("a transient network break can return once to the playing file at its settled position", withClock(async () => {
   const { options, choices } = siblingOptions(CHAIN.slice(0, 3));
   await player.play(CHAIN[0], "Episode", options);
@@ -2311,6 +2401,76 @@ test("a failed Usenet resume seek passes the requested offset through to the nex
     assert.equal(current().src, CHAIN[3], failure);
     loadedNews(current(), 3840, 2160);
     assert.equal(current().currentTime, 1200.25, failure);
+    player.close();
+  }
+}));
+
+for (const action of ["dead", "playing", "press then dead", "controller", "media pause", "HLS seek", "HLS clamp"]) {
+  test("a pending account position belongs to the whole play · " + action, withClock(async () => {
+    let answer;
+    state.progress = [];
+    state.confirmedPosition = () => answer;
+    const item = { id: "tt77", type: "movie", name: "Movie" };
+    const playlist = action.startsWith("HLS");
+    await player.play(playlist ? "https://media.test/show.m3u8" : CHAIN[0], "Movie",
+      { item, fallbacks: playlist ? undefined : CHAIN, onShowSources: () => true });
+    const first = current();
+    if (action === "press then dead") state.host.dispatchEvent(new Event("click"));
+    if (action === "controller") assert.equal(player.handlePlayerGamepad({ action: "sources" }), true);
+    if (action === "playing") {
+      first.readyState = 4;
+      first.currentSrc = first.src;
+      first.dispatchEvent(new Event("loadedmetadata"));
+      first.currentTime = 2;
+      first.dispatchEvent(new Event("playing"));
+    }
+    if (!playlist && action !== "controller" && action !== "media pause") {
+      first.dispatchEvent(new Event("error"));
+      await settle();
+      assert.notEqual(current(), first);
+    }
+    const video = current();
+    video.currentSrc = video.src;
+    video.readyState = 4;
+    video.dispatchEvent(new Event("loadedmetadata"));
+    const at = action === "playing" ? 12 : playlist ? 35 : 6;
+    video.currentTime = at;
+    if (action === "media pause") video.dispatchEvent(new Event("pause"));
+    answer = 100;
+    window.dispatchEvent(new Event("vortx:playback-viewer-checked"));
+    assert.equal(video.currentTime, action === "dead" ? 100 : at);
+    mock.timers.tick(6 * S);
+    video.currentTime = at + 6;
+    video.dispatchEvent(new Event("timeupdate"));
+    assert.deepEqual(state.progress, []);
+    if (playlist) {
+      state.controls.at(-1).ctx.onViewerSeek(20);
+      video.currentTime = action === "HLS seek" ? 20 : 22;
+      video.dispatchEvent(new Event("seeked"));
+      assert.deepEqual(state.progress, action === "HLS seek" ? [20] : []);
+    }
+  }));
+}
+
+test("an early answer applies to a Home resume but cannot retarget an explicit link", withClock(async () => {
+  const item = { id: "tt77", type: "movie", name: "Movie" };
+  for (const home of [true, false]) {
+    state.progress = [];
+    state.saved = 39;
+    let answer;
+    state.confirmedPosition = () => answer;
+    const continuity = home ? { current: () => true, automatic: () => true, requiredStart: 39,
+      measured() {}, choose: () => assert.fail("valid Home resume") } : undefined;
+    await player.play(CHAIN[0], "Movie", { item, startSeconds: 39, continuity });
+    const video = current();
+    video.currentSrc = video.src;
+    video.readyState = 4;
+    video.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(video.currentTime, 39);
+    video.currentTime = 45;
+    answer = 130;
+    window.dispatchEvent(new Event("vortx:playback-viewer-checked"));
+    assert.equal(video.currentTime, home ? 130 : 45);
     player.close();
   }
 }));

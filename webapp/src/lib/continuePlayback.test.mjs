@@ -5,6 +5,206 @@ import { deferred } from "./auth-adoption.fixtures.mjs";
 import { FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 import { tick, movie, series, media, setup, paired, better, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
+async function savedLookup(t, kind, other = [], initial) {
+  const meta = kind === "movie" ? movie : series;
+  const f = await rememberPlay(t, meta, initial ?? namedRow(meta === series, 1), "en");
+  const { options, url } = f.plays[0];
+  if (kind === "next")
+    f.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+  return setup(t, meta, kind === "next" ? "tt72:1:3" : undefined, false, null, null, f.local, undefined, [], other);
+}
+
+function slowWatched(t) {
+  const read = globalThis.fetch, calls = [];
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = (address, init) => {
+    const { hostname, pathname } = new URL(address);
+    if (hostname !== "fixture.invalid" || !pathname.includes("/stream/")) return read(address, init);
+    const reply = deferred();
+    calls.push({ signal: init.signal, answer: streams => reply.resolve(Response.json({ streams })),
+      fail: status => reply.resolve(new Response(null, { status })) });
+    return Promise.race([reply.promise, new Promise((_, reject) =>
+      init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }))]);
+  };
+  t.after(() => { globalThis.fetch = read; });
+  return { calls, async wait(ms) { now += ms; t.mock.timers.tick(ms); await tick(); } };
+}
+
+for (const kind of ["movie", "series", "next"]) {
+  test("Request window · a lost first request still plays the watched team · " + kind, async t => {
+    const f = await savedLookup(t, kind);
+    const file = namedRow(kind !== "movie", 2, kind === "next" ? "Seaside.S01E03" : undefined);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    await wait(24_999);
+    assert.equal(calls.length, 1);
+    await wait(1);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].signal.aborted, false);
+    calls[1].answer([file]);
+    await tick();
+    assert.equal(calls[0].signal.aborted, true);
+    calls[0].answer([better]);
+    await tick();
+    assert.deepEqual(f.plays.map(play => play.url), [file.url]);
+    assert.equal(f.plays[0].options.startSeconds ?? 0, kind === "next" ? 0 : 43);
+  });
+}
+
+for (const result of ["empty", "error", "cancel"]) {
+  test("Request window · protects the first answer and cancellation · " + result, async t => {
+    const f = await savedLookup(t, "series");
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    await wait(25_000);
+    assert.equal(calls.length, 2);
+    if (result === "cancel") {
+      f.host.querySelector("[data-cancel-resume]").click();
+      assert.ok(calls.every(call => call.signal.aborted));
+    } else if (result === "empty") calls[1].answer([]);
+    else calls[1].fail(503);
+    await wait(7_000);
+    assert.equal(f.plays.length, 0);
+    calls[0].answer([namedRow(true, 2)]);
+    await tick();
+    assert.equal(f.plays.length, result === "cancel" ? 0 : 1);
+  });
+}
+
+for (const kind of ["movie", "series", "next"]) {
+  test("Other installation · a hung watched provider gets one shared deadline · " + kind, async t => {
+    const file = namedRow(kind !== "movie", 2, kind === "next" ? "Seaside.S01E03.REPACK" :
+      kind === "movie" ? "River.2024.REPACK" : "Seaside.S01E02.REPACK", "new", kind === "series" ? "-Else" : "-Crew");
+    const f = await savedLookup(t, kind, [[file]]);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    await wait(25_000);
+    await wait(24_999);
+    assert.equal(f.plays.length, 0);
+    await wait(1);
+    assert.equal(f.plays[0]?.url, file.url);
+    assert.equal(calls.length, 2);
+    assert.ok(calls.every(call => call.signal.aborted));
+    assert.equal(f.providers.filter(p => p.hostname === "other0.invalid").length, 1);
+  });
+}
+
+for (const kind of ["movie", "series", "next"]) {
+  test("Other installation · five seconds of 503s do not lose the watched team · " + kind, async t => {
+    const next = kind === "next" ? "Seaside.S01E03" : undefined;
+    const alternative = namedRow(kind !== "movie", 3, next, "other", "-Else");
+    const own = namedRow(kind !== "movie", 1, next);
+    const f = await savedLookup(t, kind, [[alternative]]);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    for (const delay of [1000, 3000, 6000]) {
+      const count = calls.length;
+      calls[count - 1].fail(503);
+      await tick();
+      await wait(delay - 1);
+      assert.equal(f.plays.length, 0);
+      assert.equal(calls.length, count);
+      await wait(1);
+      assert.equal(calls.length, count + 1);
+    }
+    calls[3].answer([own]);
+    await tick();
+    assert.equal(f.plays[0]?.url, own.url);
+    assert.equal(f.providers.length, 1, "only the original installation was retried");
+  });
+}
+
+for (const mode of ["same team", "heard", "unheard"]) {
+  test("Other installation · Up Next after exhausted server errors · " + mode, async t => {
+    const alternate = namedRow(true, 3, "Seaside.S01E03.REPACK", "other", mode === "same team" ? "-Crew" : "-Else");
+    if (mode === "unheard") alternate.description = alternate.description.replace("English", "Italian");
+    const f = await savedLookup(t, "next", [[alternate]]);
+    const { calls, wait } = slowWatched(t);
+    await f.click();
+    for (const delay of [1000, 3000, 6000, 0]) {
+      assert.equal(f.plays.length, 0);
+      calls.at(-1).fail(500);
+      await tick();
+      await wait(delay);
+    }
+    assert.equal(f.plays[0]?.url, mode === "unheard" ? undefined : alternate.url);
+    assert.equal(calls.length, 4);
+  });
+}
+
+for (const mode of ["late", "failed", "close", "route", "sources"]) {
+  test("Title press · a pending Resume cannot be won by a quick preview · " + mode, async t => {
+    const file = namedRow(false, 1), second = namedRow(false, 2, "River.2024.REPACK", "other", "-Else");
+    const f = await savedLookup(t, "movie", [[second]]);
+    const { calls, wait } = slowWatched(t);
+    location.hash = "#/detail/movie/" + movie.id;
+    await f.detail.openDetail(f.host, f.addons, movie.type, movie.id);
+    await wait(2_000);
+    const button = f.host.querySelector('[data-action="play-best"]');
+    assert.ok(button);
+    const pressed = f.detail.handleDetailClick(button);
+    await tick();
+    assert.equal(f.plays.length, 0);
+    if (mode === "close") f.detail.closeDetail();
+    if (mode === "route") location.hash = "#/library";
+    if (mode === "sources") await f.detail.handleDetailClick(f.host.querySelector('[data-action="toggle-sources"]'));
+    await wait(18_000);
+    if (mode === "failed") calls[0].fail(500);
+    else calls[0].answer([file]);
+    await pressed; await tick();
+    assert.equal(f.plays[0]?.url, mode === "failed" ? second.url : mode === "late" ? file.url : undefined);
+    assert.equal(calls.length, 1);
+  });
+}
+
+test("Title press · a watched preview need not wait for an unrelated provider", async t => {
+  const pending = deferred();
+  const f = await savedLookup(t, "movie", [pending.promise]);
+  const own = namedRow(false, 1);
+  f.streams = [own];
+  location.hash = "#/detail/movie/" + movie.id;
+  await f.detail.openDetail(f.host, f.addons, movie.type, movie.id);
+  await tick();
+  try {
+    const button = f.host.querySelector('[data-action="play-best"]');
+    assert.ok(button);
+    void f.detail.handleDetailClick(button);
+    await tick();
+    assert.equal(f.plays[0]?.url, own.url);
+  } finally { pending.resolve([]); await tick(); }
+});
+
+function withHeight(row, tag) {
+  for (const key of ["url", "description", "name"])
+    row[key] = row[key].replace(/720p[. ]WEB-DL/, tag);
+  row.behaviorHints.filename = row.behaviorHints.filename.replace("720p.WEB-DL", tag);
+  return row;
+}
+
+for (const tag of ["HDTV", "SD", "DVDRip", "XviD"]) for (const declared of [true, false]) {
+  test("Saved height · prefer HD unless the watched series uses bare tags · " + tag + " " + declared, async t => {
+    const initial = namedRow(true, 1);
+    const f = await savedLookup(t, "next", [], declared ? initial : withHeight(initial, tag));
+    const own = withHeight(namedRow(true, 2, "Seaside.S01E03"), tag);
+    const hd = namedRow(true, 3, "Seaside.S01E03", "other", "-Else");
+    f.streams = [hd, own];
+    await f.click();
+    assert.equal(f.plays[0]?.url, declared ? hd.url : own.url);
+  });
+}
+
+test("Saved height · a measured but unlabelled episode can reopen a matching repack", async t => {
+  const f = await savedLookup(t, "series", [], withHeight(namedRow(true, 1), "HDTV"));
+  const key = f.store.cwSource(series.type, series.id, "tt72:1:2");
+  assert.match(key, /:h720u$/);
+  const repack = withHeight(namedRow(true, 2, "Seaside.S01E02.REPACK"), "HDTV");
+  f.streams = [repack];
+  await f.click();
+  assert.equal(f.plays[0]?.url, repack.url);
+});
+
 for (const status of [200, 401, 404, 403]) {
   for (const copy of ["same team", "repack", "heard", "other language", "unknown"]) {
     test("Up Next across providers · " + status + " " + copy, async t => {
@@ -771,9 +971,10 @@ for (const meta of [series, movie]) for (const cancel of [false, true]) for (con
     assert.equal(requests[0].aborted, false);
     if (cancel) f.host.querySelector("[data-cancel-resume]").click();
     t.mock.timers.tick(seconds * 1000 - 12000);
+    await tick();
     pending.resolve([media]);
     await tick();
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, !cancel && seconds > 25 ? 2 : 1);
     assert.equal(f.plays.length, cancel ? 0 : 1);
     if (!cancel) assert.equal(f.plays[0].options.startSeconds, 31.25);
   });
@@ -791,7 +992,7 @@ test("one reconfigured installation keeps the 50-second budget of the sole provi
   now = 32_000;
   t.mock.timers.tick(now);
   await tick();
-  assert.equal(f.providers.length, 1);
+  assert.equal(f.providers.length, 2);
   assert.equal(f.providers[0].signal.aborted, false);
   pending.resolve([paired("renewed")]);
   await tick();
@@ -819,21 +1020,26 @@ test("a slow saved release gets one 50-second budget across a transient error an
   };
   t.after(() => { globalThis.fetch = read; });
   await f.click();
-  now += 1500;
-  t.mock.timers.tick(1500);
+  now += 1000;
+  t.mock.timers.tick(1000);
   await tick();
   assert.equal(requests.length, 2);
+  now = 48_000;
+  t.mock.timers.tick(25_000);
+  await tick();
+  assert.equal(requests.length, 3);
   now = 49_999;
-  t.mock.timers.tick(26_499);
+  t.mock.timers.tick(1999);
   assert.equal(requests[1].aborted, false);
   now++;
   t.mock.timers.tick(1);
   assert.equal(requests[1].aborted, true);
+  assert.equal(requests[2].aborted, true);
   pending.resolve([paired("fresh")]);
   await tick();
   t.mock.timers.tick(60_000);
   await tick();
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, 3);
   assert.deepEqual(f.plays, []);
 });
 
