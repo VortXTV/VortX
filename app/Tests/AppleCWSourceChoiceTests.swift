@@ -388,6 +388,11 @@ enum AppleCWSourceChoiceTests {
         func silent(_ text: String) -> CoreStream { stream(["name": "[RD+] 1080p", "description": text, "url": "https://one.invalid/silent", "behaviorHints": ["bingeGroup": "a"]]) }
         check(film(named, [silent("BluRay 1080p x264\n10 GB")]) != nil, "a child goes on with a copy whose text says nothing")
         check(film(named, [silent("Different Movie (2019) (1080p BluRay x265)")]) == nil && film(named, [silent("Example 2 (1999) (1080p BluRay x265)")]) == nil, "but never with another film")
+        let plain = silent("1080p x264\n4 GB")
+        for other in ["Different Movie 2019 1080p BluRay x265", "Different Movie 2019 1080p"] {
+            check(film(named, [silent(other)]) == nil, "nor with one that only a line in plain words names: \(other)")
+            check(film(plain, [silent(other)]) == nil, "also when the watched row names no film")
+        }
         check(series(show, [wrong]) == nil && series(foreign, [wrong]) == nil, "never another show for a child")
         check(series(show, [at("two", "Different.Show.S01E02.1080p.WEB-DL.H.264-NTb.mkv")]) == nil, "nor from another host")
         check(film(movie, [at("two", "Different.Movie.2020.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga)]) == nil, "never another film for a child")
