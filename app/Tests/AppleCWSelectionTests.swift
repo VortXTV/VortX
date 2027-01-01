@@ -1286,6 +1286,48 @@ enum AppleCWSelectionTests {
         check(pick(member, [group(primary, [stream(["infoHash": hash, "fileIdx": 3])])]) == nil,
               "different member of the same torrent")
         check(CWPlayedRelease(stream: stream(["infoHash": hash]), installation: token) == nil, "unnumbered torrent")
+        // A series never played on this device: nothing is remembered and some add-ons are still silent.
+        do {
+            check(AppleCWCard.listWait(left: .seconds(9.6)) > 6.5 && AppleCWCard.listWait(left: .seconds(9.6)) < 6.7,
+                  "the list decides before the press ends")
+            check(AppleCWCard.listWait(left: .seconds(2)) == 0 && AppleCWCard.listWait(left: .seconds(-1)) == 0, "no time left is no wait")
+            check(AppleCWCard.listWait(left: .seconds(90)) == SourceSettlementPolicy.maximumWait, "never longer than usual")
+            let peer = stream(["infoHash": hash, "name": "2160p REMUX", "behaviorHints": ["filename": "Example.S01E02.2160p.REMUX.mkv"]])
+            let post = nzb(2, "E02"), ready = link("sig=ready&exp=4102444800", name: "[RD+] 1080p")
+            let waiting = link("sig=wait&exp=4102444800", name: "[RD download] 2160p Uncached", file: "Example.S01E02.2160p.WEB-DL.mkv")
+            let wrong = link("sig=wrong&exp=4102444800", name: "[RD+] 2160p", file: "Example.S01E03.2160p.WEB-DL.mkv")
+            func first(_ rows: [CoreStream]) -> CoreStream? {
+                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, pin: nil, cached: [])
+            }
+            check(first([peer, post, waiting, wrong, ready]) == ready, "a ready link of the right episode, whatever ranks above it")
+            check(first([peer, post, waiting, wrong]) == nil, "nothing ready opens the sources")
+            check(first([ready, better]) == better, "the better ready link first")
+            let italian = link("sig=it&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.iTALiAN.mkv")
+            let unlabelled = link("sig=un&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.mkv")
+            let both = link("sig=mu&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.MULTi.iTALiAN.ENGLiSH.mkv")
+            TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                check(AppleCWCard.namesOnlyOtherLanguages(italian), "another language waits for the add-ons that are still silent")
+                check(![ready, unlabelled, both].contains { AppleCWCard.namesOnlyOtherLanguages($0) }, "own, unknown and mixed languages start")
+            }
+            TrackPreferences.$audioLanguagesOverride.withValue(["en", "it"]) {
+                check(!AppleCWCard.namesOnlyOtherLanguages(italian), "a second chosen language counts")
+            }
+            TrackPreferences.$audioLanguagesOverride.withValue([]) {
+                check(!AppleCWCard.namesOnlyOtherLanguages(italian), "no chosen language refuses nothing")
+            }
+            check(AppleCWCard.namesOnlyOtherLanguages(ready, heard: "it") && !AppleCWCard.namesOnlyOtherLanguages(italian, heard: "it"),
+                  "the language that was heard decides, when it is known")
+            // Something is remembered, but not which add-on it came from.
+            let follows = stream(["url": "https://cdn.invalid/own.mkv", "name": "[RD+] 1080p",
+                                  "behaviorHints": ["filename": "Example.S01E02.1080p.WEB-DL.mkv", "bingeGroup": "own"]])
+            func known(_ rows: [CoreStream], floor: Int = 0) -> CoreStream? {
+                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, binge: "own", floor: floor, pin: nil, cached: [])
+            }
+            check(known([better, ready, follows]) == follows, "the remembered group comes before a better picture")
+            check(known([better, ready]) == better, "without it the best ready link")
+            check(known([ready, follows], floor: 2160) == nil && known([ready, better], floor: 2160) == better,
+                  "never below the height that was watched")
+        }
         guard failures == 0 else { exit(1) }
         print("PASS  \(checks) Continue Watching release selection checks")
     }

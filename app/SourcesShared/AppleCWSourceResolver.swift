@@ -297,6 +297,38 @@ extension AppleCWCard {
         return true
     }
 
+    /// How long the list may wait for silent add-ons. Three seconds stay for ranking a long list and opening the link.
+    static func listWait(left: Duration) -> TimeInterval {
+        let seconds = TimeInterval(left.components.seconds) + TimeInterval(left.components.attoseconds) / 1e18
+        return max(0, min(SourceSettlementPolicy.maximumWait, seconds - 3))
+    }
+
+    /// The best link that plays at once: no torrent, no newsgroup post, no media server and nothing marked as not cached.
+    static func readyLink(in groups: [CoreStreamSourceGroup], episode: AppleCWSeriesEpisode?, continuity: String? = nil,
+                          binge: String? = nil, floor: Int = 0, pin: ResolvedPin?, cached: Set<String>) -> CoreStream? {
+        let ready = groups.map { group in
+            CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
+                $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.mediaServerSelectionID == nil
+                    && StreamRanking.isCachedSource($0) && acceptsMedia($0, episode: episode)
+                    && meetsHistoryFloor($0, floor: floor, remembered: false)
+            })
+        }
+        let own = binge.map { release in
+            ready.map { group in
+                CoreStreamSourceGroup(id: group.id, addon: group.addon,
+                                      streams: group.streams.filter { $0.behaviorHints?.bingeGroup == release })
+            }
+        } ?? []
+        return StreamRanking.best(own, continuity: continuity, binge: binge, pin: pin, debridCachedHashes: cached)
+            ?? StreamRanking.best(ready, continuity: continuity, pin: pin, debridCachedHashes: cached)
+    }
+
+    /// While add-ons are still silent, a file that names only other languages can wait for one in the viewer's language.
+    static func namesOnlyOtherLanguages(_ stream: CoreStream, heard: String? = nil) -> Bool {
+        let wanted = heard.map { [$0] } ?? TrackPreferences.current.audioLanguages
+        return !wanted.isEmpty && wanted.allSatisfy { StreamRanking.continuityLanguageMismatch(stream, desired: $0) }
+    }
+
     static func meetsHistoryFloor(_ stream: CoreStream, floor: Int, remembered: Bool) -> Bool {
         guard floor > 0 else { return true }
         let label = StreamRanking.knownResolution(StreamRanking.signature(stream))
@@ -1247,7 +1279,12 @@ enum AppleCWSourceResolver {
                                                     season: metadata.season, episode: metadata.episode)
         let match = SourceTitleMatch.Target(title: title.name, year: SourceTitleMatch.year(from: title.releaseInfo),
                                             season: metadata.season, episode: metadata.episode)
-        let list = SourceListModel()
+        // A press ends with `deadline`. The list decides before that with the add-ons that answered.
+        // With its usual wait one slow add-on hid every source that was already there.
+        let list = SourceListModel(settlementMaximumWait: AppleCWCard.listWait(left: ContinuousClock.now.duration(to: deadline)))
+        let remembers = saved != nil || choice.installation != nil || choice.bingeGroup != nil
+        let floor = AppleCWCard.minimumHeight(savedRank: saved?.qualityText.flatMap(StreamRanking.knownResolution),
+                                               chosenRank: choice.resolution, measuredHeight: choice.measuredResolution)
         let search = TorBoxSearchSource(), index = SourceIndexServeSource()
         let servers = MediaServerSource(), cache = DebridCacheAwareness()
         list.setContext(metaId: card.id, streamId: target.episode?.id, continuity: saved?.qualityText, pin: pin,
@@ -1270,6 +1307,8 @@ enum AppleCWSourceResolver {
                 admittedOffer = (offer.stream, origin)
             }
             guard receipt != nil || admittedOffer != nil else { continue }
+            // Some add-ons are still silent. What does not fit yet is no answer, the next reply may bring it.
+            let partial = receipt != nil && list.settlement == .settledDeadline
             let immediate = saved?.immediateResume(for: card, target: target, in: list.groups, profile: choice.profile,
                                                    pin: pin, cached: cache.providerSnapshot.hashes,
                                                    requiring: admittedOffer)
@@ -1301,12 +1340,22 @@ enum AppleCWSourceResolver {
                                             matchesTarget: { AppleCWCard.acceptsMedia($0, episode: target.episode) })
                 selected = StreamRanking.best(eligible, continuity: saved?.qualityText, binge: choice.bingeGroup,
                                               pin: pin, debridCachedHashes: providers.hashes)
+            } else if partial, remembers {
+                // The watched add-on is gone or was never recorded, so no silent one is known to hold that release.
+                selected = AppleCWCard.readyLink(in: groups, episode: target.episode, continuity: saved?.qualityText,
+                                                 binge: choice.bingeGroup, floor: floor, pin: pin, cached: providers.hashes)
+            } else if !remembers, let best = list.best, best.isTorrent, providers.evidence(for: best) == nil {
+                // No service holds this torrent and this press never starts one from other people's devices.
+                selected = AppleCWCard.readyLink(in: groups, episode: target.episode, pin: pin, cached: providers.hashes)
             } else if let best = list.best, !AppleCWCard.acceptsMedia(best, episode: target.episode) {
                 // A dead or mislabeled winner cannot authorize a different installation,
                 // release, server edition or peer transfer. Try its playable direct siblings.
                 guard best.mediaServerSelectionID == nil,
                       let origin = SourceOrigin.current(for: best, clicked: nil, groups: groups),
-                      let group = groups.first(where: { $0.id == origin.id }) else { return nil }
+                      let group = groups.first(where: { $0.id == origin.id }) else {
+                    if partial { continue }
+                    return nil
+                }
                 let eligible = group.streams.filter {
                     $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.mediaServerSelectionID == nil
                         && $0.behaviorHints?.bingeGroup == best.behaviorHints?.bingeGroup
@@ -1318,6 +1367,10 @@ enum AppleCWSourceResolver {
             } else {
                 selected = list.best
             }
+            if partial, selectedOrigin == nil, selected.map({ AppleCWCard.namesOnlyOtherLanguages($0, heard: choice.audioLanguage) }) ?? true {
+                continue
+            }
+            if partial { VXProbe.log("cw-resume", "starting before every add-on answered, remembered=\(remembers)") }
             guard let proposed = selected,
                   let automatic = ServerEditionPlayback.shared.automatic(proposed, candidates: groups.flatMap(\.streams),
                       meta: metadata, explicit: false, needsChoice: servers.needsVersionChoice(proposed)),
@@ -1326,8 +1379,6 @@ enum AppleCWSourceResolver {
                   servers.admits(automatic.stream, for: serverTarget) else { return nil }
             let stream = automatic.stream
             guard AppleCWCard.acceptsMedia(stream, episode: target.episode) else { return nil }
-            let floor = AppleCWCard.minimumHeight(savedRank: saved?.qualityText.flatMap(StreamRanking.knownResolution),
-                                                   chosenRank: choice.resolution, measuredHeight: choice.measuredResolution)
             guard AppleCWCard.meetsHistoryFloor(stream, floor: floor, remembered: selectedOrigin != nil && firstOffer == nil)
             else { return nil }
             func publicationIsCurrent() -> Bool {
@@ -1377,6 +1428,7 @@ enum AppleCWSourceResolver {
                           stream: stream, origin: origin, url: url, ref: ref, providers: providers,
                           installation: PlaybackInstallation.token(for: origin.id, profile: choice.profile), isCurrent: current)
         }
+        VXProbe.log("cw-resume", "time ran out with \(list.groups.reduce(0) { $0 + $1.streams.count }) sources, remembered=\(remembers)")
         return nil
     }
 }

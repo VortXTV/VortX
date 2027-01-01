@@ -42,6 +42,10 @@ assert general.index("resolveInstalled(") < general.index("list.bind(")
 assert general.index("async let earlyReply = refresh(early)") < general.index("await core.awaitCWPublication(")
 assert "target.seconds != nil" in general and "early.provider == lookup.provider" in general
 assert "selectionUpdates.observe(timeout: ContinuousClock.now.duration(to: deadline))" in general
+# The list decides before the press ends. From an incomplete list only a ready link starts, the remembered group first.
+assert "SourceListModel(settlementMaximumWait: AppleCWCard.listWait(left: ContinuousClock.now.duration(to: deadline)))" in general
+assert general.index("!proof.release.isEmpty {") < general.index("} else if partial, remembers {") < general.index("AppleCWCard.readyLink(") < general.index("selected = list.best")
+assert general.index("if partial, selectedOrigin == nil, selected.map(") < general.index("guard let proposed = selected")
 assert "continueWatchingRequestID == nil" in tv.split("HomeHeroTrailerLayer(model: heroTrailer,", 1)[1].split(".trailerAutoplayCovered", 1)[0]
 assert "continueWatchingRequestID != nil || player != nil" in other
 assert "continueWatchingRequestID != nil || downloadPlayer != nil" in other
