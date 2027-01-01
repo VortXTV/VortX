@@ -155,7 +155,7 @@ import Foundation
             precondition(anchor.contains("let stream = currentStream")
                          && anchor.contains("seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,")
                          && anchor.contains("decodedResolution: capped(decoded), labelResolution: capped(label), addon: origin?.addon")
-                         && anchor.contains("currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile.flatMap")
+                         && anchor.contains("let first = currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile\n")
                          && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup")
                          && anchor.contains("installation: origin?.installation")
                          && anchor.contains("displayedHeight: (summary?.height).map { min($0, lines ?? $0) }"),
