@@ -2443,6 +2443,26 @@ extension WatchedRelease {
         if let name = Self.memberLeaf(row), Self.bareFilename(name) { return false }
         return !requiresFileProof(row) && admitsPrepared(row, url: url, base: base)
     }
+
+    /// The answer kept for an episode also names the other files of the watched format: another team, or the same
+    /// team under another language list. A plain lasting link to one of them opens from it too.
+    func admitsRetainedSibling(_ row: CoreStream, url: URL, base: String?, watching current: CoreStream?,
+                               season: Int?, episode: Int?, title: String?) -> Bool {
+        guard Self.admitsDirectURL(url), !requiresFileProof(row),
+              let target = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode),
+              Self.confirmsEpisode(row, season: target.season, episode: target.episode),
+              let delivery = witnessedDelivery(row, url: url, base: base, watching: current,
+                                               season: season, episode: episode, title: title) else { return false }
+        return delivery == .formatSibling || row.behaviorHints?.bingeGroup != release
+    }
+
+    /// A file of another team, or one that its name or the format's language list gives in another language.
+    func isLastResort(_ row: CoreStream, watching current: CoreStream) -> Bool {
+        if let teamKey, let team = StreamRanking.episodeFile(row).teamKey, team != teamKey { return true }
+        if let confirmedLanguage, StreamRanking.continuityLanguageMismatch(row, desired: confirmedLanguage) { return true }
+        var otherAudio = false
+        return changesOnlyAudio(row, watching: current, otherAudio: &otherAudio) && otherAudio
+    }
 }
 
 extension EpisodeSourceReceipt {
@@ -2555,7 +2575,8 @@ extension EpisodeSourceReceipt {
         let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true))
         let eligible = rank(groups).filter { row in
             if let pin, !SourcePinStore.matches(row, addon: proof.addon, groupID: group.id, pin: pin) { return false }
-            guard target.permitsRetry(row), let host = row.playableURL?.host, SourceIndexContract.isPublicPooledHost(host) else { return false }
+            guard target.permitsRetry(row), mayReopen(row, proof: proof),
+                  let host = row.playableURL?.host, SourceIndexContract.isPublicPooledHost(host) else { return false }
             return SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description], target: title,
                                            threshold: SourcePreferences.shared.titleMatchThreshold)
         }
@@ -2572,6 +2593,18 @@ extension EpisodeSourceReceipt {
         guard !candidates.isEmpty else { return nil }
         directNext?.ranked = candidates
         return ([.init(id: group.id, addon: group.addon, streams: candidates)], candidates)
+    }
+
+    /// A retry can read the answer that preparation kept. From it only a lasting direct file opens again, by the
+    /// rule of the prepared pick itself. A link that makes the add-on or a service act needs an answer of this retry.
+    func mayReopen(_ row: CoreStream, proof: WatchedRelease) -> Bool {
+        guard answeredFromPreparation else { return true }
+        guard let target = directNext, let url = EpisodePreparationSelection(row)?.url,
+              let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true) else { return false }
+        return proof.admitsRetainedMember(row, url: url, base: reply.id, watching: target.current,
+                                          season: target.season, episode: target.episode, title: target.title)
+            || proof.admitsRetainedSibling(row, url: url, base: reply.id, watching: target.current,
+                                           season: target.season, episode: target.episode, title: target.title)
     }
 
     // Shared last check immediately before handing a chosen row to either
@@ -2664,7 +2697,7 @@ extension EpisodeSourceReceipt {
               meta.videoId == videoID, meta.season == target.season, meta.episode == target.episode,
               let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice, seriesTitle: target.title, episodeTitle: target.episodeTitle), let base,
               proof.ownsCurrent(target.current), proof.observedAudio == target.audio,
-              PlaybackInstallation.token(for: base, profile: proof.profile) == proof.installation,
+              PlaybackInstallation.token(for: base, profile: proof.profile) == proof.installation, mayReopen(row, proof: proof),
               EpisodePreparationSelection(row)?.url == url, WatchedRelease.admitsDirectURL(url) else { return false }
         if proof.usesPerFileGroups {
             guard let group = watchedReply(seriesID: target.seriesID, requiringFresh: true), group.id == base,
@@ -2696,7 +2729,7 @@ extension EpisodeSourceReceipt {
               target.numberedCurrent || !proof.requiresFileProof(row),
               let group = watchedReply(seriesID: target.seriesID, requiringFresh: true), let base,
               PlaybackInstallation.token(for: base, profile: proof.profile) == proof.installation,
-              EpisodePreparationSelection(row)?.url == url,
+              EpisodePreparationSelection(row)?.url == url, mayReopen(row, proof: proof),
               proof.admitsFreshMember(row, url: url, base: base, watching: target.current,
                                       season: target.season, episode: target.episode, title: target.title),
               target.permitsRetry(row),
@@ -2798,7 +2831,7 @@ extension EpisodeSourceReceipt {
                               currentCachedService: target.currentCachedService,
                               selectedByViewer: target.selectedByViewer)
         let retry = MemberRetry()
-        if cause != .audio { retry.unspent = self }
+        retry.unspent = self
         retry.pending = (videoID, owner, choice, next)
         directNext = nil
         return retry
@@ -2844,12 +2877,13 @@ extension EpisodeSourceOwner {
         return [provider]
     }
 
+    /// `heard` stands in for the remembered language when the file that plays only has another one.
     func watchedRelease(_ choice: SeriesSourceSticky.Snapshot?, watching current: CoreStream? = nil,
-                        seriesTitle: String? = nil, episodeTitle: String? = nil) -> WatchedRelease? {
+                        seriesTitle: String? = nil, episodeTitle: String? = nil, heard: String? = nil) -> WatchedRelease? {
         guard let choice, isCurrent, SeriesSourceSticky.admits(choice),
               (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return nil }
         return WatchedRelease(installed: installed, profile: choice.profile, installation: choice.installation,
-                              addon: choice.addon, release: choice.bingeGroup, language: choice.audioLanguage,
+                              addon: choice.addon, release: choice.bingeGroup, language: heard ?? choice.audioLanguage,
                               resolution: choice.resolution, measured: choice.measuredResolution,
                               instant: choice.watchedClass.map { $0 == .instant },
                               sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey,
@@ -3011,7 +3045,7 @@ extension EpisodeSourceOwner {
                 return false
             }
             if isClip(row) { return false }
-            return cold?.directNext?.permitsRetry(row) != false
+            return cold?.directNext?.permitsRetry(row) != false && cold?.mayReopen(row, proof: proof) != false
         }
         let ordinary = proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in
             DiagnosticsLog.log("binge", "episode selection directOnly=\(directOnly) \(counts)")
@@ -3129,6 +3163,10 @@ extension EpisodeSourceOwner {
         if selected.isEmpty && !directOnly { return ordinary }
         // Only a file without a group that wins itself may change the choice for the others.
         if settled, selected.first?.streams.contains(where: proof.requiresFileProof) != true { return ordinary }
+        // A file named in another language or of another team is a last resort. Ask the add-on before taking one
+        // from the kept rows.
+        if cold?.keptWithoutAsking == true,
+           selected.allSatisfy({ $0.streams.allSatisfy { proof.isLastResort($0, watching: current) } }) { return [] }
         // Reuse only the full, unfiltered reply's duplicate and ordering work.
         // Issue still proves ownership, deadline, file, URL, filters and pin.
         if let cold, let choice, let fresh, let rows = selected.first?.streams, !rows.isEmpty {

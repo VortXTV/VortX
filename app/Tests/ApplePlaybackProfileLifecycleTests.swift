@@ -144,6 +144,7 @@ import Foundation
                 check("\(tv ? "tvOS" : "iOS") \(scenario) terminal ownership",
                       owner.terminalFailures == (tv && scenario == "token" ? 1 : 0))
                 if !admitted { check("\(tv ? "tvOS" : "iOS") \(scenario) no stale resume adoption", owner.adopted.isEmpty) }
+                check("\(tv ? "tvOS" : "iOS") \(scenario) the opening episode follows an admitted player only", owner.moved == owner.adopted)
             }
         }
     }

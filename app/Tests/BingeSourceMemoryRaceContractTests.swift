@@ -533,7 +533,9 @@ enum BingeSourceMemoryRaceContractTests {
                "caller clock: episode/CW/refind collection uses an owned absolute settlement deadline")
         expect(!callerSource.contains("secondsSinceFirstPlayable"),
                "caller clock: no production raw settle loop retains the first-playable reset")
-        expect(callerSource.components(separatedBy: ".startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 5
+        expect(callerSource.components(separatedBy: "NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 5
+               && callerSource.components(separatedBy: ".startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 2
+               && callerSource.components(separatedBy: "resolutionBudget.firstDeadline(").count - 1 == 3
                && callerSource.contains("slotPolicy.settlementStartedAt")
                && collector.contains("deadline - ProcessInfo.processInfo.systemUptime"),
                "caller clock: raw requests and batch slot own an absolute settlement start")

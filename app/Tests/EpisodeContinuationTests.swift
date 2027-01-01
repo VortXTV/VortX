@@ -2,6 +2,189 @@ import Foundation
 
 // Exercise the actual cold receipt after the strict pass and any refind have settled.
 @MainActor enum EpisodeContinuationTests {
+    /// One opening after another until a file plays, as both players do it: receipt, search, selection and last check.
+    /// Only the add-on is a stand-in. It gives `answers` in turn and then repeats the last one. Nil is no answer in time.
+    static func ladder(_ check: (Bool, String) -> Void) async {
+        let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
+        let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
+        let meta = PlaybackMeta(libraryId: "series", videoId: video.id, type: "series", name: "Example", poster: nil, season: 1, episode: 2)
+        func row(_ path: String, _ label: String = "", episode: Int = 2, team: String = "Group", group: String = "watched",
+                 host: String = "https://cdn.example.org/") -> CoreStream {
+            let name = "Example.S01E0\(episode).2160p.WEB-DL\(label.isEmpty ? "" : "." + label).HEVC-\(team).mkv"
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
+                "url": "\(host)\(path)/\(name)", "name": "[RD+] 4K",
+                "behaviorHints": ["filename": name, "bingeGroup": group, "videoSize": 3_000_000_000]]))
+        }
+        var current = row("before", episode: 1)
+        let file = StreamRanking.episodeFile(current)
+        var choice = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+            bingeGroup: "watched", audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+            installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 2160,
+            displayedHeight: 2160, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+        let provider = EpisodeSourceProvider(source: .init(base: base, name: addon), videoID: video.id, streamID: video.id,
+                                             metadataID: nil, matchesWatchedInstallation: true)
+        func group(_ rows: [CoreStream]) -> CoreStreamSourceGroup { .init(id: base, addon: addon, streams: rows) }
+        func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
+            StreamRanking.rankedCandidates(groups, continuity: nil, binge: choice.bingeGroup, pin: nil, sticky: choice.source,
+                stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: "en", qualityFloor: 2160,
+                keepInstantSource: true, strictEpisode: true)
+        }
+        func evening(_ rows: [CoreStream], dead: [CoreStream], wrongSound: [CoreStream] = [], cold: Bool = false, live: Bool = false,
+                     answers: [[CoreStream]?]) async -> (opened: [CoreStream], plays: Bool, questions: Int) {
+            var receipt = EpisodeSourceReceipt(videoID: video.id, owner: owner), opened = [rows[0]], questions = 0
+            receipt.directNext = .init(seriesID: meta.libraryId, title: meta.name, season: 1, episode: 2,
+                                       current: current, excluded: [current.playableURL!], audio: "en")
+            if cold || live {
+                // `cold`: the search for this start is over by the time both players gave up.
+                receipt.acceptWatched(group(rows), seriesID: meta.libraryId, provider: provider,
+                                      deadline: ProcessInfo.processInfo.systemUptime + (live ? 30 : 0.05))
+                _ = owner.automaticGroups([group(rows)], choice: choice, season: 1, episode: 2, directOnly: false,
+                                          cold: receipt, checkingAudioFor: meta.name)
+                if cold { try? await Task.sleep(for: .milliseconds(60)) }
+            } else {
+                receipt.accept([group([rows[0]])], videoID: video.id)
+                receipt.keepPrepared(group(rows), seriesID: meta.libraryId)
+            }
+            while let playing = opened.last, dead.contains(playing) || wrongSound.contains(playing) {
+                let sound = wrongSound.contains(playing)
+                let ticket = sound ? receipt.audioRetry(after: playing, url: playing.playableURL, choice: choice)
+                    : receipt.openingRetry(after: playing, url: playing.playableURL, choice: choice, maxHops: 4)
+                let next = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                guard next.resumeDirectNext(ticket, choice: choice) else { return (opened, false, questions) }
+                let now = ProcessInfo.processInfo.systemUptime
+                let budget = EpisodeResolutionBudget(episodeID: video.id, origin: sound ? .languageRecovery : .sourceRecovery, now: now)
+                let found = await budget.collectRanked(firstDeadline: now + 25, refindEnabled: { true }, isCurrent: { true },
+                    verifiedMemberRetry: true, reusesAnswer: { next.reusesAnswer },
+                    keptWithoutAsking: { next.keptWithoutAsking }, returnToPrepared: { next.returnToPrepared() },
+                    isUnanswered: { next.isUnanswered },
+                    ifExhausted: { next.recoverDirectNext(video, choice: choice, rank: rank) }) { deadline, refind in
+                    var groups: [CoreStreamSourceGroup] = []
+                    if !refind, let kept = next.remainingReply(seriesID: meta.libraryId, provider: provider) { groups = [kept] } else {
+                        let answer = answers[min(questions, answers.count - 1)]
+                        questions += 1
+                        if let answer, !answer.isEmpty {
+                            groups = [group(answer)]
+                            next.acceptWatched(groups[0], seriesID: meta.libraryId, provider: provider, deadline: deadline)
+                        } else {
+                            groups = [next.acceptSilence(seriesID: meta.libraryId, provider: provider)].compactMap { $0 }
+                        }
+                    }
+                    let fitting = owner.automaticGroups(groups, choice: choice, season: 1, episode: 2, directOnly: false,
+                                                        cold: next, checkingAudioFor: meta.name)
+                    return (fitting, rank(fitting))
+                }
+                guard let pick = found?.candidates.first(where: {
+                    next.admitsMemberForPlayback($0, url: $0.playableURL!, base: base, meta: meta, choice: choice,
+                                                 resolved: false, prepared: false)
+                }) else { return (opened, false, questions) }
+                opened.append(pick)
+                receipt = next
+            }
+            return (opened, true, questions)
+        }
+        let a = row("a"), b = row("b"), c = row("c"), d = row("d"), moved = row("moved", "English")
+        let french = row("fr", "French"), notice = try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(
+            withJSONObject: ["url": "https://cdn.example.org/notice.mp4", "name": "Search timed out"]))
+        var night = await evening([a, b, c, d], dead: [a, b], answers: [nil])
+        check(night.plays && night.opened.count == 3 && night.questions == 0, "two kept copies need no question")
+        for (answer, name) in [(nil, "no answer"), ([], "an empty answer"), ([notice], "a notice as the only source"),
+                               ([a, b, c], "only the files that just failed")] as [([CoreStream]?, String)] {
+            night = await evening([a, b, c, d], dead: [a, b, c], answers: [answer])
+            check(night.plays && night.opened.last == d && night.questions == 1, "the fourth copy plays after " + name)
+        }
+        for known in [[a], [a, b], [a, b, c]] {
+            night = await evening(known, dead: known, answers: [nil, [moved]])
+            check(night.plays && night.opened == known + [moved] && night.questions == 2,
+                  "a slow add-on is asked once more before the player stops, \(known.count) known")
+            night = await evening(known, dead: known, answers: [nil])
+            check(!night.plays && night.opened == known && night.questions == 2,
+                  "and not for ever, \(known.count) known")
+        }
+        // The heard language first, also when that takes a question.
+        night = await evening([a, french], dead: [a], answers: [[moved, french]])
+        check(night.plays && night.opened == [a, moved] && night.questions == 1, "the same file at a new address before another language")
+        for answer in [nil, [notice], [a, french]] as [[CoreStream]?] {
+            night = await evening([a, french], dead: [a], answers: [answer])
+            check(night.plays && night.opened == [a, french], "another language of the watched team when nothing else came")
+        }
+        night = await evening([a, french, b], dead: [a], answers: [nil])
+        check(night.plays && night.opened == [a, b] && night.questions == 0, "a copy without a label needs no question")
+        // A file in the wrong language does not end the evening. The add-on is asked first, and the file stays away.
+        for dead in [[], [a]] {
+            let wrong = dead.isEmpty ? a : b, left = row("left", "English")
+            night = await evening(dead.isEmpty ? [a, left] : [a, b, left], dead: dead, wrongSound: [wrong], answers: [nil])
+            check(night.plays && night.opened.last == left && night.questions == (dead.isEmpty ? 1 : night.questions),
+                  "another file of the kept answer after one in the wrong language")
+            night = await evening(dead.isEmpty ? [a, left] : [a, b, left], dead: dead, wrongSound: [wrong], answers: [[moved, wrong]])
+            check(night.plays && night.opened.last != wrong, "the refused file never comes back")
+        }
+        // A start without preparation keeps what the add-on sent for it.
+        night = await evening([a, b], dead: [a], cold: true, answers: [nil])
+        check(night.plays && night.opened == [a, b], "the first answer outlives the search it came from")
+        night = await evening([a, b, c], dead: [a, b, c], cold: true, answers: [[moved]])
+        check(night.plays && night.opened.last == moved, "and a new answer still counts")
+        // What an answer left is no question. The add-on is asked when nothing of it fits.
+        let stranger = row("x", team: "Another")
+        night = await evening([a, stranger], dead: [a], live: true, answers: [[moved]])
+        check(night.plays && night.opened == [a, moved] && night.questions == 1, "a new address after the only fitting link of an answer")
+        night = await evening([a, stranger], dead: [a], live: true, answers: [nil])
+        check(!night.plays && night.opened == [a] && night.questions == 2, "and no endless search")
+        night = await evening([a, b], dead: [a], live: true, answers: [[moved]])
+        check(night.plays && night.opened == [a, b] && night.questions == 0, "the rest of an answer plays without a question")
+        // Two episodes under one address contradict each other, also in a kept answer.
+        let twin = try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
+            "url": b.url!, "name": "[RD+] 4K", "behaviorHints": ["filename": "Example.S01E03.2160p.WEB-DL.HEVC-Group.mkv",
+                                                                "bingeGroup": "watched", "videoSize": 3_000_000_000]]))
+        night = await evening([a, b, twin], dead: [a], answers: [nil])
+        check(!night.opened.contains(b) && !night.opened.contains(twin), "one address for two episodes opens neither")
+
+        // An add-on that names the format lists every team together. Another team comes after the watched one, and only
+        // after the add-on was asked. Then it also plays from the kept answer.
+        let format = "provider|2160p|WEB-DL"
+        for spoken in ["|English", ""] {
+            current = row("before", episode: 1, group: format + spoken)
+            choice = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: format + spoken, audioLanguage: "en", resolution: 2160, watchedClass: .instant,
+                installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 2160,
+                displayedHeight: 2160, sourceGrade: file.grade?.rawValue, releaseTeamKey: file.teamKey)
+            let first = row("a", group: format + spoken), again = row("moved", group: format + spoken)
+            let other = row("o", team: "Another", group: format + spoken)
+            let plain = row("p", group: format + (spoken.isEmpty ? "|English" : ""))
+            let dub = row("f", "French", group: format + "|French")
+            let grouped = row("g", group: format + "|French")
+            let unnumbered = ["Example - S01E02 - 3 Days", "Example - 012 - The Storm"].map { title in
+                try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
+                    "url": "https://cdn.example.org/n/\(title).2160p.WEB-DL.HEVC-Another.mkv".addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed)!,
+                    "name": "[RD+] 4K", "behaviorHints": ["filename": title + ".2160p.WEB-DL.HEVC-Another.mkv",
+                        "bingeGroup": format + spoken, "videoSize": 3_000_000_000]]))
+            }
+            let strange = row("s", "French", team: "Another", group: format + "|French")
+            let acting = row("resolve/abc", team: "Another", group: format + spoken, host: "https://cdn.example.org/debrid/playback/")
+            let elsewhere = row("e", team: "Another", group: format + spoken, host: "https://other.example.org/")
+            for (rows, answer, opened, asked, name) in [
+                ([first, other], nil, [first, other], 1, "another team after a silent add-on"),
+                ([first, other], [], [first, other], 1, "another team after an empty answer"),
+                ([first, other], [notice], [first, other], 1, "another team after a notice"),
+                ([first, other], [again, other], [first, again], 1, "the watched team at a new address first"),
+                ([first, dub, other], nil, [first, other], 1, "another team in the heard language before the watched one in another"),
+                ([first, dub], nil, [first, dub], 1, "the watched team in another language when nothing else is there"),
+                ([first, plain, other], nil, [first, plain], 0, "the watched team under another language list needs no question"),
+                ([first, grouped], [again], [first, again], 1, "a file listed in another language waits for the add-on"),
+                ([first, grouped], nil, [first, grouped], 1, "a file listed in another language when nothing else is there"),
+                ([first, unnumbered[0]], nil, [first], 2, "a kept name that does not prove its episode stays away"),
+                ([first, unnumbered[1]], nil, [first], 2, "a kept running number stays away"),
+                ([first, strange], nil, [first], 2, "another team in another language stays away"),
+                ([first, acting], nil, [first], 2, "a kept link that can start work at a service stays away"),
+                ([first, elsewhere], nil, [first], 2, "a kept link of another team on another server stays away")
+            ] as [([CoreStream], [CoreStream]?, [CoreStream], Int, String)] {
+                night = await evening(rows, dead: [first], answers: [answer])
+                check(night.opened == opened && night.plays == (opened.count > 1) && night.questions == asked,
+                      "\(name) \(spoken): \(night.opened.map { $0.url ?? "" }) \(night.questions)")
+            }
+        }
+    }
+
     static func run(_ check: (Bool, String) -> Void) {
         exerciseMissingAudio(check)
         exerciseReleaseEvidence(check)
@@ -232,6 +415,60 @@ import Foundation
                         "an absent group cannot hide a conflicting filename, delivery or grade")
                     check(warm(.init(id: base, addon: addon, streams: [bad])).isEmpty, "no bad member retained")
                 }
+            }
+        }
+        do {
+            // The server of the prepared pick is down. The same team's unlabelled copy was in that answer too.
+            let pick = row("2160p.WEB-DL.English", release: "watched", path: "down")
+            let sibling = row("2160p.WEB-DL", release: "watched", path: "up")
+            let foreign = row("2160p.WEB-DL.French", release: "watched", team: "Other", path: "foreign")
+            let answer = CoreStreamSourceGroup(id: base, addon: addon, streams: [pick, foreign, sibling])
+            for complete in [true, false] {
+                let start = receipt([pick])
+                start.accept([.init(id: base, addon: addon, streams: [pick])], videoID: video.id)
+                if complete { start.keepPrepared(answer, seriesID: meta.libraryId) }
+                let again = start.openingRetry(after: pick, url: pick.playableURL, choice: choice, maxHops: 4)
+                let retry = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                let resumed = retry.resumeDirectNext(again, choice: choice)
+                let kept = retry.remainingReply(seriesID: meta.libraryId,
+                    provider: .init(source: .init(base: base, name: addon), videoID: video.id, streamID: video.id,
+                                    metadataID: nil, matchesWatchedInstallation: true))
+                let rows = owner.automaticGroups(retry.groups ?? [], choice: choice, season: 1, episode: 2,
+                    directOnly: false, cold: retry, checkingAudioFor: meta.name).flatMap(\.streams)
+                check(resumed && kept == (complete ? answer : nil) && rows == (complete ? [sibling] : []),
+                      complete ? "a dead prepared pick continues with the same team's other copy"
+                          : "the pick alone leaves nothing to continue with")
+            }
+            // A kept link that makes the add-on or a service act is no lasting file. It needs an answer of this retry.
+            func opens(_ copy: CoreStream, kept: Bool) -> Bool {
+                let answer = CoreStreamSourceGroup(id: base, addon: addon, streams: [pick, copy]), provider = EpisodeSourceProvider(
+                    source: .init(base: base, name: addon), videoID: video.id, streamID: video.id,
+                    metadataID: nil, matchesWatchedInstallation: true)
+                let start = receipt([pick])
+                start.accept([.init(id: base, addon: addon, streams: [pick])], videoID: video.id)
+                if kept { start.keepPrepared(answer, seriesID: meta.libraryId) }
+                let again = start.openingRetry(after: pick, url: pick.playableURL, choice: choice, maxHops: 4)
+                let retry = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                guard retry.resumeDirectNext(again, choice: choice) else { return false }
+                if kept { _ = retry.remainingReply(seriesID: meta.libraryId, provider: provider) }
+                else { retry.acceptWatched(answer, seriesID: meta.libraryId, provider: provider,
+                                           deadline: ProcessInfo.processInfo.systemUptime + 30) }
+                let rows = owner.automaticGroups(retry.groups ?? [answer], choice: choice, season: 1, episode: 2,
+                    directOnly: false, cold: retry, checkingAudioFor: meta.name).flatMap(\.streams)
+                let recovered = retry.recoverDirectNext(video, choice: choice) { $0.flatMap(\.streams) }?.candidates ?? []
+                let issued = retry.admitsMemberForPlayback(copy, url: copy.playableURL!, base: base, meta: meta,
+                                                           choice: choice, resolved: false, prepared: false)
+                check((rows + recovered).contains(copy) == issued, "what a retry offers and what it opens agree")
+                return issued
+            }
+            let name = "Example.S01E02.2160p.WEB-DL.HEVC-Group.mkv"
+            check(opens(sibling, kept: true) && opens(sibling, kept: false), "a lasting file opens from both answers")
+            for (address, label) in [("https://addon.example.org/resolve/abc/2?token=1", "[RD+] 4K"),
+                                     ("https://addon.example.org/api/v1/debrid/playback/provider/1234/" + name, "4K"),
+                                     ("https://addon.example.org/debrid/playback/abc/" + name, "[RD+] 4K")] {
+                let acting = row("2160p.WEB-DL", release: "watched", path: "act", extra: ["url": address, "name": label])
+                check(!opens(acting, kept: true), "a kept link that can start work at a service waits for a new answer")
+                check(opens(acting, kept: false), "the same link opens from an answer of this retry")
             }
         }
         for language in ["", ".English"] {

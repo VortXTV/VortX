@@ -267,6 +267,8 @@ ${lifecycle.disappear}
     var loadErrorMsg=""
     var directFallbackAttempt:String?="attempt-A"
     var adopted:[PlayerLoadToken]=[]
+    var demotedEngineLoadToken:PlayerLoadToken?
+    var moved:[PlayerLoadToken]=[]
     var terminalFailures=0
     var mountWaiter:CheckedContinuation<(controller:MPVMetalViewController,token:PlayerLoadToken)?,Never>?
     func suspendMount() async -> (controller:MPVMetalViewController,token:PlayerLoadToken)? {
@@ -279,6 +281,7 @@ ${lifecycle.disappear}
         guard coordinator.player?.activeLoadToken==loadToken else { return }
         adopted.append(loadToken)
     }
+    func moveOpeningEpisode(from:PlayerLoadToken?,to:PlayerLoadToken) { moved.append(to) }
     func presentTerminalLoadFailure() { terminalFailures += 1 }
 }
 ${handoffHarness(player,'IOSHandoff')}

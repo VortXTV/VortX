@@ -200,6 +200,8 @@ struct TrackPreferences: Equatable {
     var rejectTerms: [String]
     var hearing: TrackHearingPreference = .auto
     var originalAudio = false
+    /// Set when `audioLanguages` starts with the language heard in this series. These are the viewer's own.
+    var viewerAudioLanguages: [String]? = nil
 
     enum ForcedPolicy: String, CaseIterable, Equatable {
         case off       // never auto-show subtitles once you have your audio language

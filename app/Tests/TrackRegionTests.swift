@@ -108,8 +108,30 @@ enum DiagnosticsLog { static func log(_ tag: String, _ message: String) {} }
             !ProfileTrackOptions.isAnime(type: "series", id: "tt123", metadataID: "tt124", genres: ["Anime"]) &&
             !ProfileTrackOptions.isAnime(type: "series", id: "tt123", metadataID: "tt123", genres: ["Animation"]) &&
             !ProfileTrackOptions.isAnime(type: "series", id: "mal:"))
-        check("series and session audio keep precedence", options.applying(
-            to: prefs, isAnime: true, explicitAudio: ["ko"]).audioLanguages == ["ko"])
+        let heardKorean = options.applying(to: prefs, isAnime: true, explicitAudio: ["ko"])
+        check("series and session audio keep precedence, the viewer's own languages follow",
+              heardKorean.audioLanguages == ["ko"] + anime.audioLanguages && heardKorean.viewerAudioLanguages == anime.audioLanguages)
+        // What a series was heard in leads the sound. It does not make that language the viewer's own.
+        let captionRows = [sub(6, "en"), MPVTrack(id: 7, type: "sub", title: "Forced", lang: "en", selected: false, forced: true)]
+        for (own, heard, tracks, sound, captions, external, name) in [
+            (["en"], "ko", ["ko"], 0, 6, true, "a series heard in Korean keeps its English subtitles"),
+            (["en"], "ja", ["en", "ja"], 1, 6, true, "the heard language goes on with full subtitles beside a dub"),
+            (["en"], "ja", ["en"], 0, 7, false, "the viewer's own language needs no full subtitles"),
+            (["en"], "en", ["en", "fr"], 0, 7, false, "the same language as before changes nothing"),
+            (["en"], "en", ["de"], nil, 6, true, "a file in another language gets subtitles"),
+            (["en", "fr"], "en", ["de", "fr"], 1, 7, false, "without the heard language the viewer's next one plays"),
+            (["fr"], "ja", ["de", "fr"], 1, 7, false, "a language heard once does not hide the viewer's only one"),
+            (["de"], "en", ["en", "de"], 0, 6, true, "the heard language stays first")
+        ] as [([String], String, [String], Int?, Int, Bool, String)] {
+            let base = TrackPreferences(audioLanguages: own, subtitleLanguages: ["en"], forcedPolicy: .forced, rejectTerms: ["commentary"])
+            let policy = ProfileTrackOptions().applying(to: base, isAnime: false, explicitAudio: [heard])
+            let audio = tracks.enumerated().map { MPVTrack(id: $0.offset, type: "audio", title: "", lang: $0.element, selected: $0.offset == 0) }
+            let pick = TrackSelector.select(audio: audio, subtitles: captionRows, preferences: policy)
+            check(name, pick.audio == sound && pick.subtitle == captions &&
+                  TrackSelector.wantsExternalSubtitle(audio: audio, subtitles: [], preferences: policy) == external)
+            check(name + ", as before without a heard language", policy.viewerAudioLanguages == own &&
+                  ProfileTrackOptions().applying(to: base, isAnime: false) == base)
+        }
         let profileA = UUID(), profileB = UUID()
         let saved = try JSONEncoder().encode(options)
         check("profile isolation and invalid storage", ProfileTrackOptions.key(profileA) != ProfileTrackOptions.key(profileB) &&
@@ -154,7 +176,7 @@ enum DiagnosticsLog { static func log(_ tag: String, _ message: String) {} }
         check("absent anime tracks fall back through the ordinary profile first",
               anime.audioLanguages.prefix(2) == ["ja", "en-us"] && anime.subtitleLanguages.prefix(2) == ["en", "fr-ca"])
         check("base episode audio keeps the profile variant when the language agrees",
-              options.applying(to: prefs, isAnime: false, explicitAudio: ["eng"]).audioLanguages == ["en-us"])
+              options.applying(to: prefs, isAnime: false, explicitAudio: ["eng"]).audioLanguages.first == "en-us")
         check("explicit script cannot be reversed by an inherited generic tag",
               ProfileTrackOptions(captions: "zh-hant").applying(
                 to: TrackPreferences(audioLanguages: ["en"], subtitleLanguages: ["zh", "en"],

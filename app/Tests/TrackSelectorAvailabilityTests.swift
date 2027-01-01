@@ -23,6 +23,7 @@ struct TrackPreferences {
     let rejectTerms: [String]
     var hearing: TrackHearingPreference = .auto
     var originalAudio = false
+    var viewerAudioLanguages: [String]? = nil
 
     static let subtitlesOnlyPreferred = false
     static let current = TrackPreferences(

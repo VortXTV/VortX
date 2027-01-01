@@ -106,6 +106,7 @@ struct CoreStream: Sendable, Equatable {
 }
 
 struct CoreStreamSourceGroup: Sendable {
+    var id = "addon"
     let streams: [CoreStream]
 }
 
@@ -147,6 +148,7 @@ struct PlayerEpisodeStream: Sendable {
     // Mirrors production: a defaulted last field, so the baseline preparer's initializer still compiles.
     var supplyingAddon: String? = nil
     var preparedAlternatives: [CoreStreamSourceGroup] = []
+    var preparedAnswer: CoreStreamSourceGroup? = nil
     var transport: PreparedTransport? = nil
 }
 

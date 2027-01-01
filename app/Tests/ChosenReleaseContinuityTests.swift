@@ -173,6 +173,15 @@ import Foundation
                          && untried.contains("!languageRejectedStreams.contains(s.id)")
                          && !failover.contains("StreamRanking.best("),
                          "\(name) requires a current scoped mount even before first frame and never uses an unscoped fallback")
+            // A file that only has another language goes on in a copy of its own. The remembered language stays.
+            let played = section(player, from: "private var playedOtherLanguage: String? {", to: "\n    }\n")
+            let hop = section(player, from: "private func hopToNextSource(", to: "\n    }\n")
+            precondition(played.contains("pendingAdvance == nil, seriesItemAnchored, !SourcePreferences.reading.preferredAudioOnly")
+                         && !played.contains("recordAudio(")
+                         && hop.contains("copyAudio = otherLanguage.map")
+                         && player.contains("heard: copyLanguage) else {")
+                         && player.contains("if explicit { copyAudio = nil }"),
+                         "\(name) opens a copy in the language that was playing without storing it")
             precondition(player.contains("nativeUsenetLease?.isClosed == true")
                          && player.contains("waitGeneration ==") && player.contains("waitEpisode =="),
                          "\(name) retires closed local leases and stale lookup waits")

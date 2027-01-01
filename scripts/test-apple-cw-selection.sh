@@ -32,7 +32,7 @@ src=app/SourcesShared
     echo '}'
     echo 'extension AppleCWCard {'
     sed -n '/^    static func meetsHistoryFloor(/,/^    }$/p; /^    static func acceptsMedia(/,/^    }$/p; /^    static func keepsPin(/,/^    }$/p' "$src/AppleCWSourceResolver.swift"
-    sed -n '/^    static func listWait(/,/^    }$/p; /^    static func readyLink(/,/^    }$/p; /^    static func namesOnlyOtherLanguages(/,/^    }$/p' "$src/AppleCWSourceResolver.swift"
+    sed -n '/^    static func listWait(/,/^    }$/p; /^    static func namesOnlyOtherLanguages(/,/^    }$/p' "$src/AppleCWSourceResolver.swift"
     echo '}'
     echo 'import CryptoKit'
     sed -n '/^struct CWPlayedRelease:/,/^}$/p' "$src/LastStreamStore.swift"
@@ -45,10 +45,10 @@ src=app/SourcesShared
 } > "$out/Selection.swift"
 nice -n 15 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library \
     -j 1 -num-threads 1 -whole-module-optimization -module-cache-path "$root/cw-selection-cache" \
-    "$src"/{AppleCWStart,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint}.swift \
+    "$src"/{AppleCWStart,AppleCWSourceChoice,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint}.swift \
     "$src"/{UsenetStreamValidation,DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess}.swift \
     "$src"/{SourceIndexContract,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
     "$src"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
     app/Sources/Player/AudioLanguagePolicy.swift "$src/CoreModels.swift" "$out/Selection.swift" \
-    app/Tests/AppleCWSelectionTests.swift -o "$out/check"
+    app/Tests/AppleCWSourceChoiceTests.swift app/Tests/AppleCWSelectionTests.swift -o "$out/check"
 "$out/check"

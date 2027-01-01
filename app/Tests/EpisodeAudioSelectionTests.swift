@@ -36,7 +36,7 @@ extension SourcePreferences {
 }
 
 @main enum EpisodeAudioSelectionTests {
-    @MainActor static func main() {
+    @MainActor static func main() async {
         UserDefaults.standard.register(defaults: ["vortx.devicePlaybackMemory.owner": "selection-fixture"])
         var failures = 0, checks = 0
         func check(_ ok: Bool, _ label: String) {
@@ -286,6 +286,7 @@ extension SourcePreferences {
         witnessedDeliveryChecks(check)
         watchedPeerChecks(check)
         EpisodeContinuationTests.run(check)
+        await EpisodeContinuationTests.ladder(check)
         if failures > 0 { print("FAIL \(failures) assertions"); exit(1) }
         print("PASS \(checks) checks for prepared and cold audio selection, unique member checks, ranking, retry and decoder admission")
     }

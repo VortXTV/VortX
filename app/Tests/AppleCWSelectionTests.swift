@@ -1296,9 +1296,12 @@ enum AppleCWSelectionTests {
             let post = nzb(2, "E02"), ready = link("sig=ready&exp=4102444800", name: "[RD+] 1080p")
             let waiting = link("sig=wait&exp=4102444800", name: "[RD download] 2160p Uncached", file: "Example.S01E02.2160p.WEB-DL.mkv")
             let wrong = link("sig=wrong&exp=4102444800", name: "[RD+] 2160p", file: "Example.S01E03.2160p.WEB-DL.mkv")
-            func first(_ rows: [CoreStream]) -> CoreStream? {
-                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, waits: true, pin: nil, cached: [])
+            func unremembered(_ rows: [CoreStream], waits: Bool) -> CoreStream? {
+                var choice = AppleCWSourceChoice(episode: episode, resumes: false, saved: nil, watched: .init(release: nil, language: nil),
+                                                 remembers: false, floor: 0, pin: nil)
+                return AppleCWSourceChoiceTests.pick(&choice, from: .init(groups: [group(other, rows)], waits: waits))
             }
+            func first(_ rows: [CoreStream]) -> CoreStream? { unremembered(rows, waits: true) }
             check(first([peer, post, waiting, wrong, ready]) == ready, "a ready link of the right episode, whatever ranks above it")
             check(first([peer, post, waiting, wrong]) == nil, "nothing ready opens the sources")
             check(first([ready, better]) == better, "the better ready link first")
@@ -1331,9 +1334,13 @@ enum AppleCWSelectionTests {
                     rows.first { StreamRanking.episodeFile($0).teamKey == StreamRanking.episodeFile(ofTeam(team)).teamKey }
                 } ?? ofTeam(team ?? "")
                 let key = team == nil ? nil : StreamRanking.episodeFile(ofTeam(team!)).teamKey
-                return AppleCWCard.readyLink(in: [group(other, rows)], episode: episode,
+                var last = LastStreamStore.Entry(videoId: "tt1:1:1", url: "https://old.invalid/file.mkv", title: "Example", season: 1,
+                                                 episode: 1, name: "Example", type: "series", savedAt: Date())
+                last.sourceRow = .init(filename: "Example.S01E01.1080p.WEB-DL.H.264-TeamOne.mkv")
+                var choice = AppleCWSourceChoice(episode: episode, resumes: false, saved: last,
                     watched: .init(release: binge, language: "en", team: key, grade: StreamRanking.episodeFile(file).grade?.rawValue),
-                    after: "Example.S01E01.1080p.WEB-DL.H.264-TeamOne.mkv", floor: floor, waits: waits, pin: nil, cached: [])
+                    remembers: true, floor: floor, pin: nil)
+                return AppleCWSourceChoiceTests.pick(&choice, from: .init(groups: [group(other, rows)], waits: waits))
             }
             let dubbed = stream(["url": "https://cdn.invalid/dub.mkv", "name": "[RD+] 1080p",
                                  "behaviorHints": ["filename": "Example.S01E02.1080p.WEB-DL.iTALiAN.mkv", "bingeGroup": "own"]])
@@ -1342,10 +1349,9 @@ enum AppleCWSelectionTests {
                   "the own group in another language plays when nothing better came")
             check(known([italian], waits: false) == nil && known([italian], binge: nil, waits: false) == nil,
                   "another team in another language stays refused")
-            let only = [group(other, [peer, italian])]
+            let only = [peer, italian]
             TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
-                check(AppleCWCard.readyLink(in: only, episode: episode, waits: true, pin: nil, cached: []) == nil
-                    && AppleCWCard.readyLink(in: only, episode: episode, waits: false, pin: nil, cached: []) == italian,
+                check(unremembered(only, waits: true) == nil && unremembered(only, waits: false) == italian,
                       "with nothing remembered the only ready file plays at the end")
             }
             check(known([better, ready, follows]) == follows, "the remembered group comes before a better picture")
@@ -1381,6 +1387,7 @@ enum AppleCWSelectionTests {
             check(known([ready, follows], floor: 2160) == nil && known([ready, better], floor: 2160) == better,
                   "never below the height that was watched")
         }
+        AppleCWSourceChoiceTests.run(check)
         guard failures == 0 else { exit(1) }
         print("PASS  \(checks) Continue Watching release selection checks")
     }

@@ -441,7 +441,8 @@ import Foundation
                 .components(separatedBy: "private func").first!
             precondition(admission.contains("guard !pending.terminal else { return false }"))
             precondition(admission.contains("let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current,") &&
-                         admission.contains("episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle)") &&
+                         admission.contains("episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle,") &&
+                         admission.contains("heard: copyLanguage) else {") &&
                          admission.contains("verifiedMember:") &&
                          !source.contains("currentPickWasExplicit || incomingEpisodeChoice?.audioLanguage == nil"),
                          "only the loaded episode can confirm audio, even when the previous file had no language")

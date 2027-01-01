@@ -42,14 +42,27 @@ assert general.index("resolveInstalled(") < general.index("list.bind(")
 assert general.index("async let earlyReply = refresh(early)") < general.index("await core.awaitCWPublication(")
 assert "target.seconds != nil" in general and "early.provider == lookup.provider" in general
 assert "selectionUpdates.observe(timeout: ContinuousClock.now.duration(to: deadline))" in general
-# The list decides before the press ends. From an incomplete list only a ready link starts, the remembered group first.
+# The list decides before the press ends. The remembered file and the proof of the watched add-on come first, then one shared choice.
 assert "SourceListModel(settlementMaximumWait: AppleCWCard.listWait(left: ContinuousClock.now.duration(to: deadline)))" in general
-assert general.index("!proof.release.isEmpty {") < general.index("} else if partial, remembers {") < general.index("selected = readyLink()") < general.index("selected = list.best")
+assert general.index("saved?.resumeMatch(") < general.index("} else if let proof {") < general.index("await AppleCWSourceChoice.reading(chooser, offer)")
+assert "list.best" not in general.split("await AppleCWSourceChoice.reading(", 1)[1], "only the shared choice decides about the list's winner"
 # A proof that finds nothing is no end: it waits for its own add-on and then takes the same order as without it.
-assert "?? (waits && isSilent(proof.installation) ? nil : readyLink())" in general
-assert "watched: remembers ? watched : nil" in general and "waits: waits, pin: pin" in general
-assert "let waits = partial && ContinuousClock.now < lastCall" in general
-assert general.index("if partial, selectedOrigin == nil, selected.map({ waits") < general.index("guard let proposed = selected")
+assert general.index("if waits, isExpected(proof) { continue }") < general.index("await AppleCWSourceChoice.reading(")
+assert "let waits = partial && ContinuousClock.now < lastCall" in general and "isComplete: !partial, waits: waits" in general
+# The list is read away from the screen, and whoever is watching is asked again afterwards.
+choice = Path("app/SourcesShared/AppleCWSourceChoice.swift").read_text()
+assert "nonisolated static func reading(" in choice and "@MainActor" not in choice
+assert general.split("await AppleCWSourceChoice.reading(", 1)[1].lstrip().split("\n", 3)[2].strip() \
+    == "guard stillCurrent(), owns(), admitted(), exactFrame() else { return nil }"
+# A file that does not open is left out, a few times at most, and never after the viewer's own stop.
+skip = general.split("func goesOn(without row: CoreStream) -> Bool {", 1)[1].split("\n            }\n", 1)[0]
+assert "stillCurrent(), owns(), admitted(), exactFrame(), refused.count < 4" in skip and "refused.insert(" in skip
+assert general.count("if goesOn(without:") >= 2 and "if let selected, goesOn(without: selected) { continue }" in general
+assert general.index("if selected == nil, partial { continue }") < general.index("guard let proposed = selected")
+# The choice that was heard travels with the file, so an automatic start never changes the remembered language.
+assert "remembered" in resolver.split("    struct Launch {", 1)[1].split("\n    }\n", 1)[0]
+for launch in ["app/SourcesTV/HomeView.swift", "app/SourcesiOS/iOSRootView.swift"]:
+    assert "preparedChoice: launch.successorChoice ?? launch.remembered" in Path(launch).read_text()
 # No reply after the last one still ends the wait for a better language.
 assert "let lastCall = deadline - .milliseconds(1_500)" in general and "defer { wake.cancel() }" in general
 assert general.index("list.selectionUpdates.published()") < general.index("for await _ in list.selectionUpdates.observe(")
@@ -73,8 +86,7 @@ for launch in ["app/SourcesTV/HomeView.swift", "app/SourcesiOS/iOSRootView.swift
 assert "needs watched release evidence" not in resolver and "watchedInstallation" in general
 # A stored choice without a group is no proof here. Counted as one it left a half watched episode without any source.
 assert general.count("owner.watchedRelease(choice)") == 2
-assert "owner.watchedRelease(choice).flatMap { $0.release.isEmpty ? nil : $0 }" in general
-assert "let proof = owner.watchedRelease(choice), !proof.release.isEmpty {" in general
+assert general.count("owner.watchedRelease(choice).flatMap { $0.release.isEmpty ? nil : $0 }") == 2
 for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
     refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
     assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused

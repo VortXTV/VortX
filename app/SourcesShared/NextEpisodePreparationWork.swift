@@ -124,6 +124,35 @@ enum BoundedPreloadWorkPool {
         }
     }
 
+    /// A question that got lost never gets an answer. After `delay` the same question goes out once more beside it, and
+    /// the first useful answer counts. An answer before that ends it, whatever it says.
+    static func askingAgain<Output: Sendable>(
+        after delay: TimeInterval,
+        isUseful: @escaping @Sendable (Output) -> Bool,
+        ask: @escaping @Sendable (_ isSecond: Bool) async -> Output
+    ) async -> Output? {
+        await withTaskGroup(of: (isAnswer: Bool, value: Output?).self) { group in
+            group.addTask { (true, await ask(false)) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(delay))
+                return (false, nil)
+            }
+            var open = 1, last: Output?
+            for await (isAnswer, value) in group {
+                if isAnswer {
+                    open -= 1
+                    last = value
+                    if open == 0 || value.map(isUseful) == true { break }
+                } else if !Task.isCancelled {
+                    open += 1
+                    group.addTask { (true, await ask(true)) }
+                }
+            }
+            group.cancelAll()
+            return last
+        }
+    }
+
     private static func valueBeforeTimeout<Output: Sendable>(
         _ timeoutNanoseconds: UInt64?,
         operation: @escaping @Sendable () async -> Output?

@@ -815,12 +815,76 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         carry(0)
         let expired = await advance(providers, fetch: fetch)
         check(await probe.starts.count > count && expired == issued,
-              "after a slow open expires the player obtains a new answer")
+              "an answer from long ago is no answer any more")
+        let late = await probe.starts.count
+        carry(ProcessInfo.processInfo.systemUptime)
+        let outlived = await advance(providers, fetch: fetch)
+        check(await probe.starts.count == late && outlived == issued && retry.answeredFromPreparation,
+              "after a slow open the first answer stays in use, by the rules of a prepared one")
+        carry(0)
         let refound = await probe.starts.count
         carry()
         let refetch = await advance(providers, refind: true, fetch: fetch)
         check(await probe.starts.count > refound && refetch == issued,
               "explicit re-find cannot use another opening's reply")
+        // A prepared start never asked the add-on. Its pick fails, and the whole prepared answer is still here.
+        var opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.accept([.init(id: group.id, addon: group.addon, streams: [group.streams[1]])], videoID: "E8")
+        opened.keepPrepared(group, seriesID: "TITLE")
+        check(!opened.needsPanel && opened.groups?.first?.streams.count == 1 && !opened.answeredFromPreparation,
+              "a prepared answer waits in the background and leaves the panel alone")
+        let silent: EpisodeSourceCollection.Fetch = { _, _, _ in .failed }
+        func hop(_ inventory: [EpisodeSourceProvider], series: String = "TITLE",
+                 cause: EpisodeSourceReceipt.DirectNext.RefusedFile.Cause = .unavailable,
+                 fetch operation: @escaping EpisodeSourceCollection.Fetch) async -> [CoreStreamSourceGroup]? {
+            let next = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+            next.directNext = .init(seriesID: series, title: "Series", season: 1, episode: 8, current: .init(id: "E7"),
+                                    excluded: [], audio: "en", rejected: [.init(cause: cause, location: 1, filename: nil, videoHash: nil)])
+            next.inheritRemaining(from: opened)
+            opened = next
+            return await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+                title: nil, providers: inventory, wantedAddon: "7", deadline: ProcessInfo.processInfo.systemUptime + 1,
+                isSignedIn: false, purpose: .advance(next), fetch: operation, fetchMetadata: metadata, isCurrent: { owner.isCurrent })
+        }
+        let watchedOnly = [EpisodeSourceProvider(source: providers[1].source, videoID: "E8", streamID: "E8",
+                                                 metadataID: nil, matchesWatchedInstallation: true)]
+        var asked = await probe.starts.count
+        for turn in 1...2 {
+            let kept = await hop(watchedOnly, fetch: fetch)
+            check(await probe.starts.count == asked && kept == [group] && opened.answeredFromPreparation,
+                  "copy \(turn) after a dead prepared pick comes from the prepared answer without a new question")
+        }
+        let renewed = await hop(watchedOnly, fetch: fetch)
+        check(await probe.starts.count == asked + 1 && renewed?.first?.streams.map(\.id) == ["E8"] && !opened.answeredFromPreparation,
+              "two more dead copies are reason enough to ask the add-on again")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        for _ in 1...2 { _ = await hop(watchedOnly, fetch: fetch) }
+        let unanswered = await hop(watchedOnly, fetch: silent)
+        check(unanswered == [group] && opened.answeredFromPreparation,
+              "an add-on that does not answer in time leaves the prepared copies in use")
+        asked = await probe.starts.count
+        let stays = await hop(watchedOnly, fetch: fetch)
+        check(await probe.starts.count == asked && stays == [group], "with copies left a silent add-on is not waited for again")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "other")
+        let borrowed = await hop(watchedOnly, fetch: silent)
+        check(borrowed?.isEmpty == true, "no prepared answer after another series")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        asked = await probe.starts.count
+        let afterAudio = await hop(watchedOnly, cause: .audio, fetch: fetch)
+        check(await probe.starts.count == asked + 1 && !opened.answeredFromPreparation && afterAudio?.isEmpty == false,
+              "after a file in the wrong language the add-on is asked first")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        let silentAudio = await hop(watchedOnly, cause: .audio, fetch: silent)
+        check(silentAudio == [group] && !opened.keptWithoutAsking, "and its prepared answer stays for when it is silent")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        let elsewhere = await hop([.init(source: providers[0].source, videoID: "E8", streamID: "E8",
+                                         metadataID: nil, matchesWatchedInstallation: true)], fetch: silent)
+        check(elsewhere?.isEmpty == true, "a prepared answer belongs to the installation that gave it")
         retry.directNext = nil
         seed()
         let unscoped = providers.map { record in
@@ -909,6 +973,64 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
               "the wanted add-on waits past the batch but is dropped at the deadline less the resolution reserve")
         check(DiagnosticsLog.capture.drain().first?.contains("outcome=timeout window=extended budgetMs=") == true,
               "a wanted add-on cut by its own window logs a timeout")
+
+        // Somebody waits: a lost question is asked once more beside the first one, and hanging details hold nothing back.
+        actor Questions {
+            private(set) var count = 0
+            func ask() -> Int { count += 1; return count }
+        }
+        typealias Plan = @Sendable (Int) -> (wait: Double, rows: [String]?)
+        func foreground(reserve: TimeInterval? = 0, metadata: Bool = false, _ plan: @escaping Plan) async -> (rows: [String], asked: Int, took: TimeInterval) {
+            let questions = Questions(), start = ProcessInfo.processInfo.systemUptime
+            let provider = EpisodeSourceProvider(source: sources[0], videoID: "E8", streamID: "E8", metadataID: metadata ? "TITLE" : nil,
+                                                 matchesWatchedInstallation: true)
+            let groups = await EpisodeSourceCollection.rawGroups(providers: [provider], episodeID: "E8", wantedAddon: sources[0].name,
+                deadline: start + 2, fetchBudget: 0.2, wantedAddonReserve: reserve, patience: 0.5, fetch: { source, _, _ in
+                    let answer = plan(await questions.ask())
+                    do { try await Task.sleep(for: .seconds(answer.wait)) } catch { return .failed }
+                    return answer.rows.map { .answered(statusCode: 200, group: .init(id: source.base, addon: source.name, streams: $0.map { .init(id: $0) })) } ?? .failed
+                }, fetchMetadata: { _, _, _, _ in
+                    do { try await Task.sleep(for: .seconds(30)) } catch { return .failed }
+                    return .failed
+                })
+            return (groups.flatMap(\.streams).map(\.id), await questions.count, ProcessInfo.processInfo.systemUptime - start)
+        }
+        let lost = await foreground { $0 == 1 ? (30, nil) : (0.2, ["second"]) }
+        check(lost.rows == ["second"] && lost.asked == 2 && lost.took > 0.5 && lost.took < 1.2, "a lost question is asked again: \(lost)")
+        let slow = await foreground { $0 == 1 ? (0.9, ["first"]) : (30, nil) }
+        check(slow.rows == ["first"] && slow.asked == 2 && slow.took < 1.4, "a slow answer to the first question still counts: \(slow)")
+        let refusing = await foreground { $0 == 1 ? (0.9, ["first"]) : (0.1, nil) }
+        check(refusing.rows == ["first"], "a refused second question does not end the first: \(refusing)")
+        let quick = await foreground { _ in (0.1, nil) }
+        check(quick.rows.isEmpty && quick.asked == 1 && quick.took < 0.45, "a quick refusal ends it at once: \(quick)")
+        let silent = await foreground { _ in (30, nil) }
+        check(silent.rows.isEmpty && silent.asked == 2 && silent.took > 1.6 && silent.took < 2.6, "silence ends with the window: \(silent)")
+        let background = await foreground(reserve: 0.1) { _ in (0.9, ["first"]) }
+        check(background.rows == ["first"] && background.asked == 1, "preparing ahead asks once: \(background)")
+        // The second question belongs to whoever pressed. It never goes out for the next viewer.
+        let viewer = ContinueWatchingPreferences.selectionEpoch
+        for changes in [false, true] {
+            let questions = Questions(), owner = EpisodeSourceOwner(account: StremioAccount()), start = ProcessInfo.processInfo.systemUptime
+            let provider = EpisodeSourceProvider(source: sources[0], videoID: "E8", streamID: "E8", metadataID: nil, matchesWatchedInstallation: true)
+            let change = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(0.2))
+                if changes { ContinueWatchingPreferences.selectionEpoch += 1 }
+            }
+            _ = await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8, title: nil, providers: [provider],
+                wantedAddon: sources[0].name, deadline: start + 21.5, isSignedIn: false, purpose: .advance(.init(videoID: "E8", owner: owner)), patience: 0.5,
+                fetch: { _, _, _ in
+                    _ = await questions.ask()
+                    do { try await Task.sleep(for: .seconds(1)) } catch {}
+                    return .failed
+                }, isCurrent: { true })
+            await change.value
+            let asked = await questions.count
+            check(asked == (changes ? 1 : 2), "another viewer gets no second question: \(changes) \(asked)")
+        }
+        ContinueWatchingPreferences.selectionEpoch = viewer
+        let details = await foreground(metadata: true) { _ in (0.1, ["first"]) }
+        check(details.rows == ["first"] && details.asked == 1 && details.took < 1.1, "hanging details do not hold back the listing: \(details)")
+        _ = DiagnosticsLog.capture.drain()
 
         // No reserve keeps the remembered add-on inside the batch (the cold path): it is cut with the batch.
         let cold = await EpisodeSourceCollection.rawGroups(sources: sources, episodeID: "E8", wantedAddon: "Wanted",
