@@ -3,6 +3,17 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { exact } = require('./addon-guarded-presentation-inputs.cjs');
 
+test('the preceding typed actor property ends before a selection observer', () => {
+    const field = '    @MainActor private var mailbox: NativeMailbox?';
+    const selection = '    @MainActor private var selection: Selection? {\n        didSet { reuse = nil }\n    }';
+    const read = (prior) => exact('class Owner {\n' + prior + '\n' + selection + '\n}', '@MainActor private var selection:');
+    assert.equal(read(field), selection);
+    for (const prior of [field + ' =', field + ' /* unsafe */', '    @Unknown private var mailbox: NativeMailbox?',
+        '    @MainActor private var mailbox:', field + '\n    @Unknown']) {
+        assert.throws(() => read(prior), /Unsupported/);
+    }
+});
+
 test('complete preceding actor method is not an attribute on the next method', () => {
     const prior = '    @MainActor private func invalidate() { detach()() }';
     const target = '    @MainActor private func start() { perform() }';
