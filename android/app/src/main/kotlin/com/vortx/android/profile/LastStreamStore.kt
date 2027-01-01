@@ -155,6 +155,15 @@ internal class LastStreamStore(
                 (format.height == null || format.height == file.height) && (format.grade == null || format.grade == file.grade)
         }
 
+        // Ordering across providers has no authority to reopen a file or carry a service.
+        // Compare the witnessed team's digest in its original namespace, independently of height.
+        internal fun fallbackTeam(name: WatchedRelease.Companion.PresentedName, row: StreamSource): Boolean {
+            val team = editionKey ?: format?.rankingTeam ?: return false
+            val file = StreamRanking.mediaFileTags(row.filename ?: return false)
+            return file.team != null && format?.grade == file.grade &&
+                digest(source.addon, name.series, name.country, file.team) == team
+        }
+
         fun upNextMatch(
             row: StreamSource, groups: List<StreamGroup>, profile: String, season: Int, episode: Int,
             seasonYear: Int? = null, ranking: Boolean = false,

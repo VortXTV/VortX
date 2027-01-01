@@ -3940,6 +3940,41 @@ class ColdEpisodeAdvanceTest {
         assertTrue(failures.toString(), failures.isEmpty())
     }
 
+    @Test fun aPlayingCopyKeepsTheHeardDubWithoutChangingTheFollowingEpisode() {
+        val access = AutomaticAccess(Any(), 3L, "en", 7L)
+        val previous = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN,
+            requireDecodedMain = true, allowOtherMain = true)
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), detail.id, next.id, detail.type.id, 1, 2,
+            "Series", null, PlaybackContext.Provenance(null, null, false, null, null), 7L)
+        val offered = direct(2).copy(videoHash = "a".repeat(16), videoSize = 2_000_000_000)
+        val opened = video.copy(url = offered.url!!, watchPartyVideoId = next.id, inheritedAudioIntent = previous,
+            playbackContext = context)
+        val free = prefs.copy(audioLanguages = listOf("en"), preferredAudioOnly = false)
+        val playing = requireNotNull(access.playingAudio(access, opened, next.id, "fra", free))
+        assertEquals("fr", playing.language)
+        assertTrue(playing.requireDecodedMain)
+        assertFalse(playing.mayUseOtherMain)
+        assertEquals("en", access.carriedLanguage(access, opened.copy(inheritedAudioIntent = playing)))
+        assertNull(access.playingAudio(access, opened, first.id, "fr", free))
+        assertNull(access.playingAudio(access, opened, next.id, null, free))
+        assertNull(access.playingAudio(access, opened, next.id, "fr", free.copy(preferredAudioOnly = true)))
+        for (stale in listOf(access.copy(profile = Any()), access.copy(credentialRevision = 8L),
+            access.copy(audioRevision = 4L), access.copy(language = "fr")))
+            assertNull(access.playingAudio(stale, opened, next.id, "fr", free))
+        val proof = requireNotNull(WatchedRelease.capture(offered, opened, 2160, playing.language, 2L))
+        fun alternate(key: String) = offered.copy(id = key, nativePlaybackToken = key, url = offered.url + "?sig=" + key)
+        fun choose(vararg rows: StreamSource) = proof.eligible(listOf(group(*rows)), null, 2L, releases,
+            playingCopy = true) { false }.flatMap { it.streams }
+        val a = alternate("a")
+        val b = alternate("b")
+        assertEquals(listOf(a), choose(a, b))
+        assertEquals(listOf(b), choose(a.copy(description = "Audio: English"), b))
+        assertEquals(listOf(b), choose(a.copy(videoHash = "b".repeat(16)), b))
+        assertTrue(choose(a, a.copy(url = b.url)).isEmpty())
+        assertTrue(choose(a.copy(sourceInstallation = SourceInstallation())).isEmpty())
+        assertTrue(choose(a.copy(url = a.url + "&episode=7")).isEmpty())
+    }
+
     @Test fun anExactReopenRetainsOnlyTheCurrentOneOffMainTrackAllowance() {
         val access = AutomaticAccess(Any(), 3L, "en", 7L)
         val english = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)

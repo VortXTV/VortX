@@ -219,6 +219,25 @@ class ProfileSelectionWiringTest {
         assertTrue(AdmittedPickerRoster(mount, owner, expanded, viewer.id, true, false, true).needsSelection)
     }
 
+    @Test fun aConfirmedSecondaryViewerRequiresTheSameMountAccountAndUnlock() {
+        val account = com.vortx.android.sync.SessionOwnerSnapshot.Account("account", 7L)
+        val mount = Any()
+        val owner = UserProfile("one", "Owner", "sun", isOwner = true)
+        val viewer = UserProfile("two", "Viewer", "moon", pin = "fixture-a")
+        val admitted = AdmittedPickerRoster(mount, account, listOf(owner, viewer), viewer.id, false, true)
+        val refreshed = listOf(viewer.copy(name = "Renamed"), owner.copy(pin = "other"))
+        assertTrue(admitted.sameViewer(mount, account, refreshed, viewer.id))
+        assertFalse(admitted.sameViewer(Any(), account, refreshed, viewer.id))
+        assertFalse(admitted.sameViewer(mount, account.copy(generation = 8L), refreshed, viewer.id))
+        assertFalse(admitted.sameViewer(mount, account.copy(id = "other"), refreshed, viewer.id))
+        assertFalse(admitted.sameViewer(mount, account, refreshed, owner.id))
+        assertFalse(admitted.sameViewer(mount, account, listOf(owner), viewer.id))
+        for (changed in listOf(viewer.copy(pin = "fixture-b"), viewer.copy(pin = null),
+            viewer.copy(isKids = true), viewer.copy(usesOwnAccount = true))) {
+            assertFalse(admitted.sameViewer(mount, account, listOf(owner, changed), viewer.id))
+        }
+    }
+
     @Test fun singleViewerContinuityRequiresTheSameAccountMountPolicyAndCompletedPresentation() {
         val account = com.vortx.android.sync.SessionOwnerSnapshot.Account("account", 7L)
         val mount = Any()

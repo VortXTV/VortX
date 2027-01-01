@@ -17,6 +17,8 @@ data class PlaybackAudioIntent(
     @Transient internal val requireDecodedMain: Boolean = false,
     /** A verified episode may use another internal main track when this preference is unavailable. */
     @Transient internal val allowOtherMain: Boolean = false,
+    /** An exact retry follows the playing dub for this episode only. */
+    @Transient internal val seriesLanguage: String? = null,
 ) {
     enum class Role { MAIN, COMMENTARY, DESCRIPTION, HEARING_IMPAIRED }
 

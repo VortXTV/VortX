@@ -197,7 +197,8 @@ internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: Strin
 
 /** A remembered spelling belongs to one installed source. A filtered listing cannot resolve a duplicate. */
 internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStreamStore.Record?,
-                         groups: List<StreamGroup>, profile: String, priorSeason: Int? = null): EpisodeLabelCheck {
+                         groups: List<StreamGroup>, profile: String, priorSeason: Int? = null,
+                         wholeList: Boolean = false): EpisodeLabelCheck {
     val witness = watched?.takeIf { it.mediaId == detail.id && it.mediaType == MediaType.SERIES &&
         !it.source.isTorrent && it.format != null && it.installation != null && it.videoKey != null && !it.sameVideo(episode.id) }
     val rows = witness?.let { saved ->
@@ -206,10 +207,10 @@ internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStr
                 !it.nativePlaybackToken.isNullOrBlank() && saved.allowsAlias(it) }?.toSet()
     }
     val season = priorSeason ?: witness?.mediaRef?.season
-    if (rows == null) return EpisodeLabelCheck(detail, episode, priorSeason = season)
+    if (rows == null) return EpisodeLabelCheck(detail, episode, priorSeason = season, wholeList = wholeList)
     // A translated or longer title is evidence only on the installation that presented it.
     return EpisodeLabelCheck(detail, episode, remembered = witness::rememberedSeries, witnessRows = rows,
-        priorSeason = season)
+        priorSeason = season, wholeList = wholeList)
 }
 
 // A fallback track cannot replace an explicit language or add-on order.
@@ -240,7 +241,7 @@ internal fun relistedDirectSource(
         .groupingBy { it }.eachCount()
     val addresses = raw.asSequence().flatMap { it.streams.asSequence() }.mapNotNull { it.url }
         .groupingBy { it }.eachCount()
-    val language = saved.resumeLanguage(prefs, prefs.useAddonOrder)
+    val language = if (prefs.useAddonOrder) saved.dialogue else saved.dialogue ?: saved.format?.rankingLanguage
     var chosen: StreamSource? = null
     var rank = Int.MAX_VALUE
     for (shown in groups) {
@@ -399,14 +400,63 @@ private class UpNextChoice(
     val cache = WatchedRelease.cacheRank(row)
 }
 
-/** Order already admitted, current rows only. A resume or another installation cannot use this hint. */
+/** The record comes from this viewer's current card. A different provider may order its
+ * own admitted rows by that evidence, never borrow a file, service or playback grant. */
+private fun List<StreamSource>.wholeListOrder(
+    prior: LastStreamStore.Record?, target: Episode, groups: List<StreamGroup>, profile: String,
+    prefs: SourcePrefsSnapshot, labels: EpisodeLabelCheck, ordinary: (List<StreamSource>) -> List<StreamSource>,
+): List<StreamSource> {
+    val original = prior?.installation?.let { key -> groups.filter { LastStreamStore.installationKey(it, profile) == key } }
+    val missing = original != null && (original.isEmpty() || original.singleOrNull()?.streams?.isEmpty() == true)
+    val heard = prior?.dialogue ?: prior?.format?.rankingLanguage
+    val installed = groups.filter { LastStreamStore.installationKey(it, profile) != null }
+        .flatMap { it.streams }.toHashSet()
+    class Choice(val row: StreamSource, val unsure: Boolean, val step: Int, val voice: Int, val sameHeight: Boolean)
+    val choices = mapNotNull { row ->
+        val alternate = labels.forSource(row).alternate
+        if (!alternate && !missing) return@mapNotNull Choice(row, false, 3, 0, false)
+        if (row !in installed || row.nativePlaybackToken.isNullOrBlank() || row.sourceInstallation == null)
+            return@mapNotNull if (alternate) null else Choice(row, false, 3, 1, false)
+        val voice = WatchedRelease.upNextAudioRank(row, heard, target, prefs) ?: return@mapNotNull null
+        val name = WatchedRelease.presentedName(row, target.season, target.episode)
+            ?: WatchedRelease.debridTeamName(row, target.season, target.episode)
+        val familiar = name != null && prior?.rememberedSeries(name.series, name.country, name.year?.let { it..it }) == true &&
+            name.year == prior.format?.year
+        val team = name != null && prior?.fallbackTeam(name, row) == true
+        val group = !row.bingeGroup.isNullOrBlank() && row.bingeGroup == prior?.source?.bingeGroup
+        val step = when {
+            team && group -> 0
+            team -> 1
+            group -> 2
+            else -> 3
+        }
+        val height = prior?.format?.height
+        Choice(row, alternate && !familiar, step, voice, height != null && StreamRanking.episodeFile(row).height == height)
+    }
+    val (sure, unsure) = choices.partition { !it.unsure }
+    // Only the watched team or group gets a same-height tie break. Stable sorting
+    // preserves the original source ranking within each bucket.
+    val order = compareBy<Choice> { it.voice == 2 }.thenBy { it.step }.thenBy { it.voice }
+        .thenByDescending { it.step < 3 && it.sameHeight }
+    val first = if (missing) sure.sortedWith(order).map { it.row } else ordinary(sure.map { it.row })
+    return first + unsure.sortedWith(order).map { it.row }
+}
+
+/** Order already admitted, current rows only. A resume cannot use this hint. */
 internal fun List<StreamSource>.orderedForUpNext(
     prior: LastStreamStore.Record?, origin: String?, target: Episode?, groups: List<StreamGroup>,
     profile: String, prefs: SourcePrefsSnapshot, pinned: Boolean, seasonYear: Int? = null, catalogue: String? = null,
+    replyLabels: EpisodeLabelCheck? = null,
 ): List<StreamSource> {
-    if (origin == null || target == null || origin == target.id ||
-        prior == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
-        !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
+    if (origin == null || target == null || origin == target.id || prior != null &&
+        (prior.mediaType != MediaType.SERIES || prior.videoKey == null || !prior.sameVideo(origin) || prior.sameVideo(target.id)))
+        return this
+    if (replyLabels != null && !pinned && !prefs.useAddonOrder) {
+        return wholeListOrder(prior, target, groups, profile, prefs, replyLabels) {
+            it.orderedForUpNext(prior, origin, target, groups, profile, prefs, pinned, seasonYear, catalogue)
+        }
+    }
+    if (prior == null) return this
     if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
         return this
     val keepOrder = pinned || prefs.useAddonOrder

@@ -50,6 +50,31 @@ class RegionalSettingsTest {
         assertEquals(normal, store().current)
     }
 
+    @Test fun aSeriesDubIsAnOpeningChoiceAndDoesNotSilenceTheViewersCaptions() {
+        val series = Playable("https://cdn.invalid/episode", "Episode", mediaRef = MediaRef(true),
+            inheritedAudioIntent = PlaybackAudioIntent("ja", PlaybackAudioIntent.Role.MAIN))
+        val prefs = normal.copy(audioLanguages = listOf("en", "fr"), subtitleLanguages = listOf("en"))
+            .forTitle(series, false).preferences
+        val english = PlayerTrack(1, "Main", "eng")
+        val japanese = PlayerTrack(2, "Main", "jpn")
+        val french = PlayerTrack(3, "Main", "fra")
+        val captions = listOf(PlayerTrack(4, "Full", "eng"), PlayerTrack(5, "Signs", "eng", forced = true))
+        for (tracks in listOf(listOf(english, japanese), listOf(japanese))) {
+            val pick = TrackSelector.select(tracks, captions, prefs)
+            assertEquals(2, pick.audioId)
+            assertEquals(4, pick.subtitleId)
+            assertTrue(TrackSelector.wantsExternalSubtitle(tracks, captions.drop(1), prefs))
+            assertFalse(TrackSelector.wantsExternalSubtitle(tracks, captions, prefs))
+        }
+        for (own in listOf(english, french)) {
+            val pick = TrackSelector.select(listOf(own), captions, prefs)
+            assertEquals(own.id, pick.audioId)
+            assertEquals(5, pick.subtitleId)
+            assertFalse(TrackSelector.wantsExternalSubtitle(listOf(own), emptyList(), prefs))
+        }
+        assertNull(normal.forTitle(series.copy(userForcedSource = true), false).preferences.episodeAudio)
+    }
+
     @Test fun onlyRecognisedAnimeUsesOverridesAndFullCaptionsRequireConsent() {
         fun choose(playable: Playable, preferences: TrackPreferences) = preferences.forTitle(playable, true).let {
             TrackSelector.select(audio, subs, it.preferences, it.matchAudioSub)

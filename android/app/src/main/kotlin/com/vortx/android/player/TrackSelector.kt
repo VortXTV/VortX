@@ -46,7 +46,7 @@ object TrackSelector {
         // OFF keeps the independent audio chain and every existing call site unchanged.
         val audioChain = if (matchAudioSub) preferences.subtitleLanguages else preferences.audioLanguages
         val candidates = audioCandidates(audio, preferences).filterNot { isRejected(it, preferences.rejectTerms) }
-        val matches = candidates.bestLanguage(audioChain)
+        val matches = candidates.openingMatches(audioChain, preferences)
         val preferred = if (!matchAudioSub && preferences.regional.audio == RegionalTrackPreferences.ORIGINAL)
             matches.filter { it.markedOriginal }.ifEmpty { matches } else matches
         val chainPick = preferred.firstOrNull()
@@ -84,7 +84,8 @@ object TrackSelector {
         if (id != picked?.id) audioReason = R.string.track_reason_route
 
         val sameLanguage = playingAudioMatches(audio, preferences)
-        val usePreferredPolicy = if (preferences.followsAudio) sameLanguage == true else chainPick != null
+        val usePreferredPolicy = if (preferences.followsAudio) sameLanguage == true
+            else viewerAudio(chainPick, audioChain, preferences)
         val subtitle = selectSubtitle(subtitles, preferences, usePreferredPolicy)
         val subtitleReason = when {
             usePreferredPolicy && preferences.forcedPolicy == TrackPreferences.ForcedPolicy.OFF -> R.string.track_reason_off
@@ -98,6 +99,12 @@ object TrackSelector {
         }
         return Selection(id, subtitle, audioReason, subtitleReason)
     }
+
+    private fun List<PlayerTrack>.openingMatches(chain: List<String>, preferences: TrackPreferences) =
+        preferences.episodeAudio?.matchingTracks(this).orEmpty().ifEmpty { bestLanguage(chain) }
+
+    private fun viewerAudio(pick: PlayerTrack?, chain: List<String>, preferences: TrackPreferences): Boolean =
+        pick != null && (preferences.episodeAudio == null || listOf(pick).bestLanguage(chain).isNotEmpty())
 
     private fun audioCandidates(audio: List<PlayerTrack>, preferences: TrackPreferences): List<PlayerTrack> =
         if (preferences.audioRole == AudioRole.ANY && !preferences.preferDefaultAudio) audio
@@ -137,7 +144,10 @@ object TrackSelector {
     ): Boolean {
         val audioChain = if (matchAudioSub) preferences.subtitleLanguages else preferences.audioLanguages
         val gotPreferredAudio = if (preferences.followsAudio) playingAudioMatches(audio, preferences) == true
-            else firstMatch(audioCandidates(audio, preferences), audioChain, preferences.rejectTerms) != null
+            else {
+                val candidates = audioCandidates(audio, preferences).filterNot { isRejected(it, preferences.rejectTerms) }
+                viewerAudio(candidates.openingMatches(audioChain, preferences).firstOrNull(), audioChain, preferences)
+            }
         // With preferred audio present, only the "always" policy shows full subtitles; off/forced-only must
         // not trigger a full external sub. Foreign-language content (no preferred audio) always wants them.
         if (gotPreferredAudio && preferences.forcedPolicy != TrackPreferences.ForcedPolicy.ALWAYS) return false
@@ -193,7 +203,7 @@ object TrackSelector {
             return first
         }
         // A signs-only track is still useful. Keep the existing external lookup policy for automatic mode.
-        if (!allowForcedFallback && (prefer || avoid || preferences.followsAudio)) return null
+        if (!allowForcedFallback && (prefer || avoid || preferences.followsAudio || preferences.episodeAudio != null)) return null
         return firstMatch(available, languages, preferences.rejectTerms)
     }
 

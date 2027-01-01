@@ -1,6 +1,9 @@
 package com.vortx.android.model
 
+import com.vortx.android.player.PlaybackAudioIntent
 import com.vortx.android.player.PlayerTrack
+import com.vortx.android.player.isLocalFilePlayback
+import com.vortx.android.player.requiredPlaybackAudio
 import com.vortx.android.player.RegionalTrackLanguage
 import com.vortx.android.player.markedOriginal
 import com.vortx.android.player.regionalLanguage
@@ -80,6 +83,11 @@ internal fun TrackPreferences.forTitle(
     val selected = copy(
         regional = if (separateAudio) regional.copy(audio = regional.animeAudio) else regional,
         audioLanguages = chain(regional.animeAudio, regional.audio, audioLanguages),
+        episodeAudio = playable.requiredPlaybackAudio(isLocalFilePlayback(playable))?.takeIf {
+            (playable.mediaRef?.isSeries == true || playable.playbackContext?.isSeriesEpisode == true) &&
+                playable.privateSession == null &&
+                it.role == PlaybackAudioIntent.Role.MAIN && it.language != null
+        },
         subtitleLanguages = chain(regional.animeCaptions, regional.captions, subtitleLanguages),
         forcedPolicy = if (anime && regional.animeFull) TrackPreferences.ForcedPolicy.ALWAYS else forcedPolicy,
     )

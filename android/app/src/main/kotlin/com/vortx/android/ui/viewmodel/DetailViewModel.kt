@@ -1954,6 +1954,7 @@ class DetailViewModel(
         private val picked: ManualEpisodeTarget?,
         private val heard: String?,
         wantedLanguage: String?,
+        private val playingAudio: PlaybackAudioIntent?,
     ) {
         private val advancePlan = episodeAdvance
         private val sameEpisode = target == proof.target
@@ -1966,7 +1967,7 @@ class DetailViewModel(
         }
         private val measuredClass = mount.decodedClass
         private val preferredAudioOnly = playbackSourcePreferences().preferredAudioOnly
-        val inheritedAudioIntent = playbackAudioPreference.inherited(proof.language ?: wantedLanguage,
+        val inheritedAudioIntent = playingAudio ?: playbackAudioPreference.inherited(proof.language ?: wantedLanguage,
             proof.verifiedEpisodeGroup && (proof.observedOnly || mount.playable.inheritedAudioIntent?.requireDecodedMain == true))
             ?.let { intent ->
                 if (sameEpisode) mount.access.reopening(access, mount.playable.inheritedAudioIntent, intent, preferredAudioOnly)
@@ -2029,7 +2030,7 @@ class DetailViewModel(
                 }
             }
             return proof.eligible(groups, next, DebridKeys.credentialRevision.value, releases,
-                reopening = inheritedAudioIntent.takeIf { exactRetry }) { row ->
+                reopening = inheritedAudioIntent.takeIf { exactRetry }, playingCopy = !exactRetry && playingAudio != null) { row ->
                 val sameRow = row.nativePlaybackToken == proof.source.nativePlaybackToken ||
                     sameEpisode && row.url != null && row.url == proof.source.url &&
                         row.copy(nativePlaybackToken = proof.source.nativePlaybackToken) == proof.source
@@ -2124,7 +2125,8 @@ class DetailViewModel(
         if (!mount.access.sameOwner(access) && (exactRetry || target == mount.playable.watchPartyVideoId ||
                 !mount.canRelistDirect(access))) return null
         val heard = mount.heardLanguage?.invoke(mount.playable)
-        val wanted = mount.access.carriedLanguage(access, mount.playable)
+        val playingAudio = mount.access.playingAudio(access, mount.playable, target, heard, playbackSourcePreferences())
+        val wanted = playingAudio?.language ?: mount.access.carriedLanguage(access, mount.playable)
             ?: playbackAudioPreference.language ?: heard ?: mount.access.retryLanguage(access, target, mount.playable)
             ?: WatchedRelease.reportedLanguage(mount.source) ?: access.language
         // Reopening the same exact native row after the list was reissued needs the new binding.
@@ -2139,7 +2141,7 @@ class DetailViewModel(
             DebridKeys.credentialRevision.value, mount.decodedClass, mount.file,
             observedEnglish = observedEnglish?.invoke(mount.playable) == true) ?: return null
         if (opening != null && !proof.stableDirectGroup) return null
-        return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate, observedEnglish, picked, heard, wanted)
+        return AutomaticChoice(mount, proof, access, target, exactRetry, deliberate, observedEnglish, picked, heard, wanted, playingAudio)
             .takeIf { it.current() }
     }
 
@@ -6187,7 +6189,7 @@ class DetailViewModel(
         }
         // A team-only hint can reorder eligible rows. Only a witnessed edition can set
         // a quality floor or permit an automatic language fallback.
-        val prior = watched?.takeIf { it.editionKey != null || it.format?.rankingTeam != null }
+        val prior = watched?.takeIf { it.editionKey != null || it.format != null || it.dialogue != null }
         val priorEdition = prior?.takeIf { it.editionKey != null }
         val saved = if (upNext != null) null else lastStreamStore.load(id, type)?.takeIf { saved ->
             saved.releaseKey != null && saved.sameVideo(target.episode?.id ?: id) &&
@@ -6232,9 +6234,14 @@ class DetailViewModel(
             releases = assembled.releases, keepInstantSource = true)
         val debridHash = if (preparedRow != null && !prepared.torrent) prepared.source.infoHash
             else saved?.takeIf { it.debridService != null }?.infoHash
+        // A silent provider can leave only the individually confirmed replies at the deadline.
+        // Rank those too, but reserve uncertain names for the completed list.
+        val rankReply = upNext != null && preparedRow == null && early == null &&
+            !pinned && !orderPrefs.useAddonOrder && (available != null || partySettlement.value === request)
         val episodeCheck = target.episode?.let { episode ->
             when {
-                upNext != null -> upNextLabels(detail, episode, watched, raw, profile, priorSeason = upNext.season)
+                upNext != null -> upNextLabels(detail, episode, watched, raw, profile, priorSeason = upNext.season,
+                    wholeList = rankReply && available == null)
                 relisted != null -> resumeFileLabels(detail, episode, saved ?: return null, relisted, false) ?: return null
                 saved != null && remembered != null && (saved.episodeMember != null || !saved.sameFile(remembered)) ->
                     resumeLabels(detail, episode, saved, remembered, raw, profile) ?: return null
@@ -6243,9 +6250,11 @@ class DetailViewModel(
         }
         val candidates = continueWatchingSources(remembered, best, ranked, floor, target.episode, debridHash,
             requireRemembered = saved != null, episodeCheck = episodeCheck, keepOrder = pinned || orderPrefs.useAddonOrder)
-            .filter { StreamRanking.releaseVerdict(it, assembled.releases) != UsenetReleaseMemory.Verdict.DEAD }
+            .filter { StreamRanking.releaseVerdict(it, assembled.releases) != UsenetReleaseMemory.Verdict.DEAD &&
+                available?.confirmsContinueReply(target.episode, it) != false }
             .orderedForUpNext(prior, upNext?.videoIdentity, target.episode, raw, profile,
-                orderPrefs, pinned = pinned, seasonYear = episodeCheck?.seasonYear, catalogue = detail.name)
+                orderPrefs, pinned = pinned, seasonYear = episodeCheck?.seasonYear, catalogue = detail.name,
+                replyLabels = episodeCheck.takeIf { rankReply })
         // Pool revocation withdraws only the pool rows. The bridge below filters those
         // synchronously, including when the optional pool was never enabled.
         fun acceptsPublication() = current(request) && detail.sameContinueWatchingDetail((_meta.value as? UiState.Success)?.data) &&
@@ -6743,9 +6752,13 @@ class DetailViewModel(
         val language = playbackAudioPreference.language
         val desired = if (language == null) video.inheritedAudioIntent
             else playbackAudioPreference.inherited(language, video.inheritedAudioIntent?.requireDecodedMain == true) ?: return false
-        val audio = mount.access.reopening(access, video.inheritedAudioIntent, desired, playbackSourcePreferences().preferredAudioOnly)
+        val heard = mount.heardLanguage?.invoke(mount.playable)
+        val prefs = playbackSourcePreferences()
+        val playingAudio = mount.access.playingAudio(access, mount.playable, video.watchPartyVideoId ?: return false, heard, prefs)
+        val audio = playingAudio ?: mount.access.reopening(access, video.inheritedAudioIntent, desired, prefs.preferredAudioOnly)
         val floor = listOfNotNull(video.bingeQualityFloor, continuationFloor(), mount.decodedClass.takeIf { it > 0 }).maxOrNull()
         fun current() = acceptedMount === mount && mount.owner == repo.continueWatchingOwner() &&
+            (playingAudio == null || mount.heardLanguage?.invoke(mount.playable) == heard) &&
             moviePartyActive?.invoke() != true && sourceSwitchCommitGate.isValid() &&
             isRouteAdmissionCurrent() && request.targetId == _selectedEpisodeId.value &&
             (_meta.value as? UiState.Success)?.data === detail && access.acceptsOnline(automaticAccess(), playbackOnline()) &&
@@ -6770,6 +6783,8 @@ class DetailViewModel(
                 val raw = sourcePublicationBridge.currentGroups(next) ?: return@launch
                 val visible = sourcePublicationBridge.visibleGroups(next, assembled.groups)
                 val row = renewedDirectSource(hint, failed, profile, visible, raw) ?: return@launch
+                if (playingAudio != null && episode != null &&
+                    WatchedRelease.upNextAudioRank(row, playingAudio.language, episode, prefs) !in listOf(0, 1)) return@launch
                 if (continueWatchingSources(row, null, emptyList(), floor, episode, requireRemembered = true).isEmpty() ||
                     StreamRanking.releaseVerdict(row, assembled.releases) == UsenetReleaseMemory.Verdict.DEAD) return@launch
                 val original = sourceModel.observationGuard(assembled)

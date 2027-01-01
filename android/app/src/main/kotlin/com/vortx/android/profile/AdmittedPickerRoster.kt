@@ -1,5 +1,6 @@
 package com.vortx.android.profile
 
+import com.vortx.android.engine.VortxNativeSession
 import com.vortx.android.sync.SessionOwnerSnapshot
 
 /** The installed host roster belongs to this exact authenticated native mount. */
@@ -14,6 +15,20 @@ internal class AdmittedPickerRoster @JvmOverloads constructor(
     val viewerContinues: Boolean = false,
 ) {
     val needsSelection: Boolean get() = selectionPending || (profiles.size > 1 && !launchConfirmed && !viewerContinues)
+
+    // The native viewer revision also covers locks and maturity limits that UserProfile
+    // does not expose. Compare the already admitted profile in place, never copy its PIN.
+    private val viewer = (mount as? VortxNativeSession)?.sourceSelection()
+
+    fun sameViewer(nextMount: Any?, nextAccount: SessionOwnerSnapshot.Account?,
+                   nextProfiles: List<UserProfile>, nextID: String?): Boolean {
+        if (mount !== nextMount || account != nextAccount || activeID != nextID ||
+            mount is VortxNativeSession && viewer?.sameViewer(mount.sourceSelection()) != true) return false
+        val before = profiles.singleOrNull { it.id == activeID } ?: return false
+        val after = nextProfiles.singleOrNull { it.id == activeID } ?: return false
+        return !preparedProfileChanged(before, after, false, false) &&
+            before.isOwner == after.isOwner && before.usesEngineHistory == after.usesEngineHistory
+    }
 
     // Each roster publication retires earlier comparisons, including a same-profile policy change.
     // Only this opaque marker may outlive a publication in a detail screen.

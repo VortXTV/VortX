@@ -53,13 +53,8 @@ internal class SingleProfileUse {
     fun retain(previous: AdmittedPickerRoster?, mount: Any?, account: SessionOwnerSnapshot.Account?,
                profiles: List<UserProfile>, activeID: String?, pending: Boolean): Boolean {
         val admitted = viewer ?: return false
-        val before = previous?.profiles?.singleOrNull { it.id == activeID }
-        val after = profiles.singleOrNull { it.id == activeID }
         val keep = previous != null && admitted.matches(previous.account, previous.activeID) &&
-            previous.mount === mount && previous.account == account && previous.activeID == activeID &&
-            !previous.needsSelection && !pending &&
-            before != null && after != null && !preparedProfileChanged(before, after, false, false) &&
-            before.isOwner == after.isOwner && before.usesEngineHistory == after.usesEngineHistory
+            !previous.needsSelection && !pending && previous.sameViewer(mount, account, profiles, activeID)
         if (!keep) viewer = null
         return keep
     }
@@ -328,16 +323,20 @@ class ProfileStore private constructor(context: Context) {
         val selected = active
         retainSingleViewer(account, profiles, activeID)
         if (mount == null || account == null || selected == null) {
+            launchSelection = null
             _pickerRoster.value = null
             badgeMirror.publish(prefs, null, null)
             return
         }
+        val previous = _pickerRoster.value
+        val sameViewer = previous?.sameViewer(mount, account, profiles, selected.id) == true
+        if (!sameViewer || selectionPending) launchSelection = null
+        if (previous != null && !sameViewer) preparedProfileToken.value = Any()
         val confirmed = launchSelection?.matches(account, selected.id) == true
         val continued = singleProfileUse.active && profiles.size > 1
         pickedThisLaunch = confirmed || continued
-        val previous = _pickerRoster.value
-        val roster = if (previous != null && previous.mount === mount && previous.account == account && previous.profiles === profiles &&
-            previous.activeID == selected.id && previous.selectionPending == selectionPending &&
+        val roster = if (previous != null && sameViewer && previous.profiles === profiles &&
+            previous.selectionPending == selectionPending &&
             previous.launchConfirmed == confirmed && previous.viewerContinues == continued) previous else AdmittedPickerRoster(
                 mount, account, profiles, selected.id, selectionPending, confirmed, continued)
         // Include remote removals. Only a complete, authenticated roster can retire local choices.
@@ -361,8 +360,8 @@ class ProfileStore private constructor(context: Context) {
 
     internal fun completePickerSelection() {
         val roster = checkNotNull(_pickerRoster.value)
-        check(selectionPending && roster.mount === nativeProjectionMount &&
-            roster.profiles === profiles && roster.activeID == activeID)
+        check(selectionPending && roster.profiles === profiles &&
+            roster.sameViewer(nativeProjectionMount, acknowledgedNativeAccount, profiles, activeID))
         launchSelection = PickerLaunchSelection(roster.account, roster.activeID)
         selectionPending = false
         publishPickerRoster(roster.account)

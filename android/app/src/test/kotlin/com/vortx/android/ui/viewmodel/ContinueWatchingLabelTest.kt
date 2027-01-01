@@ -587,6 +587,62 @@ class ContinueWatchingLabelTest {
         }
     }
 
+    @Test fun aMissingReplyRanksHeardBeforeHeightWithinTheWatchedTeamAndGroup() {
+        val detail = show("Fargo")
+        val saved = remembered(detail, release("Fargo", 5, "FLUX", "old", false).copy(bingeGroup = "pack"), heard = "fr")
+        val issue = SourceInstallation()
+        fun copy(id: String, team: String, height: Int, audio: String?) =
+            release("Fargo", 6, team, id, false, audio = audio).let {
+                it.copy(sourceInstallation = issue, addon = "Other", bingeGroup = "pack",
+                    title = "${height}p", filename = it.filename!!.replace("1080p", "${height}p"))
+            }
+        fun order(vararg rows: StreamSource, strict: Boolean = false): List<StreamSource> {
+            val groups = listOf(group(rows.first(), "https://other.invalid/manifest.json")
+                .copy(addon = "Other", streams = rows.toList()))
+            val labels = upNextLabels(detail, target, saved, groups, profile, wholeList = true)
+            val prefs = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"), preferredAudioOnly = strict)
+            return continueWatchingSources(null, rows.first(), rows.toList(), 1080, target, episodeCheck = labels)
+                .orderedForUpNext(saved, previous.id, target, groups, profile, prefs, false, replyLabels = labels)
+        }
+        for (team in listOf("FLUX", "NTb")) {
+            val unknown = copy("unknown", team, 1080, null)
+            val english = copy("english", team, 1080, "English")
+            val french = copy("french", team, 2160, "French")
+            val same = copy("same", team, 1080, "French")
+            assertEquals(listOf(same, french, unknown, english), order(english, unknown, french, same))
+            assertEquals(listOf(english), order(english, french, strict = true))
+            assertTrue(order(copy("small", team, 720, "French")).isEmpty())
+        }
+    }
+
+    @Test fun onlyAnExactNumberedMemberCanBeTriedLastAndTheWatchedSpellingStaysSure() {
+        val detail = show("Ghosts", "2019")
+        val saved = remembered(detail, release("Gespenster", 5, "FLUX", "old", false))
+        val issue = SourceInstallation()
+        fun copy(name: String, number: Int = 6) = release(name, number, "FLUX", name, false)
+            .copy(sourceInstallation = issue, addon = "Other")
+        val familiar = copy("Gespenster")
+        val right = copy("Ghosts")
+        val group = group(right, "https://other.invalid/manifest.json").copy(addon = "Other")
+        fun order(vararg rows: StreamSource): List<StreamSource> {
+            val groups = listOf(group.copy(streams = rows.toList()))
+            val labels = upNextLabels(detail, target, saved, groups, profile, wholeList = true)
+            return continueWatchingSources(null, rows.first(), rows.toList(), null, target, episodeCheck = labels)
+                .orderedForUpNext(saved, previous.id, target, groups, profile, SourcePrefsSnapshot.DEFAULT,
+                    false, replyLabels = labels)
+        }
+        for (other in listOf(copy("Ghosts.US"), copy("Ghosts.2024"), copy("Ghosts.of.Beirut"))) {
+            assertEquals(listOf(right, other), order(other, right))
+            assertEquals(listOf(familiar, other), order(other, familiar))
+            assertEquals(listOf(other), order(other))
+            assertTrue(order(other.copy(url = link("Ghosts.S01E07.mkv"))).isEmpty())
+            assertTrue(order(other.copy(url = link("Ghosts.UK"))).isEmpty())
+            assertTrue(order(other.copy(description = "Ghosts.S01E07")).isEmpty())
+        }
+        assertTrue(order(copy("Other", 7)).isEmpty())
+        assertTrue(order(copy("Other").copy(description = "Behind the Scenes")).isEmpty())
+    }
+
     @Test fun anotherInstallationPrefersHeardThenUnlabelledBeforeForeignAndHonoursExplicitLanguage() {
         val detail = show("Fargo")
         val old = release("Fargo", 5, "FLUX", "one", false).copy(videoSize = 1_400_000_000L)
