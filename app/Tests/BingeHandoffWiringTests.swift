@@ -225,7 +225,11 @@ private enum BingeHandoffWiringTests {
             if name == "tvOS" {
                 expect(stay.contains("hasStartedPlaying || pendingAdvance == nil"),
                        "tvOS keeps the running episode while its own file is still opening")
-                expect(precedes(route, "keepMountedEpisode(v.id)", "playbackDeadlineClock.setPaused(false"),
+                let startClock = region(view, from: "private func beginEpisodeSearchClock()", to: "private var isReplacingDeadLink:")
+                let beforeClock = region(route, from: "private func play(episode v:", to: "beginEpisodeSearchClock()")
+                expect(beforeClock.contains("keepMountedEpisode(v.id) { return true }")
+                       && !beforeClock.contains("playbackDeadlineClock.setPaused(false")
+                       && precedes(startClock, "pauseBeforePick = playbackDeadlineClock.isPaused", "playbackDeadlineClock.setPaused(false"),
                        "tvOS keeps the viewer's pause when the running episode is picked")
                 expect(route.contains("(openingRetry != nil && curURL != u) || EpisodePlaybackIdentity.canIssueEpisodeSwitch("),
                        "tvOS opens the next copy of an episode when its first copy is dead")
