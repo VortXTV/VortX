@@ -450,6 +450,8 @@ enum DeferredResumeUserSeekPolicy {
     enum Intent {
         case relative(Double), absolute(Double)
 
+        var isRelative: Bool { if case .relative = self { true } else { false } }
+
         /// After EOF the viewer can move back into the file before choosing the same row.
         func leavesEnd(duration: Double, position: Double) -> Bool {
             switch self {

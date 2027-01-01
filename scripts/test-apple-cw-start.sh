@@ -51,7 +51,8 @@ assert general.index("if waits, isExpected(proof) { continue }") < general.index
 assert "let waits = partial && ContinuousClock.now < lastCall" in general and "isComplete: !partial, waits: waits" in general
 # The list is read away from the screen, and whoever is watching is asked again afterwards.
 choice = Path("app/SourcesShared/AppleCWSourceChoice.swift").read_text()
-assert "nonisolated static func reading(" in choice and "@MainActor" not in choice
+assert "nonisolated static func reading(" in choice and choice.count("@MainActor") == 1 \
+    and "@MainActor\n    static func copy(of ended:" in choice, "only the copy of a dead link starts on the main actor"
 assert general.split("await AppleCWSourceChoice.reading(", 1)[1].lstrip().split("\n", 3)[2].strip() \
     == "guard stillCurrent(), owns(), admitted(), exactFrame() else { return nil }"
 # A file that does not open is left out, a few times at most, and never after the viewer's own stop.
@@ -88,9 +89,10 @@ assert "needs watched release evidence" not in resolver and "watchedInstallation
 assert general.count("owner.watchedRelease(choice)") == 2
 assert general.count("owner.watchedRelease(choice).flatMap { $0.release.isEmpty ? nil : $0 }") == 2
 for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
-    refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
-    assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused
     whole = Path(player).read_text()
+    # A dead or refused link asks for a fresh one and never ends playback by itself (test-dead-link-ladder.sh).
+    renewal = whole.split("private func refreshMountedSource(", 1)[1].split("\n    }\n", 1)[0]
+    assert renewal.count("presentTerminalLoadFailure()") == 1 and "leaveDeadLink(" in renewal, "only a player that refuses the fresh link ends here"
     # Up Next from Home is judged by the last episode only when its record is complete. Otherwise it plays.
     mounted = whole.split("if startedPreparedUpNext {", 1)[1].split("currentPlaybackIsResume = startedFromResume", 1)[0]
     assert "let proven = !initialPreparedUnproven" in mounted, "a file chosen without proof is not judged by it"
@@ -104,7 +106,7 @@ for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swi
     lookup = whole.split("private func mountedSourceRequest(", 1)[1].split("return (installation, request)", 1)[0]
     assert "LastStreamStore.entry(for: meta.libraryId, videoID: meta.videoId," in lookup
     # A silent saved link keeps loading while its add-on is asked. Only a found replacement stops it.
-    quiet = whole.split("private func replaceQuietSavedLink(", 1)[1].split("/// Reopen the same release", 1)[0]
+    quiet = whole.split("private func replaceQuietSavedLink(", 1)[1].split("\n    }\n", 1)[0]
     assert quiet.index("await lookup.request.resolve(") < quiet.index("guard let fresh") < quiet.index("return refreshMountedSource(")
     assert "loadTimeout?.cancel()" not in quiet and "resumeRetryGeneration &+= 1" not in quiet and "presentTerminal" not in quiet
     timer = whole.split("AppleDirectSourceRefresh.savedLinkQuietLimit", 1)[1].split("handleStartTimeout()", 1)[0]

@@ -551,7 +551,8 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
             check(renewal.contains("guard let issuedToken = load") && renewal.contains("presentTerminalLoadFailure()"),
                   "a refused fresh link terminates after invalidating the old player token")
             check(host.contains("WatchedRelease.engineBase(") && host.contains("selectedInstallation: mountedInstallation")
-                  && host.contains("let selectedBase = WatchedRelease.engineBase("),
+                  && host.contains("selectedInstallation: choice.installation)")
+                  && host.contains("let selectedBase = closest?.base ?? recoveryChoice.flatMap("),
                   "switches and renewals bind the chosen installation when peer rows compare equal")
             check(host.contains("let nextHeaders = debridRef == nil ? stream.requestHeaders : nil"),
                   "resolved provider links never inherit the original row's proxy headers")

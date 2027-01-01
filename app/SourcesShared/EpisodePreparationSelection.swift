@@ -959,6 +959,11 @@ struct WatchedRelease: Sendable {
                 audioFileHost: ((String) -> Bool)? = nil, watching current: CoreStream? = nil,
                 matchesTarget: (CoreStream) -> Bool = { _ in true }) -> [CoreStreamSourceGroup] {
         guard !release.isEmpty else { return [] }
+        // The mounted episode can vouch for a replacement without advancing.
+        // Unlabelled copies still need the full file checks below.
+        let checkingCopy = !advancing && directOnly && audioFileHost != nil && current.map {
+            ownsCurrent($0) && Self.matchesEpisode($0, season: audioCheck?.season, episode: audioCheck?.episode)
+        } == true
         var unchecked: [CoreStream] = []
         var otherAudio = 0
         let ranked = filteredGroups(input, advancing: advancing, report: report) { row in
@@ -966,7 +971,9 @@ struct WatchedRelease: Sendable {
             if let reason = rejection(row, cachedHashes: cachedHashes, directOnly: directOnly,
                                       checkingMember: audioFileHost != nil && advancing && audioCheck != nil) {
                 if reason == .foreignAudio { otherAudio += 1 }
-                if reason == .unprovenAudio, advancing, audioCheck != nil {
+                if reason == .unprovenAudio, advancing || checkingCopy, audioCheck != nil {
+                    if checkingCopy, StreamRanking.isEpisodeSupplement(row, watched: current?.behaviorHints?.videoSize ?? 0,
+                                                                        episodeTitle: episodeTitle) { return .file }
                     if audioFileHost != nil, let language = confirmedLanguage, TrackLanguage(language)?.base != "fr",
                        StreamRanking.namesFrenchDub(StreamRanking.perFileTags(row)), !permitsAudio(row, confirmingSelection: true) {
                         otherAudio += 1
@@ -1029,7 +1036,8 @@ struct WatchedRelease: Sendable {
             return StreamRanking.perFileURLLabel(row) == nil || Self.memberLeaf(row) == url.lastPathComponent.lowercased()
         }
         let preferred = preferredEdition(viable, watching: current)
-        let members = audioFileHost == nil ? preferred : uniqueMembers(preferred, in: group.streams)
+        let members = audioFileHost == nil ? preferred : uniqueMembers(preferred, in: group.streams,
+                                                                       replacing: checkingCopy ? current : nil)
         if members.count < preferred.count { report?("pending audio duplicate=\(preferred.count - members.count)") }
         guard !members.isEmpty else { return [] }
         report?("pending audio inventory=\(members.count)")
@@ -1148,7 +1156,7 @@ struct WatchedRelease: Sendable {
 
     // A filename alone cannot prove two addresses carry the same media.
     // Hash and URL conflicts still count across the complete provider reply.
-    private func uniqueMembers(_ candidates: [CoreStream], in raw: [CoreStream]) -> [CoreStream] {
+    private func uniqueMembers(_ candidates: [CoreStream], in raw: [CoreStream], replacing mounted: CoreStream? = nil) -> [CoreStream] {
         func hash(_ row: CoreStream) -> String? {
             guard let value = row.behaviorHints?.videoHash, !value.isEmpty else { return nil }
             return value.lowercased()
@@ -1160,7 +1168,7 @@ struct WatchedRelease: Sendable {
         for row in candidates {
             guard let name = Self.memberLeaf(row), row.url != nil else { unique.append(row); continue }
             guard seen.insert(name).inserted else { continue }
-            let copies = names[name] ?? []
+            var copies = names[name] ?? []
             let key = hash(row)
             guard copies.count > 1 || (key != nil && (hashes[key]?.count ?? 0) > 1) else {
                 unique.append(row)
@@ -1170,6 +1178,12 @@ struct WatchedRelease: Sendable {
             // cannot invalidate a legitimate file by sharing its name alone.
             let same = row.behaviorHints?.bingeGroup == release
             let service = StreamRanking.perFileService(row, addon: "")
+            // The dead link was excluded from playback. Count it in the
+            // fingerprint comparison so an identical mirror can prove its file.
+            let replacingCopy = key != nil && service != nil && mounted.map {
+                Self.memberLeaf($0) == name && hashes[key]?.contains($0) == true
+            } == true
+            if replacingCopy, let mounted { copies.append(mounted) }
             if let key {
                 guard key.utf8.count == 16, key.allSatisfy(\.isHexDigit), key.contains(where: { $0 != "0" }),
                       copies.count == hashes[key]?.count else { continue }
@@ -1177,7 +1191,7 @@ struct WatchedRelease: Sendable {
             let labelled = confirmedLanguage.map { StreamRanking.advertisesAudio(row, language: $0, text: audioText(row)) } ?? false
             let identified: Bool
             if case .identified = service { identified = true } else { identified = false }
-            guard identified || (same && labelled),
+            guard identified || (same && (labelled || replacingCopy)),
                   same || (row.behaviorHints?.videoSize ?? 0) > 0,
                   copies.allSatisfy({ copy in
                       hash(copy) == key && copy.behaviorHints?.videoSize == row.behaviorHints?.videoSize

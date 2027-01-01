@@ -15,6 +15,7 @@ src=app/SourcesShared
             /^struct ResolvedPin:/d; /^enum SourcePinStore \{/,/^\}/d
             s/^final class (DebridKeys|DebridPlaybackAvailability|CommunityStreamGateway) \{/final class \1: Sendable {/
             s/static var stub = StubPrefs\(\)/@TaskLocal static var stub = StubPrefs()/
+            s/static func activeIsKids\(\) -> Bool \{ false \}/nonisolated(unsafe) static var kids = false; static func activeIsKids() -> Bool { kids }/
             /func canResolveUsenet\(/s/false/true/'
     sed -n '/^struct SourcePin:/,/^}$/p; /^enum SourcePinScope:/p; /^struct ResolvedPin:/,/^}$/p' "$src/SourcePin.swift"
     echo 'enum SourcePinStore {'

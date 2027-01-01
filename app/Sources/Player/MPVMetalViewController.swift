@@ -834,6 +834,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// UI/main-actor-owned and intentionally not persisted; ordinary loadfile/source changes retain it.
     private(set) var sessionAudioPreset = PlayerSessionAudioPresetState()
     var openingSound = PlayerSoundOpening()
+    var audioDelayAtOpen: (() -> Double?)?
     var previewSoundProfile: PlayerSoundProfile?
     var soundCeiling: Int { openingSound.preferences.ceiling }
     private(set) var volumeWriteFailed = false
@@ -2927,7 +2928,9 @@ final class MPVMetalViewController: PlatformViewController {
         var args = [playURL.absoluteString]
 
         args.append("replace")
-        if let options = AudioLanguagePolicy.mpvFileOptions(start: loadStart, episodeAudio: episodeAudio) {
+        let baseOptions = AudioLanguagePolicy.mpvFileOptions(start: loadStart, episodeAudio: episodeAudio)
+        let offset = live || startMuted || preparedTrailer != nil ? nil : audioDelayAtOpen?()
+        if let options = PlayerAudioDelaySession.fileOptions(baseOptions, seconds: offset) {
             // mpv 0.38+ takes an insertion index before the per-file options; -1 is the documented value when
             // the action is not insert-at. Per-file options revert when this file ends.
             args.append(contentsOf: ["-1", options])
@@ -7741,6 +7744,8 @@ final class MPVMetalViewController: PlatformViewController {
             // A contained preview can only deliver its error, never stale progress/completion.
             guard name == MPVProperty.endFileError
                 || !self.previewSeekStormHasFailed(owner: capturedToken) else { return }
+            // A slow jump can still land after the file was stopped for good. Its picture is no start.
+            if name == MPVProperty.timePos, self.seekEOFTerminalPark.owner == capturedToken { return }
             if let exhaustion = data as? SeekEOFRecoveryExhaustion,
                !self.seekEOFRecovery.acceptsExhaustion(exhaustion, owner: capturedToken) { return }
             if let position = data as? PlayerTimePositionEvent, let evidence = position.mpvSeekSettlement,

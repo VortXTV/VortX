@@ -179,6 +179,7 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     func rememberMissingOrigin(_ load: PlayerLoadToken) {}
     func publishAcceptedDurationSideEffectsIfNeeded(loadToken: Int, durationSeconds: Double) { writes.append("duration") }
     var observedAudioLanguage: String?, incomingEpisodeChoice: SeriesSourceSticky.Snapshot?
+    var copyAudio: (videoID: String?, language: String)?
     func holdsSeekProgress(_ owner: Int?) -> Bool { false }
     func admittedProgressPosition(_ requested: Double, owner: Int?) -> Double? { requested }
     func assetSanityExpectedRuntimeSeconds(for meta: Meta? = nil) -> Double? { duration }

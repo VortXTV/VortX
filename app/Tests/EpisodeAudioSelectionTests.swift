@@ -86,6 +86,67 @@ extension SourcePreferences {
                 keepInstantSource: snapshot.keepsInstantSource, strictEpisode: true)
         }
         let best = member("HDR.Atmos"), other = member("SDR")
+        // The episode has already played. Its dead row is still in the panel and
+        // there is no pending advance or fresh provider receipt to vouch for a copy.
+        let repairMeta = PlaybackMeta(libraryId: choice.seriesKey, videoId: "first", type: "series",
+                                      name: "Example", poster: nil, season: 1, episode: 1)
+        func repair(_ rows: [CoreStream], heard: String? = nil, source: String = base,
+                    mounted: CoreStream? = launched) -> [CoreStream] {
+            guard let release = owner.watchedRelease(choice, heard: heard) else { return [] }
+            let eligible = release.groups([group([mounted ?? launched] + rows, origin: source)], directOnly: true, advancing: false,
+                audioCheck: .init(title: repairMeta.name, season: 1, episode: 1),
+                audioFileHost: SourceIndexContract.isPublicPooledHost, watching: mounted,
+                matchesTarget: { $0 != mounted && WatchedRelease.matchesEpisode($0, season: 1, episode: 1) })
+            let remaining = StreamRanking.automaticEpisodeGroups(eligible, qualityFloor: choice.resolution,
+                keepInstantSource: true, allowDebridResolution: false)
+            return StreamRanking.rankedCandidates(remaining, continuity: nil, sticky: choice.source,
+                stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: release.confirmedLanguage,
+                qualityFloor: choice.resolution, keepInstantSource: true, strictEpisode: true)
+        }
+        let mirror = member("HDR", episode: 1, folder: "mirror")
+        let english = member("English", episode: 1), french = member("French", episode: 1)
+        check(repair([mirror]) == [mirror], "a dead link can be replaced mid-episode by a copy with no language label")
+        let fingerprint = "0102030405060708"
+        let hashed = member("HDR", episode: 1, hash: fingerprint)
+        let identical = member("HDR", episode: 1, folder: "mirror", hash: fingerprint)
+        check(repair([identical], mounted: hashed) == [identical],
+              "the playing file can corroborate an unlabelled mirror with the same media hash")
+        check(repair([member("SDR", episode: 1, folder: "mirror", hash: fingerprint)], mounted: hashed).isEmpty,
+              "a shared media hash cannot prove a differently named file")
+        let differentService = member("HDR", episode: 1, folder: "mirror", hash: fingerprint, extra: ["name": "[AD+] 4K"])
+        check(repair([differentService], mounted: hashed).isEmpty && repair([identical, differentService], mounted: hashed).isEmpty,
+              "a conflicting service or disputed address still refuses a mirror")
+        let differentSize = member("HDR", episode: 1, folder: "mirror", extra: ["behaviorHints": [
+            "bingeGroup": "edition", "filename": hashed.behaviorHints!.filename!, "videoHash": fingerprint, "videoSize": 1_000_000_000]])
+        check(repair([differentSize], mounted: hashed).isEmpty, "a size disagreement cannot identify the playing file")
+        for label in ["unknown", "und", "MULTi"] {
+            let copy = member("HDR", episode: 1, folder: "copy", extra: ["title": "Audio: " + label])
+            check(repair([copy]) == [copy], "a non-specific audio label permits an exact repair (\(label))")
+        }
+        check(repair([mirror, english]) == [english], "a copy advertising the playing track comes before missing audio")
+        check(repair([english, mirror], heard: "fr") == [mirror] && repair([english, mirror, french], heard: "fr") == [french],
+              "repair uses the heard language before the series memory even if a copy has no label")
+        let admitted = owner.audioAdmission(proof, row: mirror, url: mirror.playableURL, meta: repairMeta, ref: nil,
+            providers: nil, receipt: nil, preparedLaunch: false, episode: 1, source: 2, committed: nil)
+        var repairTracks = BingeAudioInventoryAdmission<String>()
+        check(admitted != nil && repairTracks.evaluate(owner: "copy", languages: ["und"], desired: proof.language,
+            now: 0, requireKnownMatch: true, selectedLanguage: "und", verifiedMember: admitted != nil) == .accepted
+            && BingeAudioContinuityPolicy.canonical("und") == nil, "an untagged track can play without becoming language history")
+        check(repair([mirror], source: base + "/other").isEmpty && repair([mirror], mounted: nil).isEmpty &&
+              repair([mirror], mounted: best).isEmpty &&
+              repair([mirror], mounted: member("HDR", episode: 1, release: "elsewhere")).isEmpty,
+              "only the mounted installation and release can vouch for a repair")
+        for wrong in [best, member("HDR", episode: 1, release: "elsewhere"), member("HDR", episode: 1, team: "Another"),
+                      member("HDR", episode: 1, height: 720), member("HDR", episode: 1, leaf: "Example.S01E02.mkv"),
+                      member("HDR", episode: 1, host: "127.0.0.1"), member("HDR", episode: 1, query: "?exp=1")] {
+            check(repair([wrong]).isEmpty, "missing audio never waives the episode, file, picture or delivery checks")
+        }
+        var only = StubPrefs()
+        only.preferredAudioOnly = true
+        SourcePreferences.$stub.withValue(only) {
+            check(repair([french]).isEmpty && repair([mirror, french]) == [mirror],
+                  "My audio still excludes a known foreign file and accepts a verified unknown copy")
+        }
         // Reproduce the rejection counts with synthetic files. These counts alone cannot
         // reveal how many files actually pass the title, team and member checks.
         for (total, unknown, foreign) in [(85, 7, 0), (86, 7, 0), (89, 7, 0), (90, 5, 1), (91, 5, 1), (92, 6, 0)] {

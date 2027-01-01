@@ -103,18 +103,22 @@ enum Issue240PlaybackFailureTests {
             check("\(name) opting out skips backoff but still offers same-file renewal and manual recovery",
                   exhausted.contains("recoverCurrentNativeDebridLink(") && exhausted.contains("presentTerminalLoadFailure()")
                     && timed.contains("BadSourceAutoRetrySetting.isEnabled()") && timed.contains("handleLoadFailure(")
-                    && method("handleStartTimeout").contains("if bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled()"))
+                    && method("handleStartTimeout").contains("if reopenSlowPick() { return }")
+                    && method("reopenSlowPick").contains("bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled() else { return false }"))
+            let waiting = method("awaitCopy")
+            let wait = section(waiting, from: "guard downloadedPlayback == nil", to: "awaitedFreshSources = true")
             check("\(name) a disabled retry cannot wait for late alternatives or spend a source hop",
-                  exhausted.contains("!awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled()")
-                    && exhausted.contains("guard BadSourceAutoRetrySetting.isEnabled() else { break }")
+                  exhausted.contains("if awaitCopy() { return }")
+                    && wait.contains("BadSourceAutoRetrySetting.isEnabled() else { return false }")
+                    && waiting.contains("guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }")
                     && method("nextUntriedStream").contains("guard BadSourceAutoRetrySetting.isEnabled() else { return nil }")
                     && section(method("hopToNextSource"), from: "ProviderHealth.noteFailure(", to: "guard switchStream(")
                         .contains("nextUntriedStream()"))
-            let wait = section(exhausted, from: "if hopToNextSource(reason:", to: "awaitedFreshSources = true")
             check("\(name) a spent hop budget goes straight to the terminal overlay",
                   wait.contains("sourceHops < maxSourceHops") && wait.contains("downloadedPlayback == nil"))
             check("\(name) waiting on a row does not keep recording the same provider failure",
-                  exhausted.contains("hopToNextSource(reason: \"fresh sources after wait\", recordFailure: false)")
+                  waiting.contains("hopToNextSource(reason: \"fresh sources after wait\", recordFailure: false)")
+                    && waiting.contains("hopToNextSource(reason: \"closest copy\", recordFailure: false, closest: copy)")
                     && method("hopToNextSource").contains("if recordFailure, let dying = currentStream"))
             let audio = method("admitIncomingEpisodeAudio")
             check("\(name) a rejected track still blocks commitment with automatic retry off",

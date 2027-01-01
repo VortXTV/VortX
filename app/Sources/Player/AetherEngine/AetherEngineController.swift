@@ -343,7 +343,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
             authorise(admission)
         }
         // A fresh load resets the options. Supply the offset at opening so a retry needs no extra seek.
-        if let request = retryDelay, let current = request.current, current(),
+        if !live, audioDelayAtOpen != nil, let prepare = player.prepareAudioDelayForNextLoad {
+            prepare { [weak self] in
+                guard let self, activeLoadToken == token, let seconds = audioDelayAtOpen?(),
+                      seconds.isFinite, (-2...2).contains(seconds) else { return 0 }
+                return seconds
+            }
+        } else if let request = retryDelay, let current = request.current, current(),
            let prepare = player.prepareAudioDelayForNextLoad {
             issuedAudioDelay = request
             prepare { [weak self] in
@@ -942,6 +948,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         subtitleDelay = seconds
         player?.setSubtitleDelay(seconds)
     }
+    var audioDelayAtOpen: (() -> Double?)?
     private var issuedAudioDelay: (seconds: Double, current: (() -> Bool)?)?
     private var nextAudioRecoveryOwner: PlayerLoadToken?
 

@@ -3,7 +3,7 @@
 /* __PRODUCTION_SETTLEMENT__ */
 
 enum MPVProperty {
-    static let pause = "pause", endFileEof = "eof", endFileError = "error", duration = "duration"
+    static let pause = "pause", endFileEof = "eof", endFileError = "error", duration = "duration", timePos = "time-pos"
 }
 struct PlayerTimePositionEvent: Sendable {
     let seconds: Double
@@ -193,6 +193,9 @@ struct NativeCacheFlight {
     parked.parkAfterExhaustedSeekEOF(receipt)
     check(parked.flags == [true] && parked.flag && parked.requestedPauseIntent == false,
           "actual terminal park sends native pause while exposing prior playing intent")
+    parked.emit(MPVProperty.timePos, 2497.5, loadToken: 2)
+    await drainControllerCallbacks()
+    check(parked.playDelegate!.events.isEmpty, "a jump that lands after the park is no picture")
     parked.pause(); parked.play(); parked.togglePause()
     check(parked.flags == [true] && parked.requestedPauseIntent == true,
           "actual parked Play/Pause/Toggle update intent without native unpause")
@@ -207,6 +210,9 @@ struct NativeCacheFlight {
     check(parked.seekEOFTerminalPark.owner == nil && parked.flags == [true, false]
             && parked.seekEOFRecovery.exhaustion(owner: 2, reason: "old") == nil,
           "actual accepted fresh admission resets budget and releases latest user transport intent")
+    parked.emit(MPVProperty.timePos, 1.0, loadToken: 2)
+    await drainControllerCallbacks()
+    check(parked.playDelegate!.events.count == 1, "the next file reports its position again")
 
     let pending = ExtractedMPVController()
     _ = pending.spent(restored: false)

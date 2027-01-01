@@ -183,7 +183,7 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               "manual intent retires media-only protection and a new episode never inherits the old seek")
         check(tv.contains("defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }")
               && tv.contains("initialResumeLookup?.id == lookup, awaitingAccountResume")
-              && tv.contains("session == playbackSessionID, curURL == route, curMeta == m")
+              && tv.contains("session == playbackSessionID, curURL == initialResumeLookup?.route, curMeta == m")
               && tv.contains("persistenceBlockedForExit = hasUncommittedIssuedMedia || awaitingAccountResume")
               && tv.contains("if !downloadHandoffProgressFlushed, !persistenceBlockedForExit"),
               "an older account lookup must neither release the new hold nor save the opening tick on Back")
@@ -194,12 +194,15 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               && tv.contains("let step = initialResumeLookup?.step ?? 0")
               && tv.contains("let requested = (relative ? currentTime : resumeSeconds) + step"),
               "before AV or Aether mounts, taps need an origin and a fresh load timeout")
-        check(accepted.contains("if live || pendingAdvance != nil || initialResumeLookup?.route != url {\n                initialResumeLookup = nil")
+        check(accepted.contains("bindInitialResume(to: url, live: live, continuing: continuingInitialPlayback || preservingAbandonedResume)")
+              && tv.contains("continuingInitialPlayback: sameEpisode && !userInitiated && edition != .restart")
+              && tv.contains("if !live, pendingAdvance == nil, continuing, awaitingAccountResume")
+              && tv.contains("else if live || pendingAdvance != nil || initialResumeLookup?.route != url")
               && !accepted.contains("cancelEmptySourceRecovery()\n            initialResumeLookup = nil"),
-              "retrying the initial route preserves its lookup until another episode or address is admitted")
+              "only same-episode recovery may transfer the lookup to a new address")
         check(tv.contains("else if startFromZero || isCurrentLiveStream")
               && tv.contains("!loadFailed, !isCurrentLiveStream,")
-              && tv.contains("session == playbackSessionID, curURL == route, curMeta == m,")
+              && tv.contains("session == playbackSessionID, curURL == initialResumeLookup?.route, curMeta == m,")
               && !tv.contains("!loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream")
               && tv.contains("resumeSeconds == 0 && hasStartedPlaying && step != 0")
               && tv.contains("issueSeek(to: target, reason: \"relative\")"),
