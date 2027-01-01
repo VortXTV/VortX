@@ -790,8 +790,19 @@ test("a next episode started on its own falls back only to sources that qualify"
   closeDetail();
 });
 
-test("a decoded 576p episode does not roll on to a 540p source", async () => {
-  const f = fixture((id) => [addon("a", row(id, id === "tt7:1:1" ? "A 576p WEB-DL" : "A 540p WEB-DL"))]);
+for (const label of [480, 540, 576]) test(`a decoded 576p episode continues on the same release labelled ${label}p`, async () => {
+  const f = fixture((id) => [addon("a", row(id, id === "tt7:1:1" ? "A 576p WEB-DL" : `A ${label}p WEB-DL`))]);
+  await watchEpisode(newHost(), 1);
+  firstFrame(f, 0, 720, 576);
+  f.played[0].options.onNextEpisode(); await flush();
+  assert.equal(f.played.length, 2);
+  assert.equal(f.played[1].url, `https://media.invalid/tt7:1:2/A%20${label}p%20WEB-DL`);
+  assert.equal(f.closed, 0);
+  closeDetail();
+});
+
+test("a decoded 576p episode does not roll on to a 360p source", async () => {
+  const f = fixture((id) => [addon("a", row(id, id === "tt7:1:1" ? "A 576p WEB-DL" : "A 360p WEB-DL"))]);
   await watchEpisode(newHost(), 1);
   firstFrame(f, 0, 720, 576);
   f.played[0].options.onNextEpisode(); await flush();

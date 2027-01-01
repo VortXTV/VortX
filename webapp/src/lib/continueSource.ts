@@ -3,7 +3,8 @@ import { canonicalJSONHashSync } from "./nativeProfileEvents";
 import { fileNamespace, namedUploadId, printedMember } from "./bingePick";
 import { directPath } from "./sourceShortlist";
 import { cwSource } from "./store";
-import { catalogueWords, conflictingResolutions, isWebReady, linkAvailability, matchesDirectFile, matchesFileQuery, providerEpisodeFile, releaseClassScore, resolutionOf, resumeAudio, sourceExpired, statedAudio, withoutCollectionHeadings } from "./streamRanking";
+import { pictureClass } from "./sourceStall";
+import { catalogueWords, cinemaCopy, conflictingResolutions, isWebReady, linkAvailability, matchesDirectFile, matchesFileQuery, providerEpisodeFile, releaseClassScore, reportsCacheMiss, resolutionOf, resumeAudio, sourceExpired, statedAudio, withoutCollectionHeadings } from "./streamRanking";
 import type { Stream, Video } from "./types";
 
 // Compare freshly returned rows. Neither a configured add-on address nor a signed
@@ -108,6 +109,7 @@ function fileKey(base: string, row: Stream, episode: Video | null, at = Date.now
   const resolver = /(?:^|\/)resolve(?:[./]|$)/i.test(path);
   const renewing = mode === "resume" ? resolver && isWebReady(row) : mode === "catalogue" ? "mounted" : mode;
   const proxy = /(?:^|\/)proxy(?:[./]|$)/i.test(path);
+  if (mode === "resume" && pendingProxy(row)) return;
   if (proxy && ((!renewing && !isWebReady(row)) || !/^\/api\/v1\/proxy\/[eu]\.[\w=-]+\.[\w=-]+\/[^/]+$/.test(path))) return;
   const { filename, videoHash, videoSize, bingeGroup } = row.behaviorHints ?? {};
   if (videoSize !== undefined && (!Number.isSafeInteger(videoSize) || videoSize <= 0)) return;
@@ -174,6 +176,12 @@ function namedMirror(row: Stream, episode: Video | null, title?: string): boolea
   return !!release && !release.unusual;
 }
 
+// Only a declared miss takes a size-less proxy out of the reply.
+// An unknown service or a duplicate with uncertain identity can still veto it.
+function pendingProxy(row: Stream) {
+  return !row.behaviorHints?.videoSize && !!row.url?.includes("/api/v1/proxy/") && reportsCacheMiss(row);
+}
+
 const serviceBadge = /\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)([+⚡]?)\]/ig;
 
 // A single installation can list the same complete file through several
@@ -204,10 +212,10 @@ export function playedFile(groups: StreamGroup[], row: Stream, episode: Video | 
   const address = row.url && canonicalAddress(row.url);
   const { filename, videoSize } = row.behaviorHints ?? {};
   if (renewing === "resume" && filename && !videoSize && row.url?.includes("/api/v1/proxy/") &&
-      !distinctProxyServices(streams.filter(other => other.behaviorHints?.filename === filename),
+      !distinctProxyServices(streams.filter(other => other.behaviorHints?.filename === filename && !pendingProxy(other)),
         transportUrl, episode, at, title)) return;
   const addressRows = address && groups.flatMap(group => group.streams)
-    .filter(other => other.url && canonicalAddress(other.url) === address);
+    .filter(other => other.url && canonicalAddress(other.url) === address && (renewing !== "resume" || !pendingProxy(other)));
   const addressOkay = !addressRows || addressRows.length === 1 ||
     (renewing === "resume" && sameResumeAddress(addressRows, episode, title, at));
   if (!key || !address || groups.filter(group => group.transportUrl === transportUrl).length !== 1 || !addressOkay ||
@@ -339,7 +347,7 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
       const other = own.reduce((rest, item) => rest.replace(" " + item + " ", " | "), " " + said + " ");
       const height = resolutionOf({ name: line });
       if (/\.(?:mp4|m4v|webm|mov|mkv|avi)\b|\b(?:p2p|torrent|magnet|uncached|download)\b/i.test(line) ||
-          (height && height !== declaredHeight) || extra.test(other)) return;
+          (height && pictureClass(height) !== pictureClass(declaredHeight)) || extra.test(other)) return;
       const badges = [...line.matchAll(serviceBadge)];
       if (badges.length) {
         const claim = badges[0][0].toLowerCase();
@@ -397,7 +405,8 @@ export function directRelease(row: Stream, episode: Video | null, title: string,
   const subject = [name, releaseYear, episode?.season, episode?.episode];
   const previous = resolver ? JSON.stringify([...subject, link.origin, service]) : undefined;
   return { key, file, copy, credit, size, resolver, pack, opaque: last !== file, subject: JSON.stringify(subject), previous,
-    name, catalogueTitle: name === catalogueName, releaseYear,
+    name, catalogueTitle: name === catalogueName, releaseYear, catalogue: catalogue || undefined, dated,
+    camera: cinemaCopy(suffix),
     languages: purpose === "resume" ? resumeAudio(row) : statedAudio(row, true), unusual };
 }
 
@@ -435,7 +444,7 @@ function sameResumeAddress(rows: readonly Stream[], episode: Video | null, title
     if (!filename || !videoSize || !Number.isSafeInteger(videoSize) || videoSize <= 0 ||
         row.infoHash !== undefined || row.fileIdx !== undefined) return;
     const height = resolutionOf({name:filename}), label = resolutionOf({name:row.name});
-    if (height && label && height !== label) return;
+    if (height && label && pictureClass(height) !== pictureClass(label)) return;
     const release = directRelease(row, episode, title, undefined, "resume");
     if (!release || release.unusual || memberTextConflict(row, episode) || !fileKey("", row, episode, at, "resume", title)) return;
     return JSON.stringify([filename.toLowerCase(), videoSize, videoHash?.toLowerCase() ?? null,
@@ -460,12 +469,21 @@ const mark = (kind: string, value: string, legacyBase?: string) => legacyBase ==
   canonicalJSONHashSync(value, "continue-source-" + kind + "-v3") :
   canonicalJSONHashSync([legacyBase, value], "continue-source-" + kind + "-v2");
 
+// An optional witness binds a different spelling to this exact catalogue page
+// and episode. Existing choices retain their original edition and team checks.
+function catalogueWitness(title: string, year: string | undefined, episode: Video | null, camera: boolean) {
+  return "v" + mark("catalogue", JSON.stringify([catalogueWords(title), year, episode?.season, episode?.episode, camera]));
+}
+
 export function resumeRelease(row: Stream, episode: Video | null, title: string, year?: string, heard?: string) {
   const release = directRelease(row, episode, title, year, "resume");
   if (!release || release.unusual) return;
   const audio = heard || (release.languages.size === 1 ? [...release.languages][0] : "");
-  return [mark("edition", release.file), mark("audio", audio),
-    mark("credit", release.credit ?? ""), mark("title", release.subject)].join(":");
+  const choice = [mark("edition", release.file), mark("audio", audio),
+    mark("credit", release.credit ?? ""), mark("title", release.subject)];
+  if (release.camera || release.catalogue && (!release.catalogueTitle || release.releaseYear !== release.catalogue))
+    choice.push(catalogueWitness(title, release.catalogue, episode, release.camera));
+  return choice.join(":");
 }
 
 // Check the same unfiltered ownership, address and file ambiguity rules as
@@ -477,6 +495,7 @@ export function listedResumeFiles(groups: StreamGroup[], episode: Video | null, 
   const addresses = new Map<string, Stream[]>();
   const routes = new Map<string, string>(), members = new Map<string, string>();
   for (const group of groups) for (const row of group.streams) {
+    if (pendingProxy(row)) continue;
     const name = row.behaviorHints?.filename;
     if (name && row.url?.includes("/resolve/")) {
       const path = directPath(row, episode, title);
@@ -507,6 +526,7 @@ export function listedResumeFiles(groups: StreamGroup[], episode: Video | null, 
     if (incompleteIdentity || issue || owners.filter(group => group.transportUrl === transportUrl).length !== 1) continue;
     const counts = new Map<string, number>(), names = new Map<string, Stream[]>();
     const keys = streams.map(row => {
+      if (pendingProxy(row)) return;
       const filename = row.behaviorHints?.filename;
       if (filename) {
         const copies = names.get(filename);
@@ -518,14 +538,16 @@ export function listedResumeFiles(groups: StreamGroup[], episode: Video | null, 
       return key;
     });
     streams.forEach((row, i) => {
-      const key = keys[i], address = row.url && canonicalAddress(row.url);
+      const key = keys[i];
+      if (!key) return;
+      const address = row.url && canonicalAddress(row.url);
       const { filename, videoSize } = row.behaviorHints ?? {};
       // A new route may be ranked only when the raw list agrees on one member.
       // The exact previously played file was checked before this fallback.
       if (filename && row.url?.includes("/resolve/") && routes.get(filename) === "") return;
       if (filename && !videoSize && row.url?.includes("/api/v1/proxy/") &&
           !distinctProxyServices(names.get(filename)!, transportUrl, episode, at, title)) return;
-      if (key && address && addresses.has(address) && (counts.get(key) === 1 || namedMirror(row, episode, title))) allowed.add(row);
+      if (address && addresses.has(address) && (counts.get(key) === 1 || namedMirror(row, episode, title))) allowed.add(row);
     });
   }
   return allowed;
@@ -554,8 +576,10 @@ function savedVariant(subject: string, release: DirectRelease, episode: Video | 
 }
 
 export function resumeTier(key: string, base: string, row: Stream, episode: Video | null, title: string, year?: string,
-    allowOtherAudio = true, anotherProvider = false, preferred = "", after?: Video) {
-  const [, , edition, audio, team, subject, height] = key.split(":");
+    allowOtherAudio = true, anotherProvider: boolean | "heard" = false, preferred = "", after?: Video) {
+  const [, , edition, audio, team, subject, tag, floor] = key.split(":");
+  const witness = tag?.startsWith("v") ? tag : undefined;
+  const height = witness ? floor : tag;
   const release = directRelease(row, episode, title, year, "resume");
   if (!edition || !release || release.unusual) return;
   const file = release.file;
@@ -573,16 +597,29 @@ export function resumeTier(key: string, base: string, row: Stream, episode: Vide
   const sameSubject = (origin?: string) => mark("title", identity, origin) === subject ||
     !!release.previous && mark("title", release.previous, origin) === subject;
   const legacyBase = !height && !sameSubject() ? base : undefined;
-  if (!subject || !sameSubject(legacyBase) && (!height || anotherProvider || !savedVariant(subject, release, after ?? episode, title))) return;
+  const previous = after ?? episode;
+  const watchedCamera = !!witness && witness === catalogueWitness(title, release.catalogue, previous, true);
+  if (!subject) return;
+  if (!sameSubject(legacyBase)) {
+    if (!height || anotherProvider) return;
+    const plain = witness && release.catalogue && release.catalogueTitle &&
+      (!release.dated || !episode && release.dated === release.catalogue) &&
+      (watchedCamera || witness === catalogueWitness(title, release.catalogue, previous, false));
+    if (!plain && !savedVariant(subject, release, previous, title)) return;
+  }
   const exact = mark("edition", file, legacyBase) === edition;
   if (!height && !legacyBase && !exact) return;
   const sameTeam = !!release.credit && mark("credit", release.credit, legacyBase) === team;
-  if (anotherProvider && (!height || (!exact && !sameTeam))) return;
+  if (anotherProvider && !height) return;
+  if (!exact && !sameTeam && release.camera && !watchedCamera) return;
   // With multiple tracks the browser may never identify the one heard.
   // That missing observation cannot conflict with the watched release.
   const unheard = mark("audio", "", legacyBase) === audio;
   const matches = unheard ? exact || sameTeam && !spoken.length || spoken.includes(preferred) :
     spoken.some(code => mark("audio", code, legacyBase) === audio);
+  // A provider with no usable listing admits another team only with positive
+  // evidence for the watched language. A viewer preference alone is insufficient.
+  if (anotherProvider && !exact && !sameTeam && (anotherProvider !== "heard" || unheard || !matches)) return;
   if (spoken.length && !matches) return allowOtherAudio && (exact || sameTeam) ? 6 : undefined;
   // A new badge or a missing audio line never loses the actual file.
   return (exact ? 0 : sameTeam ? 2 : 4) + (matches ? 0 : 1);
@@ -686,7 +723,7 @@ export function directFileRecovery(input: {
     // An inconclusive reply cannot change the original opening permission.
     async refreshOpening(url: string, floor: number, signal: AbortSignal, mounted: () => boolean): Promise<string | null> {
       if (!input.refreshOpening || !episode || requested || !this.opening(url) || !key || this.measuredOnly ||
-          !resolution || resolution < floor || playedFile(groups, selected, episode, started, true, title) !== key) return null;
+          !resolution || pictureClass(resolution) < pictureClass(floor) || playedFile(groups, selected, episode, started, true, title) !== key) return null;
       lastOpening = url;
       try {
         const fresh = await this.next(floor, signal, mounted);
@@ -727,7 +764,7 @@ export function directFileRecovery(input: {
       if (requested || !active()) return null;
       requested = true;
       // Check uniqueness at the original press. The signed URL may since have expired.
-      if (!(floor > 0) || !Number.isFinite(floor) || (resolution !== null && resolution < floor)) return null;
+      if (!(floor > 0) || !Number.isFinite(floor) || (resolution !== null && pictureClass(resolution) < pictureClass(floor))) return null;
       const renewable = key && playedFile(groups, selected, episode, started, true, title) === key;
       if (!renewable && (groups.some(group => group !== owner && (group.transportUrl === base ||
           group.streams.some(other => other.url === selected.url || (runningOnly && other.url && used.has(canonicalAddress(other.url)))))) ||

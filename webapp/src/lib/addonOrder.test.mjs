@@ -3234,6 +3234,104 @@ for (const when of ["cold", "pending", "ready"]) {
   });
 }
 
+function slowListing(t) {
+  const read = globalThis.fetch, held = Promise.withResolvers(), signals = [];
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = async (url, options) => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/stream/") && hostname === "alpha.invalid") {
+      const { signal } = options;
+      signals.push(signal);
+      await Promise.race([held.promise, new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
+    }
+    return read(url, options);
+  };
+  t.after(() => { held.resolve(); globalThis.fetch = read; });
+  return { signals, release: held.resolve, async advance(ms) {
+    await tick();
+    now += ms;
+    t.mock.timers.tick(ms);
+    await tick();
+  } };
+}
+
+for (const type of ["movie", "series"]) {
+  test("Slow listing on a first Watch keeps its sole eligible provider for 32 seconds · " + type, async t => {
+    const providers = type === "series" ? [A] : [A, { ...B, manifest: { ...B.manifest, resources: ["meta"] } }];
+    allow(providers);
+    globalThis.episodePlays = [];
+    streamReply = id => Response.json({ streams: [direct(id, type === "series" ? 1 : undefined)] });
+    const slow = slowListing(t);
+    const opened = openDetail(host, providers, type, "tt123", null);
+    if (type === "series") await opened;
+    const lookup = type === "series" ? handleDetailClick(find('[data-action="open-episode"]')) : opened;
+    await slow.advance(32_000);
+    assert.equal(slow.signals.length, 1);
+    assert.equal(slow.signals[0].aborted, false);
+    slow.release();
+    await lookup; await tick();
+    await handleDetailClick(find('[data-action="play-best"]'));
+    assert.deepEqual(episodePlays[0]?.fallbacks, [direct("alpha", type === "series" ? 1 : undefined).url]);
+    assert.equal(slow.signals.length, 1);
+  });
+}
+
+for (const reason of ["manual", "eof", "choose"]) {
+  test("Slow listing prepared for Next shares one 32-second request · " + reason, async t => {
+    const providers = reason === "manual" ? [A] : base;
+    allow(providers);
+    const play = await watchFirstEpisode(providers);
+    const slow = slowListing(t);
+    play.onPrepareNextEpisode();
+    await slow.advance(5_000);
+    assert.equal(slow.signals.length, 1);
+    if (reason === "choose") play.upNext.choose();
+    else play.onNextEpisode(reason === "eof" ? reason : undefined);
+    await slow.advance(27_000);
+    assert.equal(slow.signals[0].aborted, false);
+    assert.equal(episodePlays.length, 1);
+    slow.release();
+    await tick(); await tick();
+    if (reason === "choose") {
+      assert.equal(episodePlays.length, 1);
+      assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
+    } else assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+    assert.equal(slow.signals.length, 1);
+  });
+}
+
+test("Slow listing on first Watch still yields to a configured backup after 12 seconds", async t => {
+  useBackups(1);
+  const slow = slowListing(t);
+  const opened = openDetail(host, [A, B], "movie", "tt123", null);
+  await slow.advance(12_000);
+  assert.equal(slow.signals[0]?.aborted, true);
+  assert.deepEqual(streamHosts(), ["bravo"]);
+  await opened;
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const reason of ["manual", "eof"]) {
+  test("Slow listing stops after the only provider spends its full window · " + reason, async t => {
+    allow([A]);
+    const play = await watchFirstEpisode([A]);
+    const slow = slowListing(t), misses = [];
+    play.onEpisodeListMiss(again => { misses.push(again); return reason === "manual"; });
+    play.onNextEpisode(reason === "eof" ? reason : undefined);
+    await slow.advance(49_999);
+    assert.equal(slow.signals[0].aborted, false);
+    await slow.advance(1);
+    assert.equal(slow.signals[0].aborted, true);
+    assert.equal(slow.signals.length, 1);
+    assert.deepEqual(misses, [undefined]);
+    assert.equal(episodePlays.length, 1);
+    if (reason === "eof") assert.ok(find('[data-action="refresh-sources"]'));
+  });
+}
+
 test("Next waits for the watched provider at 32 seconds without extending unrelated providers", async t => {
   globalThis.episodePlays = [];
   streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });

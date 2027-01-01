@@ -587,3 +587,153 @@ test("a bracketed listing tag does not replace the team in a saved release", () 
     url: row.url.replace("[TGx]", "") };
   assert.equal(directRelease(plain, episode, "Show", undefined, "resume")?.credit, "marlow");
 });
+
+function resumeCopy(name, label = "[RD+] 1080p", size = 876543210) {
+  const filename = name + ".mp4";
+  return { name: label, description: "Audio: English", url: "https://media.invalid/" + filename,
+    behaviorHints: { filename, videoSize: size } };
+}
+
+test("an explicit uncached proxy cannot shadow the cached copy or stand in for it", async () => {
+  const { preferredFile } = await import("./continueSource.ts");
+  for (const video of [episode, null]) {
+    const title = video ? "Show" : "Film";
+    const name = (video ? "Show.S01E02" : "Film.2023") + ".1080p.WEB-DL.x264-Team";
+    const proxy = (mark, route) => {
+      const row = resumeCopy(name, mark);
+      delete row.behaviorHints.videoSize;
+      row.url = "https://media.invalid/api/v1/proxy/e.auth." + route + "/" + row.behaviorHints.filename;
+      return row;
+    };
+    const ready = proxy("[RD+] 1080p", "ready");
+    const group = (...streams) => [{ transportUrl: base, streams }];
+    const key = playedFile(group(ready), ready, video, Date.now(), "resume", title);
+    assert.ok(key);
+    for (const label of ["[RD Download]", "[RD+] ⬇", "[TB+] Uncached", "[PM+] Cache miss", "[RD+] Not ready"]) {
+      const away = proxy(label, "waiting");
+      for (const rows of [[away, ready], [ready, away]]) {
+        const groups = group(...rows);
+        assert.deepEqual([...listedResumeFiles(groups, video, () => true, title)], [ready], label);
+        assert.equal(playedFile(groups, ready, video, Date.now(), "resume", title), key);
+        assert.equal(preferredFile(groups, key, video, () => true, "resume", title), ready);
+      }
+      assert.equal(playedFile(group(away), away, video, Date.now(), "resume", title), undefined);
+      assert.equal(listedResumeFiles(group(away), video, () => true, title).size, 0);
+    }
+    for (const label of ["[RD+] 1080p", "1080p"]) {
+      const ambiguous = group(proxy(label, "other"), ready);
+      assert.equal(listedResumeFiles(ambiguous, video, () => true, title).size, 0);
+      assert.equal(playedFile(ambiguous, ready, video, Date.now(), "resume", title), undefined);
+    }
+  }
+});
+
+test("an unchanged SD file can renew after decoding at 576 lines, without lowering an HD floor", async () => {
+  const selected = file("old", "480p");
+  const fresh = file("new", "480p");
+  for (const height of [480, 540, 576]) assert.equal(await listing(selected, [fresh]).next(height), fresh.url);
+  for (const height of [720, 1080]) assert.equal(await listing(selected, [fresh]).next(height), null);
+  assert.equal(await listing(file("old", "360p"), [file("new", "360p")]).next(480), null);
+});
+
+test("a dated show can name a pack or clip without hiding a real one", async () => {
+  const { matchesDirectFile } = await import("./streamRanking.ts");
+  for (const [name, stamp] of [["Wolf Pack", "2023"], ["Trailer Park Boys", "2001"], ["Extras", "2005"]]) {
+    const prefix = name.replaceAll(" ", ".") + "." + stamp;
+    const release = (suffix = "") => resumeCopy(prefix + ".S01E02" + suffix + ".1080p.WEB-DL.x264-Team");
+    const row = release();
+    assert.ok(matchesDirectFile(row, episode, "renewal", undefined, name), name);
+    assert.ok(directRelease(row, episode, name, stamp, "resume"), name);
+    for (const suffix of [".Trailer", ".Pack", ".Extras"]) {
+      assert.equal(matchesDirectFile(release(suffix), episode, "renewal", undefined, name), false);
+    }
+    assert.equal(directRelease(row, episode, name, "1971", "resume"), undefined);
+    assert.equal(matchesDirectFile(row, episode, "renewal", undefined, "Other"), false);
+  }
+});
+
+test("camera copies of other teams require a camera recording on the watched release", async () => {
+  const { resumeRelease, rememberProvider, resumeTier } = await import("./continueSource.ts");
+  for (const video of [episode, null]) {
+    const prefix = video ? "Show.S01E02" : "Film.2023";
+    const title = video ? "Show" : "Film";
+    const row = (tag, team = "Crew") => resumeCopy(prefix + ".1080p." + tag + ".x264-" + team);
+    const saved = original => rememberProvider("file", base, resumeRelease(original, video, title, "2023", "en"), 1080);
+    const tier = (key, next) => resumeTier(key, base, next, video, title, "2023");
+    const clear = saved(row("WEB-DL"));
+    const camera = saved(row("HDCAM"));
+    assert.equal(tier(clear, row("WEB-DL", "Other")), 4);
+    assert.equal(tier(clear, row("HDCAM")), 2);
+    assert.equal(tier(camera, row("HDCAM", "Other")), 4);
+    assert.equal(tier(camera, row("WEB-DL", "Other")), 4);
+    for (const word of ["CAM", "CAMRip", "HDCAM", "HDTS", "TeleSync", "HDTC", "Telecine", "Screener", "DVDSCR", "Workprint"]) {
+      assert.equal(tier(clear, row(word, "Other")), undefined, word);
+      assert.equal(tier(clear, resumeCopy(prefix + ".1080p.WEB-DL." + word)), undefined, word);
+    }
+  }
+  for (const caption of ["Cam", "The Cam", "Cam Girl", "TS", "Screener"]) {
+    const titled = { ...episode, title: caption };
+    const source = team => resumeCopy("Show.S01E02." + caption.replaceAll(" ", ".") + ".1080p.WEB-DL.x264-" + team);
+    const key = rememberProvider("file", base, resumeRelease(source("Crew"), titled, "Show", "2023", "en"), 1080);
+    assert.equal(resumeTier(key, base, source("Other"), titled, "Show", "2023"), 4, caption);
+    assert.equal(resumeTier(key, base, resumeCopy("Show.S01E02.1080p.HDCAM.x264-Other"), titled, "Show", "2023"), undefined, caption);
+  }
+  const film = team => resumeCopy("Cam.2018.1080p.WEB-DL.x264-" + team);
+  const original = rememberProvider("file", base, resumeRelease(film("Crew"), null, "Cam", "2018", "en"), 1080);
+  assert.equal(resumeTier(original, base, film("Other"), null, "Cam", "2018"), 4);
+});
+
+test("only the saved catalogue, year and episode can bridge a new spelling", async () => {
+  const { resumeRelease, rememberProvider, resumeTier } = await import("./continueSource.ts");
+  for (const [title, year, alias, plain, video] of [
+    ["Money Heist", "2017", "La.Casa.de.Papel", "Money.Heist", episode],
+    ["Battlestar Galactica", "2004", "Battlestar.Galactica.2003", "Battlestar.Galactica", episode],
+    ["The Paper Lighthouse", "2023", "Paper.Lighthouse", "The.Paper.Lighthouse", episode],
+    ["Léon: The Professional", "1994", "Leon.1994", "Leon.The.Professional.1994", null],
+  ]) {
+    const row = (prefix, team = "Other", number = "02") =>
+      resumeCopy(prefix + (video ? ".S01E" + number : "") + ".1080p.WEB-DL.x264-" + team);
+    const original = row(alias, "Crew");
+    const key = rememberProvider("file", base, resumeRelease(original, video, title, year, "en"), 1080);
+    assert.equal(resumeTier(key, base, original, video, title, year), 0);
+    assert.equal(resumeTier(key, base, row(plain), video, title, year), 4, title);
+    assert.equal(resumeTier(key, base, row(plain), video, title, year, true, true), undefined);
+    assert.equal(resumeTier(key, base, row("Unrelated.1994"), video, title, year), undefined);
+    assert.equal(resumeTier(key, base, { ...row(plain), description: "Audio: Spanish" }, video, title, year), undefined);
+    if (video) {
+      const next = { id: "show:1:3", season: 1, episode: 3 };
+      const offered = row(plain, "Crew", "03");
+      assert.equal(resumeTier(key, base, offered, video, title, year), undefined);
+      assert.equal(resumeTier(key, base, offered, next, title, year), undefined);
+      assert.equal(resumeTier(key, base, offered, next, title, year, true, false, "", video), 2);
+    }
+  }
+});
+
+test("a full local history keeps catalogue witnesses across reload and hides them from shared progress", async t => {
+  const { rememberProvider, resumeRelease } = await import("./continueSource.ts");
+  const { setup, movie } = await import("./continuePlayback.fixtures.mjs");
+  const initial = await setup(t, movie);
+  const row = resumeCopy("Leon.1994.1080p.WEB-DL.x264-Team");
+  const release = resumeRelease(row, null, "Léon: The Professional", "1994", "en");
+  const key = rememberProvider("a".repeat(64), base, release, 2160);
+  assert.match(key, /:v[0-9a-f]{64}:h2160$/);
+  assert.equal(key.includes("Leon"), false);
+  const older = "b".repeat(64);
+  const oldItem = { ...movie, id: "tt990" };
+  initial.store.recordProgress(oldItem, 43, 120, () => true, older);
+  initial.store.recordProgress(movie, 43, 120, () => true, key);
+  assert.equal(initial.store.cwSource(movie.type, movie.id, movie.id), key);
+  assert.equal(initial.store.cwSource(oldItem.type, oldItem.id, oldItem.id), older);
+  for (let n = 1; n < 40; n++) {
+    initial.store.recordProgress({ ...movie, id: "tt88" + n }, 43, 120, () => true, key);
+  }
+  const restored = await setup(t, movie, movie.id, false, null, null, initial.local);
+  assert.equal(restored.store.cwSource(movie.type, movie.id, movie.id), key);
+  assert.equal(restored.store.cwSource(movie.type, "tt8839", "tt8839"), key);
+  assert.equal(JSON.stringify(restored.store.webProgressEntries()).includes(key), false);
+  for (const invalid of [key.replace(":v", ":v1"), key.replace(":v", ":x"), key + ":h720"]) {
+    restored.store.recordProgress(movie, 52, 120, () => true, invalid);
+    assert.equal(restored.store.cwSource(movie.type, movie.id, movie.id), undefined);
+  }
+});

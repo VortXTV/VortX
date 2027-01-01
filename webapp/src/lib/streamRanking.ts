@@ -229,8 +229,12 @@ function hasCacheSignal(s: Stream, text: string): boolean {
   if (!cacheMarker(text) && (!s.url || s.infoHash)) return false;
   // Positive claims require real release text. An explicit refusal, even in
   // a leaked formatter, must veto the bonus, inferred type and instant pick.
+  return !reportsCacheMiss(s, text);
+}
+
+export function reportsCacheMiss(s: Stream, text = qualityText(s)): boolean {
   const reported = reportedText(s, "\n");
-  return !negativeCacheClaim(text) && (reported === text || !negativeCacheClaim(reported));
+  return negativeCacheClaim(text) || (reported !== text && negativeCacheClaim(reported));
 }
 
 function cacheMarker(text: string): boolean {
@@ -1355,12 +1359,15 @@ export function catalogueLabels(row: Stream, episode?: Video | null, title?: str
       !/\.(?:mp4|m4v|webm|mov|mkv)$/i.test(file) || /[\\/\p{Cc}]/u.test(file)) return keep;
   const member = episode ? /^(.+?)[ ._-]+(?:s(\d{1,3})e(\d{1,4})|(\d{1,3})x(\d{1,4}))(?=[ ._])/i.exec(file) :
     /^(.+?)[ ._-]+(?:19|20)\d\d(?=[ ._])/.exec(file);
-  if (!member || catalogueWords(member[1]) !== catalogueWords(title) ||
-      (episode && (+(member[2] ?? member[4]) !== episode.season || +(member[3] ?? member[5]) !== episode.episode))) return keep;
+  if (!member || (episode && (+(member[2] ?? member[4]) !== episode.season ||
+      +(member[3] ?? member[5]) !== episode.episode))) return keep;
+  const prefix = episode && catalogueWords(member[1]) !== catalogueWords(title)
+    ? member[1].replace(/[ ._-]+(?:19|20)\d\d$/, "") : member[1];
+  if (catalogueWords(prefix) !== catalogueWords(title)) return keep;
   try {
     if (!row.url || decodeURIComponent(new URL(row.url).pathname.split("/").pop()!) !== file) return keep;
   } catch { return keep; }
-  const lower = file.toLowerCase(), rest = file.slice(member[1].length).toLowerCase();
+  const lower = file.toLowerCase(), rest = file.slice(prefix.length).toLowerCase();
   return (value: string) => value.toLowerCase().replaceAll(lower, () => rest);
 }
 
@@ -1412,10 +1419,13 @@ export function withoutCollectionHeadings(row: Stream, episode: Video | null): S
   const all = lines.flat();
   if (all.some(line => /\.(?:mp4|m4v|webm|mov|mkv|avi)\b/i.test(line) && !printed(line))) return row;
   const member = all.findIndex(printed);
-  if (member < 1) return row;
+  if (member < 0) return row;
+  // A separate pair of measurements is not a second file. Only ignore
+  // the pack total once the URL, printed member and file hint agree.
+  const packSize = /^(\s*(?:size:\s*)?\d+(?:\.\d+)?\s*[mg]i?b)\s*[,|·]\s*pack:?\s*\d+(?:\.\d+)?\s*[mgt]i?b(?=\s*$)/i;
   let index = 0;
   const [cleanTitle, description] = lines.map((field, i) => fields[i] == null ? fields[i] :
-    field.filter(line => index++ >= member || !heading(line)).join(""));
+    field.filter(line => index++ >= member || !heading(line)).map(line => line.replace(packSize, "$1")).join(""));
   return cleanTitle === row.title && description === row.description ? row : { ...row, title:cleanTitle, description };
 }
 
@@ -2014,6 +2024,16 @@ export function spokenRowFacts(facts: SourceRowFacts): string {
 
 /** CAM / telesync / screener markers - hidden by the Safety filter (moderate+). */
 const CAM_RE = /(?<![a-z0-9])(?:cam|cam[ .\-_]?rip|hdcam|ts|telesync|tele[ .\-_]?cine|tc|hdts|scr|screener|workprint|wp)(?![a-z0-9])/;
+
+/** Only inspect the technical tags after the title and year or episode. */
+export function cinemaCopy(tags: string): boolean {
+  // These are only the technical tags. A WEB-DL label must not cancel
+  // out a separate CAM marker when looking for a replacement.
+  if (CAM_RE.test(tags)) return true;
+  const junk = junkClass(tags);
+  return junk !== null && junk !== "R5" && junk !== "Upscaled";
+}
+
 /** Outright fake / spam markers - hidden by the Safety filter at the strict level. */
 const FAKE_RE = /(?<![a-z0-9])(?:fake|spam|virus|password)(?![a-z0-9])/;
 

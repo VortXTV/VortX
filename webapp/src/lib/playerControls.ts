@@ -284,7 +284,7 @@ export interface PlayerController {
   manualSkip?(): boolean;
   /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
   atEpisodeEnd(next: () => void): void;
-  atEpisodeFailure?(): boolean;
+  atEpisodeFailure?(retryFailed?: boolean): boolean;
   atFeatureEnd(): void;
   /** Remove listeners + timers. */
   dispose(): void;
@@ -3066,6 +3066,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    if (ctx.autoAdvance?.interrupted?.()) renderStay();
     replay?.refresh();
     if (!speedCurrent()) resetZoom();
     renderChannels();
@@ -3513,10 +3514,14 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         if (restore && ownsVideo()) { stage.focus({ preventScroll: true }); show(); }
       });
     },
-    atEpisodeFailure() {
+    atEpisodeFailure(retryFailed) {
       if (!ownsVideo() || !upcoming || !ctx.onRetryEpisode) return false;
+      if (retryFailed) {
+        cancelFailureTimer();
+        upcoming.retryFailed();
+      }
       renderStay();
-      startFailureTimer();
+      if (!retryFailed) startFailureTimer();
       return document.hidden || upcoming.visible();
     },
     atEpisodeEnd(next: () => void) {

@@ -336,20 +336,20 @@ for (const meta of [series, movie]) for (const state of ["temporary", "persisten
     t.after(() => { globalThis.fetch = read; });
     t.mock.timers.enable({ apis: ["setTimeout"] });
     await f.click();
-    if (state === "same release") assert.equal(f.plays[0]?.url, other.url);
+    if (state === "same release" || state === "denied") assert.equal(f.plays[0]?.url, other.url);
     else assert.equal(f.plays.length, 0);
     if (state === "viewer") f.local.setItem("vortx.web.activeProfile.v1", "other");
     for (const delay of [1500,5000]) {
       t.mock.timers.tick(delay);
       await tick();
     }
-    assert.equal(requests, state === "temporary" || backup ? 2 : 1);
+    assert.equal(requests, state === "untagged" ? 3 : state === "temporary" || backup ? 2 : 1);
     assert.equal(others, 1);
-    if (state === "temporary" || backup) {
+    if (state === "temporary" || state === "persistent") {
       assert.equal(f.plays[0]?.url, backup ? other.url : preferred.url);
       assert.equal(f.plays[0].options.startSeconds, 43);
     }
-    assert.equal(f.plays.length, backup || ["temporary","same release"].includes(state) ? 1 : 0);
+    assert.equal(f.plays.length, state === "persistent" || ["temporary","same release","denied"].includes(state) ? 1 : 0);
   });
 }
 
@@ -405,7 +405,7 @@ for (const meta of [series,movie]) for (const change of [
       pending.resolve([]);
       await tick();
     } else await f.click();
-    if (["reconfigured","unavailable","empty","original wins","foreign","strict unknown","denied","sign in","not found","unrelated reply"].includes(change)) {
+    if (["reconfigured","unavailable","empty","other team","original wins","foreign","strict unknown","denied","denied repack","sign in","not found","unrelated reply"].includes(change)) {
       assert.equal(f.plays[0]?.url,change === "original wins" ? own.url : alt.url);
       assert.equal(f.plays[0].options.startSeconds,43);
       assert.notEqual(f.plays[0].url,original.url);
@@ -749,6 +749,31 @@ for (const meta of [series, movie]) {
       } else assert.equal(f.plays.length, 0);
     });
   }
+}
+
+for (const meta of [series, movie]) for (const [label, bytes, team, allowed] of [
+  ["2.9 GB, pack 52.3 GB", 3_000_000_000, "-Crew", true],
+  ["14.7 GB", 15_800_000_000, "-Crew", true],
+  ["2.9 GB, pack 52.3 GB", 3_000_000_000, "-Other", true],
+  ["14.7 GB", 15_800_000_000, "-Other", true],
+  ["14.7 GB", 15 * 1024 ** 3 + 1, "-Other", false],
+  ["2.9 GB, pack 52.3 GB trailer", 3_000_000_000, "-Crew", false],
+  ["Pack 52.3 GB", 3_000_000_000, "-Crew", false],
+]) {
+  test("Home sizes the file once, separately from its pack · " + [meta.type, label, bytes, team], async t => {
+    const before = await rememberPlay(t, meta, namedRow(meta === series, 1), "en");
+    const f = await setup(t, meta, undefined, false, null, null, before.local);
+    document.documentElement.style = { setProperty() {}, removeProperty() {} };
+    const { updateSettings } = await import("./settings.ts" + f.query);
+    updateSettings({ maxFileSizeGB: 15 });
+    const next = namedRow(meta === series, 2, undefined, "pack", team);
+    next.description += "\n" + label;
+    next.behaviorHints.videoSize = bytes;
+    f.streams = [next];
+    await f.click();
+    assert.equal(f.plays[0]?.url, allowed ? next.url : undefined);
+    if (allowed) assert.equal(f.plays[0].options.startSeconds, 43);
+  });
 }
 
 for (const meta of [series, movie]) {

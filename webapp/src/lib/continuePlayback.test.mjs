@@ -5,6 +5,58 @@ import { deferred } from "./auth-adoption.fixtures.mjs";
 import { FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 import { tick, movie, series, media, setup, paired, better, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
+for (const status of [200, 401, 404, 403]) {
+  for (const copy of ["same team", "repack", "heard", "other language", "unknown"]) {
+    test("Up Next across providers · " + status + " " + copy, async t => {
+      const previous = await rememberPlay(t, series, namedRow(true, 1), "en");
+      const { options, url } = previous.plays[0];
+      previous.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+      const team = copy === "same team" || copy === "repack";
+      const next = namedRow(true, 2, "Seaside.S01E03" + (copy === "repack" ? ".REPACK" : ""), "other", team ? "-Crew" : "-Else");
+      if (copy === "unknown") delete next.description;
+      if (copy === "other language") next.description = next.description.replace("English", "Italian");
+      const second = team ? [namedRow(true, 3, "Seaside.S01E03", "other", "-Else"), next] : [next];
+      const f = await setup(t, series, "tt72:1:3", false, null, null, previous.local, undefined, [], [second]);
+      f.streams = [];
+      const read = globalThis.fetch;
+      let calls = 0;
+      globalThis.fetch = (address, init) => {
+        const { hostname, pathname } = new URL(address);
+        if (hostname === "fixture.invalid" && pathname.includes("/stream/")) {
+          calls++;
+          if (status !== 200) return Promise.resolve(new Response(null, { status }));
+        }
+        return read(address, init);
+      };
+      await f.click();
+      assert.equal(calls, 1, "do not retry an empty or refused installation");
+      const allowed = team || copy === "heard";
+      assert.equal(f.plays[0]?.url, allowed ? next.url : undefined);
+      if (allowed) assert.equal(f.plays[0].options.item.resumeId, "tt72:1:3");
+    });
+  }
+}
+
+for (const [label, team, allowed] of [
+  ["HDTV", "Crew", true], ["480p.DVDRip", "Crew", false], ["WEB-DL", "Crew", true],
+  ["480p.DVDRip", "Second", false], ["WEB-DL", "Second", true],
+]) {
+  test("Home Up Next checks the measured floor when the height is known · " + team + " " + label, async t => {
+    const previous = await rememberPlay(t, series, namedRow(true, 1), "en");
+    const { options, url } = previous.plays[0];
+    previous.store.recordProgress(options.item, 120, 120, options.continuity.current, options.continueSource(url), options.nextAfterFinish);
+    const f = await setup(t, series, "tt72:1:3", false, null, null, previous.local);
+    const candidate = namedRow(true, 2, "Seaside.S01E03", "pack", "-" + team);
+    for (const field of ["name", "description", "url"]) {
+      candidate[field] = candidate[field].replace(/720p[. ]WEB-DL/, label);
+    }
+    candidate.behaviorHints.filename = candidate.behaviorHints.filename.replace("720p.WEB-DL", label);
+    f.streams = [candidate];
+    await f.click();
+    assert.equal(f.plays[0]?.url, allowed ? candidate.url : undefined);
+  });
+}
+
 for (const variant of ["same team", "missing language", "other English", "only another language", "recap first", "Details", "last matching language"]) {
   test("the Home Up Next card follows the last release after a restart · " + variant, async t => {
     const previous = await rememberPlay(t, series, namedRow(true, 1), "en");
@@ -726,6 +778,26 @@ for (const meta of [series, movie]) for (const cancel of [false, true]) for (con
     if (!cancel) assert.equal(f.plays[0].options.startSeconds, 31.25);
   });
 }
+
+test("one reconfigured installation keeps the 50-second budget of the sole provider", async t => {
+  const before = await rememberPlay(t, series, paired("oldSecret"));
+  const f = await setup(t, series, undefined, false, null, null, before.local, "https://fixture.invalid/new/manifest.json");
+  const pending = deferred();
+  f.streams = pending.promise;
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await f.click();
+  now = 32_000;
+  t.mock.timers.tick(now);
+  await tick();
+  assert.equal(f.providers.length, 1);
+  assert.equal(f.providers[0].signal.aborted, false);
+  pending.resolve([paired("renewed")]);
+  await tick();
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0].options.startSeconds, 43);
+});
 
 test("a slow saved release gets one 50-second budget across a transient error and its retry", async t => {
   const before = await rememberPlay(t, series, paired("oldSecret"));

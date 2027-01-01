@@ -5,7 +5,7 @@ import { additionalEpisode, catalogueWords, headingLines, seasonBadge, seasonAud
   episodeSizeBytes, isPlayable, isWebReady, pickPreferred, pictureMode, playbackFallbacks, providerEpisodeFile, releaseClassScore, resolutionOf, score, sourceExpired, sourceTypeOf, webReadyPool, type PictureMode, type RankedGroup } from "./streamRanking";
 import { directPath } from "./sourceShortlist";
 import { isUsenetDirect, type ReleaseSnapshot } from "./usenetReleaseMemory";
-import { decodedFloor, lines } from "./sourceStall";
+import { decodedFloor, lines, pictureClass } from "./sourceStall";
 import { episodeHasAired } from "./series";
 
 type CopyAudio = { languages: ReadonlySet<string>; mixed: boolean };
@@ -144,7 +144,7 @@ export function admittedGroups(groups: readonly RankedGroup[], watched: WatchedS
     const facts = continuityFacts(episodeListing(stream, episode), episode, "incoming");
     return !!facts && (facts.language === watched.language || !retry && !!episode && watched.otherAudio?.(stream, episode)) &&
       (facts.tier === watched.tier || delivery === "verifiedBadge") &&
-      lines(resolutionOf(stream)) >= watched.floor;
+      pictureClass(resolutionOf(stream)) >= pictureClass(watched.floor);
   });
   return streams.length ? [{ ...group, streams }] : [];
 }
@@ -1636,9 +1636,9 @@ function episodeClaims(row: Stream, episode: Video, file: string, parts: string[
   const claims = [row.name, row.title, row.description, ...(row.behaviorHints?.filename?.split("/") ?? []), ...parts];
   for (const [index, field] of claims.entries()) for (const line of field?.split(/[\r\n]|\s+\/\s+/) ?? []) {
     const height = resolutionOf({ name: line });
-    if (height && label && lines(height) < lines(label)) return;
+    if (height && label && pictureClass(height) < pictureClass(label)) return;
     for (const match of line.matchAll(/(?<![a-z0-9])(\d{3,4})[pi](?![a-z0-9])/ig)) {
-      if (label && +match[1] >= 240 && lines(+match[1]) < lines(label)) return;
+      if (label && +match[1] >= 240 && pictureClass(+match[1]) < pictureClass(label)) return;
     }
     if (line === file) continue;
     const text = episodeLine(line);
@@ -1730,7 +1730,7 @@ export function peerEpisodeSource(groups: readonly StreamGroup[], stream: Stream
     const candidate = direct ?? peerMember(row, next, checkedPath, current.edition, true);
     if (!candidate || episodeBonus(row, episode, candidate.file) ||
         (candidate.processing && candidate.processing !== current.processing) || !sameNumbering(current.named, candidate.named) ||
-        (candidate.hdts && !current.hdts) || (candidate.label && lines(candidate.label) < source.floor) ||
+        (candidate.hdts && !current.hdts) || (candidate.label && pictureClass(candidate.label) < pictureClass(source.floor)) ||
         (candidate.named && current.named && !sameSeries(candidate.named.series, current.named.series))) return;
     const different = language && !candidate.mixed && candidate.languages.size && !candidate.languages.has(language);
     const grade = "grade" in candidate ? candidate.grade : episodeGrade(row, candidate.file);
@@ -2213,7 +2213,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
         (!candidate.publicHost && candidate.origin !== current.origin &&
           !(sameRelease && current.publicHttpFile && candidate.publicHttpFile)) ||
         (action !== "retry" && (minimum.sameMedia(row) || physicalKeys(row, candidate.route).some(key => played.includes(key)))) ||
-        (candidate.label && lines(candidate.label) < floor) ||
+        (candidate.label && pictureClass(candidate.label) < pictureClass(floor)) ||
         !sameNumbering(current.named, candidate.named) ||
         (candidate.named && series && !sameSeries(candidate.named.series, series))) return;
     // Without a stable group, require the same complete named release from this
@@ -2399,7 +2399,7 @@ export function coldSource(groups: readonly StreamGroup[], stream: Stream, prefe
   const played = physicalKeys(stream).filter(key => !key.startsWith("torrentio|"));
   const rank = (row: Stream) => {
     if (minimum.sameMedia(row) || physicalKeys(row).some(key => played.includes(key)) ||
-        lines(resolutionOf(row)) < minimum.floor) return 0;
+        pictureClass(resolutionOf(row)) < pictureClass(minimum.floor)) return 0;
     const sameRelease = row.behaviorHints?.bingeGroup === minimum.release;
     const candidate = directMember(row, next, "incoming", seriesTitle, sameRelease && allowUnknown && current.verifiedTitle, current.edition);
     if (!candidate || candidate.provider !== current.provider || candidate.series !== current.series ||

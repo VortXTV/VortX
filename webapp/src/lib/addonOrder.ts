@@ -140,7 +140,12 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
     if (!session && !hasNativeAccountProjection() && localStorage.getItem("vortx.web.profiles.v1") === null &&
         localStorage.getItem("vortx.web.activeProfile.v1") === null) profiles();
     const profile = sourcePreferenceProfile(account);
-    const retained = profile ? refresh.capture(profile, revision, account, urls, task === "search") : undefined;
+    const child = !profile && surface === "title" && task === "stream" && !hasNativeAccountProjection()
+      ? selectedStorageProfile(false, "playback") : null;
+    const childGrant = child?.kids && !child.nativeScope ? captureProgressAdmission(undefined, true) : undefined;
+    const retained = profile ? refresh.capture(profile, revision, account, urls, task === "search")
+      : child && childGrant?.childPlayback?.() ? refresh.capture(child, revision, account, urls, false, childGrant.childPlayback)
+      : undefined;
     const captured = generation;
     const editor = orderRevision;
     const installed = retainRoster(urls, retained, task);
@@ -164,14 +169,11 @@ export function addonOrder(input: Addon[], task: AddonTask, surface?: "discover"
       // Only an explicitly opened title can request streams for a local Kids
       // viewer. Use enabled providers in their original order, with no editor,
       // stored preferences, search, speculative fetch or backup privileges.
-      if (surface === "title" && task === "stream" && !hasNativeAccountProjection()) {
-        const selected = selectedStorageProfile(false, "playback");
-        if (!selected?.kids || selected.nativeScope) return denied;
-        const admitted = captureProgressAdmission();
+      if (child && childGrant) {
         const current = guard(() => {
           const active = selectedStorageProfile(false, "playback");
-          return !hasNativeAccountProjection() && admitted() && !!active?.kids &&
-            !active.nativeScope && active.id === selected.id;
+          return !hasNativeAccountProjection() && childGrant() && !!active?.kids &&
+            !active.nativeScope && active.id === child.id;
         });
         return current() ? { ...denied, addons, current } : denied;
       }

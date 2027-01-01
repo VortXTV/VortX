@@ -597,6 +597,9 @@ function applySyncDocLocally(doc: Record<string, unknown>, previous: typeof copy
     paintingViewer = { projection: latestProjection, revision: reviewed.revision, id, version: held.version };
   }
 
+  let publishSettings: (() => void) | undefined;
+  const afterMerge = (publish: () => void) => { publishSettings = publish; };
+
   // Settings read-down: metadata API keys (doc.apiKeys) + the app/dashboard per-profile appearance,
   // playback and stream-filter settings (doc.vortx.profiles[main].settings / doc.profileEdits). Merge
   // them into the owner's complete snapshot. Apply that snapshot live only while the owner is active:
@@ -616,16 +619,16 @@ function applySyncDocLocally(doc: Record<string, unknown>, previous: typeof copy
   if (Object.keys(ownerPatch).length) {
     const ownerSettings = mergeOwnerSettings(ownerPatch);
     if (isOwnerProfile(activeProfileId())) {
-      withSuppressedUp(() => applySettingsSnapshot(ownerSettings));
+      applySettingsSnapshot(ownerSettings, afterMerge);
     } else {
       const sharedPatch = sharedSettingsPatch(ownerPatch);
       if (Object.keys(sharedPatch).length) {
-        withSuppressedUp(() => applySettingsSnapshot(sharedPatch));
+        applySettingsSnapshot(sharedPatch, afterMerge);
       }
     }
   }
 
-  // A synchronous Settings or Library listener may already have installed another
+  // A synchronous listener may already have installed another
   // document. Never attribute the remainder of this receive to its replacement.
   if (!current()) return;
   // Add-ons: the app summary (vortx.addons: [{transportUrl,name}]) + the web Stremio import (doc.addons).
@@ -735,6 +738,11 @@ function applySyncDocLocally(doc: Record<string, unknown>, previous: typeof copy
     }
   }
 
+  // A stopped video has no next timeupdate to repair controls withdrawn by
+  // a transient empty grant. Paint once, under the actual viewer of this reply.
+  if (!current()) return;
+  publishSettings?.();
+  if (!current()) return;
   // Re-render: any add-on/library/CW change reloads the nav; a roster change repaints the profile switcher
   // and the scoped Home/Library/Continue-Watching for the active profile.
   const notify = () => {

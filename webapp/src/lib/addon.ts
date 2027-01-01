@@ -1090,10 +1090,10 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     let group: StreamGroup;
     try {
       const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
-      // Only the watched installation (or a sole provider without a saved identity)
+      // Only the watched installation or a sole provider, even after reconfiguration,
       // gets the longer deadline. Alternate IDs and retries share that same budget.
       const until = listing?.continuingUntil;
-      const continuing = until !== undefined && (listing?.watchedInstallation?.(transportUrl) ?? candidates.length === 1);
+      const continuing = until !== undefined && (listing?.watchedInstallation?.(transportUrl) || candidates.length === 1);
       const deadline = continuing ? until : requestID !== id ? performance.now() + REQUEST_TIMEOUT_MS : undefined;
       let blocked = false, hidden = false;
       const observe = isLiveType(type) ? (headers: Headers, redirected: boolean) => {

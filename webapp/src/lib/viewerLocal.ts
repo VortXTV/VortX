@@ -49,6 +49,7 @@ function appendedInstallations(event: StorageEvent): boolean {
 
 export function viewerRefresh(retire: () => void, installations?: (search: boolean) => string[], reordered?: () => void) {
   let original: string | undefined;
+  let childPlayback: (() => boolean) | undefined;
   // Hold only opaque identities here. Each captured reader can use only
   // the transports it started with. Removing and re-adding one rotates its
   // identity without invalidating older readers that never admitted it.
@@ -69,16 +70,20 @@ export function viewerRefresh(retire: () => void, installations?: (search: boole
   }
   const revoke = () => {
     original = undefined;
+    childPlayback = undefined;
     grants.clear();
     retire();
   };
   return {
-    capture(profile: Selection, revision: number, account?: string, urls?: string[], search = false) {
-      const now = syncIdentity(profile, revision, account);
+    capture(profile: Selection, revision: number, account?: string, urls?: string[], search = false, child?: () => boolean) {
+      // Only a title the child opened explicitly can carry a playback grant.
+      // The account keeps that grant in memory and revokes it on any change in access.
+      const now = child ? JSON.stringify(["child", revision, account, profile.id]) : syncIdentity(profile, revision, account);
       const stamp = urls && digest(urls);
-      if ((original !== undefined && original !== now) ||
+      if ((childPlayback && !childPlayback()) || (original !== undefined && original !== now) ||
           (stamp && grants.has(search) && !same(grants.get(search)!, stamp))) revoke();
       original = now;
+      childPlayback = child;
       if (!stamp) return;
       const held = grants.get(search) ?? issue(stamp);
       grants.set(search, held);
@@ -103,8 +108,9 @@ export function viewerRefresh(retire: () => void, installations?: (search: boole
         if (original && preserve) {
           const { session, revision } = sessionOwner();
           const profile = captionStyleProfile(session?.account.id);
-          if (profile && syncIdentity(profile, revision, session?.account.id, event) === original &&
-              canDisplaySavedPosters(revision) && revalidate()) return;
+          const sameViewer = childPlayback ? childPlayback() : profile &&
+            syncIdentity(profile, revision, session?.account.id, event) === original;
+          if (sameViewer && canDisplaySavedPosters(revision) && revalidate()) return;
         }
       } catch { /* A failed read also retires the original grant. */ }
       revoke();
