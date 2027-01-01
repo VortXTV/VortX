@@ -815,7 +815,13 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         carry(0)
         let expired = await advance(providers, fetch: fetch)
         check(await probe.starts.count > count && expired == issued,
-              "after a slow open expires the player obtains a new answer")
+              "an answer from long ago is no answer any more")
+        let late = await probe.starts.count
+        carry(ProcessInfo.processInfo.systemUptime)
+        let outlived = await advance(providers, fetch: fetch)
+        check(await probe.starts.count == late && outlived == issued && retry.answeredFromPreparation,
+              "after a slow open the first answer stays in use, by the rules of a prepared one")
+        carry(0)
         let refound = await probe.starts.count
         carry()
         let refetch = await advance(providers, refind: true, fetch: fetch)
@@ -859,16 +865,21 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
               "an add-on that does not answer in time leaves the prepared copies in use")
         asked = await probe.starts.count
         let stays = await hop(watchedOnly, fetch: fetch)
-        check(await probe.starts.count == asked && stays == [group], "a silent add-on is not waited for a second time")
-        for (name, prepare, series, cause) in [
-            ("another series", "other", "TITLE", EpisodeSourceReceipt.DirectNext.RefusedFile.Cause.unavailable),
-            ("a file in the wrong language", "TITLE", "TITLE", .audio)
-        ] {
-            opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
-            opened.keepPrepared(group, seriesID: prepare)
-            let none = await hop(watchedOnly, series: series, cause: cause, fetch: silent)
-            check(none?.isEmpty == true, "no prepared answer after \(name)")
-        }
+        check(await probe.starts.count == asked && stays == [group], "with copies left a silent add-on is not waited for again")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "other")
+        let borrowed = await hop(watchedOnly, fetch: silent)
+        check(borrowed?.isEmpty == true, "no prepared answer after another series")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        asked = await probe.starts.count
+        let afterAudio = await hop(watchedOnly, cause: .audio, fetch: fetch)
+        check(await probe.starts.count == asked + 1 && !opened.answeredFromPreparation && afterAudio?.isEmpty == false,
+              "after a file in the wrong language the add-on is asked first")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        let silentAudio = await hop(watchedOnly, cause: .audio, fetch: silent)
+        check(silentAudio == [group] && !opened.keptWithoutAsking, "and its prepared answer stays for when it is silent")
         opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
         opened.keepPrepared(group, seriesID: "TITLE")
         let elsewhere = await hop([.init(source: providers[0].source, videoID: "E8", streamID: "E8",

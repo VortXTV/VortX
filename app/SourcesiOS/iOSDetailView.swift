@@ -180,7 +180,10 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
             && (requiredChoice == nil || SeriesSourceSticky.admits(requiredChoice))
     }
-    let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+    let firstDeadline = resolutionBudget.firstDeadline(
+        window: NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
+        asksWatchedAlone: preserveChosenRelease && EpisodeSourceCollection.watchedAlone(
+            in: sourceOwner.providers(seriesID: seriesId, videoID: v.id, preferring: choice), videoID: v.id) != nil)
     let allowEpisode: (CoreStream) -> Bool = {
         !SeriesSourceSticky.rejectedStreams.contains($0.id)
             && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)
@@ -230,6 +233,9 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         isCurrent: admitted, verifiedMemberRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
         verifiedSelection: EpisodeSourceCollection.receipt?.directNext?.selectedByViewer == true,
         answeredFromPreparation: { EpisodeSourceCollection.receipt?.answeredFromPreparation == true },
+        keptWithoutAsking: { EpisodeSourceCollection.receipt?.keptWithoutAsking == true },
+        returnToPrepared: { EpisodeSourceCollection.receipt?.returnToPrepared() == true },
+        isUnanswered: { EpisodeSourceCollection.receipt?.isUnanswered == true },
         ifExhausted: {
             guard preserveChosenRelease else { return nil }
             return EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
@@ -8280,7 +8286,10 @@ struct iOSEpisodeStreams: View {
         func admitted() -> Bool {
             sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
         }
-        let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+        let firstDeadline = resolutionBudget.firstDeadline(
+            window: NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
+            asksWatchedAlone: EpisodeSourceCollection.watchedAlone(
+                in: sourceOwner.providers(seriesID: meta.id, videoID: v.id, preferring: choice), videoID: v.id) != nil)
         let allowEpisode: (CoreStream) -> Bool = {
             !SeriesSourceSticky.rejectedStreams.contains($0.id)
                 && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)
@@ -8320,6 +8329,9 @@ struct iOSEpisodeStreams: View {
             isCurrent: admitted, verifiedMemberRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
             verifiedSelection: EpisodeSourceCollection.receipt?.directNext?.selectedByViewer == true,
             answeredFromPreparation: { EpisodeSourceCollection.receipt?.answeredFromPreparation == true },
+            keptWithoutAsking: { EpisodeSourceCollection.receipt?.keptWithoutAsking == true },
+            returnToPrepared: { EpisodeSourceCollection.receipt?.returnToPrepared() == true },
+            isUnanswered: { EpisodeSourceCollection.receipt?.isUnanswered == true },
             ifExhausted: {
                 EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
             }, collect: rankedSources

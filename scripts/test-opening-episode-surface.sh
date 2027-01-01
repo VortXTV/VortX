@@ -29,6 +29,19 @@ for name, path in (("TVSurface", "app/SourcesTV/TVPlayerView.swift"),
     seekable = "var deferredSeekable: Bool?" in source
     hop = cut(source, "if let pending = pendingAdvance, pending.issued, !hasStartedPlaying,", "return false }")
     assert "let token = pending.loadToken, coordinator.player?.activeLoadToken == token" in hop, name
+    # A switch of player loads the file once more only while nobody reported on it, and the chosen speed always follows.
+    again = source.split("let openingToken = pendingAdvance?.loadToken\n")[1:]
+    assert len(again) == 2, name
+    for part in again:
+        first, rest = part.split(".milliseconds(400))", 1)[1].split(".milliseconds(700))", 1)
+        assert first.index("guard !loadFailed, pendingAdvance?.loadToken == openingToken else { return }") < first.index("guard "
+            + first.split("guard ")[2]), name
+        speed = rest.split("else { return }", 1)[0]
+        assert "reissueMediaGeneration == resumeRetryGeneration" in speed and "reissuePendingVideoID" not in speed, name
+    # A wait for the second player that was given up ends without a message.
+    wait = cut(source, "private func awaitReplacementMPVMount(", chr(10) + "    }" + chr(10))
+    silent = wait[wait.rindex("guard !Task.isCancelled"):]
+    assert silent.index("avToMPVHandoff == nil") < silent.index("else { return nil }") < silent.index("avToMPVHandoffBlocked = true"), name
     out.append(f"""
 @MainActor final class {name}: OpeningEpisodeSurface {{
     struct Pending {{

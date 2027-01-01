@@ -54,7 +54,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-
     "$src"/{DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint}.swift \
     "$src"/{UsenetStreamValidation,DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess}.swift \
     "$src"/{SourceIndexContract,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
-    "$src"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
+    "$src"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore,EpisodeResolutionBudget}.swift \
     app/Sources/Player/AudioLanguagePolicy.swift "$src/CoreModels.swift" "$out/Selection.swift" \
     app/Tests/EpisodeAudioSelectionTests.swift app/Tests/EpisodeContinuationTests.swift -o "$out/check"
 "$out/check"

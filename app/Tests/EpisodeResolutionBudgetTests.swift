@@ -80,6 +80,9 @@ import Foundation
             precondition(source.components(separatedBy: "ifExhausted: {").count - 1 == expected)
             precondition(source.components(separatedBy: "recoverDirectNext(v, choice: choice, rank: rank)").count - 1 == expected)
             precondition(source.components(separatedBy: "answeredFromPreparation: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "keptWithoutAsking: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "returnToPrepared: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "isUnanswered: {").count - 1 == expected)
         }
         // A provider returned 129 raw rows and zero acceptable releases after a pause.
         // A second list must replace the first, and must not start another playback budget.
@@ -153,17 +156,47 @@ import Foundation
         let opening = EpisodeResolutionBudget(episodeID: "episode2", origin: .sourceRecovery, now: 100)
         let sibling = await recovery(opening, audioRetry: true)
         precondition(sibling?.candidates == ["direct"] && recoveredListings == [1])
-        // Rows kept from preparation spent no question. Without a usable one the add-on is asked exactly once.
+        // Rows kept from preparation spent no question. Without a usable one the add-on is asked.
         for (kept, usable, listings) in [(true, 2, 2), (false, 2, 1), (true, 1, 1)] {
             var listing = 0
             let result: Pick? = await opening.collectRanked(firstDeadline: 125, refindEnabled: { false },
                 isCurrent: { true }, now: { 120 }, verifiedMemberRetry: true,
                 answeredFromPreparation: { kept && listing == 1 }) { deadline, refind in
                 listing += 1
-                precondition(refind == (listing == 2) && deadline == (refind ? 145 : 125))
+                precondition(refind == (listing == 2) && deadline == (refind ? 155 : 125),
+                             "40 seconds for a slow add-on, within the time that is left to open a file")
                 return (listing, listing == usable ? ["copy"] : [])
             }
             precondition(listing == listings && result?.candidates == (usable == listings ? ["copy"] : []))
+        }
+        // The watched add-on alone may be slow from the first question on, a list of many add-ons settles as before.
+        precondition(opening.firstDeadline(window: 25, asksWatchedAlone: true) == 140 && opening.firstDeadline(window: 25, asksWatchedAlone: false) == 125)
+        for origin in [EpisodeResolutionBudget.Origin.automatic, .sourceRecovery] {
+            let budget = EpisodeResolutionBudget(episodeID: "episode2", origin: origin, now: 100)
+            var clock = 100.0, asked: [TimeInterval] = []
+            let slow: Pick? = await budget.collectRanked(firstDeadline: budget.firstDeadline(window: 25, asksWatchedAlone: true),
+                refindEnabled: { true }, isCurrent: { true }, now: { clock }, verifiedMemberRetry: origin == .sourceRecovery,
+                isUnanswered: { true }) { deadline, _ in
+                asked.append(deadline)
+                let found = clock + 32 <= deadline
+                clock = min(clock + 32, deadline)
+                return (asked.count, found ? ["copy"] : [])
+            }
+            precondition(asked == [140] && slow?.candidates == ["copy"] && clock == 132, "an add-on that needs 32 seconds is waited for")
+        }
+        // A silent add-on gets one more question while there is time, whatever was kept before. An answer ends it.
+        for (kept, silent, clock, limits) in [(false, [1], 120.0, [125, 155]), (false, [1, 2], 120, [125, 155]), (false, [], 120, [125]),
+                                              (true, [2], 120, [125, 155, 155]), (true, [2, 3], 120, [125, 155, 155]),
+                                              (true, [], 120, [125, 155]), (false, [1], 155, [125])] as [(Bool, Set<Int>, TimeInterval, [TimeInterval])] {
+            var asked: [TimeInterval] = []
+            let result: Pick? = await opening.collectRanked(firstDeadline: 125, refindEnabled: { false },
+                isCurrent: { true }, now: { clock }, verifiedMemberRetry: true,
+                answeredFromPreparation: { kept && asked.count == 1 }, isUnanswered: { silent.contains(asked.count) }) { deadline, _ in
+                asked.append(deadline)
+                return (asked.count, [])
+            }
+            precondition(asked == limits && result?.groups == limits.count && result?.candidates.isEmpty == true,
+                         "kept \(kept) silent \(silent): \(asked)")
         }
         let expired = await recovery(opening, now: opening.candidateDeadline, audioRetry: true)
         precondition(expired?.candidates.isEmpty == true && recoveredListings.isEmpty)

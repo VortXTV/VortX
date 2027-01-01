@@ -4803,6 +4803,9 @@ struct PlayerScreen: View {
                 currentEpisodeIsInPlayerAdvance = proven
                 incomingEpisodeChoice = initialPreparedChoice
                 if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }
+            } else if initialPreparedChoice?.audioLanguage != nil {
+                // The language that was heard stays the remembered one, also when this file only has another.
+                incomingEpisodeChoice = initialPreparedChoice
             }
             currentPlaybackIsResume = startedFromResume        // a resume plays exact first but hops on a HARD failure
             #if os(iOS) || os(macOS)
@@ -10160,6 +10163,11 @@ struct PlayerScreen: View {
             }
             try? await Task.sleep(for: .milliseconds(25))
         }
+        guard !Task.isCancelled, !playbackExited, avToMPVHandoff == nil, !avToMPVHandoffBlocked,
+              handoff.episodeGeneration == episodeSwitchGeneration,
+              handoff.sourceGeneration == sourceSwitchGeneration,
+              handoff.resumeGeneration == resumeRetryGeneration,
+              handoff.url == (curURL ?? url) else { return nil }
         avToMPVHandoffBlocked = true
         loadErrorMsg = "The replacement player did not start."
         presentTerminalLoadFailure()
@@ -10411,8 +10419,11 @@ struct PlayerScreen: View {
         // Ordinary replacements already mount the active tuple. Only a pending episode needs an explicit
         // issued load to rebind its pending-token transaction to the newly constructed controller.
         if let cu = curURL, pendingAdvance?.issued == true {
+            let openingToken = pendingAdvance?.loadToken
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(400))
+                // A replacement that already reported owns the episode. Its own result counts, also a failure.
+                guard !loadFailed, pendingAdvance?.loadToken == openingToken else { return }
                 guard (toAether ? useAetherEngine : (!useAetherEngine && manualEngineAVPlayer == toAVPlayer)), !Task.isCancelled, curURL == cu,
                       reissueEpisodeGeneration == episodeSwitchGeneration,
                       reissueMediaGeneration == resumeRetryGeneration,
@@ -10426,8 +10437,7 @@ struct PlayerScreen: View {
             try? await Task.sleep(for: .milliseconds(700))
             guard (toAether ? useAetherEngine : (!useAetherEngine && manualEngineAVPlayer == toAVPlayer)), !Task.isCancelled,
                   reissueEpisodeGeneration == episodeSwitchGeneration,
-                  reissueMediaGeneration == resumeRetryGeneration,
-                  reissuePendingVideoID == pendingAdvance?.meta.videoId else { return }
+                  reissueMediaGeneration == resumeRetryGeneration else { return }
             if abs(speed - 1.0) > 0.01 { coordinator.player?.setSpeed(speed) }
         }
         close()   // dismiss the settings sheet so the video is visible during the swap
@@ -10487,8 +10497,11 @@ struct PlayerScreen: View {
         // Ordinary replacements already mount the active tuple. Only a pending episode needs an explicit
         // issued load to rebind its pending-token transaction to the newly constructed controller.
         if let cu = curURL, pendingAdvance?.issued == true {
+            let openingToken = pendingAdvance?.loadToken
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(400))
+                // A replacement that already reported owns the episode. Its own result counts, also a failure.
+                guard !loadFailed, pendingAdvance?.loadToken == openingToken else { return }
                 guard aetherEngineFailed, !Task.isCancelled, curURL == cu,
                       reissueEpisodeGeneration == episodeSwitchGeneration,
                       reissueMediaGeneration == resumeRetryGeneration,
@@ -10502,8 +10515,7 @@ struct PlayerScreen: View {
             try? await Task.sleep(for: .milliseconds(700))
             guard aetherEngineFailed, !Task.isCancelled,
                   reissueEpisodeGeneration == episodeSwitchGeneration,
-                  reissueMediaGeneration == resumeRetryGeneration,
-                  reissuePendingVideoID == pendingAdvance?.meta.videoId else { return }
+                  reissueMediaGeneration == resumeRetryGeneration else { return }
             if abs(speed - 1.0) > 0.01 { coordinator.player?.setSpeed(speed) }
         }
         return true

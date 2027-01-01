@@ -1827,6 +1827,9 @@ struct TVPlayerView: View {
                     currentEpisodeIsInPlayerAdvance = proven
                     incomingEpisodeChoice = initialPreparedChoice
                     if !proven, initialPreparedChoice?.audioLanguage == nil { incomingEpisodeChoice = nil }
+                } else if initialPreparedChoice?.audioLanguage != nil {
+                    // The language that was heard stays the remembered one, also when this file only has another.
+                    incomingEpisodeChoice = initialPreparedChoice
                 }
                 currentPlaybackIsResume = startedFromResume        // a resume plays exact first but hops on a HARD failure
                 pendingDefaultRoute = externalRouteGeneration
@@ -10934,6 +10937,11 @@ struct TVPlayerView: View {
             }
             try? await Task.sleep(for: .milliseconds(25))
         }
+        guard !Task.isCancelled, !leftPlayback, avToMPVHandoff == nil, !avToMPVHandoffBlocked,
+              handoff.episodeGeneration == episodeSwitchGeneration,
+              handoff.sourceGeneration == sourceSwitchGeneration,
+              handoff.resumeGeneration == resumeRetryGeneration,
+              handoff.url == (curURL ?? url) else { return nil }
         avToMPVHandoffBlocked = true
         loadErrorMsg = "The replacement player did not start."
         presentTerminalLoadFailure()
@@ -11212,8 +11220,11 @@ struct TVPlayerView: View {
         // Ordinary replacements already mount the active tuple. Only a pending episode needs an explicit
         // issued load to rebind its pending-token transaction to the newly constructed controller.
         if let cu = curURL, pendingAdvance?.issued == true {
+            let openingToken = pendingAdvance?.loadToken
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(400))
+                // A replacement that already reported owns the episode. Its own result counts, also a failure.
+                guard !loadFailed, pendingAdvance?.loadToken == openingToken else { return }
                 guard (toAether ? useAetherEngine : (!useAetherEngine && manualEngineAVPlayer == toAVPlayer)), !Task.isCancelled, curURL == cu,
                       reissueEpisodeGeneration == episodeSwitchGeneration,
                       reissueSourceGeneration == sourceSwitchGeneration,
@@ -11230,8 +11241,7 @@ struct TVPlayerView: View {
             guard (toAether ? useAetherEngine : (!useAetherEngine && manualEngineAVPlayer == toAVPlayer)), !Task.isCancelled,
                   reissueEpisodeGeneration == episodeSwitchGeneration,
                   reissueSourceGeneration == sourceSwitchGeneration,
-                  reissueMediaGeneration == resumeRetryGeneration,
-                  reissuePendingVideoID == pendingAdvance?.meta.videoId else { return }
+                  reissueMediaGeneration == resumeRetryGeneration else { return }
             if abs(playSpeed - 1.0) > 0.01 { coordinator.player?.setSpeed(playSpeed) }
         }
         withAnimation { showOptions = false }
@@ -11295,8 +11305,11 @@ struct TVPlayerView: View {
         // A pending episode needs an explicit issued load to rebind its pending-token transaction to the new
         // controller; ordinary replacements already mount the active tuple.
         if let cu = curURL, pendingAdvance?.issued == true {
+            let openingToken = pendingAdvance?.loadToken
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(400))
+                // A replacement that already reported owns the episode. Its own result counts, also a failure.
+                guard !loadFailed, pendingAdvance?.loadToken == openingToken else { return }
                 guard aetherEngineFailed, !Task.isCancelled, curURL == cu,
                       reissueEpisodeGeneration == episodeSwitchGeneration,
                       reissueSourceGeneration == sourceSwitchGeneration,
@@ -11312,8 +11325,7 @@ struct TVPlayerView: View {
             guard aetherEngineFailed, !Task.isCancelled,
                   reissueEpisodeGeneration == episodeSwitchGeneration,
                   reissueSourceGeneration == sourceSwitchGeneration,
-                  reissueMediaGeneration == resumeRetryGeneration,
-                  reissuePendingVideoID == pendingAdvance?.meta.videoId else { return }
+                  reissueMediaGeneration == resumeRetryGeneration else { return }
             if abs(playSpeed - 1.0) > 0.01 { coordinator.player?.setSpeed(playSpeed) }
         }
         return true
@@ -17056,7 +17068,10 @@ struct TVPlayerView: View {
                 )
             }
             let wantedAddon = choice?.addon
-            let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+            let firstDeadline = resolutionBudget.firstDeadline(
+                window: NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
+                asksWatchedAlone: EpisodeSourceCollection.watchedAlone(
+                    in: sourceOwner.providers(seriesID: m.libraryId, videoID: v.id, preferring: choice), videoID: v.id) != nil)
             let allowEpisode: (CoreStream) -> Bool = { stream in
                 !rejectedStreams.contains(stream.id)
                     && EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURLs)
@@ -17103,6 +17118,8 @@ struct TVPlayerView: View {
                 isCurrent: admitted, verifiedMemberRetry: handoff.directNext?.rejected.isEmpty == false,
                 verifiedSelection: handoff.directNext?.selectedByViewer == true,
                 answeredFromPreparation: { handoff.answeredFromPreparation },
+                keptWithoutAsking: { handoff.keptWithoutAsking }, returnToPrepared: { handoff.returnToPrepared() },
+                isUnanswered: { handoff.isUnanswered },
                 ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
                 collect: rankedSources
             ) else { return }

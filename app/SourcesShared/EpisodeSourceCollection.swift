@@ -213,6 +213,10 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     private static let preparedRetriesBeforeAsking = 2
     /// The rows now offered were kept from preparation. They cannot prove that the add-on has nothing else.
     private(set) var answeredFromPreparation = false
+    /// They are offered although the add-on was not asked. It may still have the right file at a new address.
+    private(set) var keptWithoutAsking = false
+    /// The add-on was asked for this opening and sent nothing in time.
+    private(set) var isUnanswered = false
 
     /// Never fills the panel and never counts as this advance's own reply until a retry takes it.
     func keepPrepared(_ group: CoreStreamSourceGroup?, seriesID: String) {
@@ -233,22 +237,49 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         prepared?.retries += 1
         if unanswered { prepared?.unanswered = true }
         answeredFromPreparation = true
+        keptWithoutAsking = !unanswered && !kept.unanswered
         return kept.group
+    }
+
+    /// The add-on sent nothing in time. Rows kept from preparation go on, when there are any.
+    /// `provider` is nil when more than one installation could have given them.
+    func acceptSilence(seriesID: String, provider: EpisodeSourceProvider?) -> CoreStreamSourceGroup? {
+        let kept = provider.flatMap { preparedReply(seriesID: seriesID, provider: $0, unanswered: true) }
+        if kept == nil { accept([], videoID: videoID) }
+        isUnanswered = true
+        return kept
+    }
+
+    /// The add-on answered again, but with nothing that fits, such as a notice sent as a source. The kept rows go on
+    /// as they do after no answer at all.
+    func returnToPrepared() -> Bool {
+        guard !answeredFromPreparation, let kept = prepared,
+              ProcessInfo.processInfo.systemUptime < kept.deadline else { return false }
+        prepared?.unanswered = true
+        return true
     }
 
     // Only an unexpired answer to this very advance may save a second network
     // trip. This carries the complete inventory for duplicate checks, never a pick.
     func inheritRemaining(from prior: EpisodeSourceReceipt) {
-        guard let target = directNext, let last = target.rejected.last, last.cause != .audio,
+        guard let target = directNext, let last = target.rejected.last,
               prior.owner.isCurrent, prior.videoID == videoID else { return }
         if prior.prepared?.seriesID == target.seriesID {
             prepared = prior.prepared
             prior.prepared = nil
         }
+        // The refused file named no language or the wrong one. Its siblings wait until the add-on was asked.
+        defer { if last.cause == .audio { prepared?.retries = Self.preparedRetriesBeforeAsking } }
         guard !prior.answeredFromPreparation, let reply = prior.pending,
               reply.seriesID == target.seriesID, reply.group.streams.count > 1 else { return }
-        remaining = reply
         prior.pending = nil
+        if last.cause != .audio, ProcessInfo.processInfo.systemUptime < reply.deadline {
+            remaining = reply
+        } else {
+            // Two players can need longer for a dead link than the search was allowed. What the add-on sent last is
+            // then kept like a prepared answer, by the same rules. It is newer than the one from preparation.
+            prepared = .init(seriesID: reply.seriesID, group: reply.group, deadline: reply.deadline + Self.preparedAnswerLifetime)
+        }
     }
 
     func remainingReply(seriesID: String, provider: EpisodeSourceProvider) -> CoreStreamSourceGroup? {
@@ -271,6 +302,8 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         directNext?.ranked = []
         remaining = nil
         answeredFromPreparation = false
+        keptWithoutAsking = false
+        isUnanswered = false
         self.groups = groups
         panelReads = nil
         pending = nil
@@ -284,6 +317,8 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         directNext?.ranked = []
         remaining = nil
         answeredFromPreparation = false
+        keptWithoutAsking = false
+        isUnanswered = false
         panelReads = nil
         groups = EpisodeSourceCollection.displayGroups([group])
         pending = (seriesID, provider, group, deadline)
@@ -291,7 +326,8 @@ struct EpisodeSourceProvider: Equatable, Sendable {
 
     func takeWatched(seriesID: String, videoID: String, providers: [EpisodeSourceProvider]) -> CoreStreamSourceGroup? {
         defer { pending = nil; panelReads = nil }
-        guard let pending, owner.isCurrent, self.videoID == videoID, pending.seriesID == seriesID,
+        // The list shows what the add-on has now, never what it had at preparation.
+        guard !answeredFromPreparation, let pending, owner.isCurrent, self.videoID == videoID, pending.seriesID == seriesID,
               ProcessInfo.processInfo.systemUptime < pending.deadline, providers.contains(pending.provider),
               providers.filter({ $0.source.base == pending.group.id }).count == 1 else { return nil }
         return pending.group
@@ -399,6 +435,14 @@ enum EpisodeSourceCollection {
 
     typealias Fetch = @Sendable (StreamSource, String, TimeInterval) async -> Reply
     typealias MetadataFetch = @Sendable (StreamSource, String, String, TimeInterval) async -> Reply
+    /// The one installation an advance asks, when it is known which one played the episode before.
+    static func watchedAlone(in providers: [EpisodeSourceProvider], videoID: String) -> EpisodeSourceProvider? {
+        let matching = providers.filter { $0.matchesWatchedInstallation == true }
+        guard matching.count == 1, let watched = matching.first, watched.videoID == videoID,
+              providers.allSatisfy({ $0.matchesWatchedInstallation != nil }) else { return nil }
+        return watched
+    }
+
     @MainActor
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
                         defaultVideoID: String? = nil, sources: [StreamSource], wantedAddon: String?,
@@ -439,15 +483,13 @@ enum EpisodeSourceCollection {
                 await previous.stop()
                 guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent == true else { return nil }
             }
-            let matching = exactProviders.filter { $0.matchesWatchedInstallation == true }
-            if matching.count == 1, let watched = matching.first, watched.videoID == videoID,
-               exactProviders.allSatisfy({ $0.matchesWatchedInstallation != nil }) {
+            if let watched = watchedAlone(in: exactProviders, videoID: videoID) {
                 if !refind, exactProviders.filter({ $0.source.base == watched.source.base }).count == 1,
                    let reply = handoff?.remainingReply(seriesID: seriesID, provider: watched) {
                     DiagnosticsLog.log("binge", "checking remaining mirrors in the current episode reply")
                     return displayGroups([reply])
                 }
-                async let selection = rawGroups(providers: matching, episodeID: videoID, wantedAddon: wantedAddon,
+                async let selection = rawGroups(providers: [watched], episodeID: videoID, wantedAddon: wantedAddon,
                     deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
                     wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
                 // Only a demanded advance with an owned picker can use spare native slots.
@@ -472,12 +514,11 @@ enum EpisodeSourceCollection {
                 } else {
                     await reads?.stop()
                     guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else { return nil }
-                    if exactProviders.filter({ $0.source.base == watched.source.base }).count == 1,
-                       let kept = handoff?.preparedReply(seriesID: seriesID, provider: watched, unanswered: true) {
+                    let isOnly = exactProviders.filter { $0.source.base == watched.source.base }.count == 1
+                    if let kept = handoff?.acceptSilence(seriesID: seriesID, provider: isOnly ? watched : nil) {
                         DiagnosticsLog.log("binge", "no new answer in time, staying with the prepared one")
                         return displayGroups([kept])
                     }
-                    handoff?.accept([], videoID: videoID)
                 }
                 return displayGroups(groups)
             }
