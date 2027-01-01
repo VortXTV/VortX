@@ -16,10 +16,24 @@ extension EnvironmentValues {
 struct PlayerSoundSettingsLink: View {
     let core: CoreBridge
     @State private var editor: PlayerSoundProfile?
+    @State private var delayEditor: PlayerSoundProfile?
 
     var body: some View {
         let target = PlaybackMutationTarget.capture(core: core)
         if let profile = PlayerSoundProfile(viewer: target, core: core), profile.canEdit {
+            Button {
+                guard profile.current, !core.playerActive else { return }
+                delayEditor = profile
+            } label: {
+                Label("Audio delay", systemImage: "speaker.wave.2")
+            }
+            .disabled(core.playerActive)
+            #if os(tvOS)
+            .buttonStyle(ChipButtonStyle())
+            #endif
+            .sheet(isPresented: Binding(get: { delayEditor != nil }, set: { if !$0 { delayEditor = nil } })) {
+                if let delayEditor { PlayerOutputDelayEditor(profile: delayEditor, core: core) }
+            }
             Button {
                 guard profile.current, !core.playerActive else { return }
                 editor = profile
@@ -34,6 +48,89 @@ struct PlayerSoundSettingsLink: View {
                 if let editor { PlayerSoundEditor(profile: editor, core: core) }
             }
         }
+    }
+}
+
+private struct PlayerOutputDelayEditor: View {
+    let profile: PlayerSoundProfile
+    let core: CoreBridge
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var profiles = ProfileStore.shared
+    @State private var output: PlayerOutputDelay?
+    @State private var tenths: Int
+    @State private var failed = false
+
+    init(profile: PlayerSoundProfile, core: CoreBridge) {
+        self.profile = profile
+        self.core = core
+        let output = PlayerOutputDelay(profile: profile.outputDelaySlot)
+        _output = State(initialValue: output)
+        _tenths = State(initialValue: Int(((output?.seconds ?? 0) * 10).rounded()))
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: Theme.Space.md) {
+                Text("Audio delay").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                if let output, output.current, !failed, profile.current, profiles.active?.isKids == false, !core.playerActive {
+                    let seconds = Double(tenths) / 10
+                    Text(verbatim: String(format: "%+.1f s", seconds)).font(.title.monospacedDigit())
+                    Text("A profile delay takes priority over the shared delay for this output. If voices come after lips move, choose Earlier.")
+                    #if VORTX_AETHER_ENGINE
+                    Text("VortX Player supports up to 60 seconds. Aether supports up to 2 seconds. AVPlayer uses system timing.")
+                    #else
+                    Text("VortX Player supports up to 60 seconds. AVPlayer uses system timing.")
+                    #endif
+                    ViewThatFits(in: .horizontal) {
+                        HStack { steps }.fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading) { steps }
+                    }
+                    .buttonStyle(ChipButtonStyle())
+                    let choices = output.choices(for: seconds)
+                    if !choices.isEmpty {
+                        Divider()
+                        Text("Save for this output").font(.headline)
+                        ForEach(choices.indices, id: \.self) { index in
+                            let choice = choices[index]
+                            Button {
+                                guard !core.playerActive, profile.current, profile.canEdit, choice.save() else {
+                                    failed = true
+                                    return
+                                }
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Text(verbatim: choice.label)
+                                    Text(verbatim: choice.detail).monospacedDigit()
+                                }
+                            }
+                            .buttonStyle(ChipButtonStyle())
+                        }
+                    }
+                    Button("Cancel") { dismiss() }.buttonStyle(ChipButtonStyle())
+                } else {
+                    Text("Check your audio output and reopen Audio delay.")
+                    Button("Done") { dismiss() }.buttonStyle(ChipButtonStyle())
+                }
+            }
+            .padding(Theme.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .foregroundStyle(Theme.Palette.textPrimary)
+        .tint(Theme.Palette.accent)
+        .background(Theme.Palette.canvas.ignoresSafeArea())
+        .accessibilityAction(.escape) { dismiss() }
+        #if os(tvOS)
+        .onExitCommand { dismiss() }
+        #elseif os(macOS)
+        .frame(minWidth: 460, minHeight: 420)
+        #endif
+    }
+
+    @ViewBuilder private var steps: some View {
+        Button("Earlier  −0.1s") { tenths -= 1 }.disabled(tenths <= -600)
+        Button("Later  +0.1s") { tenths += 1 }.disabled(tenths >= 600)
+        Button("Reset") { tenths = 0 }.disabled(tenths == 0)
     }
 }
 

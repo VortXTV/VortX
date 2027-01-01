@@ -872,6 +872,29 @@ enum SubtitleFileFetcher {
         }
         do {
             let (controller, fake) = fresh()
+            var offset: Double? = -0.2
+            controller.audioDelayAtOpen = { offset }
+            func open(_ expected: Double, retry: Bool = false, live: Bool = false) {
+                controller.loadFile(source, headers: nil, live: live, audioSidecar: nil,
+                                    reusing: retry ? controller.activeLoadToken : nil)
+                check(fake.requestedAudioDelaySeconds == expected && fake.requestedAudioDelays.isEmpty,
+                      "the output delay reaches the new file before the first frame without an extra seek")
+            }
+            open(-0.2)
+            offset = -0.1
+            open(-0.1, retry: true)
+            offset = nil
+            open(0, retry: true)
+            offset = 2.1
+            open(0)
+            offset = .nan
+            open(0)
+            offset = 0.3
+            open(0, live: true)
+            open(0.3)
+        }
+        do {
+            let (controller, fake) = fresh()
             let load = controller.activeLoadToken!
             fake.activeAudioTrackID = 0
             check(controller.audioDelayReading(for: load) == nil, "audio sync waits for a presented frame")

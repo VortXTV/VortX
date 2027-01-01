@@ -4355,6 +4355,15 @@ struct PlayerScreen: View {
         coordinator.openingSound = {
             PlayerSoundOpening(viewer: viewer, core: bridge, level: level, muted: muted, privateSession: isPrivate)
         }
+        guard !isPrivate else { coordinator.audioDelayAtOpen = nil; return }
+        let delay = coordinator.audioDelay, session = $playbackSessionID, pending = $pendingAdvance
+        coordinator.audioDelayAtOpen = {
+            guard viewer.stillOwnsCurrentContext(core: bridge),
+                  let profile = PlayerSoundProfile(viewer: viewer, core: bridge) else { return nil }
+            let output = PlayerOutputDelay(profile: profile.outputDelaySlot)
+            delay.observeOutput(output?.slot)
+            return delay.opening(output?.seconds, session: pending.wrappedValue == nil ? session.wrappedValue : nil)
+        }
     }
 
     /// The video surface: the AVFoundation engine when routed there, otherwise libmpv. Both bind to the same
@@ -4929,6 +4938,7 @@ struct PlayerScreen: View {
             .merge(with: NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification))
             .receive(on: DispatchQueue.main)) { _ in
             refreshSystemNextTrack(revalidate: true)
+            refreshPlayerSound()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             refreshSystemNextTrack()
@@ -6118,6 +6128,10 @@ struct PlayerScreen: View {
                         guard callbackBelongsToCommittedMedia(event.loadToken), !loadFailed else { return }
                     }
                     let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: event.loadToken)
+                    if assetSanityAccepted, hasStartedPlaying, privatePlayback == nil, !isTrailer, !effectivelyLive, !isAVPlayerActive,
+                       let load = coordinator.player?.activeLoadToken, load == event.loadToken, coordinator.audioDelay.needsRecall(load) {
+                        refreshOutputDelay()
+                    }
                     let automaticHistoryAllowed = assetSanityAccepted && automaticHistoryDuration(owner: event.loadToken) != nil
                     if automaticHistoryAllowed {
                         if historyStartEffectsToken != event.loadToken {
@@ -18837,7 +18851,33 @@ struct PlayerScreen: View {
         return PlayerSoundProfile(viewer: playbackMutationTarget, core: core)
     }
 
+    private func audioDelayDefaults(_ edit: PlayerAudioDelayControl) -> [Row] {
+        guard !effectivelyLive, let profile = soundProfile, profile.canEdit,
+              let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return [] }
+        return output.choices(for: edit.seconds).map { choice in
+            Row(label: choice.label, detail: choice.detail) {
+                guard !playbackExited, !castOwnsPlayback, acceptsPlayerCommand(withPanel: true),
+                      profile.current, soundProfile != nil,
+                      edit.isCurrent(player: coordinator.player, viewer: playbackMutationTarget,
+                                     core: core, revision: audioDelayRevision), choice.save() else { return }
+                audioDelayRevision &+= 1
+                if choice.clears { coordinator.audioDelay.restoreDefault() }
+                refreshPlayerSound()
+            }
+        }
+    }
+
+    private func refreshOutputDelay() {
+        guard !effectivelyLive, !isAVPlayerActive, let player = coordinator.player,
+              let load = player.activeLoadToken, let profile = soundProfile else { return }
+        let output = PlayerOutputDelay(profile: profile.outputDelaySlot), delay = coordinator.audioDelay
+        delay.observeOutput(output?.slot)
+        delay.recall(output?.seconds, session: playbackSessionID, load: load, player: player,
+                     viewer: playbackMutationTarget, core: core, revision: audioDelayRevision)
+    }
+
     private func refreshPlayerSound() {
+        refreshOutputDelay()
         if let engine = coordinator.player as? MPVMetalViewController, let profile = soundProfile {
             soundSession.refresh(engine: engine, profile: profile, session: playbackSessionID)
         }
@@ -19275,8 +19315,11 @@ struct PlayerScreen: View {
                 return [Row(label: String(localized: "Audio sync isn't available on AVPlayer"), isHeader: true)] + audioPresetRows
             }
             var rs: [Row] = []
+            let speaker = PlayerOutputDelay.currentKey()
+            let sameOutput = { PlayerOutputDelay.currentKey() == speaker }
             if let edit = PlayerAudioDelayControl(player: coordinator.player, viewer: playbackMutationTarget,
-                                                  revision: audioDelayRevision) {
+                                                  revision: audioDelayRevision,
+                                                  currentOutput: sameOutput) {
                 let now = String(format: "%+.1fs", edit.seconds)
                 rs.append(Row(label: edit.title, isHeader: true))
                 rs.append(Row(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
@@ -19284,6 +19327,7 @@ struct PlayerScreen: View {
                 if edit.canReset {
                     rs.append(Row(label: String(localized: "Reset sync")) { adjustAudioDelay(edit, .reset) })
                 }
+                rs.append(contentsOf: audioDelayDefaults(edit))
             }
             // Output mode, mirrored from Settings so it's reachable mid-playback (the "no passthrough
             // in the player" report). Applies live; mpv re-opens the audio output on the change.
@@ -19938,6 +19982,11 @@ struct PlayerScreen: View {
               edit.issue(step, player: coordinator.player, viewer: playbackMutationTarget,
                          core: core, revision: audioDelayRevision) else { return }
         audioDelayRevision &+= 1
+        if !effectivelyLive, privatePlayback == nil, !isTrailer {
+            coordinator.audioDelay.observeOutput(PlayerOutputDelay.currentKey())
+            coordinator.audioDelay.adjusted(edit.requestedSeconds(step), session: playbackSessionID,
+                                            load: coordinator.player?.activeLoadToken)
+        }
         rememberStation(.delay(edit.requestedSeconds(step)))
     }
     // In-player style tweaks also stick to the active profile (Settings does the same). The profile

@@ -1978,6 +1978,7 @@ struct TVPlayerView: View {
             .merge(with: NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification))
             .receive(on: DispatchQueue.main)) { _ in
             refreshSystemNextTrack(revalidate: true)
+            refreshPlayerSound()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             refreshSystemNextTrack()
@@ -2440,6 +2441,15 @@ struct TVPlayerView: View {
         let isPrivate = privatePlayback != nil || isTrailer
         coordinator.openingSound = {
             PlayerSoundOpening(viewer: viewer, core: bridge, level: level, muted: muted, privateSession: isPrivate)
+        }
+        guard !isPrivate else { coordinator.audioDelayAtOpen = nil; return }
+        let delay = coordinator.audioDelay, session = $playbackSessionID, pending = $pendingAdvance
+        coordinator.audioDelayAtOpen = {
+            guard viewer.stillOwnsCurrentContext(core: bridge),
+                  let profile = PlayerSoundProfile(viewer: viewer, core: bridge) else { return nil }
+            let output = PlayerOutputDelay(profile: profile.outputDelaySlot)
+            delay.observeOutput(output?.slot)
+            return delay.opening(output?.seconds, session: pending.wrappedValue == nil ? session.wrappedValue : nil)
         }
     }
 
@@ -3678,6 +3688,10 @@ struct TVPlayerView: View {
                     guard event.loadToken == coordinator.player?.activeLoadToken else { return }
                 }
                 let assetSanityAccepted = assetSanityAttempt.isAccepted(owner: event.loadToken)
+                if assetSanityAccepted, hasStartedPlaying, privatePlayback == nil, !isTrailer, !isCurrentLiveStream, !isAVPlayerActive,
+                   let load = coordinator.player?.activeLoadToken, load == event.loadToken, coordinator.audioDelay.needsRecall(load) {
+                    refreshOutputDelay()
+                }
                 let historyDuration = automaticHistoryDuration(owner: event.loadToken)
                 if hasStartedPlaying, assetSanityAccepted, historyDuration != nil,
                    pendingAdvance == nil, supersededAdvance == nil {
@@ -5218,7 +5232,33 @@ struct TVPlayerView: View {
         return PlayerSoundProfile(viewer: playbackMutationTarget, core: core)
     }
 
+    private func audioDelayDefaults(_ edit: PlayerAudioDelayControl) -> [OptionRow] {
+        guard !isCurrentLiveStream, let profile = soundProfile, profile.canEdit,
+              let output = PlayerOutputDelay(profile: profile.outputDelaySlot) else { return [] }
+        return output.choices(for: edit.seconds).map { choice in
+            OptionRow(label: choice.label, detail: choice.detail) {
+                guard !leftPlayback, acceptsPlayerCommand(withPanel: true),
+                      profile.current, soundProfile != nil,
+                      edit.isCurrent(player: coordinator.player, viewer: playbackMutationTarget,
+                                     core: core, revision: audioDelayRevision), choice.save() else { return }
+                audioDelayRevision &+= 1
+                if choice.clears { coordinator.audioDelay.restoreDefault() }
+                refreshPlayerSound()
+            }
+        }
+    }
+
+    private func refreshOutputDelay() {
+        guard !isCurrentLiveStream, !isAVPlayerActive, let player = coordinator.player,
+              let load = player.activeLoadToken, let profile = soundProfile else { return }
+        let output = PlayerOutputDelay(profile: profile.outputDelaySlot), delay = coordinator.audioDelay
+        delay.observeOutput(output?.slot)
+        delay.recall(output?.seconds, session: playbackSessionID, load: load, player: player,
+                     viewer: playbackMutationTarget, core: core, revision: audioDelayRevision)
+    }
+
     private func refreshPlayerSound() {
+        refreshOutputDelay()
         if let engine = coordinator.player as? MPVMetalViewController, let profile = soundProfile {
             soundSession.refresh(engine: engine, profile: profile, session: playbackSessionID)
         }
@@ -5461,8 +5501,11 @@ struct TVPlayerView: View {
                 return [OptionRow(label: String(localized: "Audio sync isn't available on AVPlayer"), isHeader: true)] + audioPresetRows
             }
             var rows: [OptionRow] = []
+            let speaker = PlayerOutputDelay.currentKey()
+            let sameOutput = { PlayerOutputDelay.currentKey() == speaker }
             if let edit = PlayerAudioDelayControl(player: coordinator.player, viewer: playbackMutationTarget,
-                                                  revision: audioDelayRevision) {
+                                                  revision: audioDelayRevision,
+                                                  currentOutput: sameOutput) {
                 let now = String(format: "%+.1fs", edit.seconds)
                 rows.append(OptionRow(label: edit.title, isHeader: true))
                 rows.append(OptionRow(label: String(localized: "Earlier  −0.1s"), detail: now) { adjustAudioDelay(edit, .earlier) })
@@ -5470,6 +5513,7 @@ struct TVPlayerView: View {
                 if edit.canReset {
                     rows.append(OptionRow(label: String(localized: "Reset")) { adjustAudioDelay(edit, .reset) })
                 }
+                rows.append(contentsOf: audioDelayDefaults(edit))
             }
             // Output mode, mirrored from Settings so it is reachable mid-playback (iOS parity: the iOS
             // player ships the same section). Applies live; mpv re-opens the audio output on the change.
@@ -8214,6 +8258,11 @@ struct TVPlayerView: View {
               edit.issue(step, player: coordinator.player, viewer: playbackMutationTarget,
                          core: core, revision: audioDelayRevision) else { return }
         audioDelayRevision &+= 1
+        if !isCurrentLiveStream, privatePlayback == nil, !isTrailer {
+            coordinator.audioDelay.observeOutput(PlayerOutputDelay.currentKey())
+            coordinator.audioDelay.adjusted(edit.requestedSeconds(step), session: playbackSessionID,
+                                            load: coordinator.player?.activeLoadToken)
+        }
         rememberStation(.delay(edit.requestedSeconds(step)))
     }
     /// The mount installs the initial limit before autoplay. Reapply to accepted

@@ -153,13 +153,22 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         /// Resolve the captured launch owner once per mount. Apply before native autoplay,
         /// including a fallback that creates a different player during the same session.
         var openingSound: (() -> PlayerSoundOpening)?
+        let audioDelay = PlayerAudioDelaySession()
+        var audioDelayAtOpen: (() -> Double?)?
         private(set) var mountedSoundCeiling = 100
         weak var player: (any PlayerEngine)? {
             didSet {
                 guard let player, !muted, let opening = openingSound?() else { return }
                 mountedSoundCeiling = opening.preferences.ceiling
+                let delay: (() -> Double?)? = audioDelayAtOpen.map { _ in
+                    { [weak self] in self?.audioDelayAtOpen?() }
+                }
+                #if VORTX_AETHER_ENGINE
+                (player as? AetherEngineController)?.audioDelayAtOpen = delay
+                #endif
                 if let mpv = player as? MPVMetalViewController {
                     mpv.openingSound = opening
+                    mpv.audioDelayAtOpen = delay
                 } else {
                     player.setVolume(opening.level)
                     if opening.muted { player.setMuted(true) }
