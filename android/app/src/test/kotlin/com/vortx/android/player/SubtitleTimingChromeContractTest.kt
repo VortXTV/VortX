@@ -69,9 +69,11 @@ class SubtitleTimingChromeContractTest {
         }
         assertFalse(chrome.contains("copy.unavailable"))
         // The audio delay section keeps its own header and reset row.
-        val audio = chrome.substringAfter("private fun audioSyncOptions(")
+        val audio = chrome.substringAfter("private fun audioSyncOptions(").substringBefore("\n}\n")
         assertTrue(audio.contains("SheetOption(\"Sync\", false, enabled = false, isHeader = true)"))
-        assertTrue(audio.contains("SheetOption(\"Reset sync\", false, dismissOnPick = false)"))
+        val reset = audio.substringAfter("if (delaySeconds != 0.0) {", "").substringBefore("\n        }")
+        assertTrue(reset.contains("SheetOption(\"Reset sync\", false, dismissOnPick = false,"))
+        assertTrue(reset.contains("delayRow = DelayRow.RESET) { onAdjust(-delaySeconds) }"))
         // Never built in this wave: no negative mark, message or switch.
         for (text in listOf("May not fit", "may not fit", "Switched to a subtitle")) {
             assertFalse(text, strings.contains(text) || chrome.contains(text) || timingChrome.contains(text))

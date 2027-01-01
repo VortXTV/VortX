@@ -170,7 +170,9 @@ internal fun Playable.openingResumeProtection(): ManualEpisodeResume? =
 /** Scoped to one mounted engine. An explicit jump can navigate at a real EOF without
  * turning the requested destination, or the last frame before it, into watched time. */
 internal class ViewerEndSeek {
-    private data class Request(val load: Long, val revision: Long, val duration: Long, val target: Long, val intent: Long) {
+    private data class Request(
+        val load: Long, val revision: Long, val duration: Long, val target: Long, val intent: Long, val playedMs: Long,
+    ) {
         fun matches(state: PlayerState) =
             state.seekLoad == load && state.seekRevision == revision && state.durationMs == duration &&
                 !state.hasError && state.engineFallbackReason == null &&
@@ -184,26 +186,29 @@ internal class ViewerEndSeek {
         // only our own uninterrupted chain, never an opening resume or an automatic skip.
         // A rejected repeat can leave the accepted seek pending or just landed.
         // It cannot withdraw that command or turn the landing into a watched frame.
-        val previous = request
-        if (previous != null && previous.intent == intent.viewerIntentRevision &&
-            previous.matches(before) && previous.matches(after)) return
-        val fromViewer = before.hasPlaybackReceipt() || (!before.hasEnded && before.seekPending &&
-            request?.let { it.matches(before) && it.intent == intent.viewerIntentRevision } == true)
+        // Pause and play change intent, not the viewed position before a held end seek.
+        // A new accepted command records its own intent for navigation below.
+        val chain = request?.takeIf { it.matches(before) &&
+            (it.intent == intent.viewerIntentRevision || it.target.isEndSeekTarget(it.duration)) }
+        if (chain != null && chain.matches(after)) return
+        val fromViewer = before.hasPlaybackReceipt() || (!before.hasEnded && before.seekPending && chain != null)
         val target = after.seekTargetMs ?: after.seekLandingMs
         request = if (fromViewer && before.durationMs > 0L &&
             before.seekLoad == after.seekLoad && after.seekRevision > before.seekRevision &&
             after.durationMs == before.durationMs && (after.seekPending || after.seekLandingMs != null) &&
             target != null && target in 0L..after.durationMs &&
             !after.hasError && after.engineFallbackReason == null)
-            Request(after.seekLoad, after.seekRevision, after.durationMs, target, intent.viewerIntentRevision)
+            Request(after.seekLoad, after.seekRevision, after.durationMs, target, intent.viewerIntentRevision,
+                chain?.playedMs ?: before.positionMs)
         else null
     }
 
-    // A settled clock can be the landing itself. Only a later playing picture retires the jump.
+    // A seek can land several frames before EOF. Only sustained playback after the
+    // landing restores ordinary progress, even when Next can already use the real EOF.
     fun observe(state: PlayerState) {
         val issued = request ?: return
         val landed = state.seekLandingMs ?: return
-        if (issued.matches(state) && state.hasPlaybackReceipt() && !state.isPaused && state.positionMs > landed)
+        if (issued.matches(state) && state.hasPlaybackReceipt() && !state.isPaused && state.positionMs - landed >= 5_000L)
             request = null
     }
 
@@ -211,6 +216,10 @@ internal class ViewerEndSeek {
         val issued = request ?: return false
         return issued.target.isEndSeekTarget(issued.duration) && issued.matches(state)
     }
+
+    // A run of forward presses has just one known viewing point, before the first press.
+    fun playedBeforeJump(end: PlayerState): Long? =
+        request?.playedMs?.takeIf { holdsProgress(end) && it in (end.durationMs - end.durationMs / 20)..end.durationMs }
 
     fun reached(end: PlayerState, current: PlayerState, intent: PlaybackIntentState): Boolean {
         val issued = request ?: return false
@@ -423,6 +432,12 @@ internal class PlayerProgressTimeline(
         // drives sleep and Next. It cannot certify the masked progress in finish() below.
         return !live.seekPending || state.stillEnded(live) &&
             (live.seekTargetMs == live.durationMs || viewerEndSeek?.holdsProgress(live) == true)
+    }
+    fun finishRequestedEnd(state: PlayerState) {
+        if (remoteActive || remoteProtected || originalPlaybackOwner?.isActive != true || !admitsEnd(state)) return
+        val played = viewerEndSeek?.playedBeforeJump(state) ?: return
+        if (!wouldFinishStory(played, state.durationMs))
+            publish(PlayerProgressSnapshot(owner, played, state.durationMs), confirmed = true)
     }
     fun finish(positionMs: Long, durationMs: Long) {
         if (remoteProtected) return flushRemote()

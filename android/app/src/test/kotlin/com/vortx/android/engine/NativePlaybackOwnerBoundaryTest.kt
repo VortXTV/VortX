@@ -137,6 +137,17 @@ class NativePlaybackOwnerBoundaryTest {
         assertTrue(nativePlaybackChange(before, edit, "main") == NativePlaybackChange.VIEWER)
     }
 
+    @Test fun addingAnotherViewerKeepsOnlyAnUnchangedPlaybackPolicy() {
+        val single = state()
+        single.getJSONObject("roster").getJSONObject("profiles").remove("other")
+        val expanded = state()
+        assertFalse(nativePlaybackOwnerBoundaryChanged(single, expanded))
+        val policy = expanded.getJSONObject("roster").getJSONObject("profiles")
+            .getJSONObject("main").getJSONObject("parental")
+        policy.put("maturityCeiling", 12)
+        assertTrue(nativePlaybackChange(single, expanded, "main") == NativePlaybackChange.VIEWER)
+    }
+
     @Test fun onlyViewerAndAccessChangesRetireCurrentPlayback() {
         val changes = listOf<(JSONObject) -> Unit>(
             { it.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main")

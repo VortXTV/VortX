@@ -534,11 +534,16 @@ fun VortXApp(
             if (!openDetail(item)) return@resume
             detailGeneration += 1
             pendingDirectResumeTarget = ContinueWatchingRequest.capture(appContext, item, detailGeneration)
+            pendingDirectResumeTarget?.let { liveDetailAdmission = it.item.continueWatchingAdmission }
         }
         val sourceSettingsRevision = rememberDetailSourceRevision(
             latestSourceRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
         )
-        val detailSourceEpoch = "$debridOwnerEpoch:$debridCredentialRevision:$sourceSettingsRevision"
+        // Keep the mounted player. Each new delivery still validates its own live credentials.
+        val detailDeliveryRevision = rememberDetailSourceRevision(
+            debridCredentialRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
+        )
+        val detailSourceEpoch = "$debridOwnerEpoch:$detailDeliveryRevision:$sourceSettingsRevision"
         val detailVmOwner = rememberReplacingViewModelStoreOwner(
             (detail?.let {
                 "${it.type}:${it.id}:${detailEpisodeRouteKey(it.preferredEpisode)}:$detailSourceEpoch:${it.continueWatchingAdmission?.let(System::identityHashCode)}"
@@ -762,6 +767,12 @@ fun VortXApp(
                 }
             }
             return@VortXTheme
+        }
+
+        // Only after the picker, PIN and account recovery surfaces have yielded to content.
+        if (nativePickerHost && pickerRoster != null && pickerRoster.profiles.size == 1) LaunchedEffect(pickerRoster) {
+            if (app?.isPickerRosterCurrent(syncManager, pickerRoster) == true)
+                profileStore?.profileContentPresented(pickerRoster)
         }
 
         val partyRoom = rememberWatchPartyRoom(syncManager, repo, television = false, detail, playing != null,
@@ -1538,9 +1549,9 @@ fun VortXApp(
                     // the next episode's source off the fence and report the outcome back to the policy. All
                     // policy access stays on this composition dispatcher (the tick and the launch both run on
                     // it), so the plain state machine is never touched concurrently.
-                    onSourcePresented = { video, progressOwner, heardLanguage, hasShown ->
+                    onSourcePresented = { video, progressOwner, heardLanguage, hasShown, repairLanguage ->
                         if (ownsReplacement()) {
-                            advanceVm?.confirmPresentedSource(video, progressOwner, heardLanguage, hasShown)
+                            advanceVm?.confirmPresentedSource(video, progressOwner, heardLanguage, hasShown, repairLanguage)
                             episodeEnd.preload?.wake()
                         }
                     },

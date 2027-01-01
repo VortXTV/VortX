@@ -6,6 +6,9 @@ import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.WatchedRelease.Companion.EpisodeLabelCheck
 import com.vortx.android.engine.automaticEpisode
 import com.vortx.android.engine.automaticSuccessor
+import com.vortx.android.home.currentContinueWatchingPosition
+import com.vortx.android.home.matchesContinueWatchingTarget
+import com.vortx.android.home.validContinueWatchingPosition
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
@@ -34,64 +37,88 @@ internal data class ContinueWatchingStart(
 /** The card names the target. A default selection made while opening Detail is never permission to play it. */
 internal fun continueWatchingStart(
     item: MetaItem, detail: MetaDetail, selected: String?, nowMs: Long = System.currentTimeMillis(),
+    previousOffsetMs: Long? = null,
+): ContinueWatchingStart? {
+    val position = item.currentContinueWatchingPosition() ?: return null
+    return checkedContinueWatchingStart(item, position, detail, selected, nowMs, previousOffsetMs)
+}
+
+internal fun MetaItem.continueWatchingHistory(detail: MetaDetail): Set<String> {
+    val origin = preferredEpisode?.takeIf { it.upNext }?.videoIdentity ?: return detail.watchedVideoIds
+    return continueWatchingAdmission?.localPress?.watchedForUpNext(origin, detail.watchedVideoIds) ?: detail.watchedVideoIds
+}
+
+private fun checkedContinueWatchingStart(
+    item: MetaItem, position: MetaItem, detail: MetaDetail, selected: String?, nowMs: Long, previousOffsetMs: Long? = null,
 ): ContinueWatchingStart? {
     if (item.id.isBlank() || item.id != detail.id || item.type != detail.type || detail.hasEpisodeChoices ||
-        item.continueWatchingUnavailableMessage != null || item.progress?.let { it !in 0f..<1f } == true) return null
+        item.continueWatchingUnavailableMessage != null || !position.matchesContinueWatchingTarget(item) ||
+        !item.validContinueWatchingPosition() || !position.validContinueWatchingPosition()) return null
+    val press = item.continueWatchingAdmission?.localPress
     val lib = detail.libraryItem
     if (lib?.id != null && lib.id != item.id || lib?.timeOffsetMs?.let { it < 0L } == true) return null
-    val seconds = item.resumeSeconds
-    if (seconds != null && (!seconds.isFinite() || seconds < 0 || seconds * 1000 >= Long.MAX_VALUE)) return null
-    val offset = seconds?.let { (it * 1000).roundToLong() }
+    val offset = position.resumeSeconds?.let { (it * 1000).roundToLong() }
     val hint = item.preferredEpisode
     val target = when (item.type) {
         MediaType.MOVIE -> {
-            if (selected != null || item.watched || lib?.flaggedWatched == 1 || hint != null || lib?.videoId?.let {
+            if (selected != null || item.watched || press == null && lib?.flaggedWatched == 1 || hint != null || lib?.videoId?.let {
                     it != item.id && it != detail.movieVideoId
                 } == true) return null
             null
         }
         MediaType.SERIES -> {
             val episode = detail.automaticEpisode(selected) ?: return null
-            if (!episode.mayAutoAdvance(nowMs) || episode.id in detail.watchedVideoIds) return null
+            if (!episode.mayAutoAdvance(nowMs) || press == null && episode.id in detail.watchedVideoIds) return null
             // Equal offsets cannot identify an episode that the rendered card did not name.
             val origin = detail.automaticEpisode(hint?.videoIdentity) ?: return null
             if (hint == null || hint.season != origin.season || hint.episode != origin.episode) return null
-            if (lib?.videoId != null && lib.videoId != origin.id) return null
+            if (press == null && lib?.videoId != null && lib.videoId != origin.id) return null
             if (hint.upNext) {
-                if (origin.id !in detail.watchedVideoIds || (offset ?: 0) != 0L || (lib?.timeOffsetMs ?: 0) != 0L)
+                val watched = item.continueWatchingHistory(detail)
+                if (origin.id !in watched || (offset ?: 0) != 0L || press == null && (lib?.timeOffsetMs ?: 0) != 0L)
                     return null
                 var next = origin
                 do {
                     next = automaticSuccessor(detail.videos, next.id, nowMs) ?: return null
                     if (detail.automaticEpisode(next.id) == null) return null
-                } while (next.id in detail.watchedVideoIds)
-                return if (next == episode) ContinueWatchingStart(episode, 0L) else null
+                } while (next.id in watched)
+                if (next != episode || press?.acceptsSuccessor(episode) == false) return null
+                return ContinueWatchingStart(episode, 0L)
             }
             if (episode != origin) return null
             episode
         }
         else -> return null
     }
-    val current = lib?.timeOffsetMs?.takeIf { it > 0 && (target == null || lib.videoId == target.id) }
-    if (offset != null && current != null && offset != current) return null
+    // A finished movie or the next episode's clock and duration cannot override this press.
+    val progress = lib?.takeUnless { press != null && (if (target == null)
+        it.flaggedWatched == 1 || it.isWatched else it.videoId != target.id || target.id in detail.watchedVideoIds) }
+    val current = progress?.timeOffsetMs?.takeIf { it > 0 && (target == null || progress.videoId == target.id) }
+    // Before Select, detail and the rail must agree on a known clock. An accepted
+    // local press keeps its position even when this same video progresses elsewhere.
+    if (press == null && offset != null && current != null && offset != current &&
+        current != item.resumeSeconds?.let { (it * 1000).roundToLong() } && current != previousOffsetMs) return null
     val start = offset ?: current ?: return null
-    if (lib != null && lib.durationMs > 0L && start >= lib.durationMs) return null
-    if (start == 0L && (item.continueWatchingActivityAtMillis == null || (item.progress ?: 0f) > 0f)) return null
+    if (progress != null && progress.durationMs > 0L && start >= progress.durationMs) return null
+    if (start == 0L && (position.continueWatchingActivityAtMillis == null || (position.progress ?: 0f) > 0f)) return null
     return ContinueWatchingStart(target, start)
 }
 
 /** A cached inventory may scope a fresh lookup, never invent an episode from a card.
  * Both ends of an Up Next transition must be canonical and independently confirmed. */
-internal fun cachedContinueEpisode(item: MetaItem, detail: MetaDetail): Episode? {
+internal fun cachedContinueEpisode(item: MetaItem, detail: MetaDetail, position: MetaItem = item): Episode? {
     if (item.type != MediaType.SERIES || item.liveEvidence || detail.liveEvidence || detail.hasEpisodeChoices) return null
     val lib = detail.libraryItem ?: return null
     val hint = item.preferredEpisode ?: return null
-    if (lib.id != item.id || hint.videoIdentity == null || lib.videoId != hint.videoIdentity ||
+    val pressed = item.continueWatchingAdmission?.localPress != null
+    if (lib.id != item.id || hint.videoIdentity == null || !pressed && lib.videoId != hint.videoIdentity ||
         hint.videoIdentity != CanonicalContentIdentity.imdb(item.id, hint.season, hint.episode)) return null
-    val target = detailEpisodeTargetForRoute(detail.videos, hint, null, detail.watchedVideoIds) ?: return null
+    val target = detailEpisodeTargetForRoute(detail.videos, hint, null, item.continueWatchingHistory(detail)) ?: return null
     if (target.id != CanonicalContentIdentity.imdb(item.id, target.season, target.episode)) return null
-    val checked = continueWatchingStart(item, detail, target.id) ?: return null
-    return checked.episode?.takeIf { checked.offsetMs == lib.timeOffsetMs }
+    val checked = checkedContinueWatchingStart(item, position, detail, target.id, System.currentTimeMillis()) ?: return null
+    return checked.episode?.takeIf {
+        pressed || checked.offsetMs == lib.timeOffsetMs || item.resumeSeconds?.let { (it * 1000).roundToLong() } == lib.timeOffsetMs
+    }
 }
 
 /** Bring the existing manual source list into view only for the captured title and verified episode. */
@@ -100,6 +127,23 @@ internal fun continueSourceTarget(
 ): Boolean {
     val card = admission?.sourceChoice ?: return false
     return admission.canStart() && continueWatchingStart(card, detail, selected) != null
+}
+
+/** A local press owns its target through progress changes. Selection and inventory still have to match. */
+internal fun MetaDetail.sameContinueWatchingDetail(live: MetaDetail?, pressed: Boolean = false): Boolean {
+    if (this === live) return true
+    if (live == null || hasEpisodeChoices || live.hasEpisodeChoices || videos !== live.videos) return false
+    if (pressed) return libraryItem?.id == live.libraryItem?.id && libraryItem?.removed == live.libraryItem?.removed &&
+        libraryItem?.temp == live.libraryItem?.temp && copy(libraryItem = live.libraryItem, watchedVideoIds = live.watchedVideoIds) == live
+    val prior = libraryItem ?: return false
+    val current = live.libraryItem ?: return false
+    return prior.copy(timeOffsetMs = current.timeOffsetMs, durationMs = current.durationMs) == current &&
+        copy(libraryItem = current) == live
+}
+
+internal fun ContinueWatchingStart.delivery(playable: Playable, server: Boolean): Playable? {
+    if (server && !continueWatchingPositionMatches(offsetMs, playable.startPositionMs)) return null
+    return if (offsetMs == playable.startPositionMs) playable else playable.copy(startPositionMs = offsetMs)
 }
 
 /** The file/edition resolver owns its position. A title clock alone cannot authorize a different cut. */
@@ -111,12 +155,20 @@ private val archiveFile = Regex("""(?i)[.](?:zip|rar|7z|r[0-9]{2}|tar|gz|bz2|xz|
 
 /** Unmarked files use the repository's exact request. Never let an explicit contradiction override it. */
 private fun Episode?.acceptsLabel(name: String?, floor: Int? = null, check: EpisodeLabelCheck? = null,
-                                  member: String? = null): Boolean {
+                                  member: String? = null, numbered: String? = null): Boolean {
     if (name.isNullOrBlank()) return true
     if (archiveFile.containsMatchIn(name.trim())) return false
     if (check != null) {
         if (member != null) return check.agreesDisplay(name, member)
-        if (!check.agrees(name)) return false
+        if (!check.agrees(name, numbered)) return false
+        // A resolver can introduce a different release after the listing passed.
+        // Apply the saved member only to this episode's own resume handoff.
+        val file = check.presentedFileFor(name)
+        if (file != null && name != file) {
+            val leaf = name.substringAfterLast('/')
+            val expected = StreamRanking.mediaFileTags(file)
+            if (leaf != file && leaf.contradictsEpisode(expected, expected.height, this?.title.orEmpty())) return false
+        }
     } else if (extraFile.containsMatchIn(name) || !episodeLabelAgrees(name, this?.season, this?.episode)) return false
     if (floor == null) return true
     val height = StreamRanking.mediaFileTags(name).height ?: return true
@@ -159,7 +211,8 @@ internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: Strin
 
 /** A remembered spelling belongs to one installed source. A filtered listing cannot resolve a duplicate. */
 internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStreamStore.Record?,
-                         groups: List<StreamGroup>, profile: String, priorSeason: Int? = null): EpisodeLabelCheck {
+                         groups: List<StreamGroup>, profile: String, priorSeason: Int? = null,
+                         wholeList: Boolean = false): EpisodeLabelCheck {
     val witness = watched?.takeIf { it.mediaId == detail.id && it.mediaType == MediaType.SERIES &&
         !it.source.isTorrent && it.format != null && it.installation != null && it.videoKey != null && !it.sameVideo(episode.id) }
     val rows = witness?.let { saved ->
@@ -168,10 +221,73 @@ internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStr
                 !it.nativePlaybackToken.isNullOrBlank() && saved.allowsAlias(it) }?.toSet()
     }
     val season = priorSeason ?: witness?.mediaRef?.season
-    if (rows == null) return EpisodeLabelCheck(detail, episode, priorSeason = season)
+    if (rows == null) return EpisodeLabelCheck(detail, episode, priorSeason = season, wholeList = wholeList)
     // A translated or longer title is evidence only on the installation that presented it.
     return EpisodeLabelCheck(detail, episode, remembered = witness::rememberedSeries, witnessRows = rows,
-        priorSeason = season)
+        priorSeason = season, wholeList = wholeList)
+}
+
+// A fallback track cannot replace an explicit language or add-on order.
+private fun LastStreamStore.Record.resumeLanguage(prefs: SourcePrefsSnapshot, keepOrder: Boolean) =
+    dialogue ?: format?.rankingLanguage?.takeIf { language ->
+        !prefs.preferredAudioOnly && !keepOrder &&
+            (prefs.audioLanguages.isEmpty() || prefs.audioLanguages.any { playbackAudioLanguage(it) == language })
+    }
+
+/** A settled card press prefers the same file across listings, then the same team.
+ * A hidden live match on the original installation is never a missing reply. */
+internal fun relistedDirectSource(
+    groups: List<StreamGroup>, raw: List<StreamGroup>, saved: LastStreamStore.Record, profile: String,
+    detail: MetaDetail, episode: Episode?, prefs: SourcePrefsSnapshot, floor: Int?,
+): StreamSource? {
+    val prior = saved.installation ?: return null
+    if (saved.mediaId != detail.id || saved.mediaType != detail.type || !saved.sameVideo(episode?.id ?: detail.id) ||
+        (episode == null && saved.movieMember == null) || (episode != null &&
+            (saved.episodeMember == null || saved.mediaRef?.season != episode.season || saved.mediaRef.episode != episode.episode)))
+        return null
+    val installations = raw.groupBy { LastStreamStore.installationKey(it, profile) }
+    val original = installations[prior].orEmpty()
+    if (original.size > 1 || original.any { group -> group.streams.any { row ->
+        row.currentContinueLink() && (saved.sameFile(row) || saved.samePresentedMember(row) ||
+            saved.sameMovieMember(row, onPress = true) || saved.sameDirectMember(row))
+    } }) return null
+    val tokens = raw.asSequence().flatMap { it.streams.asSequence() }.mapNotNull { it.nativePlaybackToken }
+        .groupingBy { it }.eachCount()
+    val addresses = raw.asSequence().flatMap { it.streams.asSequence() }.mapNotNull { it.url }
+        .groupingBy { it }.eachCount()
+    val language = if (prefs.useAddonOrder) saved.dialogue else saved.dialogue ?: saved.format?.rankingLanguage
+    var chosen: StreamSource? = null
+    var rank = Int.MAX_VALUE
+    var formatRank = Int.MAX_VALUE
+    val year = SourceTitleMatch.year(detail.releaseInfo)
+    for (shown in groups) {
+        val key = LastStreamStore.installationKey(shown, profile) ?: continue
+        if (!shown.base.startsWith("https://")) continue
+        val group = installations[key]?.singleOrNull() ?: continue
+        if (group.base != shown.base || raw.count { it.base == shown.base } != 1) continue
+        val published = group.streams.associateBy { it.nativePlaybackToken }
+        for (row in shown.streams) {
+            val token = row.nativePlaybackToken ?: continue
+            if (tokens[token] != 1 || published[token] != row || addresses[row.url] != 1 ||
+                !row.currentContinueLink()) continue
+            val copy = saved.relistedCopyRank(row, key == prior, prefs.isKids, detail.name, year) ?: continue
+            val check = if (episode == null) null else resumeFileLabels(detail, episode, saved, row, false) ?: continue
+            if (check != null && copy.release > 0 && !check.confirmedEdition(row, saved.format?.year ?: saved.mediaRef?.year))
+                continue
+            val voice = if (episode != null) WatchedRelease.upNextAudioRank(row, language, episode, prefs)
+                else WatchedRelease.upNextAudioRank(row, language, detail.name, prefs)
+            if (voice == null || copy.release > 0 && voice >= 2) continue
+            val preference = copy.release * 3 + voice
+            if (preference > rank || preference == rank && copy.format >= formatRank ||
+                continueWatchingSources(row, null, emptyList(), floor, episode,
+                    requireRemembered = true, episodeCheck = check).isEmpty()) continue
+            chosen = row
+            rank = preference
+            formatRank = copy.format
+            if (rank == 0) return row
+        }
+    }
+    return chosen
 }
 
 /** A refreshed member is still the saved file. Its new labels and resolved link
@@ -183,13 +299,51 @@ internal fun resumeLabels(
     if (saved.mediaType != MediaType.SERIES || saved.mediaId != detail.id || saved.installation == null ||
         saved.videoKey == null || !saved.sameVideo(episode.id) || !saved.samePresentedMember(row)) return null
     val group = groups.singleOrNull { LastStreamStore.installationKey(it, profile) == saved.installation } ?: return null
-    if (row !in group.streams || !saved.allowsAlias(row)) return null
-    // A file already played by this viewer proves its own numbered member
-    // even without a release team. Still check the heading and resolved link.
-    return EpisodeLabelCheck(detail, episode, remembered = saved::rememberedSeries, witnessRows = setOf(row),
-        priorSeason = episode.season, presentedFile = row.filename?.takeIf { saved.sameFile(row) })
+    if (row !in group.streams || !saved.allowsAlias(row) || saved.mediaRef?.season != episode.season ||
+        saved.mediaRef.episode != episode.episode) return null
+    return resumeFileLabels(detail, episode, saved, row, true)
 }
 
+internal fun resumeFileLabels(detail: MetaDetail, episode: Episode, saved: LastStreamStore.Record,
+    row: StreamSource, sameInstallation: Boolean): EpisodeLabelCheck? {
+    val check = if (sameInstallation) EpisodeLabelCheck(detail, episode,
+        remembered = saved::rememberedSeries, witnessRows = setOf(row),
+        priorSeason = episode.season, presentedFile = row.filename)
+    else EpisodeLabelCheck(detail, episode, presentedFile = row.filename)
+    // The same file may carry a translated heading already seen at playback.
+    // New display claims must stand on their own, even on an opaque delivery.
+    val old = saved.source
+    val file = StreamRanking.mediaFileTags(row.filename.orEmpty())
+    val height = file.height ?: saved.format?.height ?: StreamRanking.knownResolution(old)?.let { if (it == 4000) 2160 else it }
+    val year = SourceTitleMatch.year(detail.releaseInfo) ?: saved.mediaRef?.year
+    val catalogue = SourceTitleMatch.normalized(detail.name)
+    fun changed(text: String?, prior: String?) = text != null && (!sameInstallation || text != prior) && text.lineSequence().any { line ->
+        if (sameInstallation && line in prior.orEmpty().lineSequence()) return@any false
+        val label = SourceTitleMatch.normalized(line)
+        val date = label.removePrefix("$catalogue ").toIntOrNull()?.takeIf { it in 1900..2099 }
+        !check.agrees(line, row.filename) ||
+            label != catalogue && line.contradictsEpisode(file, height, episode.title, catalogue) ||
+            year != null && date != null && date != year && date != check.seasonYear && date != saved.format?.year
+    }
+    if (changed(row.title, old.title) || changed(row.quality, old.quality) || changed(row.description, old.description))
+        return null
+    return check
+}
+
+private fun String.contradictsEpisode(
+    file: StreamRanking.EpisodeFile, height: Int?, caption: String, catalogue: String? = null,
+): Boolean {
+    val tags = StreamRanking.mediaFileTags(this)
+    if (height != null && tags.height != null && tags.height != height ||
+        file.team != null && tags.team != null && file.team != tags.team ||
+        file.grade != null && tags.grade != null && file.grade != tags.grade) return true
+    val label = SourceTitleMatch.normalized(this)
+    val title = SourceTitleMatch.normalized(caption)
+    val claim = if (catalogue == null) label else label.removePrefix("$catalogue ")
+    return label != title && resumedSupplement.containsMatchIn(claim.removeSuffix(" $title"))
+}
+
+private val resumedSupplement = Regex("""(?:^| )(?:recaps?|extras?|bonus|promos?)(?: |$)""")
 private val plainHeading = Regex("""[\p{L}\p{M}]+(?: [\p{L}\p{M}]+){1,12}(?: [0-9]{1,4})?""")
 
 private fun EpisodeLabelCheck.unfamiliarHeading(row: StreamSource): Boolean {
@@ -224,11 +378,14 @@ internal fun continueWatchingSources(
         val check = episodeCheck?.forSource(it)
         if (check?.permitsCaption(it) == false || !episode.acceptsLabel(it.filename, floor, check)) return@filter false
         val member = check?.provenMember(it)
+        // A plain numbered file can supply a missing region on a matching
+        // season heading, without granting the broader display-title exception.
+        val numbered = member ?: check?.numberedMember(it)
         it.isFeatureCandidate && (it.vortxProvider == null && !it.isMediaServer || it == best && it.isMediaServer) &&
             it.externalUrl == null && it.ytId == null && (debridMatch || !StreamRanking.isPeerToPeer(it)) &&
-            episode.acceptsLabel(it.title, check = check, member = member) &&
-            (check == null || episode.acceptsLabel(it.quality, check = check, member = member)) &&
-            episode.acceptsLabel(it.description, check = check, member = member) &&
+            episode.acceptsLabel(it.title, check = check, member = member, numbered = numbered) &&
+            (check == null || episode.acceptsLabel(it.quality, check = check, member = member, numbered = numbered)) &&
+            episode.acceptsLabel(it.description, check = check, member = member, numbered = numbered) &&
             episode.acceptsLink(it.url, floor, check) &&
             (check == null || it.usenetUrls.all { link -> episode.acceptsLink(link, floor, check) }) &&
             StreamRanking.meetsQualityFloor(it, floor)
@@ -258,32 +415,80 @@ internal fun continueWatchingSources(
 
 private class UpNextChoice(
     val row: StreamSource, val matching: Boolean, val voice: Int, val priority: Int, val picture: Int,
-    val catalogue: Boolean, val supplement: Boolean, val height: Int?,
+    val catalogue: Boolean, val supplement: Boolean, val height: Int?, val alternative: Boolean,
 ) {
     val bytes = StreamRanking.episodeSizeBytes(row)
     val cache = WatchedRelease.cacheRank(row)
 }
 
-/** Order already admitted, current rows only. A resume or another installation cannot use this hint. */
+/** The record comes from this viewer's current card. A different provider may order its
+ * own admitted rows by that evidence, never borrow a file, service or playback grant. */
+private fun List<StreamSource>.wholeListOrder(
+    prior: LastStreamStore.Record?, target: Episode, groups: List<StreamGroup>, profile: String,
+    prefs: SourcePrefsSnapshot, labels: EpisodeLabelCheck, ordinary: (List<StreamSource>) -> List<StreamSource>,
+): List<StreamSource> {
+    val original = prior?.installation?.let { key -> groups.filter { LastStreamStore.installationKey(it, profile) == key } }
+    val missing = original != null && (original.isEmpty() || original.singleOrNull()?.streams?.isEmpty() == true)
+    val heard = prior?.dialogue ?: prior?.format?.rankingLanguage
+    val installed = groups.filter { LastStreamStore.installationKey(it, profile) != null }
+        .flatMap { it.streams }.toHashSet()
+    class Choice(val row: StreamSource, val unsure: Boolean, val step: Int, val voice: Int, val sameHeight: Boolean)
+    val choices = mapNotNull { row ->
+        val alternate = labels.forSource(row).alternate
+        if (!alternate && !missing) return@mapNotNull Choice(row, false, 3, 0, false)
+        if (row !in installed || row.nativePlaybackToken.isNullOrBlank() || row.sourceInstallation == null)
+            return@mapNotNull if (alternate) null else Choice(row, false, 3, 1, false)
+        val voice = WatchedRelease.upNextAudioRank(row, heard, target, prefs) ?: return@mapNotNull null
+        val name = WatchedRelease.presentedName(row, target.season, target.episode)
+            ?: WatchedRelease.debridTeamName(row, target.season, target.episode)
+        val familiar = name != null && prior?.rememberedSeries(name.series, name.country, name.year?.let { it..it }) == true &&
+            name.year == prior.format?.year
+        val team = name != null && prior?.fallbackTeam(name, row) == true
+        // A known dub is a last resort only within the watched team. The viewer's
+        // configured language remains eligible even if the last file played another track.
+        if (!team && voice == 2 && WatchedRelease.upNextAudioRank(row, null, target, prefs) != 0)
+            return@mapNotNull null
+        val group = !row.bingeGroup.isNullOrBlank() && row.bingeGroup == prior?.source?.bingeGroup
+        val step = when {
+            team && group -> 0
+            team -> 1
+            group -> 2
+            else -> 3
+        }
+        val height = prior?.format?.height
+        Choice(row, alternate && !familiar, step, voice, height != null && StreamRanking.episodeFile(row).height == height)
+    }
+    val (sure, unsure) = choices.partition { !it.unsure }
+    // Only the watched team or group gets a same-height tie break. Stable sorting
+    // preserves the original source ranking within each bucket.
+    val order = compareBy<Choice> { it.voice == 2 }.thenBy { it.step }.thenBy { it.voice }
+        .thenByDescending { it.step < 3 && it.sameHeight }
+    val first = if (missing) sure.sortedWith(order).map { it.row } else ordinary(sure.map { it.row })
+    return first + unsure.sortedWith(order).map { it.row }
+}
+
+/** Order already admitted, current rows only. A resume cannot use this hint. */
 internal fun List<StreamSource>.orderedForUpNext(
     prior: LastStreamStore.Record?, origin: String?, target: Episode?, groups: List<StreamGroup>,
     profile: String, prefs: SourcePrefsSnapshot, pinned: Boolean, seasonYear: Int? = null, catalogue: String? = null,
+    replyLabels: EpisodeLabelCheck? = null,
 ): List<StreamSource> {
-    if (origin == null || target == null || origin == target.id ||
-        prior == null || prior.mediaType != MediaType.SERIES || prior.videoKey == null ||
-        !prior.sameVideo(origin) || prior.sameVideo(target.id)) return this
+    if (origin == null || target == null || origin == target.id || prior != null &&
+        (prior.mediaType != MediaType.SERIES || prior.videoKey == null || !prior.sameVideo(origin) || prior.sameVideo(target.id)))
+        return this
+    if (replyLabels != null && !pinned && !prefs.useAddonOrder) {
+        return wholeListOrder(prior, target, groups, profile, prefs, replyLabels) {
+            it.orderedForUpNext(prior, origin, target, groups, profile, prefs, pinned, seasonYear, catalogue)
+        }
+    }
+    if (prior == null) return this
     if (prior.installation == null || groups.count { LastStreamStore.installationKey(it, profile) == prior.installation } != 1)
         return this
     val keepOrder = pinned || prefs.useAddonOrder
     val teamOnly = prior.editionKey == null
     if (teamOnly && prior.format?.rankingTeam == null) return this
-    // A one-off fallback track cannot replace a configured language. An explicit
-    // choice is independent of the track that happened to be available last time.
     val heard = prior.format?.rankingLanguage
-    val rankLanguage = prior.dialogue ?: heard?.takeIf { language ->
-        !prefs.preferredAudioOnly && !keepOrder &&
-            (prefs.audioLanguages.isEmpty() || prefs.audioLanguages.any { playbackAudioLanguage(it) == language })
-    }
+    val rankLanguage = prior.resumeLanguage(prefs, keepOrder)
     val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)
     val title = catalogue ?: prior.mediaRef?.title ?: prior.title
     // The provider receipt is an ordering hint only. Keep other installations, transports and
@@ -302,45 +507,56 @@ internal fun List<StreamSource>.orderedForUpNext(
             }
         }
     }
+    // Only the catalogue-checked list has independently verified the requested episode.
+    // A sparse, unverified list must not use a different service as a fallback.
     val choices = mapIndexedNotNull { index, row ->
-        val match = hint.upNextMatch(row, groups, profile, target.season, target.episode, seasonYear)
+        val namedMember = WatchedRelease.catalogueMember(row, title)
+        val allowAlternate = catalogue != null && namedMember
+        val match = hint.upNextMatch(row, groups, profile, target.season, target.episode, seasonYear, ranking = allowAlternate)
         if (match == LastStreamStore.UpNextMatch.CONFLICT) return@mapIndexedNotNull null
         if (teamOnly && !hint.allowsAlias(row) &&
-            (WatchedRelease.aliasService(row) == null || !StreamRanking.hasCachedBadge(row))) return@mapIndexedNotNull null
+            (!allowAlternate || !hint.cachedAlternative(row))) return@mapIndexedNotNull null
         val matching = if (slots != null) {
             val same = hint.teamMatch(row, groups, profile, target.season, target.episode) ?: return@mapIndexedNotNull null
             slots[index] = false
             same
-        } else if (teamOnly) hint.ranksWithTeam(row, groups, profile, target.season, target.episode)
+        } else if (teamOnly) hint.teamMatch(row, groups, profile, target.season, target.episode, ranking = allowAlternate) == true
             else match == LastStreamStore.UpNextMatch.TEAM
-        val voice = WatchedRelease.upNextAudioRank(row, rankLanguage, target.title, prefs) ?: return@mapIndexedNotNull null
+        val voice = WatchedRelease.upNextAudioRank(row, rankLanguage, target, prefs) ?: return@mapIndexedNotNull null
         // A previously heard dub remains usable after the configured languages
         // and unlabelled copies. It never admits a third language on a different team.
-        val heardDub = voice == 2 && heard != null && WatchedRelease.upNextAudioRank(row, heard, target.title, prefs) == 0
-        if (!matching && voice == 2 && !heardDub && WatchedRelease.upNextAudioRank(row, null, target.title, prefs) != 0)
+        val heardDub = voice == 2 && heard != null && WatchedRelease.upNextAudioRank(row, heard, target, prefs) == 0
+        if (!matching && voice == 2 && !heardDub && WatchedRelease.upNextAudioRank(row, null, target, prefs) != 0)
             return@mapIndexedNotNull null
         slots?.set(index, true)
         val priority = when {
             matching && voice == 2 -> if (heardDub) 4 else 6
-            matching -> voice
-            teamOnly || match == LastStreamStore.UpNextMatch.FORMAT -> if (voice == 2) 5 else 2 + voice
+            matching -> WatchedRelease.releasePreference(true, voice)
+            teamOnly || match == LastStreamStore.UpNextMatch.FORMAT ->
+                if (voice == 2) 5 else WatchedRelease.releasePreference(false, voice)
             else -> 7
         }
         val picture = if (teamOnly && matching) prior.format?.picture?.let {
             StreamRanking.episodePicture(row.filename)?.changesFrom(it)
         } else null
         UpNextChoice(row, matching, voice, priority, picture ?: 0,
-            WatchedRelease.catalogueMember(row, title), WatchedRelease.supplement(row, target.title),
-            StreamRanking.episodeFile(row).height)
+            namedMember, WatchedRelease.supplement(row, target.title),
+            StreamRanking.episodeFile(row).height, hint.cachedAlternative(row))
     }
-    if (keepOrder || choices.size < 2) return place(choices.map { it.row })
+    if (pinned || choices.size < 2) return place(choices.map { it.row })
     val watched = StreamRanking.episodeSizeBytes(prior.source)
-    val largest = choices.groupBy { it.height }.mapValues { (_, rows) -> rows.maxOf { it.bytes ?: 0L } }
+    val atHeight = choices.groupBy { it.height }
+    val largest = atHeight.mapValues { (_, rows) -> rows.maxOf { it.bytes ?: 0L } }
+    val available = atHeight.mapValues { (_, rows) -> rows.maxOf { if (it.cache == 0) it.bytes ?: 0L else 0L } }
     fun short(copy: UpNextChoice): Boolean {
         val size = copy.bytes ?: return false
         val peer = largest[copy.height] ?: 0L
         val previous = watched?.takeIf { copy.height == hint.format?.height }
-        return WatchedRelease.shortEpisode(size, previous, peer, copy.matching)
+        // A download-only remux is not evidence the smaller cached encode
+        // is a clip. Continue to check tiny files and explicit supplements.
+        val comparable = if (copy.cache == 0 && size >= WatchedRelease.SHORT_VIDEO_BYTES)
+            available[copy.height] ?: 0L else peer
+        return WatchedRelease.shortEpisode(size, previous, comparable, copy.matching)
     }
     // A longer learned name can be a season subtitle or a different show. Only
     // the same team on the same installation can resolve that tie. A translated
@@ -359,12 +575,22 @@ internal fun List<StreamSource>.orderedForUpNext(
         }
     }.toSet()
     val firstHeight = choices.first().height?.takeIf { teamOnly && hint.format?.height == null }
-    val ordered = choices.sortedWith(compareBy<UpNextChoice> { it.cache }.thenBy { it.supplement }
-        .thenBy { short(it) }
-        .thenBy { it.matching && firstHeight != null && it.height != null && it.height < firstHeight }
-        .thenBy { if (it in plain) it.voice else it.priority }.thenByDescending { it in plain }.thenBy { it.picture })
+    // A cache hit cannot turn a recap or a short clip into the episode.
+    // Keep the existing order within each group, including when only extras remain.
+    val ordered = choices.sortedWith(WatchedRelease.memberOrder<UpNextChoice>(
+        clip = { it.supplement }, short = ::short,
+        preference = { when {
+            keepOrder -> 0
+            it.matching && firstHeight != null && it.height != null && it.height < firstHeight -> 7
+            it in plain -> it.voice
+            else -> it.priority
+        } },
+        unavailable = { !keepOrder && it.cache > 0 },
+        picture = { if (keepOrder) 0 else it.picture },
+    ).thenBy { !keepOrder && it.matching && firstHeight != null && it.height != null && it.height < firstHeight }
+        .thenByDescending { !keepOrder && it in plain }.thenBy { !keepOrder && it.alternative })
     val ranked = ordered.map { it.row }
-    if (teamOnly) return place(ranked)
+    if (teamOnly || keepOrder) return place(ranked)
     val team = ordered.filter { it.matching && !it.supplement && !short(it) }.associate { it.row to it.voice }
     return WatchedRelease.preferPicture(ranked, prior.format?.picture, prefs, pinned, team::get)
 }

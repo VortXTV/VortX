@@ -29,10 +29,10 @@ internal class MpvSubtitleMounts(val ledger: SubtitleMountLedger) {
 
     /** [retain] admits the file to the player's own retention bound; it runs only when a new file is needed. */
     fun mount(port: MpvSubtitlePort, subtitleKey: String, base: SubtitleMountBase, path: String, bytes: Long,
-              retain: () -> Boolean): Result =
+              visible: Boolean = true, retain: () -> Boolean): Result =
         when (val decision = ledger.request(subtitleKey, base, bytes)) {
             is SubtitleMountLedger.Decision.Reselect -> {
-                select(port, decision.trackId)
+                select(port, decision.trackId, visible)
                 if (port.sid() == decision.trackId) Result.Reselected(decision.trackId) else Result.Failed
             }
             SubtitleMountLedger.Decision.Full -> Result.Full
@@ -41,8 +41,8 @@ internal class MpvSubtitleMounts(val ledger: SubtitleMountLedger) {
                     Result.Full
                 } else {
                     port.command(arrayOf("sub-add", path, "select"))
-                    // `select` makes the added file the primary; draw it even if an earlier Off hid subtitles.
-                    port.setProperty("sub-visibility", "yes")
+                    // Restore the held choice on a recheck. A fresh selection still turns the track on.
+                    port.setProperty("sub-visibility", if (visible) "yes" else "no")
                     val trackId = uniqueMpvExternalSubtitleId(port.trackList(), path, port.sid())
                     if (trackId == null) {
                         Result.Failed
@@ -63,7 +63,7 @@ internal class MpvSubtitleMounts(val ledger: SubtitleMountLedger) {
         return decision.trackId.takeIf { port.sid() == it }
     }
 
-    private fun select(port: MpvSubtitlePort, trackId: Int) {
-        for ((name, value) in mpvPrimarySubtitleWrites(port.sid(), trackId, visible = true)) port.setProperty(name, value)
+    private fun select(port: MpvSubtitlePort, trackId: Int, visible: Boolean = true) {
+        for ((name, value) in mpvPrimarySubtitleWrites(port.sid(), trackId, visible)) port.setProperty(name, value)
     }
 }

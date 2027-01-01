@@ -13,7 +13,8 @@ import org.junit.Test
  */
 class MpvPrefetchHandoffWiringTest {
     private val player = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
-    private val load = player.substringAfter("override fun load(playable: Playable) {")
+    private val load = player.substringAfter("override fun load(playable: Playable) = load(playable, null)", "")
+        .substringAfter("private fun load(playable: Playable, check: MpvEndCheck?) {", "")
         .substringBefore("\n    /// Apply the deferred resume seek")
 
     private val current = Playable(url = "https://addon.example/resolve/e1", title = "E1")

@@ -257,6 +257,12 @@ fun TvApp(
             return@VortXTheme
         }
 
+        // Only after the picker, PIN and account recovery surfaces have yielded to content.
+        if (nativePickerHost && pickerRoster != null && pickerRoster.profiles.size == 1) LaunchedEffect(pickerRoster) {
+            if (app?.isPickerRosterCurrent(syncManager, pickerRoster) == true)
+                profileStore?.profileContentPresented(pickerRoster)
+        }
+
         val queueApplicationContext = LocalContext.current.applicationContext
         val playbackQueue = remember(queueApplicationContext) {
             (queueApplicationContext as? VortXApplication)?.playbackQueue
@@ -352,8 +358,8 @@ fun TvApp(
                 return
             }
             detailGeneration += 1
-            detail = item
             if (tryLocalResume) pendingLocalResume = ContinueWatchingRequest.capture(queueApplicationContext, item, detailGeneration)
+            detail = pendingLocalResume?.item ?: item
         }
         fun openLiveItem(vm: LiveViewModel, item: MetaItem, stationKey: String?) {
             if (fileRecoveryPausedNow()) return
@@ -474,7 +480,11 @@ fun TvApp(
         val sourceSettingsRevision = rememberDetailSourceRevision(
             latestSourceRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
         )
-        val detailSourceEpoch = "$debridOwnerEpoch:$debridCredentialRevision:$sourceSettingsRevision"
+        // Keep the mounted player. Each new delivery still validates its own live credentials.
+        val detailDeliveryRevision = rememberDetailSourceRevision(
+            debridCredentialRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
+        )
+        val detailSourceEpoch = "$debridOwnerEpoch:$detailDeliveryRevision:$sourceSettingsRevision"
         val partyRoom = com.vortx.android.party.rememberWatchPartyRoom(
             syncManager, repo, television = true, detail, playing != null, playingMeta, detailSourceEpoch,
         ) { item -> openDetail(item) }
@@ -1043,9 +1053,9 @@ fun TvApp(
                         acceptedRevision = acceptedRevision,
                     )
                 },
-                onSourcePresented = { video, progressOwner, heardLanguage, hasShown ->
+                onSourcePresented = { video, progressOwner, heardLanguage, hasShown, repairLanguage ->
                     if (ownsReplacement()) {
-                        playerVm?.confirmPresentedSource(video, progressOwner, heardLanguage, hasShown)
+                        playerVm?.confirmPresentedSource(video, progressOwner, heardLanguage, hasShown, repairLanguage)
                         episodeEnd.preload?.wake()
                     }
                 },

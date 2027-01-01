@@ -22,11 +22,19 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 internal class EpisodeCloudRoutes(private val plan: () -> TorrentRoutePlan?) {
     private var snapshot: TorrentRoutePlan? = null
 
-    fun allows(row: StreamSource): Boolean {
+    private fun service(hash: String, row: StreamSource): DebridService? {
+        if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank()) return null
+        val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return null
+        return if (route.isCurrent()) route.service(hash, row) else null
+    }
+
+    fun allows(row: StreamSource) = row.torrentRouteHash()?.let { service(it, row) } != null
+
+    fun confirms(row: StreamSource, evidence: DebridCacheEvidence): Boolean {
+        if (evidence.eventRevision < 0 || row.accountConfirmedCacheRevision != evidence.eventRevision) return false
         val hash = row.torrentRouteHash() ?: return false
-        if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank()) return false
-        val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return false
-        return route.isCurrent() && route.service(hash, row) != null
+        val selected = service(hash, row) ?: return false
+        return selected == evidence.torrentServices[hash] || selected in evidence.competing[hash].orEmpty()
     }
 }
 
@@ -130,7 +138,7 @@ internal class EpisodePickOrder(
         val keepOrder = pinned || prefs.useAddonOrder
         val watchedSize = WatchedRelease.episodeBytes(watched)
         val choices = admitted.mapNotNull { row ->
-            val voice = WatchedRelease.upNextAudioRank(row, intent?.language, target.title, prefs) ?: return@mapNotNull null
+            val voice = WatchedRelease.upNextAudioRank(row, intent?.language, target, prefs) ?: return@mapNotNull null
             // Even a matching team tag on an unnumbered file can belong to a film.
             if (!numbered(row)) {
                 if (voice != 2 && !WatchedRelease.requiresPickedNumber(watched)) sparse.add(row)
@@ -139,24 +147,25 @@ internal class EpisodePickOrder(
             val matches = sameTeam(row)
             if (voice == 2 && (!matches || prefs.preferredAudioOnly || intent?.role != PlaybackAudioIntent.Role.MAIN))
                 return@mapNotNull null
-            val rank = if (voice == 2) 4 else if (keepOrder) 0 else if (matches) voice else 2 + voice
+            val rank = if (keepOrder && voice != 2) 0 else WatchedRelease.releasePreference(matches, voice)
             Pick(row, rank, if (keepOrder) 0 else WatchedRelease.cacheRank(row),
-                !keepOrder && WatchedRelease.supplement(row, target.title),
+                WatchedRelease.supplement(row, target.title),
                 !keepOrder && catalogue != null && !WatchedRelease.catalogueMember(row, catalogue))
         }
         val largest = choices.groupBy { it.height }.mapValues { (_, copies) -> copies.maxOf { it.size ?: 0L } }
         val previous = StreamRanking.episodeFile(watched).height
         fun short(pick: Pick): Boolean {
-            if (keepOrder) return false
             val size = pick.size ?: return false
             val height = pick.height ?: return false
             val prior = watchedSize?.takeIf { previous == height }
             return WatchedRelease.shortEpisode(size, prior, largest[height] ?: 0L, sameTeam(pick.row))
         }
-        val ordered = choices.sortedWith(compareBy<Pick> { it.cache }.thenBy { it.rank == 4 }
-            .thenBy { it.extra || short(it) }
-            .thenBy { it.learned && !WatchedRelease.sameSeriesName(watched, it.row) }
-            .thenBy { it.rank }.thenBy { it.learned })
+        val ordered = choices.sortedWith(WatchedRelease.memberOrder<Pick>(
+            clip = { !pinned && it.extra }, short = { !pinned && short(it) },
+            // A matching release team cannot outweigh a different series name.
+            preference = { if (it.learned && !WatchedRelease.sameSeriesName(watched, it.row)) Int.MAX_VALUE else it.rank },
+            unavailable = { it.cache > 0 },
+        ).thenBy { it.learned })
             .map { it.row }
         return StreamRanking.knownDeadLast(ordered) + sparse
     }

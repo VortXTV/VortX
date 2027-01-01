@@ -25,9 +25,10 @@ internal fun isJunkPlayerEof(positionMs: Long, durationMs: Long, playable: Playa
     if (durationMs <= 0L) return positionMs < minimum
     if (durationMs < minimum) return true
     // Match Apple's PlaybackCompletionEvidence against the actual cut, even when metadata is absent.
-    val tailMs = (durationMs / 100L).coerceIn(2_000L, 30_000L)
-    return positionMs < durationMs - tailMs
+    return positionMs < durationMs - playerEofTailMs(durationMs)
 }
+
+internal fun playerEofTailMs(durationMs: Long) = (durationMs / 100L).coerceIn(2_000L, 30_000L)
 
 /** Manual selections can exit before a mismatch verdict. Back at the same position is still valid. */
 internal fun PlayerState.isRejectedPlayerEnd(playable: Playable): Boolean =

@@ -1434,6 +1434,7 @@ class NativeNzbSourcesTest {
                     val retried = requireNotNull(repo.retrySource(publication, notice) { true })
                     assertEquals(3, source.calls.get())
                     assertSame(peer, retried.groups.first().streams.single())
+                    assertNotNull(retried.groups.last().streams.single().sourceInstallation)
                     assertEquals(1, retried.added)
                     assertTrue(repo.sourceFailures(publication).isEmpty())
                 } else {
@@ -1619,6 +1620,30 @@ class NativeNzbSourcesTest {
             assertEquals(2, source.calls.get()); assertEquals(2, transport.streamCalls.get())
             assertNotEquals(old.nativePlaybackToken, fresh.nativePlaybackToken)
             assertTrue(repo.resolve(old).isFailure); assertTrue(repo.resolve(fresh).isSuccess)
+        }
+    }
+
+    @Test fun directEpisodesKeepOnlyTheSameIndexersIdentityWhileViewerAndSettingsMatch() = runBlocking {
+        val source = ConfigSource(account).also {
+            it.configs = listOf(config("first"), config("second"))
+            it.search = { _, _, _ -> Result.success(listOf(release())) }
+        }
+        open().use { session ->
+            val repo = repository(source) { session }
+            suspend fun direct() = repo.streams(MediaType.SERIES, "tt123456", "tt123456:1:2", forceRefresh = true)
+                .getOrThrow().takeLast(2).map { it.streams.single() }
+            val first = direct()
+            val next = direct()
+            val installation = requireNotNull(first[0].sourceInstallation)
+            assertSame(installation, next[0].sourceInstallation)
+            assertTrue(installation !== next[1].sourceInstallation)
+            assertNotEquals(first[0].nativePlaybackToken, next[0].nativePlaybackToken)
+            assertTrue(repo.resolve(first[0]).isFailure)
+            source.revision++
+            val revised = requireNotNull(direct()[0].sourceInstallation)
+            assertTrue(installation !== revised)
+            com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
+            assertTrue(revised !== requireNotNull(direct()[0].sourceInstallation))
         }
     }
 

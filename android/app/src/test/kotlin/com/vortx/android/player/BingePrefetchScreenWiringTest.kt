@@ -80,8 +80,9 @@ class BingePrefetchScreenWiringTest {
         val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
         assertTrue(exo.contains("durationMs = current.observedDurationMs(player.duration)"))
         assertTrue(exo.contains("_state.value = freshPlayerStateForLoad()"))
-        assertTrue(mpv.substringAfter("PROP_DURATION ->").substringBefore("PROP_DEMUXER_CACHE_TIME ->")
-            .contains("durationMs = it.observedDurationMs("))
+        val onDuration = mpv.substringAfter("PROP_DURATION ->").substringBefore("PROP_DEMUXER_CACHE_TIME ->")
+        assertTrue(onDuration.contains("it.observedDurationMs(sample)"))
+        assertTrue(onDuration.contains("durationMs = maxOf(length, endCheck?.statedMs ?: 0L)"))
         assertTrue(mpv.contains("if (newFile) freshPlayerStateForLoad()"))
     }
 

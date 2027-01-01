@@ -32,6 +32,7 @@ internal fun retainSoundPreferences(file: SharedPreferences, owner: String, slot
             val key = name.removePrefix(SOUND_SCOPE)
             if (live[key] != marker && CaptionFont.validKey(key)) {
                 edit.remove(soundKey(key)).remove(SoundRulesFile(file, key).key).remove(name)
+                saved.keys.filter { it.startsWith(delayPrefix(key)) }.forEach(edit::remove)
             }
         }
     }
@@ -43,7 +44,9 @@ internal fun retainSoundPreferences(file: SharedPreferences, owner: String, slot
 
 internal fun forgetSavedSoundPreset(file: SharedPreferences, profile: String, owner: String?) {
     val key = CaptionViewer.key(owner, profile) ?: return
-    file.edit().remove(soundKey(key)).remove(SoundRulesFile(file, key).key).remove(SOUND_SCOPE + key).apply()
+    val edit = file.edit().remove(soundKey(key)).remove(SoundRulesFile(file, key).key).remove(SOUND_SCOPE + key)
+    file.all.keys.filter { it.startsWith(delayPrefix(key)) }.forEach(edit::remove)
+    edit.apply()
 }
 
 internal fun SessionAudioPresetState.saveablePreset() = selected?.takeIf {

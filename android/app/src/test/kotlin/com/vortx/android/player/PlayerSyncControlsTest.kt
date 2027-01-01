@@ -7,6 +7,8 @@ import org.junit.Test
 class PlayerSyncControlsTest {
     @Test
     fun delayAdjustmentUsesAppleOneDecimalGrid() {
+        assertEquals(60.0, adjustedPlayerDelay(60.0, 0.1), 0.0)
+        assertEquals(-60.0, adjustedPlayerDelay(-60.0, -0.1), 0.0)
         assertEquals(0.5, adjustedPlayerDelay(0.0, 0.5), 0.0)
         assertEquals(0.6, adjustedPlayerDelay(0.5, 0.1), 0.0)
         assertEquals(0.5, adjustedPlayerDelay(0.6, -0.1), 0.0)

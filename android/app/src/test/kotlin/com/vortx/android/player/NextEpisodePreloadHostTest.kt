@@ -65,7 +65,11 @@ class NextEpisodePreloadHostTest {
         assertTrue("read the same mounted decoder", "mount.heardLanguage?.invoke(mount.playable)" in choice)
         assertTrue("manual choice and heard track before saved order", "playbackAudioPreference.language ?: heard" in choice)
         assertTrue("carry intent across a failed start", "mount.access.retryLanguage(access, target, mount.playable)" in choice)
-        assertTrue("reuse only the remaining verified deliveries", "it.deliveries?.continues(it.source, source, publication)" in vm)
+        assertTrue("reuse only the remaining verified deliveries", "it.deliveries?.carry(it.source, source," in vm)
+        val retry = vm.substringAfter("if (!exactRetry && deliveries != null)").substringBefore("return proof.eligible(")
+        assertTrue("check the original and replacement rows", "permitsResume(request, publication, groups, proof.source)" in retry &&
+            "permitsResume(request, publication, visible, row)" in retry)
+        assertFalse("retiring the pool never retires an installed add-on", "isRevoked(request)" in retry)
         assertTrue("keep decoder changes fenced", "mount.heardLanguage?.invoke(mount.playable) != heard" in vm)
         assertTrue("carry the target to the new engine", "inherited(proof.language ?: wantedLanguage" in vm)
     }
@@ -88,8 +92,10 @@ class NextEpisodePreloadHostTest {
         val player = base.resolve("player/PlayerScreen.kt").readText()
         assertTrue("presented decoder receipt", "episodeAudio?.let { it::heardLanguage }" in player)
         assertTrue("dispose the engine reference", "episodeAudio?.detach()" in player)
+        assertTrue("retry can remember only this played file", "episodeAudio?.beforeEngineFallback()" in player)
+        assertTrue("repair stays separate from Next", "episodeAudio?.let { it::repairLanguage }" in player)
         for (path in listOf("ui/VortXApp.kt", "ui/tv/TvApp.kt")) {
-            assertTrue(path, "confirmPresentedSource(video, progressOwner, heardLanguage, hasShown)" in base.resolve(path).readText())
+            assertTrue(path, "confirmPresentedSource(video, progressOwner, heardLanguage, hasShown, repairLanguage)" in base.resolve(path).readText())
         }
         val gate = vm.substringAfter("fun preparationChoice(").substringBefore("fun canPrepareNextEpisode(")
         for (guard in listOf("automaticChoiceForAdvance(", "confirmedEnglish", "episodeAdvance", "progressOwner", "isKids"))

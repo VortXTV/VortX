@@ -92,6 +92,17 @@ class LiveGroupAdmissionTest {
         return VortxNativeSession.open(scope, "Owner", runtime, store, transport)
     }
 
+    @Test fun retiredSessionDoesNotPublishCachedMetadataOrThrowIntoTheDetailCollector() = runBlocking {
+        open(Fixture()).use { session ->
+            var retired = false
+            val repo = NativeCatalogRepository { check(!retired) { "Native owner changed" }; session }
+            assertTrue(repo.meta(MediaType.MOVIE, "ordinary").isSuccess)
+            assertEquals("ordinary", repo.peekMeta(MediaType.MOVIE, "ordinary")?.id)
+            retired = true
+            assertNull(repo.peekMeta(MediaType.MOVIE, "ordinary"))
+        }
+    }
+
     @Test fun currentGroupAppliesToHomeSearchCachedDetailsAndRequestsBeforeTransport() = runBlocking {
         val directory = Files.createTempDirectory("live-membership").toFile()
         try {

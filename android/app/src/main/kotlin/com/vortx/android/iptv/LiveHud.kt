@@ -132,6 +132,18 @@ internal class LiveHudRoute(
         live.changeHud(original, owner, { current(view.playable) }) { it.opened(station.hudIdentity()) }
     }
 
+    // Do not build the full channel and backup index ahead of first audio. Most
+    // stations have no override, in which case there is no installation lookup either.
+    suspend fun initialDelay(playable: Playable): LiveHudView? = withContext(Dispatchers.Default) {
+        val station = visible ?: return@withContext null
+        if (!canRemember || !current(playable) || station.guideIdentityDisputed) return@withContext null
+        val choice = live.hud(original, owner) { current(playable) }?.settings?.get(station.hudIdentity())
+            ?.takeIf { it.delayMs != null } ?: return@withContext null
+        val snapshot = visit.vm.tuningInstallation(visit) ?: return@withContext null
+        currentCoroutineContext().ensureActive()
+        LiveHudView(this@LiveHudRoute, playable, station, emptyList(), choice, snapshot).takeIf { it.current() }
+    }
+
     suspend fun read(playable: Playable): LiveHudView? = withContext(Dispatchers.Default) {
         val station = visible ?: return@withContext null
         if (!current(playable)) return@withContext null

@@ -162,8 +162,15 @@ internal class AndroidNativePlaybackResolver(context: Context) : NativePlaybackR
                 val target = source.debridResolveTarget(source.id.substringBefore('#'), episode)
                 val route = held.route
                 check(route.hash.equals(target.infoHash, true))
-                val opened = resolver.resolveExistingTorrent(source, route.service, target.episode,
-                    route.owner, route.revision, route.profile) { isCurrent() && playbackIsCurrent() && route.current() }
+                fun current() = isCurrent() && playbackIsCurrent() && route.current()
+                val chosen = currentCoroutineContext()[com.vortx.android.debrid.ChosenEpisodeTorrent]
+                val opened = if (chosen == null) {
+                    resolver.resolveExistingTorrent(source, route.service, target.episode,
+                        route.owner, route.revision, route.profile, ::current)
+                } else {
+                    check(chosen.source === source && chosen.target == episode)
+                    resolver.resolveChosenEpisode(held, checkNotNull(target.episode), ::current)
+                }
                 Playable(opened.url, source.title)
             }
             retry != null -> {

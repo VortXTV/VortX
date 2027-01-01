@@ -355,10 +355,22 @@ object StreamRanking {
         fun retaining(previous: EpisodeFile?) = copy(grade = grade ?: previous?.grade, team = team ?: previous?.team)
     }
 
+    internal val bracketCredit = Regex(
+        """(?i)(\([^()]{0,144}\b(?:[xh]\.?26[45]|hevc|avc|av1))(?:[ ._-]+\d{1,2}bit)?[ ._-]+([a-z][a-z0-9]{2,23})\)(?=\.[a-z0-9]{2,5}$)""",
+    )
+
     internal fun episodeFile(stream: StreamSource): EpisodeFile {
         val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
         val file = mediaFileTags(base)
-        return if (file.grade != null) file else file.copy(grade = sourceGrade(technicalTags(signature(stream))))
+        // Provider members must agree with the numbered member's trailing codec credit.
+        // A direct service's per-file namespace has its own release identity.
+        val credited = if ((stream.isTorrent || stream.isUsenet) && '(' in base)
+            bracketCredit.replace(base, "$1-$2") else base
+        if (credited == base && file.grade != null) return file
+        return file.copy(
+            grade = file.grade ?: sourceGrade(technicalTags(signature(stream))),
+            team = if (credited == base) file.team else mediaFileTags(credited).team,
+        )
     }
 
     /** Only explicit technical tags in a filename. A bare episode number is not a resolution. */
@@ -378,7 +390,7 @@ object StreamRanking {
         // Keep the original filename intact for all member, language and delivery checks.
         val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}""" +
             """(?=(?:-(?:postbot|xpost|obfuscated))?(?: *\[(?:tgx|rartv|rarbg|eztv(?:\.re)?|ettv|publichd|no-rar)])?""" +
-            """\.(?:mkv|mp4|m4v|webm|mov)$)""")?.substringAfterLast('-')
+            """(?:\.(?:mkv|mp4|m4v|webm|mov))?$)""")?.substringAfterLast('-')
         return listOfNotNull(prefix, suffix).filterNot { value ->
             re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
                 langTokens.values.any { value in it }

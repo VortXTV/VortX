@@ -8,6 +8,7 @@ import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.debrid.DebridService
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.Playable
 import com.vortx.android.model.SourceInstallation
@@ -17,6 +18,7 @@ import com.vortx.android.sources.SourcePinOrigin
 import com.vortx.android.sync.RevisionContext
 import com.vortx.android.ui.viewmodel.continueWatchingSources
 import com.vortx.android.ui.viewmodel.currentRememberedSource
+import com.vortx.android.ui.viewmodel.indexedTorBoxResume
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -50,14 +52,16 @@ class LastStreamDebridMemberTest {
             fileIdx = index, filename = name, nativePlaybackToken = "old-token", sourceInstallation = SourceInstallation())
             .withDeclaredIndex(index)
 
-    private fun save(source: StreamSource, episode: Episode? = series): LastStreamStore.Record {
+    private fun save(source: StreamSource, episode: Episode? = series, title: String = "Harbor",
+                     receipt: (DebridCoordinator.DebridPlaybackRef) -> DebridCoordinator.DebridPlaybackRef = { it }
+    ): LastStreamStore.Record {
         val type = if (episode == null) MediaType.MOVIE else MediaType.SERIES
         val media = MediaRef(episode != null, "tt0001", season = episode?.season, episode = episode?.episode)
-        val played = Playable(link, "Harbor", watchPartyVideoId = episode?.id ?: "tt0001", mediaRef = media)
+        val played = Playable(link, title, watchPartyVideoId = episode?.id ?: "tt0001", mediaRef = media)
         val ref = DebridCoordinator.DebridPlaybackRef(link, DebridService.REAL_DEBRID,
             DebridOwnerToken(DebridOwnerScope.Account("account"), 1L), hash, 101, 32, source.fileIdx,
             episode?.let { DebridResolver.Episode(it.season, it.episode) })
-        store.saveReady("tt0001", type, played, source, ref, null, "mounted", listOf(group(source)))
+        store.saveReady("tt0001", type, played, source, receipt(ref), null, "mounted", listOf(group(source)))
         LastStreamStore.resetOwnerForTest()
         LastStreamStore.activateAccount("account")
         return requireNotNull(store.load("tt0001", type))
@@ -87,6 +91,49 @@ class LastStreamDebridMemberTest {
         assertFalse(prefs.all.toString().contains(".mkv"))
     }
 
+    @Test fun theExactIndexedEpisodeSurvivesPackHeadingsAndPunctuationAfterRestart() {
+        val extras = "Extras.S02E03.1080p.mkv"
+        val cases = listOf("Harbor (2014) S01-S05 + Extras", "Bonus", "Behind the Scenes", "Harbor.Pack.mkv")
+            .map { row().copy(description = "$it\n$file") } +
+            listOf("Season 2/$file", "Season 2\\$file", "100% $file", "#3 $file", "Why? $file", extras)
+                .map { row(name = it) } + row(name = null).copy(description = "Harbor.Pack.mkv\n$file")
+        for (source in cases) {
+            val saved = save(source.withDeclaredIndex(0), title = if (source.filename == extras) "Extras" else "Harbor")
+            val current = source.copy(nativePlaybackToken = "fresh", sourceInstallation = SourceInstallation())
+                .withDeclaredIndex(0)
+            val found = currentRememberedSource(listOf(group(current)), saved, profile)
+            assertTrue(source.filename ?: source.description, found === current)
+            assertTrue(continueWatchingSources(found, null, emptyList(), 1080, series, saved.infoHash,
+                requireRemembered = true).singleOrNull() === current)
+            assertFalse(saved.sameFile(current.copy(fileIdx = null)))
+            assertFalse(saved.sameFile(current.copy(fileIdx = 1).withDeclaredIndex(1)))
+            assertFalse(saved.sameFile(current.copy().withDeclaredIndex("0")))
+            assertFalse(saved.sameFile(current.copy(filename = "Other.S02E03.mkv").withDeclaredIndex(0)))
+            assertFalse(saved.sameFile(current.copy(description = "Harbor S02E04").withDeclaredIndex(0)))
+            assertFalse(saved.copy(torrentMember = null).sameFile(current))
+        }
+        val prefs = context.getSharedPreferences(ProfileStore.PREFS_FILE, Context.MODE_PRIVATE)
+        assertFalse(prefs.all.toString().contains("Season 2/") || prefs.all.toString().contains(link))
+    }
+
+    @Test fun anAmbiguousHeadingCannotGrantAnUnownedOrConflictingEpisode() {
+        val source = row().copy(description = "Bonus").withDeclaredIndex(0)
+        val saved = save(source)
+        assertFalse(saved.sameFile(source.copy(infoHash = "c".repeat(40)).withDeclaredIndex(0)))
+        assertFalse(saved.sameFile(source.copy(title = "[TB+] 1080p").withDeclaredIndex(0)))
+        assertFalse(saved.sameFile(source.copy(requestHeaders = mapOf("X" to "1")).withDeclaredIndex(0)))
+        assertFalse(saved.copy(mediaRef = saved.mediaRef!!.copy(episode = 4)).sameFile(source))
+        assertFalse(save(source) { it.copy(owner = DebridOwnerToken(DebridOwnerScope.Account("other"), 2L)) }.sameFile(source))
+        assertFalse(save(source) { it.copy(episode = DebridResolver.Episode(2, 4)) }.sameFile(source))
+        assertFalse(save(source) { it.copy(episode = null) }.sameFile(source))
+        assertFalse(save(source.copy().withDeclaredIndex(0.0)).sameFile(source))
+        for (bad in listOf(source.copy(filename = "Season 2/Harbor.S02E04.mkv"),
+            source.copy(description = "Bonus\nHarbor S02E04"), source.copy(filename = "Harbor.S02E03.Sample.mkv"),
+            source.copy(filename = "$link/$file"), source.copy(fileIdx = null))) {
+            assertFalse(save(bad.withDeclaredIndex(bad.fileIdx)).sameFile(bad))
+        }
+    }
+
     @Test fun missingNumberNeedsTheSavedFilenameAndCannotOverrideAnExplicitConflict() {
         for (index in listOf(null, 0)) {
             val saved = save(row(index))
@@ -109,6 +156,35 @@ class LastStreamDebridMemberTest {
         assertTrue(saved.sameFile(row(name = null)))
         assertFalse(saved.sameFile(row(null, null)))
         assertFalse(saved.sameFile(row(1, null)))
+    }
+
+    @Test fun anUnnamedTorBoxResumeBindsTheSavedVideoAndBothProviderIdsToOneFreshIndexedRow() {
+        val target = Episode("tt0001:2:6", "Rhinoceros", 2, 6)
+        val detail = MetaDetail("tt0001", MediaType.SERIES, "Fargo", videos = listOf(target))
+        val pack = row(3, null).copy(description = "Fargo S02 1080p WEB-DL-FLUX\n👤 41 💾 1.4 GB\n⚡ Cached",
+            bingeGroup = "agg|1080p|web").withDeclaredIndex(3)
+        val saved = save(pack, target, "Fargo") { it.copy(service = DebridService.TOR_BOX) }
+        val fresh = pack.copy(id = "new", nativePlaybackToken = "new-token", sourceInstallation = SourceInstallation())
+            .withDeclaredIndex(3)
+        assertTrue(currentRememberedSource(listOf(group(fresh)), saved, profile) === fresh)
+        val proof = requireNotNull(saved.indexedTorBoxResume(fresh, detail, target))
+        assertTrue(proof.source === fresh)
+        assertEquals(101, proof.transfer)
+        assertEquals(32, proof.fileId)
+        assertTrue(proof.acceptsName("Fargo.S02E06.1080p.WEB-DL-FLUX.mkv"))
+        assertFalse(proof.acceptsName("Fargo.S02E05.1080p.WEB-DL-FLUX.mkv"))
+        assertFalse(proof.acceptsName("Other.S02E06.1080p.WEB-DL-FLUX.mkv"))
+        for (other in listOf(saved.copy(fileId = null), saved.copy(torrentId = null), saved.copy(fileId = -1),
+            saved.copy(torrentMember = null), saved.copy(debridService = DebridService.REAL_DEBRID),
+            saved.copy(fileIdx = 2), saved.copy(mediaRef = saved.mediaRef!!.copy(episode = 5))))
+            assertNull(other.indexedTorBoxResume(fresh, detail, target))
+        for (other in listOf(fresh.copy().withDeclaredIndex("3"), fresh.copy(fileIdx = 1).withDeclaredIndex(1),
+            fresh.copy(description = "Other S02 1080p WEB-DL-FLUX").withDeclaredIndex(3),
+            fresh.copy(description = "Fargo S02E05").withDeclaredIndex(3),
+            fresh.copy(filename = "Fargo.S02E06.mkv").withDeclaredIndex(3)))
+            assertNull(saved.indexedTorBoxResume(other, detail, target))
+        assertNull(saved.indexedTorBoxResume(fresh, detail, series))
+        assertNull(saved.indexedTorBoxResume(fresh, detail.copy(videos = listOf(target, target)), target))
     }
 
     @Test fun aRepeatedFilenameInTheDescriptionDoesNotReplaceAnIndex() {

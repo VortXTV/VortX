@@ -28,6 +28,36 @@ class NativePlaybackOwnerBindingTest {
         assertFalse(nativePlaybackOwnerChanged(before, after))
     }
 
+    @Test fun aSecondaryUnlockSurvivesPresentationOnlyUntilItsOwnPolicyChanges() {
+        fun JSONObject.guest() = getJSONObject("roster").getJSONObject("profiles").getJSONObject("guest")
+        val before = state().put("activeProfileId", "guest")
+        before.getJSONObject("roster").getJSONObject("profiles").put("guest",
+            profile("shared", "uid-main").put("id", "guest").put("owner", false)
+                .put("pin", "fixture-a").put("locked", false)
+                .put("parental", JSONObject().put("kids", false).put("familyEdit", false)))
+        before.getJSONObject("nativeSync").getJSONObject("accountSlots")
+            .put("guest", slot("shared", "uid-main", 0, null))
+        val refreshed = JSONObject(before.toString())
+        refreshed.guest().put("name", "Renamed").getJSONObject("parental").put("familyEdit", true)
+        refreshed.getJSONObject("roster").getJSONObject("profiles").getJSONObject("main").put("pin", "other")
+        assertFalse(nativePlaybackOwnerChanged(before, refreshed))
+        val changes = listOf<(JSONObject) -> Unit>(
+            { it.put("pin", "fixture-b") }, { it.remove("pin") }, { it.put("locked", true) },
+            { it.getJSONObject("parental").put("locked", true) },
+            { it.getJSONObject("parental").put("kids", true) },
+            { it.getJSONObject("parental").put("maturityCeiling", 12) },
+        )
+        for (change in changes) {
+            val changed = JSONObject(refreshed.toString())
+            change(changed.guest())
+            assertTrue(nativePlaybackOwnerChanged(refreshed, changed))
+            assertTrue(nativePlaybackOwnerChanged(changed, refreshed))
+        }
+        val deleted = JSONObject(refreshed.toString())
+        deleted.guest().put("deleted", true)
+        assertTrue(runCatching { nativePlaybackOwnerChanged(refreshed, deleted) }.isFailure)
+    }
+
     @Test fun activeProfileSwitchAndActiveBindingTransactionRetireBeforePublication() {
         val before = state()
         val after = JSONObject(before.toString())

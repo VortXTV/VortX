@@ -18,6 +18,18 @@ class VortXAppDebridOwnerContractTest {
     }
 
     @Test
+    fun ignoringNewCredentialsOrRecreatingThePlayerOnRefreshBreaksTheContract() {
+        val source = readSource()
+        for (change in listOf(
+            source.replace("debridCredentialRevision, playing?.isTrailer == false", "0L, playing?.isTrailer == false"),
+            source.replace("debridCredentialRevision, playing?.isTrailer == false", "debridCredentialRevision, false"),
+            source.replace("detailDeliveryRevision", "debridCredentialRevision"),
+        )) {
+            assertTrue(ownerScopedKeyViolations(change).isNotEmpty())
+        }
+    }
+
+    @Test
     fun omittingThePlayerBoundedOwnerTurnsTheContractRed() {
         val source = readSource()
         val mutation = source.replace(
@@ -61,7 +73,9 @@ class VortXAppDebridOwnerContractTest {
     }
 
     private fun ownerScopedKeyViolations(source: String): List<String> = buildList {
-        if (!source.contains(DETAIL_SOURCE_EPOCH)) {
+        if (!source.contains(DETAIL_SOURCE_EPOCH) ||
+            !source.contains("val detailDeliveryRevision = rememberDetailSourceRevision(") ||
+            !source.contains("debridCredentialRevision, playing?.isTrailer == false, detailGeneration, detailViewer,")) {
             add("The detail epoch must include owner, credential, and source-setting revisions")
         }
         if (!source.contains(BOUNDED_OWNER_GENERATION)) {
@@ -125,6 +139,6 @@ class VortXAppDebridOwnerContractTest {
                         typeId = current.type.id,
                         mediaId = current.id,"""
         const val DETAIL_SOURCE_EPOCH =
-            """val detailSourceEpoch = "${'$'}debridOwnerEpoch:${'$'}debridCredentialRevision:${'$'}sourceSettingsRevision""""
+            """val detailSourceEpoch = "${'$'}debridOwnerEpoch:${'$'}detailDeliveryRevision:${'$'}sourceSettingsRevision""""
     }
 }

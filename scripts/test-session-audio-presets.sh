@@ -87,9 +87,11 @@ annotations="$(jar org.jetbrains annotations "$(dependency_version "$stdlib_pom"
 junit="$(jar junit junit "$junit_version")"
 hamcrest="$(jar org.hamcrest hamcrest-core "$(dependency_version "$junit_pom" hamcrest-core)")"
 compiler_cp="$compiler:$build_tools:$stdlib:$reflect:$daemon:$compiler_coroutines:$annotations"
-runtime_cp="$stdlib:$annotations:$junit:$hamcrest"
+json="$(jar org.json json "$(catalog_version jsonJvm)")"
+runtime_cp="$stdlib:$annotations:$junit:$hamcrest:$json"
 production_sources=(
     "$app/main/kotlin/com/vortx/android/player/SessionAudioPreset.kt"
+    "$app/main/kotlin/com/vortx/android/player/MpvEndEvidence.kt"
     "$app/full/kotlin/com/vortx/android/player/mpv/MpvMetadataLoadIdentity.kt"
     "$seam/main/kotlin/com/vortx/android/player/mpv/seam/MpvNativeHandleGate.kt"
 )
@@ -126,7 +128,7 @@ done
 shasum -a 256 "${origin_sources[@]}" | tee "$receipt/source-before.sha256"
 shasum -a 256 "$compiler_pom" "$stdlib_pom" "$junit_pom" "$compiler" "$build_tools" \
     "$stdlib" "$reflect" "$daemon" "$compiler_coroutines" "$annotations" \
-    "$junit" "$hamcrest" "$java_bin" "$jdk/release" "$jdk/include/jni.h" \
+    "$junit" "$hamcrest" "$json" "$java_bin" "$jdk/release" "$jdk/include/jni.h" \
     "$jdk/include/darwin/jni_md.h" "$clangxx" | tee "$receipt/dependencies.sha256"
 verify_inputs() {
     shasum -a 256 -c "$receipt/source-before.sha256" | tee "$receipt/source-$1.log"

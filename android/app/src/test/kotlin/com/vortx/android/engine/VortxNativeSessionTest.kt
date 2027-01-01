@@ -20,6 +20,10 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.Playable
 import com.vortx.android.model.Episode
+import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.profile.PickerLaunchSelection
+import com.vortx.android.profile.UserProfile
+import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.stats.WatchStatsModel
 import java.io.File
 import java.nio.file.Files
@@ -81,6 +85,9 @@ class VortxNativeSessionTest {
         var created = 0
         var next = 0L
         var dispatched = 0
+        var receive: (JSONObject) -> Unit = {}
+        var approvedMeta: String? = null
+        var progressProfile: String? = null
         fun profile(id: String, owner: Boolean) = JSONObject().put("id", id).put("name", id).put("owner", owner).put("deleted", false)
             .put("account", JSONObject().put("kind", "local_only"))
             .put("addons", "share_primary").put("parental", JSONObject().put("kids", false)).put("settings", JSONObject().put("disabledAddons", JSONArray()))
@@ -98,6 +105,10 @@ class VortxNativeSessionTest {
         override fun delta(handle: Long): String? = error("Session must checkpoint full state, not drain deltas")
         override fun resolve(handle: Long, request: String): String {
             val query = JSONObject(request)
+            if (query.getString("kind") == "meta" && approvedMeta != null) {
+                if (query.getJSONObject("meta").getString("id") != approvedMeta) query.put("meta", JSONObject.NULL)
+                return query.toString()
+            }
             if (query.getString("kind") == "resume_point") {
                 val state = JSONObject(values[handle]!!)
                 return JSONObject().put("kind", "resume_point").put("resume", if (query.getString("id") == state.optString("fixtureVideoId"))
@@ -124,8 +135,12 @@ class VortxNativeSessionTest {
                     .put("profiles", JSONObject()).put("addons", JSONObject()).put("libraries", JSONObject()).put("watches", JSONObject()))
                 "switch_profile" -> state.put("activeProfileId", input.getString("id"))
                 "add_library_item" -> state.getJSONObject("libraries").getJSONObject(input.getString("profileId")).getJSONArray("items").put(input.getJSONObject("item"))
-                "get_state", "merge_native_sync" -> Unit
-                "report_progress" -> state.put("fixtureProgress", input.getLong("positionMs")).put("fixtureVideoId", input.getString("videoId"))
+                "get_state" -> Unit
+                "merge_native_sync" -> receive(state)
+                "report_progress" -> {
+                    progressProfile = state.getString("activeProfileId")
+                    state.put("fixtureProgress", input.getLong("positionMs")).put("fixtureVideoId", input.getString("videoId"))
+                }
                 "reorder_addons" -> state.put("fixtureReorder", input)
                 "remove_addon", "install_addon" -> {
                     val records = state.getJSONObject("nativeSync").getJSONObject("addons")
@@ -1881,7 +1896,143 @@ class VortxNativeSessionTest {
         verifyPreparedEpisode(local = true)
     }
 
-    private suspend fun verifyPreparedEpisode(local: Boolean) {
+    @Test fun aDelayedBackupPreservesTheUnlockedSecondaryEpisodeNextAndProgress() = runBlocking {
+        verifyPreparedEpisode(local = false, secondary = true)
+    }
+
+    private fun JSONObject.secondary() = getJSONObject("roster").getJSONObject("profiles").getJSONObject("guest")
+
+    private fun JSONObject.selectSecondary() {
+        put("activeProfileId", "guest")
+        secondary().put("pin", "sha256:" + "a".repeat(64))
+    }
+
+    private fun VortxNativeSession.secondaryRoster() = AdmittedPickerRoster(
+        this, SessionOwnerSnapshot.Account("account-A", 1L),
+        listOf(UserProfile("owner", "Owner", "first", isOwner = true),
+            UserProfile("guest", "Guest", "second", pin = "sha256:" + "a".repeat(64))),
+        "guest", selectionPending = false, launchConfirmed = true,
+    )
+
+    @Test fun aChosenProfileKeepsOnlyItsOwnAcknowledgedPinEditAndUnchangedReopen() {
+        val account = SessionOwnerSnapshot.Account("account-A", 1L)
+        val runtime = Runtime()
+        fun access(pin: String?, change: (JSONObject) -> Unit = {}): NativePickerAccess {
+            val guest = runtime.profile("guest", false).put("pin", pin ?: JSONObject.NULL).also(change)
+            val state = JSONObject().put("activeProfileId", "guest")
+                .put("roster", JSONObject().put("profiles", JSONObject().put("guest", guest)))
+            return requireNotNull(NativePickerAccess.capture(VortxNativeOwner(scope, "guest", 4L), state))
+        }
+        val profile = UserProfile("guest", "Viewer", "sun")
+        val roster = AdmittedPickerRoster(Any(), account, listOf(profile), profile.id, false, true)
+        val first = "sha256:" + "a".repeat(64)
+        val second = "sha256:" + "b".repeat(64)
+        var selected = PickerLaunchSelection(account, profile.id, access(null))
+        for (pin in listOf(first, second, null)) {
+            val saved = access(pin)
+            assertNull(selected.renewed(account, profile.id, saved, roster, false, false, false))
+            assertNull(selected.renewed(account, profile.id, saved, null, false, false, false))
+            assertNull(selected.renewed(account, profile.id, saved, roster, false, true, true))
+            selected = requireNotNull(selected.renewed(account, profile.id, saved, roster, false, true, false))
+            val reopened = access(pin) { it.put("name", "Renamed") }
+            assertNotNull(selected.renewed(account, profile.id, reopened, null, false, false, false))
+            assertNull(selected.renewed(account.copy(generation = 2L), profile.id, reopened, null, false, false, false))
+            assertNull(selected.renewed(account, "owner", reopened, null, false, false, false))
+            assertNull(selected.renewed(account, profile.id, null, null, false, false, false))
+            // Returning to the same policy on the original mount cannot revive a withdrawn grant.
+            assertNull(selected.renewed(account, profile.id, reopened, roster, false, false, false))
+        }
+        for (change in listOf<(JSONObject) -> Unit>(
+            { it.getJSONObject("parental").put("kids", true) },
+            { it.getJSONObject("parental").put("maturityCeiling", 7) },
+            { it.put("locked", true) },
+            { it.put("account", JSONObject().put("kind", "pending_own")) },
+        )) {
+            assertNull(selected.renewed(account, profile.id, access(null, change), null, false, false, false))
+            assertNull(selected.renewed(account, profile.id, access(first, change), roster, false, true, false))
+        }
+    }
+
+    @Test fun sameChildMayUseApprovedMetadataAfterAnAccentChangeUntilTheAgeLimitChanges() = runBlocking {
+        val runtime = Runtime().apply { approvedMeta = "tt-fixture" }
+        val transport = Transport().apply {
+            fixture.getJSONObject("stream").getJSONArray("streams").put(JSONObject().put("url", "https://fixture.invalid/2.mp4"))
+        }
+        catalogFixture(transport, runtime = runtime, configure = {
+            it.selectSecondary()
+            it.secondary().getJSONObject("parental").put("kids", true)
+        }).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val episode = "tt-fixture:1:2"
+            val original = session.read()
+            val merge = JSONObject().put("type", "merge_native_sync").put("document", original.state.getJSONObject("nativeSync"))
+            repo.meta(MediaType.SERIES, "tt-fixture").getOrThrow()
+            runtime.receive = { it.secondary().getJSONObject("settings").put("accent", "ocean") }
+            session.dispatch(listOf(merge), notifyMutation = false)
+            assertNotEquals(original.owner, session.read().owner)
+            assertTrue(original.owner.sameViewer(session.read().owner))
+            assertTrue(repo.subtitles(MediaType.SERIES, episode).isSuccess)
+            assertTrue(repo.subtitles(MediaType.SERIES, "tt-unknown:1:2").isFailure)
+            transport.suppliesResource = { it.getJSONObject("request").getString("resource") != "meta" }
+            assertTrue(repo.streams(MediaType.SERIES, "tt-fixture", episode).getOrThrow().any { it.streams.isNotEmpty() })
+            runtime.receive = { it.secondary().getJSONObject("parental").put("maturityCeiling", 7) }
+            session.dispatch(listOf(merge), notifyMutation = false)
+            assertTrue(repo.subtitles(MediaType.SERIES, episode).isFailure)
+            assertTrue(repo.streams(MediaType.SERIES, "tt-fixture", episode).isFailure)
+        }
+    }
+
+    @Test fun changingOnlySecondaryAccessRetiresThePlayerAndOldCallbacksEvenAfterRestoration() = runBlocking {
+        val changes = listOf<(JSONObject) -> Unit>(
+            { it.put("pin", "sha256:" + "b".repeat(64)) }, { it.put("locked", true) },
+            { it.getJSONObject("parental").put("kids", true) },
+            { it.getJSONObject("parental").put("maturityCeiling", 12) },
+        )
+        for (change in changes) {
+            val runtime = Runtime()
+            val transport = Transport().apply {
+                fixture.getJSONObject("stream").getJSONArray("streams")
+                    .put(JSONObject().put("url", "https://fixture.invalid/episode.mp4"))
+            }
+            catalogFixture(transport, runtime = runtime, configure = { it.selectSecondary() }).use { session ->
+                val repo = NativeCatalogRepository { session }
+                val viewer = repo.continueWatchingOwner()
+                val episode = Episode("tt-fixture:1:2", "Episode", 1, 2)
+                val source = repo.streams(MediaType.SERIES, "tt-fixture", episode.id).getOrThrow()
+                    .flatMap { it.streams }.first { it.url != null }
+                val playable = repo.resolve(source, episode).getOrThrow()
+                val token = repo.beginPlaybackSession(playable.playbackContext, viewer).getOrThrow()
+                val original = session.read()
+                val roster = session.secondaryRoster()
+                assertTrue(roster.sameViewer(session, roster.account, roster.profiles, "guest"))
+                val epoch = requireNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+                val merge = JSONObject().put("type", "merge_native_sync").put("document", original.state.getJSONObject("nativeSync"))
+                runtime.receive = { change(it.secondary()) }
+                session.dispatch(listOf(merge), notifyMutation = false)
+                assertFalse(epoch.isActive)
+                assertFalse(session.acceptsMediaOwner(original.owner))
+                assertFalse(session.acceptsSelectionOwner(original.owner))
+                assertFalse(playable.selectionIsCurrent())
+                assertNotEquals(viewer, repo.continueWatchingOwner())
+                runtime.receive = {
+                    it.getJSONObject("roster").getJSONObject("profiles").put("guest", original.state.secondary())
+                }
+                session.dispatch(listOf(merge), notifyMutation = false)
+                assertEquals("guest", session.read().owner.profileID)
+                assertFalse(roster.sameViewer(session, roster.account, roster.profiles, "guest"))
+                assertFalse(epoch.isActive)
+                assertFalse(session.acceptsMediaOwner(original.owner))
+                assertFalse(playable.selectionIsCurrent())
+                assertTrue(repo.resolve(source, episode).isFailure)
+                assertTrue(repo.reportProgress(token, 7000, 12345).isFailure)
+                assertNull(runtime.progressProfile)
+            }
+        }
+    }
+
+    private suspend fun verifyPreparedEpisode(local: Boolean, secondary: Boolean = false) {
+        val runtime = Runtime()
+        val profile = if (secondary) "guest" else "owner"
         val requests = AtomicInteger()
         val transport = Transport().apply {
             observeRequest = { requests.incrementAndGet() }
@@ -1890,7 +2041,7 @@ class VortxNativeSessionTest {
             fixture.getJSONObject("meta").getJSONObject("meta").getJSONArray("videos")
                 .put(JSONObject().put("id", "tt-fixture:1:3").put("season", 1).put("episode", 3).put("title", "Next"))
         }
-        catalogFixture(transport).use { session ->
+        catalogFixture(transport, runtime = runtime, configure = { if (secondary) it.selectSecondary() }).use { session ->
             val repo = NativeCatalogRepository { session }
             val viewer = repo.continueWatchingOwner()
             val episode = Episode("tt-fixture:1:2", "Episode", 1, 2)
@@ -1898,11 +2049,15 @@ class VortxNativeSessionTest {
                 .flatMap { it.streams }.first { it.url != null }
             val playable = repo.resolve(source, episode).getOrThrow()
             val token = repo.beginPlaybackSession(playable.playbackContext, viewer).getOrThrow()
+            val epoch = requireNotNull(com.vortx.android.player.PlaybackOwnerEpoch.capture())
+            assertEquals(profile, playable.playbackContext?.owner?.profileId)
             val installation = requireNotNull(source.sourceInstallation)
             val original = session.read()
             val merge = JSONObject().put("type", "merge_native_sync").put("document", original.state.getJSONObject("nativeSync"))
             val preferences = original.state.getJSONObject("hostProfilePreferences")
-            preferences.put("owner", JSONObject().put("avatar", "new"))
+            preferences.put(profile, JSONObject().put("avatar", "new"))
+            val roster = if (secondary) session.secondaryRoster() else null
+            if (secondary) runtime.receive = { it.secondary().put("name", "Renamed") }
             fun editPreferences() {
                 if (local) session.dispatch(emptyList(), hostProfiles = preferences)
                 else session.dispatch(listOf(merge), hostProfiles = preferences, notifyMutation = false)
@@ -1913,6 +2068,9 @@ class VortxNativeSessionTest {
             assertTrue(session.retainsPlaybackOwner(original.owner))
             assertTrue(playable.providerIsCurrent())
             repo.reportProgress(token, 5000, 12345).getOrThrow()
+            assertTrue(epoch.isActive)
+            if (roster != null) assertTrue(roster.sameViewer(session, roster.account, roster.profiles, profile))
+            assertEquals(profile, runtime.progressProfile)
             assertEquals(5000L, repo.resolve(source, episode).getOrThrow().startPositionMs)
             val next = Episode("tt-fixture:1:3", "Next", 1, 3)
             val preparation = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt-fixture", next, installation))
@@ -1920,7 +2078,7 @@ class VortxNativeSessionTest {
             val warm = preparation.groups.flatMap { it.streams }.first { it.url != null }
             assertSame(installation, warm.sourceInstallation)
             val calls = requests.get()
-            preferences.getJSONObject("owner").put("avatar", "newer")
+            preferences.getJSONObject(profile).put("avatar", "newer")
                 .put("playback", JSONObject().put("subColor", "yellow").put("subtitleLang", "fr"))
             editPreferences()
             assertTrue(preparation.isCurrent())
@@ -1936,7 +2094,7 @@ class VortxNativeSessionTest {
             pending.updates().toList()
             assertTrue(pending.isCurrent())
             val prior = session.read().owner
-            preferences.getJSONObject("owner").put("playback", JSONObject().put("audioLang", "fr"))
+            preferences.getJSONObject(profile).put("playback", JSONObject().put("audioLang", "fr"))
             editPreferences()
 
             // A real change to selection retires pending links, never the same viewer's player.

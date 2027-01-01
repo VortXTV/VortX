@@ -21,6 +21,7 @@ internal class MpvMetadataLoadIdentity {
     private var uncertain = false
     private var clockUncertain = false
     private var readThrough = false
+    private var finalPacket = false
     private var discontinuity = false
     private var inputSeekRevision: Long? = null
 
@@ -93,7 +94,7 @@ internal class MpvMetadataLoadIdentity {
     // Correlate the same entry's native clock, declared duration and read cursor.
     // A demuxer cursor alone cannot establish completion of a truncated file.
     fun observeFileEnd(generation: Long, playing: () -> Long?, property: (String) -> String?) {
-        if (readThrough || discontinuity) return
+        if (discontinuity || readThrough && finalPacket) return
         val read = capture(generation, playing()) ?: return
         val size = property("file-size")?.toLongOrNull() ?: return
         val position = property("stream-pos")?.toLongOrNull() ?: return
@@ -110,21 +111,30 @@ internal class MpvMetadataLoadIdentity {
         val longerHeader = abs(duration - time) > MAX_END_SKEW || abs(duration - readAhead) > MAX_END_SKEW
         if (longerHeader || trailingIndex) {
             if (!MpvDemuxerCacheState.atEof(property("demuxer-cache-state"))) return
-            // A text or alternate audio track can outlast the selected picture and sound.
+            // The container can outlast the selected picture and sound.
             // The extra allowance is only for Next. Never promote this gap to a watched mark.
             val mediaEnd = if (longerHeader) {
                 val limit = episodeClosingWindowMs((duration * 1000).toLong()) / 1000.0
-                if (duration < 600.0 || duration - readAhead !in 0.0..(limit + 1.0)) return
-                val selectedEnd = selectedMediaEnd(property("track-list"), duration) ?: return
+                if (duration < 600.0 || duration - readAhead !in 0.0..(limit + MAX_TRACK_END_SKEW)) return
+                val selectedEnd = selectedMediaEnd(property("track-list"), duration, readAhead) ?: return
                 if (duration - selectedEnd !in 0.0..limit) return
                 selectedEnd
             } else duration
-            if (abs(mediaEnd - time) > MAX_END_SKEW || abs(mediaEnd - readAhead) > 1.0) return
+            if (abs(mediaEnd - time) > MAX_END_SKEW || abs(mediaEnd - readAhead) > MAX_TRACK_END_SKEW) return
         }
-        readThrough = accepts(read, generation, playing())
+        // mpv reports the offset of the last packet sent to a decoder. A whole
+        // file can finish a few bytes before its nominal size, especially MKV.
+        // Only accept a gap with an exhausted demuxer and the final media clock.
+        val atTail = position == size || (!trailingIndex && !longerHeader &&
+            abs(duration - readAhead) <= MAX_TRACK_END_SKEW &&
+            MpvDemuxerCacheState.atEof(property("demuxer-cache-state")))
+        if (accepts(read, generation, playing())) {
+            readThrough = true
+            finalPacket = atTail
+        }
     }
 
-    private fun selectedMediaEnd(raw: String?, duration: Double): Double? {
+    private fun selectedMediaEnd(raw: String?, duration: Double, readAhead: Double): Double? {
         if (raw == null || raw.length > 256 * 1024) return null
         val tracks = try { JSONArray(raw) } catch (_: JSONException) { return null }
         if (tracks.length() > 1024) return null
@@ -147,11 +157,18 @@ internal class MpvMetadataLoadIdentity {
                 }
             } else if ((type == "sub" || type == "audio") && track.opt("external") == false) {
                 val end = track.declaredEnd() ?: continue
-                if (abs(duration - end) <= 1.0) explained = true
+                if (abs(duration - end) <= MAX_TRACK_END_SKEW) explained = true
             }
         }
-        if (!explained) return null
-        return maxOf(video ?: return null, audio ?: 0.0)
+        val picture = video ?: return null
+        if (!explained) {
+            // A late subtitle's length need not reach the header. Without an explanation,
+            // require both selected tracks to agree with each other and the native read cursor.
+            val sound = audio ?: return null
+            if (abs(picture - sound) > MAX_TRACK_END_SKEW || abs(picture - readAhead) > MAX_TRACK_END_SKEW ||
+                abs(sound - readAhead) > MAX_TRACK_END_SKEW) return null
+        }
+        return maxOf(picture, audio ?: 0.0)
     }
 
     // MP4 reports seconds directly. Matroska commonly carries a per-track HH:MM:SS.nnnnnnnnn tag.
@@ -163,8 +180,9 @@ internal class MpvMetadataLoadIdentity {
         return (hours.toInt() * 3600 + minutes.toInt() * 60 + seconds.toDouble()).takeIf { it > 0.0 }
     }
 
-    fun readToEnd(generation: Long, revision: Long? = null) =
-        this.generation == generation && !uncertain && readThrough && inputSeekRevision == revision
+    fun readToEnd(generation: Long, revision: Long? = null, requireFinalPacket: Boolean = false) =
+        this.generation == generation && !uncertain && readThrough && inputSeekRevision == revision &&
+            (!requireFinalPacket || finalPacket)
 
     fun seek(revision: Long? = null) {
         if (loaded != null) {
@@ -216,6 +234,7 @@ internal class MpvMetadataLoadIdentity {
     companion object {
         private const val MAX_READ_AHEAD_SKEW = 2.0
         private const val MAX_END_SKEW = 3.0
+        private const val MAX_TRACK_END_SKEW = 1.0
         private val DURATION_TAG = Regex("""([0-9]{1,5}):([0-5][0-9]):([0-5][0-9](?:[.][0-9]{1,9})?)""")
         private val SUPPORTED_FORMATS = setOf("matroska", "mkv", "webm", "mov", "mp4", "avi")
     }

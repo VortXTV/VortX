@@ -1,5 +1,9 @@
 package com.vortx.android.downloads
 
+import com.vortx.android.home.localContinueWatchingAdmission
+import com.vortx.android.model.MediaType
+import com.vortx.android.model.MetaItem
+import com.vortx.android.model.Playable
 import com.vortx.android.model.DownloadRecord
 import com.vortx.android.model.DownloadState
 import com.vortx.android.model.PlaybackContext
@@ -34,6 +38,26 @@ class DownloadedSelectionTest {
         }
         val newTap = DownloadedSelection(token, owner, checkNotNull(access)) { access }
         assertNotNull(newTap.admit(target, record.id) { policy })
+    }
+
+    @Test fun onlyTheSameDownloadCanConfirmAnUpdatedPosition() = runBlocking {
+        val card = MetaItem("film", MediaType.MOVIE, "Film", resumeSeconds = 12.0, progress = .1f)
+        var row: MetaItem? = card
+        val admission = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), card,
+            row = { row }, viewer = { true })
+        val pressed = card.copy(continueWatchingAdmission = admission)
+        val file = Playable("file", "Saved", startPositionMs = 12_000)
+        val reads = mutableListOf<Long?>()
+        val delivered = currentDownloadedResume(pressed, { true }) { expected ->
+            reads += expected
+            row = card.copy(resumeSeconds = 90.0)
+            file.copy(startPositionMs = checkNotNull(expected))
+        }
+        assertEquals(listOf(12_000L, 90_000L), reads)
+        assertEquals(90_000L, delivered?.startPositionMs)
+        assertNull(currentDownloadedResume(pressed, { true }) { file })
+        assertNull(currentDownloadedResume(pressed, { false }) { error("Cancelled lookup") })
+        assertNull(currentDownloadedResume(pressed, { true }) { row = null; file })
     }
 
     @Test fun selectionCannotChangeWhilePolicyIsBeingRead() = runBlocking {

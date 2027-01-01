@@ -17,6 +17,16 @@ import java.util.Date
 class SettingsBackupInteropTest {
 
     @Test
+    fun appleSpeakerDelaysNeverMoveWithTheAccountOrAFile() {
+        val values = mapOf("vortx.outputDelay.v1.speaker" to 2,
+            "vortx.audio.savedPreset.viewer.sound.v1.vortx.outputDelay.v1.speaker" to -1)
+        values.keys.forEach { assertFalse(SettingsBackup.isSyncable(it)) }
+        assertTrue(SettingsBackup.plistSettingsFrom(values).isEmpty())
+        val received = SettingsBackup.settingsFromBlob(blobFromDomain(values + ("vortx.mergeHomeDiscover" to true)))!!
+        assertEquals(setOf("vortx.mergeHomeDiscover"), received.keys)
+    }
+
+    @Test
     fun preparedEpisodePicksStayOnThisDeviceLikeApple() {
         // Apple keeps the same per-profile key out of every backup and sync (deviceLocalKeyPrefixes).
         assertFalse(SettingsBackup.isSyncable("stremiox.preparedEpisodePick.profile-one"))

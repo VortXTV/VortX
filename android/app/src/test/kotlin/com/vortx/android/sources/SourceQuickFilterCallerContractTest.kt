@@ -179,7 +179,9 @@ class SourceQuickFilterCallerContractTest {
         val phone = read(main + "ui/VortXApp.kt")
         val tv = read(main + "ui/tv/TvApp.kt")
         listOf(phone, tv).forEach { shell ->
-            assertTrue(shell.contains("val detailSourceEpoch = \"\u0024debridOwnerEpoch:\u0024debridCredentialRevision:\u0024sourceSettingsRevision\""))
+            assertTrue(shell.contains("val detailDeliveryRevision = rememberDetailSourceRevision("))
+            assertTrue(shell.contains("debridCredentialRevision, playing?.isTrailer == false, detailGeneration, detailViewer,"))
+            assertTrue(shell.contains("val detailSourceEpoch = \"\u0024debridOwnerEpoch:\u0024detailDeliveryRevision:\u0024sourceSettingsRevision\""))
             assertTrue(shell.contains("rememberReplacingViewModelStoreOwner("))
             assertTrue(shell.contains("\u0024detailSourceEpoch"))
         }

@@ -1,5 +1,6 @@
 package com.vortx.android.engine
 
+import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
@@ -78,14 +79,42 @@ class EpisodeReleaseContinuityTest {
             val good = delivered(2, proxy)
             for (manual in listOf(null, pick)) {
                 assertEquals(listOf(good), select(from, good, manual = manual, reading = kids))
+                val link = requireNotNull(good.url).replace("media.invalid", "sgp1-2.media.invalid")
+                val moved = good.copy(url = link)
+                assertEquals(listOf(moved), select(from, moved, manual = manual, reading = kids))
+                for (bad in listOf(moved.copy(requestHeaders = mapOf("Referer" to "fixture")),
+                    moved.copy(url = link.replace("sgp1-2.media.invalid", "127.0.0.1")),
+                    moved.copy(url = link.replace("sgp1-2.media.invalid", "sgp1-2.media.invalid:8443")),
+                    moved.copy(url = link.replace("https:", "http:")),
+                    moved.copy(filename = moved.filename!!.replace("NTb", "Other")),
+                    moved.copy(sourceInstallation = SourceInstallation())))
+                    assertTrue(select(from, bad, manual = manual, reading = kids).isEmpty())
                 for (bad in listOf(good.copy(title = "NSFW"), good.copy(title = "[TB+] 1080p CAM"),
                     good.copy(title = "1080p"), good.copy(sourceInstallation = SourceInstallation()),
-                    good.copy(url = good.url!!.replace("media.invalid", "different.invalid")),
                     good.copy(bingeGroup = "another"), good.copy(filename = good.filename!!.replace("NTb", "Other"))))
                     assertTrue(select(from, bad, manual = manual, reading = kids).isEmpty())
             }
             assertEquals(listOf(from), select(good, from, manual = ManualEpisodeTarget(first) { true },
                 origin = next, selected = first, reading = kids))
+        }
+    }
+
+    @Test fun aChildKeepsTheSameInstallationAndTeamWhenOnlyTheGroupLanguageLabelChanges() {
+        val kids = prefs.copy(isKids = true)
+        val family = "addon.id|1080p|WEB-DL"
+        for (add in listOf(false, true)) for (manual in listOf(null, pick)) {
+            val origin = row(1, group = if (add) family else "$family|English")
+            val target = row(2, group = if (add) "$family|English" else family)
+            assertEquals(listOf(target), select(origin, target, reading = kids, manual = manual))
+            assertTrue(select(origin, target, reading = kids, manual = manual, prepare = true).isEmpty())
+            val relay = target.copy(url = target.url!!.replace("media.invalid", "other.invalid"))
+            assertEquals(listOf(relay), select(origin, relay, reading = kids, manual = manual))
+            for (bad in listOf(relay.copy(url = relay.url!!.replace("https:", "http:")),
+                relay.copy(url = relay.url!!.replace("other.invalid", "other.invalid:8443")),
+                target.copy(bingeGroup = "$family|German"), target.copy(description = "Lang: de"),
+                target.copy(title = "1080p NSFW"), target.copy(sourceInstallation = SourceInstallation()),
+                row(2, target.filename!!.replace("-NTb", "-Other"), group = target.bingeGroup!!)))
+                assertTrue(select(origin, bad, reading = kids, manual = manual).isEmpty())
         }
     }
 
@@ -156,6 +185,29 @@ class EpisodeReleaseContinuityTest {
             }
     }
 
+    @Test fun bracketedReleasesWithTheSameNamedEpisodeCanChangeTeamWithoutASourceTag() {
+        val before = first.copy(id = "series:4:5", season = 4, episode = 5)
+        val after = next.copy(id = "series:4:6", season = 4, episode = 6)
+        val show = detail.copy(name = "Dr. Stone", videos = listOf(before, after))
+        val group = "agg|1080p|WEB-DL|English"
+        fun file(n: Int, name: String) = row(n, name, key = name, group = group).copy(
+            url = "https://media.invalid/d/" + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20"))
+        val origin = file(5, "[SubsPlease] Dr. Stone S4 - 05 (1080p) [AB12CD34].mkv")
+        val other = file(6, "[Erai-raws] Dr. Stone S4 - 06 [1080p CR WEB-DL AVC AAC][MultiSub][0F0F1235].mkv")
+        val same = file(6, "[SubsPlease] Dr. Stone S4 - 06 (1080p) [AB12CD35].mkv")
+        for (manual in listOf(null, ManualEpisodeTarget(after) { true })) {
+            fun available(vararg rows: StreamSource) = select(origin, *rows, manual = manual, meta = show,
+                origin = before, selected = after)
+            assertEquals(listOf(other), available(other))
+            assertEquals(same, available(other, same).firstOrNull())
+            val name = requireNotNull(other.filename)
+            for (bad in listOf(other.copy(bingeGroup = "another"), other.copy(sourceInstallation = SourceInstallation()),
+                other.copy(filename = name.replace("1080p", "720p")),
+                other.copy(filename = name.replace("Stone", "Wrong")),
+                other.copy(filename = name.replace("06 ", "07 ")))) assertTrue(available(bad).isEmpty())
+        }
+    }
+
     @Test fun alternateTeamsCannotAlsoChangeTheSpokenLanguage() {
         val exact = row(2)
         for (word in listOf("FRENCH", "GERMAN", "ITALIAN", "HINDI", "SPANISH")) for (manual in listOf(null, pick)) {
@@ -169,6 +221,56 @@ class EpisodeReleaseContinuityTest {
                 watchPartyVideoId = first.id, mountIdentity = Any()), 1080, "en", 2L))
             assertFalse(proof.namedEpisode(row(2, alternate), next))
             assertTrue(proof.namedEpisode(other(exact.filename), next))
+        }
+    }
+
+    @Test fun translatedAudioFieldsCannotLetAnotherTeamChangeTheHeardLanguage() {
+        for (group in listOf("addon.id|1080p|WEB-DL", "addon.id|1080p|WEB-DL|English")) {
+            val from = row(1, group = group)
+            val same = row(2, group = group)
+            val other = row(2, same.filename!!.replace("-NTb", "-FLUX"), group = group)
+            for (manual in listOf(null, pick)) {
+                for (label in listOf("Sprache: de", "Lang: de", "Lang: it", "Langue: fr", "Idioma: es", "Lingua: it")) {
+                    val wrong = other.copy(description = label)
+                    assertTrue(label, select(from, wrong, manual = manual).isEmpty())
+                    val matching = same.copy(description = label)
+                    if (!group.endsWith("English"))
+                        assertEquals(label, listOf(matching), select(from, matching, manual = manual))
+                    assertTrue(select(from, matching, manual = manual, reading = prefs.copy(preferredAudioOnly = true)).isEmpty())
+                }
+                for (label in listOf("Sprache: en", "Lang: de / en", "Langue: en | Subtitles: fr", "Proxied: no")) {
+                    val offered = other.copy(description = label)
+                    assertEquals(label, listOf(offered), select(from, offered, manual = manual))
+                }
+            }
+        }
+    }
+
+    @Test fun aRepeatedGroupLabelOnlyLosesWeightWhenTheHeardTrackContradictsIt() {
+        val strict = prefs.copy(preferredAudioOnly = true)
+        for (manual in listOf(null, pick)) for (proxy in listOf(false, true)) {
+            fun member(n: Int, language: String, team: String = "NTb"): StreamSource {
+                val r = delivered(n, proxy, team)
+                return r.copy(bingeGroup = r.bingeGroup + "|" + language, filename = r.filename!!.replace("NTb", team),
+                    url = r.url!!.replace("NTb", team), nativePlaybackToken = team + language + n)
+            }
+            val from = member(1, "French")
+            val same = member(2, "French")
+            val other = member(2, "English", "FLUX")
+            val heard = member(2, "English").let { row ->
+                row.copy(url = row.url!!.replace("_NTb-", "_Eng-"), nativePlaybackToken = "English2")
+            }
+            fun first(vararg rows: StreamSource, source: StreamSource = from, reading: SourcePrefsSnapshot = prefs) =
+                select(source, *rows, manual = manual, reading = reading).firstOrNull()
+            assertEquals(same, first(other, same))
+            assertEquals(same, first(same, other))
+            assertEquals(heard, first(other, same, heard))
+            assertEquals(other, first(same, other, reading = strict))
+            assertTrue(first(same, reading = strict) == null)
+            val dub = same.copy(description = "Audio: French")
+            assertEquals(other, first(dub, other))
+            assertEquals(dub, first(dub))
+            assertEquals(other, first(same, other, source = member(1, "English")))
         }
     }
 
@@ -358,7 +460,9 @@ class EpisodeReleaseContinuityTest {
         }
         val original = row(1)
         val nextFile = row(2)
-        for (contradiction in listOf("Test Series UK S01", "Test Series S02", "Other S01E02", "Title: Other Show S01E02",
+        val pack = nextFile.copy(description = "Test Series S02\n" + nextFile.filename)
+        assertEquals(listOf(pack), select(original, pack))
+        for (contradiction in listOf("Test Series UK S01", "Test Series S02E02", "Other S01E02", "Title: Other Show S01E02",
             "Test Series S01E03", "Test Series UK (2019) S01", "Other Show S01E03 1080p WEB-DL", "Other Show S01 720p"))
             assertTrue(contradiction, select(original, nextFile.copy(description = "$contradiction\n" + nextFile.filename)).isEmpty())
         val translated = nextFile.copy(description = "Scissione S01\n" + nextFile.filename)
@@ -399,7 +503,7 @@ class EpisodeReleaseContinuityTest {
         assertTrue(missing.toString(), missing.isEmpty())
     }
 
-    @Test fun anInclusiveSeasonRangeOrListStillNeedsTheSelectedEpisodeInsideIt() {
+    @Test fun aDisplayedSeasonRangeOrListCannotContradictTheNumberedMember() {
         val missing = mutableSetOf<String>()
         for (season in 1..3) {
             val before = first.copy(id = "series:$season:1", season = season)
@@ -416,8 +520,9 @@ class EpisodeReleaseContinuityTest {
                     "Test Series S01-S03 COMPLETE", "Test Series S01 to S05", "Test Series S01 S02 S03",
                     "Test Series S01, S02, S03", "Test Series (Season 1 - 4)", "Seasons 1-4")) test(heading, true)
                 for (heading in listOf("Test Series S04-S06", "Test Series Season 4-9", "Test Series S04, S05",
-                    "Test Series S03-S01", "Test Series S01E03", "Test Series UK S01-S03")) test(heading, false)
-                test("Test Series S01, S03", season != 2)
+                    "Test Series S01, S03")) test(heading, true)
+                for (heading in listOf("Test Series S03-S01", "Test Series S01E03", "Test Series UK S01-S03",
+                    "Test Series UK S04-S06", "Test Series S04-S06 720p")) test(heading, false)
             }
         }
         assertTrue(missing.toString(), missing.isEmpty())
@@ -863,6 +968,7 @@ class EpisodeReleaseContinuityTest {
                 if ((result == listOf(offered)) != wanted) failures += label
             }
             for (line in listOf("Test Series S01 (Season 1)", "Test Series Season 1 Complete S01", "Season 1 (S01)",
+                "Test Series Season 2 (S02)", "Test Series S02 & S03", "Test Series S03~S04",
                 "Test Series S01 and S02", "Test Series S01 & S02 & S03", "Test Series S01~S03",
                 "Test Series (Apple TV+) S01", "Scissione S01", "Test Series MULTi S01", "Test Series iNTERNAL S01",
                 "Test Series The Complete Season 1", "Test Series S01 | Test.Series.S01.1080p.WEB-DL",
@@ -884,7 +990,7 @@ class EpisodeReleaseContinuityTest {
                 if (select(file(1), weak, clean, manual = manual, reading = reading).firstOrNull() != clean)
                     failures += "unfamiliar order $team"
             }
-            for (heading in listOf("Test Series Season 2 (S02)", "Test Series S02 & S03", "Test Series S03~S04",
+            for (heading in listOf("Test Series S02 & S03 720p", "Test Series UK S03~S04",
                 "Other Show S02E03", "Test Series S02E02", "Title: Other Show S01E02", "Test Series UK S01E02"))
                 expect(file(1), file(2).copy(description = heading), "wrong $heading", wanted = false)
         }
@@ -1054,6 +1160,60 @@ class EpisodeReleaseContinuityTest {
             }
         }
         assertTrue(missed.take(12).toString(), missed.isEmpty())
+    }
+
+    @Test fun aUsenetPostingMayUseSpacesForTheCodecAndChannelSeparators() {
+        val episode = DebridResolver.Episode(2, 7)
+        val release = "Show S02E07 1080p AMZN WEB-DL DDP5 1 H 264-NTb"
+        assertTrue(WatchedRelease.completeEpisodeRelease(release, episode))
+        for (other in listOf("S02E08", "S02E07 08", "S02E07 Part 2", "S02E07 sample", "S02E07E08"))
+            assertFalse(other, WatchedRelease.completeEpisodeRelease(release.replace("S02E07", other), episode))
+    }
+
+    @Test fun aPackHeadingCannotChangeAPositiveMemberIntoADifferentRelease() {
+        val meta = detail.copy(releaseInfo = "2008-2013")
+        val misses = mutableSetOf<String>()
+        fun accepts(heading: String, manual: ManualEpisodeTarget?): Boolean {
+            val named = row(2)
+            val candidate = named.copy(description = "$heading\n${named.filename}")
+            return select(row(1), candidate, manual = manual, meta = meta).firstOrNull() === candidate
+        }
+        for (manual in listOf(null, pick)) {
+            for (label in listOf("Test Series (2008-2013) S01-S05 1080p BluRay x265-TEAM",
+                "Test Series S01-S05 + Extras (1080p WEB-DL x265 Silence)",
+                "Test Series (TV Series) S01-S02 1080p WEB-DL",
+                "Test Series TV Series Seasons 1-2", "Test Series (An Alternate Title) S01-S02 1080p WEB-DL",
+                "Test Series The Complete Series", "Test Series S01-S05 1080p [Bloopers]",
+                "Test Series S01-S02 1080p WEB-DL x265-Other", "Test Series S01-S03 (Batch)")) {
+                if (!accepts(label, manual)) misses += label
+            }
+            for (label in listOf("Test Series S02-S05", "Test Series S02-S05 + Extras"))
+                if (!accepts(label, manual)) misses += label
+            for (label in listOf("Test Series (1999) S01-S02", "Test Series S01-S05 720p", "Test Series S01E03",
+                "Test Series S01-S05\nAudio: German\nTest Series S01E03")) {
+                if (accepts(label, manual)) misses += "wrong $label"
+            }
+        }
+        assertTrue(misses.joinToString(), misses.isEmpty())
+    }
+
+    @Test fun aSeasonPackCreditDoesNotVetoTheSelectedEpisodeFile() {
+        val from = row(1).copy(videoSize = 1_400_000_000L)
+        val clip = row(2, row(2).filename!!.replace(".1080p", ".Interview.1080p"), "clip")
+            .copy(videoSize = 150_000_000L)
+        val other = row(2, row(2).filename!!.replace("NTb", "FLUX"), "other")
+        for (manual in listOf(null, pick)) for (only in listOf(false, true)) {
+            val reading = prefs.copy(preferredAudioOnly = only)
+            fun first(heading: String) = select(from, other, clip, row(2).copy(description = heading,
+                videoSize = 1_400_000_000L), manual = manual, reading = reading).firstOrNull()?.filename
+            for (heading in listOf("Test Series S01 1080p WEB-DL x265-Ghost", "Test Series S02 1080p WEB-DL x265-Ghost",
+                "Test.Series.S01.1080p.ATVP.WEB-DL.DDP5.1.x265-Ghost"))
+                assertEquals(heading, row(2).filename, first(heading))
+            for (wrong in listOf("Other Series S01 1080p WEB-DL x265-Ghost",
+                "Test Series S02 720p WEB-DL x265-Ghost", "Test.Series.S01E02.1080p.WEB-DL.x265-Ghost",
+                "Test.Series.S01E03.1080p.WEB-DL.x265-NTb"))
+                assertNotEquals(wrong, row(2).filename, first(wrong))
+        }
     }
 
     @Test fun technicalCreditsIdentifyTeamsAndTheEpisodeTitleCanBeAHeading() {

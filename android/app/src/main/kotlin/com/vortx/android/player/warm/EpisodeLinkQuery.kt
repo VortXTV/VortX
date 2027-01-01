@@ -129,8 +129,11 @@ private val animeSeason = Regex(
     """(?i)(?:^|[ _])(?:s(?:eason[ _]+)?([0-9]{1,3})|([0-9]{1,3})(?:st|nd|rd|th)[ _]+season)[ _]+-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?""",
 )
 private val spacedNumber = Regex("""(?i)[ _]-[ _]+([0-9]{1,4})(?:v[0-9]{1,2})?(?![a-z0-9])""")
+private const val SIDE_EVENT =
+    """(?:(?:web|cast|stage|special|next episode) )?(?:talks?(?: show| event)?|events?|movie|oad|oav|radio(?: drama)?|menus?|specials?|creditless(?: opening| ending)?)"""
+internal val specialEvent = Regex("""(?i)$SIDE_EVENT(?: ?\d+)?""")
 private val clipBeforeNumber = Regex(
-    """(?i) - [\[(]?(?:$CLIP_WORDS|samples?|trailers?|previews?|featurettes?)[\]) -]*[0-9]{1,4}(?![a-z0-9])""",
+    """(?i) - [\[(]?(?:$CLIP_WORDS|$SIDE_EVENT|samples?|trailers?|previews?|featurettes?)[\]) -]*[0-9]{1,4}(?![a-z0-9])""",
 )
 private val longSeparators = Regex("""[ _]{2,}""")
 private val technicalNumber = Regex("""(?i)(?<![a-z0-9])(?:[hx]\.26[45]|(?:ddp?|e?ac3|aac|dts)?[257]\.[01](?:\.[24])?(?:ch)?)(?![a-z0-9])""")
@@ -244,10 +247,18 @@ private fun String.ordinalDisagrees(target: DebridResolver.Episode): Boolean {
     return if (compact) number / 100 != target.season || number % 100 != target.episode else number != target.episode
 }
 
+// A half-episode special is not its preceding episode. Keep numbered titles
+// such as "9" and "5 Days" and channel layouts such as "5.1" distinct.
+private val fractionalEpisode = Regex(
+    """(?i)(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]*ep?[ ._-]*[0-9]{1,4}|[0-9]{1,2}x[0-9]{1,3})\.5(?![0-9])""" +
+        """(?=[ ._-]*(?:[\[(]|$|(?:[0-9]{3,4}[pi]|4k|uhd|web|blu|bd|hdtv|hevc|[xh]\.?26[45]|av1|amzn|atvp|nf|dsnp|cr|mkv|mp4|webm)(?![a-z0-9])))""",
+)
+
 internal fun episodeFileClaim(name: String, target: DebridResolver.Episode): Boolean? {
     // A film may have a bracketed year or a sequel number. Do not turn a
     // failed fansub projection into a veto, but still check explicit coordinates.
     val film = target.season < 0 && target.episode < 0
+    if (!film && fractionalEpisode.containsMatchIn(name)) return false
     val projected = name.checkedNumberedLabel() ?: if (film) name else return false
     val leaf = projected.substringAfterLast('/').substringAfterLast('\\')
     val running = if (film) null else leaf.absoluteAnimeFile()

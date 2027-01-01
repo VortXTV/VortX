@@ -41,6 +41,8 @@ data class TrackPreferences(
     val preferSdh: Boolean = false,
     val followPlayingAudio: Boolean = false,
     val regional: RegionalTrackPreferences = RegionalTrackPreferences(),
+    /** One episode's opening request. It does not change the viewer's caption policy. */
+    @Transient internal val episodeAudio: com.vortx.android.player.PlaybackAudioIntent? = null,
 ) {
     enum class AudioRole { ANY, DESCRIPTION, HEARING_IMPAIRED }
 

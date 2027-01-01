@@ -417,23 +417,6 @@ internal class MpvEofDedupe<Owner : Any> {
     fun swallowsTerminal(isEof: Boolean, owner: Owner): Boolean = isEof && claimed == owner
 }
 
-/**
- * The two fields of mpv's `demuxer-cache-state` node, as mpv prints it, that the handoff reads: `eof`, and the
- * earliest `start` in `seekable-ranges`. mpv sends no top-level seekable start.
- */
-internal object MpvDemuxerCacheState {
-    private val eofField = Regex("\"eof\"\\s*:\\s*true")
-    private val seekableRanges = Regex("\"seekable-ranges\"\\s*:\\s*\\[([^\\]]*)]")
-    private val rangeStart = Regex("\"start\"\\s*:\\s*(-?\\d{1,12}(?:\\.\\d{1,12})?(?:[eE][+-]?\\d{1,3})?)")
-
-    fun atEof(cacheState: String?): Boolean = cacheState != null && eofField.containsMatchIn(cacheState)
-
-    fun seekableStart(cacheState: String?): Double? {
-        val ranges = cacheState?.let { seekableRanges.find(it)?.groupValues?.get(1) } ?: return null
-        return rangeStart.findAll(ranges).mapNotNull { it.groupValues[1].toDoubleOrNull() }.minOrNull()
-    }
-}
-
 internal object BingePrefetchLabel {
     /** A matched URL with a started prefetch and an open inside the ceiling is the reuse; slower is missed. */
     fun label(outcome: MpvPrefetchReplaceOutcome, openMs: Long?): BingeHandoffPrefetch = when (outcome) {

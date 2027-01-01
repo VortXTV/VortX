@@ -64,6 +64,31 @@ class EpisodePickAdmissionTest {
     private fun local(index: Int) = Playable("http://127.0.0.1:7654/$hash/$index", "1080p",
         viaStreamingServer = true, isTorrent = true)
 
+    @Test fun displayedCacheStampConfirmsOnlyTheCurrentInstalledServiceAndHash() {
+        val owner = com.vortx.android.debrid.DebridOwnerToken(com.vortx.android.debrid.DebridOwnerScope.SignedOutLocal, 1L)
+        val shown = row.copy(accountConfirmedCacheRevision = 3L)
+        for (provider in listOf(DebridService.TOR_BOX, DebridService.PREMIUMIZE, DebridService.ALL_DEBRID)) {
+            val evidence = DebridCacheEvidence(owner, 2L, mapOf(hash to provider), emptySet(), eventRevision = 3L)
+            val routes = EpisodeCloudRoutes {
+                TorrentRoutePlan(listOf(provider), emptyMap(), emptyList(), true, { null }, { planned })
+            }
+            assertTrue(routes.confirms(shown, evidence))
+            assertFalse(routes.confirms(row, evidence))
+            assertFalse(routes.confirms(shown.copy(nativePlaybackToken = null), evidence))
+            assertFalse(routes.confirms(shown.copy(infoHash = "b".repeat(40)), evidence))
+            assertFalse(routes.confirms(shown, evidence.copy(eventRevision = 4L)))
+            val another = evidence.copy(torrentServices = mapOf(hash to DebridService.REAL_DEBRID))
+            assertFalse(routes.confirms(shown, another))
+            assertTrue(routes.confirms(shown, another.copy(competing = mapOf(hash to setOf(provider, DebridService.REAL_DEBRID)))))
+            installed = false
+            assertFalse(routes.confirms(shown, evidence))
+            installed = true
+            planned = false
+            assertFalse(routes.confirms(shown, evidence))
+            planned = true
+        }
+    }
+
     @Test fun upNextReadsAnAlreadyCachedMemberOnlyOnItsCurrentInstalledRoute() {
         val cached = row.copy(title = "⚡ Cached 1080p").withDeclaredIndex(2)
         fun routes(service: DebridService) =

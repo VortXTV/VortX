@@ -13,7 +13,19 @@ internal fun nativePlaybackOwnerChanged(before: JSONObject, after: JSONObject): 
     val nextID = after.getString("activeProfileId")
     val previous = NativeAccountBinding.read(before, previousID)
     val next = NativeAccountBinding.read(after, nextID)
-    return previousID != nextID || !previous.matches(next)
+    if (previousID != nextID || !previous.matches(next)) return true
+    // The player epoch is revoked before either native checkpoint is installed. The
+    // same slot and binding can still receive a new lock, PIN or child policy.
+    fun profile(state: JSONObject) = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(previousID)
+    val old = profile(before)
+    val new = profile(after)
+    if (listOf("id", "owner", "deleted", "account", "pin", "locked").any {
+            !NativeHostPreferences.equal(old.opt(it), new.opt(it))
+        }) return true
+    val oldLimits = old.optJSONObject("parental")
+    val newLimits = new.optJSONObject("parental")
+    return if (oldLimits != null && newLimits != null) !equalExcept(oldLimits, newLimits, "familyEdit")
+        else !NativeHostPreferences.equal(old.opt("parental"), new.opt("parental"))
 }
 
 /** Cheap observation for an already displayed selection. All media still needs a live admission. */
@@ -106,11 +118,8 @@ internal fun nativePlaybackChange(
     val old = profile(before)
     val new = profile(after)
     fun differs(a: Any?, b: Any?) = !NativeHostPreferences.equal(a, b)
-    if (listOf("id", "owner", "deleted", "account", "pin").any { differs(old.opt(it), new.opt(it)) })
+    if (old.optJSONObject("parental") == null || new.optJSONObject("parental") == null)
         return NativePlaybackChange.VIEWER
-    val oldLimits = old.optJSONObject("parental") ?: return NativePlaybackChange.VIEWER
-    val newLimits = new.optJSONObject("parental") ?: return NativePlaybackChange.VIEWER
-    if (!equalExcept(oldLimits, newLimits, "familyEdit")) return NativePlaybackChange.VIEWER
 
     val profiles = after.optJSONObject("hostProfilePreferences")
     val bucket = when (old.optString("addons")) {

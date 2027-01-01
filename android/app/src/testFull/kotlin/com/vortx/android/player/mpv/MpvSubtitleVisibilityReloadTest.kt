@@ -20,7 +20,8 @@ import org.junit.Test
  */
 class MpvSubtitleVisibilityReloadTest {
     private val player = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
-    private val load = player.substringAfter("override fun load(playable: Playable) {")
+    private val load = player.substringAfter("override fun load(playable: Playable) = load(playable, null)", "")
+        .substringAfter("private fun load(playable: Playable, check: MpvEndCheck?) {", "")
         .substringBefore("private fun consumePendingResumeSeek()")
 
     @Test fun `a load never writes the primary subtitle visibility`() {
@@ -59,6 +60,24 @@ class MpvSubtitleVisibilityReloadTest {
         mpv.writes.clear()
         mpv.apply(mpvPrimarySubtitleWrites(mpv.sid, 3, visible = true))
         assertEquals("On after a reload never writes sid", listOf(listOf("sub-visibility", "yes")), mpv.writes)
+    }
+
+    @Test fun `the end recheck restores an external subtitle without undoing Off`() {
+        val mpv = FakeMpv()
+        val key = "addon:A"
+        val base = SubtitleMountBase.Original
+        MpvSubtitleMounts(SubtitleMountLedger()).mount(mpv, key, base, "/cache/a.srt", 10) { true }
+        mpv.apply(mpvPrimarySubtitleWrites(mpv.sid, null, visible = false))
+        mpv.loadfile(sameTracks = true)
+        mpv.writes.clear()
+        val mounts = MpvSubtitleMounts(SubtitleMountLedger())
+        fun reload() = mounts.mount(mpv, key, base, "/cache/a.srt", 10, visible = mpv.visibility != "no") { true }
+        assertEquals(MpvSubtitleMounts.Result.Mounted(11), reload())
+        assertEquals(MpvSubtitleMounts.Result.Reselected(11), reload())
+        assertFalse(mpv.writes.contains(listOf("sub-visibility", "yes")))
+        assertEquals("no", mpv.visibility)
+        assertEquals(11, mounts.reselect(mpv, key, base))
+        assertEquals("yes", mpv.visibility)
     }
 
     @Test fun `a new file starts visible when no Off is held`() {

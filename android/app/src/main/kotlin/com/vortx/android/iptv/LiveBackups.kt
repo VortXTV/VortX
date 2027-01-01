@@ -157,6 +157,18 @@ internal class LiveBackupIndex(rows: List<Catalog>, board: LiveStationBoard, ins
             }
         }
 
+        internal fun permitsTuning(visit: LiveChannelVisit, installed: List<InstalledAddon>): Boolean {
+            val channel = visit.station.channel
+            if (installed.none { it.transportUrl == channel.addonBase && LiveRecordRights.viewingInstallation(it) })
+                return false
+            val row = visit.board.data.firstOrNull { visit.station.belongsTo(it) && it.items.any { item -> item === visit.item } }
+                ?: return false
+            if (row.type?.lowercase() !in stationRows || visit.board.data.count { it.id == row.id } != 1 ||
+                row.items.singleOrNull { it.type.id == channel.type && it.id == channel.id } !== visit.item) return false
+            val manifest = installedGroups(installed)[row.id] ?: return false
+            return manifest.offers("meta", visit.item) && manifest.offers("stream", visit.item)
+        }
+
         internal fun installedGroups(installed: List<InstalledAddon>): Map<String, JSONObject> {
             val groups = mutableMapOf<String, JSONObject>()
             val duplicate = mutableSetOf<String>()

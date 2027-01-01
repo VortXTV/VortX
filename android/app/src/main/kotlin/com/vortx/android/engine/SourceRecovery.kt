@@ -21,6 +21,7 @@ internal class SourceRecovery private constructor(
     val order: Map<String, Int>,
     val targets: MutableMap<SourceFailure, Target>,
     var remainingBytes: Long,
+    val playing: Map<SourceInstallation, Target.Addon>,
 ) {
     sealed interface Target {
         class Addon(val leg: NativeProviderLeg, val installation: SourceInstallation) : Target
@@ -34,11 +35,13 @@ internal class SourceRecovery private constructor(
             viewer: PlaybackOwnerToken, detail: MetaDetail?, search: NzbSearch?, direct: NzbSourceAggregation,
             addons: List<VortxResourceAddon>, pages: List<VortxResourceSnapshot>,
             withheld: Set<String>, batch: VortxResourceProjection.SourceBatch,
+            rememberPlaying: Boolean = false,
             installation: (VortxResourceAddon) -> SourceInstallation,
         ): SourceRecovery? {
             val replies = pages.filter { it.request.resource == VortxResourceRequest.Resource.STREAM }
             val byAddon = replies.associateBy { it.sourceUrls.keys.singleOrNull() }
             val failed = linkedMapOf<SourceFailure, Target>()
+            val playing = mutableMapOf<SourceInstallation, Target.Addon>()
             for ((slot, addon) in addons.withIndex()) {
                 if (addon.id in withheld) continue
                 // An exception before a receipt leaves no page. An empty ready page is a successful lookup.
@@ -47,7 +50,13 @@ internal class SourceRecovery private constructor(
                 if (page != null) {
                     val answer = page.groups.singleOrNull() ?: continue
                     if (page.request != request || answer.addonId != addon.id ||
-                        page.sourceUrls[addon.id] != addon.transportUrl || answer.status !in setOf("error", "timeout") ||
+                        page.sourceUrls[addon.id] != addon.transportUrl) continue
+                    if (rememberPlaying && answer.status == "ready") {
+                        val installed = installation(addon)
+                        playing[installed] = Target.Addon(NativeProviderLeg(request, addon), installed)
+                        continue
+                    }
+                    if (answer.status !in setOf("error", "timeout") ||
                         answer.errorCode in setOf("unsupported_resource", "invalid_request", "invalid_source",
                             "response_budget_exceeded", "body_too_large")) continue
                 }
@@ -59,10 +68,10 @@ internal class SourceRecovery private constructor(
                 val position = direct.order.indexOf("nzbindexer:${failure.id}")
                 if (position >= 0) failed[SourceFailure(label(failure.name), position + 1, true)] = Target.Indexer(failure)
             }
-            if (failed.isEmpty()) return null
+            if (failed.isEmpty() && playing.isEmpty()) return null
             val order = (addons.map { it.transportUrl } + direct.order).withIndex().associate { it.value to it.index }
             val used = replies.sumOf { page -> page.groups.sumOf { if (it.status == "ready") it.contentBytes ?: 0L else 0L } }
-            return SourceRecovery(viewer, detail, search, order, failed, NATIVE_RESOURCE_RESULT_BYTES - used)
+            return SourceRecovery(viewer, detail, search, order, failed, NATIVE_RESOURCE_RESULT_BYTES - used, playing)
         }
 
         private val opaqueToken = Regex("[a-zA-Z0-9_-]{24}")
