@@ -1531,7 +1531,7 @@ enum StreamRanking {
         [stream.name, stream.description, stream.behaviorHints?.filename].contains { text in
             // "MULTi.SUBS" speaks of subtitles. It has to go before the word for them is taken out.
             let audio = (text ?? "").lowercased().replacingOccurrences(
-                of: #"(?<![a-z0-9])(?:multi|dual)[ ._-]*sub[a-z]*"#, with: " ", options: .regularExpression)
+                of: #"(?<![a-z0-9])(?:multi|dual)(?:[ ._-]*(?:lang(?:uages?)?|soft|e))?[ ._-]*(?:sub[a-z]*|srt)(?![a-z0-9])"#, with: " ", options: .regularExpression)
             return withoutSubtitleLabels(audio, pattern: episodeSubtitleLabelPattern).split(whereSeparator: \.isNewline)
                 .contains { boundedMatch(episodeAudioEvidence(String($0)), severalLanguages) }
         }

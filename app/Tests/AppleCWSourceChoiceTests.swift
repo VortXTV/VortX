@@ -220,6 +220,18 @@ enum AppleCWSourceChoiceTests {
             let bad = at("one", name, group: "a", size: 10 * giga)
             check(film(first, [bad, proper]) == proper && film(first, [proper, bad]) == proper, "the watched film before \(name)")
         }
+        // The first year is that of the film. A new edition of the old one can be from the year of the remake.
+        for (seen, old) in [("Example.2019.1080p.BluRay.x264-NTb.mkv", "Example.1992.Signature.Edition.2019.1080p.BluRay.x264-NTb.mkv"), ("Example.2018.1080p.BluRay.x264-NTb.mkv", "Example.1978.40th.Anniversary.2018.1080p.BluRay.x264-NTb.mkv"),
+                            ("Example.1992.1080p.BluRay.x264-NTb.mkv", "Example.2019.1080p.BluRay.x264-NTb.mkv")] {
+            let row = at("one", seen, group: "a"), other = at("one", old, group: "a"), good = at("one", seen.replacingOccurrences(of: "BluRay.x264-NTb", with: "WEB-DL.x264-FLUX"), group: "b")
+            check(film(row, [other, good]) == good && film(row, [other]) == nil, "the watched film before the one from another year: \(old)")
+        }
+        // A word for a clip in the title, or in the text of the watched row, says nothing about another such word.
+        let talk = at("one", "Interview.with.the.Example.1994.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga), talked = at("one", "Interview.with.the.Example.1994.1080p.WEB-DL.x264-FLUX.mkv", group: "b", size: 8 * giga)
+        for clip in ["Trailer", "Extras", "Featurette", "Deleted.Scenes", "Interviews"] {
+            let bad = at("one", "Interview.with.the.Example.1994.\(clip).1080p.BluRay.x264-NTb.mkv", group: "a", size: giga)
+            check(film(talk, [bad, talked], titled: "Interview with the Example") == talked && film(talk, [bad], titled: "Interview with the Example") == nil, "a clip of a film with such a title: \(clip)")
+        }
         let bare = at("one", "Example.mkv", group: "a", size: 10 * giga), nameless = at("one", "a8f3c1.mkv", group: "a", size: 10 * giga)
         check(film(first, [proper, bare]) == bare && film(first, [nameless]) == nameless, "a bare title is the film, and a name that says nothing plays last")
         let web = at("one", "Examples.Web.2006.1080p.BluRay.x264-NTb.mkv", group: "a"), remade = at("one", "Examples.Web.1973.1080p.BluRay.x264-NTb.mkv", group: "a"), charlotte = at("one", "Examples.Web.2006.1080p.WEB-DL.x264-FLUX.mkv", group: "b")
@@ -228,6 +240,7 @@ enum AppleCWSourceChoiceTests {
         func text(_ text: String, _ path: String) -> CoreStream { stream(["name": "[RD+] 1080p", "description": text, "url": "https://one.invalid/\(path)", "behaviorHints": ["bingeGroup": "a"]]) }
         check(film(text("Example (1999) + Extras (1080p BluRay x265)", "1"), [text("Example (1999) + Extras (1080p BluRay x265)", "2")]) != nil, "the same text with extras")
         check(film(text("Example (1999) (1080p BluRay x265)", "1"), [text("Example (1999) Extras (1080p BluRay x265)", "2")]) == nil, "extras that the watched row did not have")
+        check(film(text("Example (1999) + Extras (1080p BluRay x265)", "1"), [text("Example (1999) + Extras (1080p BluRay x265) Making of Example", "2")]) == nil, "a clip among the same extras")
 
         // The height, wherever it is written.
         for (label, name, text) in [("Addon 1080p", nil as String?, "Example S01E02 720p WEB-DL"), ("Addon 1080p", nil, "Example.S01E02.720p.WEB-DL.H.264-NTb"),
@@ -248,6 +261,29 @@ enum AppleCWSourceChoiceTests {
                 check(pick(seen, [huge]) == huge, "\(name): a larger file when nothing else is there")
                 let heard = at("one", "\(name).FRENCH.2160p.WEB-DL.H.265-FLUX.mkv", group: groups[2], label: "[RD+] 2160p"), own = at("one", "\(name).FRENCH.1080p.WEB-DL.H.264-NTb.mkv", group: groups[0])
                 check(pick(own, [equal, heard], "fr") == heard, "\(name): but the heard language before the height")
+                // The watched file names no language, so a label with one is no reason for a larger file or another kind.
+                for label in ["MULTi", "DUAL", "iTA.ENG"] {
+                    let huge = at("one", "\(name).\(label).2160p.UHD.BluRay.REMUX.H.265-FraMeSToR.mkv", group: groups[2], label: "[RD+] 2160p", size: 60 * giga)
+                    check(pick(seen, [huge, equal]) == equal && pick(seen, [equal, huge]) == equal, "\(name): the watched height before a larger \(label) file")
+                    check(pick(seen, [huge]) == huge, "\(name): the larger \(label) file when nothing else is there")
+                }
+                let better = at("one", "\(name).1080p.WEB-DL.DDP5.1.H.264-FLUX.mkv", group: groups[1], size: 2 * giga)
+                for label in ["MULTi.1080p.WEB.H264-FW", "1080p.WEBRip.Dual.Audio.ORG.x264-HD4u"] {
+                    let several = at("one", "\(name).\(label).mkv", group: groups[1], size: 2 * giga)
+                    check(pick(seen, [several, better]) == better && pick(seen, [better, several]) == better, "\(name): \(label) does not go before a better file without a label")
+                }
+                let bigger = at("one", "\(name).2160p.WEB-DL.H.265-NTb.mkv", group: groups[0], label: "[RD+] 2160p", size: 7 * giga)
+                check(pick(seen, [equal, bigger]) == bigger, "\(name): the watched team before another one, as everywhere")
+            }
+            // Some add-ons write the height only into their own text.
+            func told(_ text: String, _ path: String, _ file: String? = nil) -> CoreStream {
+                var hints: [String: Any] = ["bingeGroup": path]; hints["filename"] = file
+                return stream(["name": "[RD+] Addon \(text)", "description": "\(name) \(text)", "url": "https://one.invalid/\(path)", "behaviorHints": hints])
+            }
+            for file in [nil, "\(name).WEB-DL.x264-FLUX.mkv"] as [String?] {
+                let seen = told("1080p", "seen", "\(name).WEB-DL.x264-NTb.mkv"), equal = told("1080p", "equal", file), huge = told("4K BluRay REMUX", "huge", file)
+                check(pick(seen, [huge, equal]) == equal && pick(seen, [equal, huge]) == equal, "\(name): the watched height when only the text says it")
+                check(pick(seen, [huge]) == huge, "\(name): the larger one of that text when nothing else is there")
             }
             // A file that only says it has several languages goes on in one that names the heard one, or says the same.
             for (several, heard, named) in [("MULTi", "fr", "FRENCH"), ("DUAL", "ja", "JAPANESE"), ("MULTi", "fr", "TRUEFRENCH")] {
@@ -257,8 +293,10 @@ enum AppleCWSourceChoiceTests {
                 check(pick(seen, [plain, other], heard) == other && pick(seen, [other, plain], heard) == other, "\(name).\(several): or one with several languages too")
                 check(pick(telling, [plain, other], heard) == other, "\(name).\(named): goes on with several languages before one that says nothing")
                 check(pick(seen, [plain], heard) == plain, "\(name).\(several): the silent one when nothing else is there")
-                let subtitled = file("\(name).\(several).SUBS.1080p.WEB-DL.H.264-Tsundere.mkv", group: "a|w")
-                check(pick(telling, [subtitled, other], heard) == other, "\(name): several subtitles are no languages")
+                for words in ["SUBS", "ESubs", "Soft.Subs", "SRT", "Language.Subtitles"] {
+                    let subtitled = file("\(name).\(several).\(words).1080p.WEB-DL.H.264-Tsundere.mkv", group: "a|w")
+                    check(pick(telling, [subtitled, other], heard) == other && pick(telling, [other, subtitled], heard) == other, "\(name): several subtitles are no languages: \(words)")
+                }
             }
         }
         let unnamed = at("one", "Example.S01E02.WEB-DL.H.265-NTb.mkv", label: "[RD+]"), low = at("one", "Example.S01E02.480p.WEB-DL.H.264-NTb.mkv", label: "[RD+] 480p")

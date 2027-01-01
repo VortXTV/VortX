@@ -77,7 +77,8 @@ struct AppleCWSourceChoice: Sendable {
     private let watchedInOtherLanguage: Bool
     /// A copy takes over a file that is already on the screen, so it may not turn into something else there.
     private var isCopy = false
-    /// The watched file names the language that is heard. A copy that names it too then goes before any other.
+    /// The watched file names the language that is heard, or says that it has several. A copy that does so too then
+    /// goes before any other. Otherwise a label with several languages is no reason to prefer a file.
     private var keepsNamedLanguage = false
     // Reading the episode and the languages of every row of a long list takes seconds, so each answer is kept for the
     // whole press. An add-on that answers late only brings its own rows.
@@ -166,25 +167,17 @@ struct AppleCWSourceChoice: Sendable {
     private mutating func best(of rows: [Entry], pinned: Set<String>, waits: Bool) async -> CoreStream? {
         let largest = rows.map { $0.row.behaviorHints?.videoSize ?? 0 }.max() ?? 0
         let sortsLanguages = watched.language != nil && (keepsNamedLanguage || pin == nil && !SourcePreferences.reading.useAddonOrder)
-        // The watched team goes first in any case. After it a copy keeps the language it is named after.
-        let order: [(Step, Int)] = keepsNamedLanguage
-            ? [(.sameFile, 0)] + [[.teamInGroup, .team], [.release, .group, .any]].flatMap { (steps: [Step]) in
-                [2, 1, 0].flatMap { language in steps.map { ($0, language) } }
-            }
-            : Step.allCases.flatMap { step in step.languages.map { (step, $0) } }
+        let order = rounds
         for tier in Tier.allCases where !(tier == .pinned && pinned.isEmpty) && !(tier == .unsure && waits) {
             let rows = tier == .pinned ? rows.filter { pinned.contains($0.key) } : rows
             let wanted = tier == .unsure ? Standing.unsure : .sure
-            for (step, language) in order where language == 0 || sortsLanguages {
-                // A copy takes over on a line that carried the watched height, so a larger one waits in every step.
-                for atHeight in isCopy ? [true, false] : step.heights where !atHeight || floor > 0 {
-                    let rows = atHeight ? rows.filter { StreamRanking.episodeFile($0.row).height == floor } : rows
-                    let row = await first(in: rows, step, language: language) { choice, entry in
-                        choice.standing(of: entry.row, largest: largest) == wanted
-                            && (step == .sameFile || !choice.isForeign(entry.row))
-                    }
-                    if let row { return row }
+            for (step, language, atHeight) in order where (language == 0 || sortsLanguages) && (!atHeight || floor > 0) {
+                let rows = atHeight ? rows.filter { isAtFloor($0.row) } : rows
+                let row = await first(in: rows, step, language: language) { choice, entry in
+                    choice.standing(of: entry.row, largest: largest) == wanted
+                        && (step == .sameFile || !choice.isForeign(entry.row))
                 }
+                if let row { return row }
             }
             guard tier != .pinned, !waits else { continue }
             let foreign = rows.filter { permitsForeign($0.row) }
@@ -196,6 +189,33 @@ struct AppleCWSourceChoice: Sendable {
             }
         }
         return nil
+    }
+
+    /// What is looked for, in this order. A copy takes over on a line that carried the watched height, so a larger one
+    /// waits. The watched team goes first in any case. After it a copy keeps the language that the watched file names,
+    /// and when it names none the height counts more than a label.
+    private var rounds: [(step: Step, language: Int, atHeight: Bool)] {
+        typealias Round = (step: Step, language: Int, atHeight: Bool)
+        func each(_ step: Step, _ languages: [Int], _ heights: [Bool]) -> [Round] {
+            languages.flatMap { language in heights.map { (step, language, $0) } }
+        }
+        guard isCopy else { return Step.allCases.flatMap { each($0, $0.languages, $0.heights) } }
+        let both = [true, false], own: [Step] = [.teamInGroup, .team], others: [Step] = [.release, .group, .any]
+        if keepsNamedLanguage {
+            return each(.sameFile, [0], both) + [own, others].flatMap { steps in
+                [2, 1, 0].flatMap { language in steps.flatMap { each($0, [language], both) } }
+            }
+        }
+        return ([.sameFile, .ownServer] + own).flatMap { each($0, $0.languages, both) }
+            + both.flatMap { atHeight in others.flatMap { each($0, $0.languages, [atHeight]) } }
+    }
+
+    /// Whether a file has the watched height. For a copy the label tells when the file name says none.
+    private func isAtFloor(_ row: CoreStream) -> Bool {
+        let named = StreamRanking.episodeFile(row).height
+        guard isCopy, named == nil else { return named == floor }
+        let label = StreamRanking.knownResolution(StreamRanking.signature(row))
+        return (label == 4000 ? 2160 : label) == floor
     }
 
     /// The links that the list's winner came with, from the same add-on and group, best first.
@@ -324,7 +344,7 @@ struct AppleCWSourceChoice: Sendable {
         guard let heard = watched.language else { return 0 }
         return StreamRanking.episodeAudioPriority(row, desired: heard) > 0 ? 2
             : StreamRanking.advertisesAudio(row, language: heard) || StreamRanking.labelsEpisodeAudio(row, language: heard)
-                || isCopy && StreamRanking.labelsSeveralLanguages(row) ? 1 : 0
+                || keepsNamedLanguage && StreamRanking.labelsSeveralLanguages(row) ? 1 : 0
     }
 
     private func verdict(on row: CoreStream) -> Verdict {
@@ -381,17 +401,16 @@ struct AppleCWSourceChoice: Sendable {
     /// Whether a file is the watched film. An add-on can list another part, another film or a clip of the same team.
     private func standing(ofFilm row: CoreStream) -> Standing {
         func leaf(_ name: String?) -> String? { name?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) }
-        func isExtra(_ text: String) -> Bool { text.range(of: Self.filmExtra, options: .regularExpression) != nil }
         let own = leaf(watchedFile), name = leaf(row.behaviorHints?.filename), known = title.map(Self.titleWords) ?? []
         // Without a file name the add-on writes its own text, and then the one of the watched row counts as well.
         let text = name ?? [row.name, row.description].compactMap { $0 }.joined(separator: " ")
         let before = name != nil ? own : [own, saved?.sourceRow?.name, saved?.sourceRow?.description].compactMap { $0 }.joined(separator: " ")
-        if isExtra(text), !isExtra(before ?? ""), !isExtra(title ?? "") { return .wrong }
+        // "Interview with the Vampire" has such a word of its own, and its trailer has another one.
+        if !Self.clipWords(in: text).isSubset(of: Self.clipWords(in: "\(before ?? "") \(title ?? "")")) { return .wrong }
         guard let name, name.lowercased() != own?.lowercased() else { return .sure }
         let film = Self.film(name, known: known), played = own.map { Self.film($0, known: known) }
-        // A new edition names its own year next to that of the film, so one year in common is enough.
-        let years = played?.years ?? []
-        let isOtherYear = !film.years.isEmpty && !years.isEmpty && !film.years.contains { year in years.contains { abs(year - $0) <= 1 } }
+        // A new edition names its own year after that of the film, and a remake can be from that very year.
+        let isOtherYear = film.year.flatMap { year in played?.year.map { abs(year - $0) > 1 } } ?? false
         // The watched file can carry a translated title, so either one will do.
         if !isOtherYear, film.title == known || film.title == played?.title { return .sure }
         // Further words can be an edition. Without the title, which the watched file did have, it is another film. A name
@@ -401,18 +420,27 @@ struct AppleCWSourceChoice: Sendable {
         return isOther || ProfileStore.activeIsKids() ? .wrong : .unsure
     }
 
-    /// What stands before the first year or technical word, and every year before the technical words. Words of the
-    /// title are neither. Without any of them the whole name stands for the title, and `isTold` is false.
-    private static func film(_ name: String, known: Set<String>) -> (title: Set<String>, years: [Int], isTold: Bool) {
+    private static func clipWords(in text: String) -> Set<String> {
+        var words = Set<String>(), rest = text[...]
+        while let hit = rest.range(of: filmExtra, options: .regularExpression) {
+            words.insert(SourceTitleMatch.normalized(String(rest[hit])))
+            rest = rest[hit.upperBound...]
+        }
+        return words
+    }
+
+    /// What stands before the first year or technical word, and that year. Words of the title are neither. Without any
+    /// of them the whole name stands for the title, and `isTold` is false.
+    private static func film(_ name: String, known: Set<String>) -> (title: Set<String>, year: Int?, isTold: Bool) {
         let stem = name.replacingOccurrences(of: #"(?i)\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|wmv)$"#, with: "", options: .regularExpression)
         let words = SourceTitleMatch.normalized(stem).split(separator: " ").map(String.init)
         let tags = #"^(?:[0-9]{3,4}[pi]|4k|uhd|blu|bluray|web|webrip|webdl|hdtv|dvdrip|remux)$"#
         let end = words.firstIndex { !known.contains($0) && $0.range(of: tags, options: .regularExpression) != nil } ?? words.endIndex
-        let years = words[..<end].indices.filter {
+        let year = words[..<end].indices.first {
             $0 > 0 && words[$0].count == 4 && Int(words[$0]).map((1900...2099).contains) == true && !known.contains(words[$0])
         }
-        let cut = years.first ?? (end > 0 ? end : words.endIndex)
-        return (titleWords(words[..<cut].joined(separator: " ")), years.compactMap { Int(words[$0]) }, cut < words.endIndex)
+        let cut = year ?? (end > 0 ? end : words.endIndex)
+        return (titleWords(words[..<cut].joined(separator: " ")), year.flatMap { Int(words[$0]) }, cut < words.endIndex)
     }
 
     private static func titleWords(_ title: String) -> Set<String> {
@@ -482,7 +510,8 @@ extension AppleCWSourceChoice {
                 : AppleCWCard.minimumHeight(savedRank: label, chosenRank: nil, measuredHeight: file.height),
             pin: ended.pin)
         choice.isCopy = true
-        choice.keepsNamedLanguage = choice.language(of: ended.row) > 0
+        choice.keepsNamedLanguage = ended.language != nil
+            && (choice.language(of: ended.row) > 0 || StreamRanking.labelsSeveralLanguages(ended.row))
         let listed = groups.filter { PlaybackInstallation.token(for: $0.id, profile: ended.profile) == ended.installation }.map { group in
             CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
                 $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.mediaServerSelectionID == nil && opens($0)
