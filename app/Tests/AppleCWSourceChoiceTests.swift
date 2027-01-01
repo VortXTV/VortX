@@ -232,6 +232,13 @@ enum AppleCWSourceChoiceTests {
             let bad = at("one", "Interview.with.the.Example.1994.\(clip).1080p.BluRay.x264-NTb.mkv", group: "a", size: giga)
             check(film(talk, [bad, talked], titled: "Interview with the Example") == talked && film(talk, [bad], titled: "Interview with the Example") == nil, "a clip of a film with such a title: \(clip)")
         }
+        let chat = at("one", "The.Interview.2014.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga), chatted = at("one", "The.Interview.2014.1080p.WEB-DL.x264-FLUX.mkv", group: "b", size: 8 * giga)
+        for clip in ["Cast.Interview", "Interview", "Interviews", "Trailer"] {
+            let bad = at("one", "The.Interview.2014.\(clip).1080p.BluRay.x264-NTb.mkv", group: "a", size: giga / 2)
+            check(film(chat, [bad, chatted], titled: "The Interview") == chatted && film(chat, [bad], titled: "The Interview") == nil, "a clip that repeats the word of the title: \(clip)")
+        }
+        let again = at("one", "The.Interview.2014.PROPER.1080p.BluRay.x264-NTb.mkv", group: "a", size: 10 * giga)
+        check(film(chat, [chatted, again], titled: "The Interview") == again, "the film itself has the word once")
         let bare = at("one", "Example.mkv", group: "a", size: 10 * giga), nameless = at("one", "a8f3c1.mkv", group: "a", size: 10 * giga)
         check(film(first, [proper, bare]) == bare && film(first, [nameless]) == nameless, "a bare title is the film, and a name that says nothing plays last")
         let web = at("one", "Examples.Web.2006.1080p.BluRay.x264-NTb.mkv", group: "a"), remade = at("one", "Examples.Web.1973.1080p.BluRay.x264-NTb.mkv", group: "a"), charlotte = at("one", "Examples.Web.2006.1080p.WEB-DL.x264-FLUX.mkv", group: "b")
@@ -241,6 +248,43 @@ enum AppleCWSourceChoiceTests {
         check(film(text("Example (1999) + Extras (1080p BluRay x265)", "1"), [text("Example (1999) + Extras (1080p BluRay x265)", "2")]) != nil, "the same text with extras")
         check(film(text("Example (1999) (1080p BluRay x265)", "1"), [text("Example (1999) Extras (1080p BluRay x265)", "2")]) == nil, "extras that the watched row did not have")
         check(film(text("Example (1999) + Extras (1080p BluRay x265)", "1"), [text("Example (1999) + Extras (1080p BluRay x265) Making of Example", "2")]) == nil, "a clip among the same extras")
+        for (words, opens) in [("The Interview (2014) 1080p\nThe Interview BluRay x265", true), ("The Interview (2014) 1080p\nCast Interview of The Interview", false)] {
+            check((film(text("The Interview (2014) 1080p", "1"), [text(words, "2")], titled: "The Interview") != nil) == opens, "a text that names the film in two lines: \(opens)")
+        }
+
+        // The add-on's text tells the film where there is no file name.
+        let told = text("Example (1999) (1080p BluRay x265)", "1"), fine = text("Example (1999) (1080p WEB-DL x264)", "fine")
+        for (words, standing) in [("Different Movie (2019) (1080p BluRay x265)", 0), ("Example (2019) (1080p BluRay x265)", 0), ("Example (1999)\nExample.1987.1080p.BluRay.x264-NTb", 0),
+                                  ("Example 2 (1999) (1080p BluRay x265)", 1), ("BluRay x265\n10 GB", 1), ("Example (1998) 1080p", 2), ("Example\n1080p BluRay", 2), ("Seeds 1950\nExample (1999)", 2)] {
+            let row = text(words, "2")
+            check((film(told, [row]) != nil) == (standing > 0), "text \(words.debugDescription) alone: \(standing)")
+            if standing < 2 { check(film(told, [row, fine]) == fine && film(told, [fine, row]) == fine, "the watched film before text \(words.debugDescription)") }
+        }
+        check(film(text("BluRay x265", "1"), [text("WEB-DL x264", "2")]) != nil, "texts that never name the film")
+        check(film(told, [at("one", "Example.2019.1080p.BluRay.x264-NTb.mkv", group: "a")]) == nil && film(told, [at("one", "Example.1999.1080p.BluRay.x264-NTb.mkv", group: "a")]) != nil, "a file name against the text of the watched row")
+
+        // The same for an episode. Another show can have the same number.
+        for form in ["%@.S01E02.1080p.WEB-DL.H.264-NTb", "%@ S01E02 1080p WEB-DL", "%@ Season 1 Pack 1080p\n%@.S01E02.mkv\n2 GB"] {
+            func row(_ show: String, _ path: String) -> CoreStream { text(form.replacingOccurrences(of: "%@", with: show), path) }
+            let seen = row("Example", "1"), good = row("Example", "good"), bad = row("Different Show", "bad"), remake = row("Example 1987", "remake")
+            check(series(seen, [bad, good]) == good && series(seen, [good, bad]) == good, "the watched show before another one: \(form.debugDescription)")
+            check(series(seen, [bad]) == nil, "never another show, also when only the text says it: \(form.debugDescription)")
+            check(series(row("Example 2020", "1"), [remake]) == nil && series(row("Example 2020", "1"), [row("Example 2020", "2")]) != nil, "nor the one from another year: \(form.debugDescription)")
+            let translated = row("Das Beispiel", "1")
+            check(series(translated, [row("Das Beispiel", "2")]) != nil && series(translated, [good]) == good, "a translated name goes on: \(form.debugDescription)")
+            check(series(seen, [at("one", "Different.Show.S01E02.1080p.WEB-DL.H.264-NTb.mkv")]) == nil, "a file name of another show: \(form.debugDescription)")
+        }
+        check(series(text("1080p WEB-DL", "1"), [text("1080p WEB-DL x265", "2")]) != nil, "texts that never name the show")
+        check(series(text("Example.S01E02.1080p.WEB-DL.H.264-NTb", "1"), [text("1080p WEB-DL x265", "2")]) != nil, "a text that says nothing is no other show")
+
+        // A short name of a service that is not known otherwise. Nobody says that the service already has the file.
+        func held(_ label: String, _ path: String, _ team: String = "FLUX") -> CoreStream { at(path, "Example.2020.1080p.WEB-DL.x264-\(team).mkv", group: "a", label: label) }
+        for team in ["FLUX", "NTb"] {
+            check(film(held("1080p", "one", "NTb"), [held("TB 1080p", "two", team)]) == nil, "another service behind a plain label: \(team)")
+            check(film(held("1080p", "one", "NTb"), [held("1080p", "two", team)]) != nil && film(held("TB 1080p", "one", "NTb"), [held("TB 1080p", "two", team)]) != nil, "the same kind of label: \(team)")
+            check(film(held("RD 1080p", "one", "NTb"), [held("TB 1080p", "two", team)]) == nil, "two such services: \(team)")
+        }
+        check(film(held("1080p", "one", "NTb"), [held("TB+ 1080p", "two"), held("⚡ TB 1080p", "three")]) != nil, "its own mark says that it is there")
 
         // The height, wherever it is written.
         for (label, name, text) in [("Addon 1080p", nil as String?, "Example S01E02 720p WEB-DL"), ("Addon 1080p", nil, "Example.S01E02.720p.WEB-DL.H.264-NTb"),

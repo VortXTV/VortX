@@ -70,7 +70,9 @@ struct AppleCWSourceChoice: Sendable {
     private let namedLikeClip: Bool
     private let show: String?
     private let title: String?
-    private let watchedWords: [String]?
+    private var watchedWords: [String]?
+    /// The name of the watched episode. Only a copy takes it from the add-on's text when there is no file name.
+    private var watchedName: String?
     private let saved: LastStreamStore.Entry?
     private let viewerLanguages: [String]
     /// The watched file is labelled with another language than the viewer's own, or nothing is known of its name.
@@ -103,6 +105,7 @@ struct AppleCWSourceChoice: Sendable {
         }
         title = watched.titles.first
         show = episode == nil ? nil : watched.titles.first
+        watchedName = saved?.sourceRow?.filename
         watchedWords = CWPlayedRelease.seriesWords(in: saved?.sourceRow?.filename)
         self.saved = saved
         let languages = TrackPreferences.current.audioLanguages
@@ -378,20 +381,28 @@ struct AppleCWSourceChoice: Sendable {
     /// Whether the file is named like the show or like the file that was watched. Another show, or a remake from another
     /// year, can come from the same team with the same episode number. A name without a label for the episode says nothing.
     private func namesShow(_ row: CoreStream) -> Bool {
-        guard let show, let words = CWPlayedRelease.seriesWords(in: row.behaviorHints?.filename),
+        let name = isCopy ? Self.episodeName(row) : row.behaviorHints?.filename
+        guard let show, let words = CWPlayedRelease.seriesWords(in: name),
               words != watchedWords, !isSameFile(row) else { return true }
         var text = LastStreamStore.Entry.SourceRow(row)
         text.name = nil
-        text.description = nil
+        text.description = row.behaviorHints?.filename == nil ? name : nil
         return text.stream(["url": "https://name.invalid/"]).map {
-            StreamRanking.perFileSeries($0, title: show, required: false, watchedYear: CWInstalledSource.seriesYear(watchedFile))
+            StreamRanking.perFileSeries($0, title: show, required: false, watchedYear: CWInstalledSource.seriesYear(watchedName))
         } != false || CWInstalledSource.spellsSeries(row, as: saved, installation: "")
+    }
+
+    /// The file name, or the last line of the add-on's text that carries an episode number. A pack is named before its file.
+    private static func episodeName(_ row: CoreStream) -> String? {
+        row.behaviorHints?.filename ?? [row.name, row.description].compactMap { $0 }
+            .flatMap { $0.split(whereSeparator: \.isNewline).map(String.init) }
+            .last { CWPlayedRelease.seriesWords(in: $0) != nil }
     }
 
     /// Whether the watched file is named after the catalogue's title. Then a file with another name is another show.
     private var watchedSpellsShow: Bool {
         guard let show, watchedWords != nil, let row = saved?.sourceRow?.stream(["url": "https://name.invalid/"]) else { return false }
-        return StreamRanking.perFileSeries(row, title: show, required: true, watchedYear: CWInstalledSource.seriesYear(watchedFile))
+        return StreamRanking.perFileSeries(row, title: show, required: true, watchedYear: CWInstalledSource.seriesYear(watchedName))
     }
 
     /// Words of a clip that comes with a film, unless the film or the watched file is called that.
@@ -403,12 +414,17 @@ struct AppleCWSourceChoice: Sendable {
         func leaf(_ name: String?) -> String? { name?.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) }
         let own = leaf(watchedFile), name = leaf(row.behaviorHints?.filename), known = title.map(Self.titleWords) ?? []
         // Without a file name the add-on writes its own text, and then the one of the watched row counts as well.
-        let text = name ?? [row.name, row.description].compactMap { $0 }.joined(separator: " ")
-        let before = name != nil ? own : [own, saved?.sourceRow?.name, saved?.sourceRow?.description].compactMap { $0 }.joined(separator: " ")
-        // "Interview with the Vampire" has such a word of its own, and its trailer has another one.
-        if !Self.clipWords(in: text).isSubset(of: Self.clipWords(in: "\(before ?? "") \(title ?? "")")) { return .wrong }
-        guard let name, name.lowercased() != own?.lowercased() else { return .sure }
-        let film = Self.film(name, known: known), played = own.map { Self.film($0, known: known) }
+        let text = name.map { [$0] } ?? [row.name, row.description].compactMap { $0 }
+        let before = name != nil ? [own] : [own, saved?.sourceRow?.name, saved?.sourceRow?.description]
+        // "The Interview" has such a word of its own. Its trailer has another one, and a talk with the cast has it twice.
+        let usual = Self.clipWords(in: (before + [title]).compactMap { $0 })
+        if Self.clipWords(in: text).contains(where: { $0.value > usual[$0.key, default: 0] }) { return .wrong }
+        if let name, name.lowercased() == own?.lowercased() { return .sure }
+        let played = Self.film(own, [saved?.sourceRow?.name, saved?.sourceRow?.description], known: known)
+        guard let film = Self.film(name, [row.name, row.description], known: known) else {
+            // Nothing tells which film this is. That is usual where the watched row did not say it either.
+            return played == nil ? .sure : ProfileStore.activeIsKids() ? .wrong : .unsure
+        }
         // A new edition names its own year after that of the film, and a remake can be from that very year.
         let isOtherYear = film.year.flatMap { year in played?.year.map { abs(year - $0) > 1 } } ?? false
         // The watched file can carry a translated title, so either one will do.
@@ -420,18 +436,32 @@ struct AppleCWSourceChoice: Sendable {
         return isOther || ProfileStore.activeIsKids() ? .wrong : .unsure
     }
 
-    private static func clipWords(in text: String) -> Set<String> {
-        var words = Set<String>(), rest = text[...]
-        while let hit = rest.range(of: filmExtra, options: .regularExpression) {
-            words.insert(SourceTitleMatch.normalized(String(rest[hit])))
-            rest = rest[hit.upperBound...]
+    /// How often each such word stands in one line at most. Another line can name the film once more.
+    private static func clipWords(in texts: [String]) -> [String: Int] {
+        texts.flatMap { $0.split(whereSeparator: \.isNewline) }.reduce(into: [:]) { most, line in
+            var words: [String: Int] = [:], rest = line
+            while let hit = rest.range(of: filmExtra, options: .regularExpression) {
+                words[SourceTitleMatch.normalized(String(rest[hit])), default: 0] += 1
+                rest = rest[hit.upperBound...]
+            }
+            most.merge(words, uniquingKeysWith: max)
         }
-        return words
+    }
+
+    private typealias Film = (title: Set<String>, year: Int?, isTold: Bool, isRelease: Bool)
+
+    /// The film that a file is named after. Without a file name it is the line of the add-on's text that has the title
+    /// and tells the most, or one that reads like the name of a release.
+    private static func film(_ name: String?, _ texts: [String?], known: Set<String>) -> Film? {
+        if let name { return film(name, known: known) }
+        let lines = texts.compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }.map { film(String($0), known: known) }
+        let named = lines.filter { $0.title.isSuperset(of: known) }
+        return named.first(where: \.isRelease) ?? named.first { $0.year != nil } ?? named.first ?? lines.first(where: \.isRelease)
     }
 
     /// What stands before the first year or technical word, and that year. Words of the title are neither. Without any
-    /// of them the whole name stands for the title, and `isTold` is false.
-    private static func film(_ name: String, known: Set<String>) -> (title: Set<String>, year: Int?, isTold: Bool) {
+    /// of them the whole name stands for the title, and `isTold` is false. The name of a release has both of them.
+    private static func film(_ name: String, known: Set<String>) -> Film {
         let stem = name.replacingOccurrences(of: #"(?i)\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|wmv)$"#, with: "", options: .regularExpression)
         let words = SourceTitleMatch.normalized(stem).split(separator: " ").map(String.init)
         let tags = #"^(?:[0-9]{3,4}[pi]|4k|uhd|blu|bluray|web|webrip|webdl|hdtv|dvdrip|remux)$"#
@@ -440,7 +470,8 @@ struct AppleCWSourceChoice: Sendable {
             $0 > 0 && words[$0].count == 4 && Int(words[$0]).map((1900...2099).contains) == true && !known.contains(words[$0])
         }
         let cut = year ?? (end > 0 ? end : words.endIndex)
-        return (titleWords(words[..<cut].joined(separator: " ")), year.flatMap { Int(words[$0]) }, cut < words.endIndex)
+        return (titleWords(words[..<cut].joined(separator: " ")), year.flatMap { Int(words[$0]) }, cut < words.endIndex,
+                year != nil && end < words.endIndex)
     }
 
     private static func titleWords(_ title: String) -> Set<String> {
@@ -510,6 +541,8 @@ extension AppleCWSourceChoice {
                 : AppleCWCard.minimumHeight(savedRank: label, chosenRank: nil, measuredHeight: file.height),
             pin: ended.pin)
         choice.isCopy = true
+        choice.watchedName = episodeName(ended.row)
+        choice.watchedWords = CWPlayedRelease.seriesWords(in: choice.watchedName)
         choice.keepsNamedLanguage = ended.language != nil
             && (choice.language(of: ended.row) > 0 || StreamRanking.labelsSeveralLanguages(ended.row))
         let listed = groups.filter { PlaybackInstallation.token(for: $0.id, profile: ended.profile) == ended.installation }.map { group in
@@ -524,16 +557,17 @@ extension AppleCWSourceChoice {
         return (row, base)
     }
 
-    /// Whether a label begins with the short name of a service in a spelling that is not known otherwise, as in "TB 1080p".
-    nonisolated private static func startsWithService(_ row: CoreStream) -> Bool {
-        row.name?.range(of: #"^[^\p{L}\p{N}]*(?:RD|AD|PM|TB|TRB|DL|OC|ED|PP|PKP)(?![\p{L}\p{N}])"#, options: .regularExpression) != nil
+    /// The short name of a service that a label begins with, in a spelling that is not known otherwise, as in "TB 1080p".
+    nonisolated private static func shortService(of row: CoreStream) -> String? {
+        let start = #"^[^\p{L}\p{N}]*(?:RD|AD|PM|TB|TRB|DL|OC|ED|PP|PKP)(?![\p{L}\p{N}])"#
+        return row.name.flatMap { name in name.range(of: start, options: .regularExpression).map { name[$0].filter(\.isLetter) } }
     }
 
     /// The rows that may take over. Reading a long list takes a moment, so it happens away from the main actor.
     nonisolated private func copies(of ended: CoreStream, in groups: [CoreStreamSourceGroup], isKids: Bool) async -> [CoreStreamSourceGroup] {
         let host = ended.url.flatMap(URL.init(string:))?.host
         return groups.map { group in
-            let service = StreamRanking.perFileService(ended, addon: group.addon)
+            let service = StreamRanking.perFileService(ended, addon: group.addon), short = Self.shortService(of: ended)
             return .init(id: group.id, addon: group.addon, streams: group.streams.filter { row in
                 let isSame = isSameFile(row), isMarked = StreamRanking.advertisesCache(StreamRanking.signature(row))
                 // A row can say two heights, and then the lower one is the picture as often as not.
@@ -544,8 +578,10 @@ extension AppleCWSourceChoice {
                 // Another service may not hold the file yet. Only its own mark says that it opens without adding anything.
                 guard !isMarked else { return true }
                 let other = StreamRanking.perFileService(row, addon: group.addon)
-                // A file of the watched team that names no service at all is no other service.
-                return other == service || other == .unlabelled && (isSame || isTeam(row)) && !Self.startsWithService(row)
+                guard other == .unlabelled else { return other == service }
+                // A file that names no service at all is no other service, at least for the watched team.
+                let name = Self.shortService(of: row)
+                return service == .unlabelled ? name == nil || name == short : name == nil && (isSame || isTeam(row))
             })
         }
     }
