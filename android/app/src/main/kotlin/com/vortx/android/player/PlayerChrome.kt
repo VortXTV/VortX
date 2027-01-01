@@ -267,6 +267,7 @@ internal fun PlayerChrome(
     onSelectAudioOutputMode: (AudioOutputMode) -> Unit,
     sessionAudioPreset: SessionAudioPresetState = SessionAudioPresetState(),
     savedSoundPreset: SavedSoundPreset? = null,
+    savedOutputDelay: SavedOutputDelay? = null,
     soundRules: SoundRules = SoundRules(),
     nightSession: NightSoundSession? = null,
     onResumeNightSchedule: () -> Unit = {},
@@ -617,7 +618,7 @@ internal fun PlayerChrome(
         if (captions) {
             TrackSelector.preferredCaption(available, effective)?.let { onSelectSubtitle(it.id) }
         } else {
-            TrackSelector.select(state.audioTracks, available, effective).audioId?.let(onSelectAudio)
+            TrackSelector.preferredAudioId(state.audioTracks, effective)?.let(onSelectAudio)
         }
     }
     fun selectManualAudioTrack(track: PlayerTrack) {
@@ -634,9 +635,8 @@ internal fun PlayerChrome(
         trackPrefs = next
         if (playable.privateSession == null) trackStore.save(next)
         val (effective, linked) = next.forTitle(playable, trackStore.matchAudioSub, state.audioTracks)
-        val subtitleId = TrackSelector.select(state.audioTracks, state.subtitleTracks.filterNot { it.id == secondarySubtitleId },
-            effective, linked).subtitleId
-        onSelectSubtitle(subtitleId?.takeIf { it >= 0 })
+        val available = state.subtitleTracks.filterNot { it.id == secondarySubtitleId }
+        onSelectSubtitle(TrackSelector.subtitlePolicyId(state.audioTracks, available, effective, linked))
     }
 
     Box(modifier = modifier.playerSheetBackKeys(page.takeIf { openSheet != ControlSheet.NONE })) {
@@ -1487,6 +1487,7 @@ internal fun PlayerChrome(
                     available = audioDelayAvailable,
                     facts = soundFacts,
                     delaySeconds = audioDelaySeconds,
+                    savedDelay = savedOutputDelay,
                     outputAvailable = audioOutputModeAvailable,
                     outputMode = audioOutputMode,
                     onAdjust = onAdjustAudioDelay,
@@ -2851,6 +2852,7 @@ private fun audioSyncOptions(
     available: Boolean,
     facts: SoundPanelFacts,
     delaySeconds: Double,
+    savedDelay: SavedOutputDelay?,
     outputAvailable: Boolean,
     outputMode: AudioOutputMode,
     onAdjust: (Double) -> Unit,
@@ -2864,6 +2866,24 @@ private fun audioSyncOptions(
         add(SheetOption("Later  +0.1s", false, detail = now, dismissOnPick = false) { onAdjust(0.1) })
         if (delaySeconds != 0.0) {
             add(SheetOption("Reset sync", false, dismissOnPick = false) { onAdjust(-delaySeconds) })
+        }
+        if (savedDelay != null) {
+            val tv = LocalPlayerChromeIsTv.current
+            val shown = savedDelay.shown
+            val output = stringResource(if (shown.output?.key == "speaker") R.string.playback_info_speakers
+                else R.string.player_delay_bluetooth)
+            val note = stringResource(R.string.player_delay_output_detail, output)
+            for (shared in listOf(false, true)) {
+                val scope = stringResource(if (shared) R.string.player_delay_all else R.string.player_delay_mine)
+                val saved = if (shared) shown.saved.shared else shown.saved.personal
+                if (shown.savableMs != null) add(SheetOption(
+                    stringResource(R.string.player_delay_save, formatDelay(shown.seconds), scope), false,
+                    detail = note, enabled = shown.savableMs != saved, dismissOnPick = tv,
+                    onPick = { savedDelay.save(shared) }))
+                if (saved != null) add(SheetOption(
+                    stringResource(R.string.player_delay_forget, formatDelay(saved / 1000.0), scope), false,
+                    dismissOnPick = tv, onPick = { savedDelay.clear(shared) }))
+            }
         }
     } else {
         add(

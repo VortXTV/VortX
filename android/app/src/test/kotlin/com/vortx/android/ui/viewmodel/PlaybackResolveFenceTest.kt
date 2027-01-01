@@ -465,8 +465,8 @@ class PlaybackResolveFenceTest {
             .find(body)?.range?.first ?: -1
         val launch = body.indexOf("playbackResolveJob = viewModelScope.launch")
         val publisher = detailViewModelSource()
-            .substringAfter("private fun publishPlaybackResolve(lease: PlaybackResolveFence.Lease, state: Playback, source: StreamSource? = null): Boolean")
-            .substringBefore("/// Re-find sources")
+            .substringAfter("private fun publishPlaybackResolve(lease: PlaybackResolveFence.Lease, state: Playback,", "")
+            .substringBefore("\n    }\n")
         val publicationGuard = publisher.indexOf("if (!canPublishPlaybackResolve(lease)) {")
         val publication = publisher.indexOf("_playback.value = if (state is Playback.Ready)")
         val finish = publisher.indexOf("playbackResolveFence.finish(lease)")

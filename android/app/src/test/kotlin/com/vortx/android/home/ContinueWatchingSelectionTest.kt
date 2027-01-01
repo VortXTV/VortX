@@ -139,6 +139,51 @@ class ContinueWatchingSelectionTest {
         assertFalse(next.isCurrent())
     }
 
+    @Test fun homeRepublishDuringResumeKeepsOnlyThePressedCardAndOriginalProfileAccess() {
+        val before = UserProfile(id = viewer.profileId, name = "Alex", avatar = "moon", isOwner = true)
+        val original = ContinueWatchingPermit(viewer, viewer.profileId, "signed-in:account", ContinueWatchingSelection(), null)
+        val card = upNext.copy(preferredEpisode = PreferredEpisode(1, 1, "series:1:1"), resumeSeconds = 42.0)
+        val epoch = checkNotNull(PlaybackOwnerEpoch.capture())
+        val owner = com.vortx.android.model.PlaybackContext.Owner(viewer.profileId, true)
+        for (edit in listOf("pin", "kids", "other", "picker", "owner")) {
+            var current = original
+            var token = "old"
+            var rail: MetaItem? = card
+            var access: Any? = profileAccess
+            val selection = com.vortx.android.downloads.DownloadedSelection(epoch, owner, profileAccess) { access }
+            val grant = localContinueWatchingAdmission(epoch, card, row = { rail }, viewer = { current == original },
+                tap = { continueWatchingPermitIsCurrent(original, current, viewer, "old", token) })
+            val rendered = card.copy(continueWatchingAdmission = grant)
+            val pressed = checkNotNull(grant.capturePress(rendered))
+            fun admitted() = selection.isCurrent() && pressed.continueWatchingAdmission?.canStart() == true
+            fun apply(profile: UserProfile, picker: Boolean = false) {
+                if (com.vortx.android.profile.preparedProfileChanged(before, profile, false, picker))
+                    access = if (picker) null else Any()
+            }
+            for (cosmetic in listOf(before.copy(name = "Lex"), before.copy(accentID = "sea"))) {
+                apply(cosmetic)
+                current = original.copy()
+                token = "republished"
+                rail = null
+                assertTrue(admitted())
+                rail = card.copy(continueWatchingPermit = token)
+                assertNull(grant.capturePress(rendered))
+                assertTrue(admitted())
+                assertEquals(42.0, pressed.currentContinueWatchingPosition()!!.resumeSeconds!!, 0.0)
+            }
+            when (edit) {
+                "owner" -> current = original.copy(owner = viewer.copy(revision = viewer.revision + 1))
+                "pin" -> apply(before.copy(pin = "changed"))
+                "kids" -> apply(before.copy(isKids = true))
+                "other" -> apply(before.copy(id = "other"))
+                "picker" -> apply(before, picker = true)
+            }
+            assertFalse(admitted())
+            access = Any()
+            assertFalse(admitted())
+        }
+    }
+
     @Test fun cosmeticEditsKeepTheGrantButPickerPinAndChildChangesRetireIt() {
         val before = UserProfile(name = "Alex", avatar = "moon", isOwner = true)
         val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,

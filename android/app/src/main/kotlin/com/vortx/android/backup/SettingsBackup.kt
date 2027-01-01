@@ -151,6 +151,8 @@ object SettingsBackup {
     private val DEVICE_LOCAL_KEY_PREFIXES = listOf(
         "vortx.sync.",
         "kcinvalidated.",
+        // A settings file from Apple must never carry per-speaker or per-viewer sound calibration.
+        "vortx.outputDelay.", "vortx.audio.savedPreset.",
         // Per-profile, per-series subtitle On/Off memory (SeriesSubtitleMemory); device-local like Apple's.
         "stremiox.seriesSubtitleMemory.",
         // Per-profile hand subtitle timing (SubtitleTimingMemory), device-local on every app.

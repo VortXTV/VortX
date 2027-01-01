@@ -113,7 +113,7 @@ internal class LiveHudControls(
     }
 }
 
-private suspend fun LiveHudRoute.checkedView(playable: Playable): LiveHudView? = try {
+internal suspend fun LiveHudRoute.checkedView(playable: Playable): LiveHudView? = try {
     read(playable)
 } catch (cancel: CancellationException) {
     throw cancel

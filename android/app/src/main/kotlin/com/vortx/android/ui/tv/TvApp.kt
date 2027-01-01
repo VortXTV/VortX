@@ -358,8 +358,8 @@ fun TvApp(
                 return
             }
             detailGeneration += 1
-            detail = item
             if (tryLocalResume) pendingLocalResume = ContinueWatchingRequest.capture(queueApplicationContext, item, detailGeneration)
+            detail = pendingLocalResume?.item ?: item
         }
         fun openLiveItem(vm: LiveViewModel, item: MetaItem, stationKey: String?) {
             if (fileRecoveryPausedNow()) return

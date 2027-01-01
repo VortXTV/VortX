@@ -731,6 +731,34 @@ internal data class VortxNativeOwner(
 }
 internal data class VortxNativeRead(val owner: VortxNativeOwner, val state: JSONObject)
 
+/** A launch choice can survive reopening the same authenticated account. Keep only
+ * comparisons, never a PIN, profile, session or transferable playback authority. */
+internal class NativePickerAccess private constructor(private val policy: ByteArray, private val unlock: ByteArray) {
+    fun unchanged(other: NativePickerAccess?): Boolean =
+        other != null && policy.contentEquals(other.policy) && unlock.contentEquals(other.unlock)
+
+    fun onlyPinChanged(other: NativePickerAccess?): Boolean =
+        other != null && policy.contentEquals(other.policy) && !unlock.contentEquals(other.unlock)
+
+    companion object {
+        fun capture(owner: VortxNativeOwner, state: JSONObject): NativePickerAccess? = runCatching {
+            val id = owner.profileID
+            val row = state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(id)
+            val parental = JSONObject(row.getJSONObject("parental").toString()).apply { remove("familyEdit") }
+            require(state.opt("activeProfileId") == id && row.opt("id") == id && row.opt("deleted") == false &&
+                row.opt("owner") == (id == owner.scope.ownerProfileID) && parental.opt("kids") is Boolean &&
+                (row.isNull("pin") || row.opt("pin") is String))
+            val fields = JSONArray().put(owner.scope.accountID).put(owner.scope.ownerProfileID).put(id)
+                .put(NativeAccountBinding.read(state, id).json()).put(row.opt("locked") ?: JSONObject.NULL).put(parental)
+            fun fingerprint() = MessageDigest.getInstance("SHA-256").digest(
+                NativeWebsiteProfileEdits.canonical(fields).toByteArray(Charsets.UTF_8))
+            val policy = fingerprint()
+            fields.put(row.opt("pin") ?: JSONObject.NULL)
+            NativePickerAccess(policy, fingerprint())
+        }.getOrNull()
+    }
+}
+
 /** One immutable account. Every mutation is clone/apply/commit/readback/swap under one monitor. */
 internal class VortxNativeSession private constructor(
     val scope: VortxAccountScope,
@@ -850,6 +878,8 @@ internal class VortxNativeSession private constructor(
     @Volatile private var selectionRevision = 0L
     private var installationRevision = 0L
     @Volatile private var displayedSelection: NativeSourceSelection? = null
+    @Volatile internal var pickerAccess: NativePickerAccess? = null
+        private set
     // Only the identity is reusable. Presentation JSON, progress and source choices remain live.
     private var admittedOwner: VortxNativeOwner? = null
     private var closed = false
@@ -1191,6 +1221,7 @@ internal class VortxNativeSession private constructor(
         scope.validateLocalPresentation(state, requireSync = true, ownerHistory = runtime.isTyped)
         val owner = VortxNativeOwner(scope, state.getString("activeProfileId"), revision, editRevision,
             selectionRevision, installationRevision)
+        if (pickerAccess == null) pickerAccess = NativePickerAccess.capture(owner, state)
         admittedOwner = owner
         displayedSelection = NativeSourceSelection(this, owner)
         return VortxNativeRead(owner, state)
@@ -2174,6 +2205,7 @@ internal class VortxNativeSession private constructor(
         selectionRevision = 0
         installationRevision = 0
         displayedSelection = null
+        pickerAccess = null
         admittedOwner = null
         try {
             retiring?.close()

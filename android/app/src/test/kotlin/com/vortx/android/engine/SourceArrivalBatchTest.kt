@@ -90,6 +90,74 @@ class SourceArrivalBatchTest {
         }
     }
 
+    @Test fun aWatchedInstallationGetsOneSettlementAcrossTwoReadsAndAnUnrelatedFastReply() = runTest {
+        val stream = VortxResourceRequest.Resource.STREAM
+        val other = leg(0, stream)
+        val watched = leg(1, stream).copy(watchedEpisode = true)
+        for ((original, second, expected) in listOf(
+            Triple(10_000L, 0L, 10_000L), Triple(30_000L, 14_000L, 30_000L),
+            Triple(39_000L, 2_000L, 27_000L), Triple(100_000L, 100_000L, 50_000L),
+        )) {
+            val start = testScheduler.currentTime
+            val calls = mutableListOf<Long>()
+            var rival = 0
+            var open = 0
+            val updates = mutableListOf<NativeProviderUpdate>()
+            collectNativeProviderBatch(listOf(other, watched), advanceStream = watched.addon, load = { leg ->
+                if (leg === other) {
+                    rival++
+                    delay(1_000)
+                } else {
+                    calls += testScheduler.currentTime - start
+                    try {
+                        open++
+                        delay(if (calls.size == 1) original else second)
+                    } finally { open-- }
+                }
+                page(leg)
+            }) { updates += it }
+            assertEquals(if (original < 25_000) listOf(0L) else listOf(0L, 25_000L), calls)
+            assertEquals(expected, testScheduler.currentTime - start)
+            assertEquals(1, rival)
+            assertEquals(0, open)
+            assertEquals(listOf(1, 2), updates.map { it.settled })
+            assertEquals(listOf(true, false), updates.map { it.waitingForWatchedEpisode })
+            assertEquals(if (expected < 50_000L) listOf("p0", "p1") else listOf("p0"),
+                updates.last().pages.map { it.requestId })
+        }
+    }
+
+    @Test fun aFailedSecondReadCannotDisplaceTheFirstAndRetiringThePressStopsBoth() = runTest {
+        val watched = leg(1, VortxResourceRequest.Resource.STREAM).copy(watchedEpisode = true)
+        for (leave in listOf(false, true)) {
+            val start = testScheduler.currentTime
+            var calls = 0
+            var active = 0
+            val replies = mutableListOf<NativeProviderUpdate>()
+            val task = launch {
+                collectNativeProviderBatch(listOf(watched), advanceStream = watched.addon, load = { leg ->
+                    val first = ++calls == 1
+                    active++
+                    try {
+                        delay(if (first) 35_000 else 2_000)
+                        if (!first) error("Unavailable")
+                        page(leg)
+                    } finally { active-- }
+                }) { replies += it }
+            }
+            testScheduler.advanceTimeBy(26_000)
+            assertEquals(2, active)
+            if (leave) task.cancel()
+            task.join()
+            assertEquals(2, calls)
+            assertEquals(0, active)
+            if (leave) assertTrue(replies.isEmpty()) else {
+                assertEquals(35_000L, testScheduler.currentTime - start)
+                assertEquals("p1", replies.single().pages.single().requestId)
+            }
+        }
+    }
+
     @Test fun aSingleFastReplyDoesNotWaitForBatchPeersOrAnExtraTimer() = runTest {
         val slow = CompletableDeferred<Unit>()
         val legs = List(3) { leg(it, VortxResourceRequest.Resource.STREAM) }

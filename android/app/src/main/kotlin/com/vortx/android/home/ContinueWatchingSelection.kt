@@ -118,11 +118,26 @@ class ContinueWatchingAdmission internal constructor(
     private val acceptsPosition: () -> Boolean = { true },
     internal val localViewer: (() -> Boolean)? = null,
     private val localPosition: (() -> MetaItem?)? = null,
+    internal val localPress: ContinueWatchingPress? = null,
     private val acceptsCapture: () -> Boolean,
 ) {
     internal fun canStart(): Boolean = isCurrent() && runCatching {
         acceptsPosition() && (localPosition == null || localPosition.invoke() != null)
     }.getOrDefault(false)
+
+    // A rendered card must still be present at Select. Only this new, visit-local grant
+    // can outlive a progress publication that removes it or moves the rail to another episode.
+    internal fun capturePress(item: MetaItem): MetaItem? {
+        val viewer = localViewer ?: return null
+        val owner = downloadedResumeOwner ?: return null
+        if (localPress != null || renderedDownloadId != null || peerTarget != null || sourceChoice != null ||
+            !canStart()) return null
+        val position = positionFor(item)?.takeIf { it.validContinueWatchingPosition() } ?: return null
+        val grant = ContinueWatchingAdmission(owner, localViewer = viewer, localPress = ContinueWatchingPress(),
+            localPosition = { position },
+            acceptsCapture = viewer)
+        return item.copy(continueWatchingAdmission = grant).takeIf { canStart() && grant.canStart() }
+    }
 
     // Only read progress from the original rail. Never replace the tapped card or its authority.
     internal fun positionFor(item: MetaItem): MetaItem? {
@@ -136,7 +151,26 @@ class ContinueWatchingAdmission internal constructor(
         runCatching(acceptsCapture).getOrDefault(false)
 }
 
-/** A progress publication can move either way. Changing the target still retires a pending press. */
+/** Re-evaluate the original Up Next walk against each fresh inventory, even after a
+ * settings change replaces the detail model. Later progress cannot skip the chosen episode. */
+internal class ContinueWatchingPress {
+    private val initial = java.util.concurrent.atomic.AtomicReference<Set<String>?>()
+    private val successor = java.util.concurrent.atomic.AtomicReference<Episode?>()
+
+    fun acceptsSuccessor(episode: Episode): Boolean {
+        if (successor.compareAndSet(null, episode)) return true
+        val first = checkNotNull(successor.get())
+        return first.id == episode.id && first.season == episode.season && first.episode == episode.episode
+    }
+
+    fun watchedForUpNext(origin: String, watched: Set<String>): Set<String> {
+        initial.get()?.let { return it }
+        val atPress = watched + origin
+        return if (initial.compareAndSet(null, atPress)) atPress else checkNotNull(initial.get())
+    }
+}
+
+/** An unpressed card is usable only while its exact target is still on the rail. */
 internal fun localContinueWatchingAdmission(
     epoch: PlaybackOwnerToken,
     item: MetaItem,

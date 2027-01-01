@@ -355,10 +355,22 @@ object StreamRanking {
         fun retaining(previous: EpisodeFile?) = copy(grade = grade ?: previous?.grade, team = team ?: previous?.team)
     }
 
+    internal val bracketCredit = Regex(
+        """(?i)(\([^()]{0,144}\b(?:[xh]\.?26[45]|hevc|avc|av1))(?:[ ._-]+\d{1,2}bit)?[ ._-]+([a-z][a-z0-9]{2,23})\)(?=\.[a-z0-9]{2,5}$)""",
+    )
+
     internal fun episodeFile(stream: StreamSource): EpisodeFile {
         val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
         val file = mediaFileTags(base)
-        return if (file.grade != null) file else file.copy(grade = sourceGrade(technicalTags(signature(stream))))
+        // Provider members must agree with the numbered member's trailing codec credit.
+        // A direct service's per-file namespace has its own release identity.
+        val credited = if ((stream.isTorrent || stream.isUsenet) && '(' in base)
+            bracketCredit.replace(base, "$1-$2") else base
+        if (credited == base && file.grade != null) return file
+        return file.copy(
+            grade = file.grade ?: sourceGrade(technicalTags(signature(stream))),
+            team = if (credited == base) file.team else mediaFileTags(credited).team,
+        )
     }
 
     /** Only explicit technical tags in a filename. A bare episode number is not a resolution. */

@@ -28,6 +28,7 @@ import android.util.Log
 import com.vortx.android.integrations.ProviderSubmissionReceipt
 import com.vortx.android.integrations.NativeProviderAccess
 import com.vortx.android.player.PlaybackOwnerEpoch
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -88,6 +89,7 @@ class ProviderRenewal internal constructor(
     internal val index: Int?, internal val pattern: String?, internal val transfer: Int,
     internal val file: DebridResolver.DebridFile,
     internal val addonSelection: AddonUsenetSelection? = null,
+    internal val soleArticleVideo: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     internal companion object Key : CoroutineContext.Key<ProviderRenewal>
 }
@@ -151,26 +153,41 @@ internal class ChosenEpisodeUsenet private constructor(
     private val current: () -> Boolean,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<ChosenEpisodeUsenet> {
+        private val episodeTitle = Regex("""(?i).+[ ._-]s[0-9]{1,4}e[0-9]{1,4}[ ._-]+(?:2160|1080|720|480)p""")
+
+        private fun articleName(row: StreamSource, expected: DebridResolver.Episode): String? {
+            fun complete(name: String) = name.substringAfterLast('.', "").lowercase() in mediaExtensions ||
+                WatchedRelease.completeEpisodeRelease(name, expected)
+            val lines = listOfNotNull(row.title, row.description, row.quality)
+                .asSequence().flatMap { it.lineSequence() }.map(String::trim)
+            // Only the selected listing can supply the name. Never guess from an NZB address.
+            val name = row.filename?.let { it.takeIf(::complete) ?: return null } ?: lines
+                .filter { complete(it) || episodeTitle.matches(it) }.distinctBy { it.lowercase() }.singleOrNull()
+                ?: return null
+            val named = if (row.filename == null) row.copy(filename = name) else row
+            for (line in lines) {
+                val claim = episodeFileClaim(line, expected)
+                if (claim == false && !WatchedRelease.coversEpisodeRange(line, name, expected) ||
+                    claim == null && !IndexedTorBoxResume.coversSeason(line, expected.season)) return null
+                if (line.substringAfterLast('.', "").lowercase() in mediaExtensions && !line.endsWith(name, true) &&
+                    (claim != true || episodeExtra.containsMatchIn(line) ||
+                        !WatchedRelease.sameSeriesName(named, named.copy(filename = line)))) return null
+            }
+            return name
+        }
+
         fun forPress(
             row: StreamSource, target: com.vortx.android.model.Episode, profile: String, current: () -> Boolean,
         ): ChosenEpisodeUsenet? {
             val installation = row.sourceInstallation ?: return null
             val policy = installation.serviceRoutes ?: return null
-            val name = row.filename ?: return null
+            val expected = DebridResolver.Episode(target.season, target.episode)
+            val name = articleName(row, expected) ?: return null
             val plain = name.withoutMemberCredit() ?: return null
             val article = row.usenetUrls.singleOrNull() ?: return null
             val link = runCatching { URI(article) }.getOrNull() ?: return null
-            val expected = DebridResolver.Episode(target.season, target.episode)
             val service = WatchedRelease.aliasService(row) ?: return null
             val extension = name.substringAfterLast('.', "").lowercase()
-            if (listOfNotNull(row.title, row.description, row.quality).any { label ->
-                    label.lineSequence().any { line ->
-                        val claim = episodeFileClaim(line, expected)
-                        claim == false || claim != true && seasonHeading.containsMatchIn(line) ||
-                            line.trim().substringAfterLast('.', "").lowercase() in mediaExtensions &&
-                                !line.trim().endsWith(name, true)
-                    }
-                }) return null
             if (profile.isBlank() || target.id.isBlank() || !target.hasExplicitSeason || !target.hasExplicitEpisode ||
                 target.season < 0 || target.episode <= 0 || !row.isUsenet || row.isTorrent || row.infoHash != null ||
                 service.isNotEmpty() && !service.replace("_", "").equals(DebridService.TOR_BOX.id, true) ||
@@ -181,7 +198,6 @@ internal class ChosenEpisodeUsenet private constructor(
                 !link.scheme.equals("https", true) || link.host.isNullOrBlank() || link.rawUserInfo != null ||
                 link.rawFragment != null || row.usenetKnownHash?.matches(Regex("[a-fA-F0-9]{32}")) == false ||
                 name.isBlank() || name != name.trim() || name != name.mediaLeaf() || name.any(Char::isISOControl) ||
-                extension !in mediaExtensions && !WatchedRelease.completeEpisodeRelease(name, expected) ||
                 extension == "m3u8" || extension == "mpd" ||
                 episodeExtra.containsMatchIn(plain) || episodeFileClaim(name, expected) != true ||
                 policy.slot != installation.usenetRouteSlot || !policy.admitsCloud() || !current()) return null
@@ -200,6 +216,8 @@ internal class ChosenEpisodeUsenet private constructor(
             withContext(this@ChosenEpisodeUsenet) { block() }
         }
     }
+
+    fun isSupplement(member: String) = WatchedRelease.supplement(source.copy(filename = member), target.title)
 
     fun matches(url: String, knownHash: String?, episode: DebridResolver.Episode?, viewer: String?,
                 selection: AddonUsenetSelection?) =
@@ -672,14 +690,15 @@ internal class DebridResolver(
     }
 
     private suspend fun rememberPlaying(owner: DebridOwnerToken, usenet: Boolean, hash: String,
-                                        episode: Episode?, index: Int?, pattern: String?, id: Int, file: DebridFile) {
+                                        episode: Episode?, index: Int?, pattern: String?, id: Int, file: DebridFile,
+                                        soleArticleVideo: Boolean = false) {
         val context = currentCoroutineContext()
         val source = context[ProviderSource] ?: return
         val profile = source.profile ?: return
         val revision = context[ProviderCredential]?.snapshot?.revision ?: return
         if (usenet) retainAdmission(owner, revision)
         source.renewal = ProviderRenewal(owner, revision, profile, usenet, hash, episode, index, pattern, id, file,
-            if (usenet) context[AddonUsenetSelection] else context[TorrentInstallation]?.selection)
+            if (usenet) context[AddonUsenetSelection] else context[TorrentInstallation]?.selection, soleArticleVideo)
     }
 
     /** Active playback only. The caller owns the live viewer, online and playback-control checks.
@@ -777,6 +796,14 @@ internal class DebridResolver(
             expectedOwner, hash, live.renewal?.transfer, opened.file.id, source.fileIdx, episode,
             credentialRevision = expectedCredentialRevision), opened)
         opened
+    }
+
+    // Unknown sizes are not evidence of a sidecar. Name and alias uniqueness
+    // are always checked against the original inventory, including small files.
+    private fun mainVideos(files: List<DebridFile>): List<DebridFile> {
+        val videos = files.filter { it.isVideo }
+        val largest = videos.maxOfOrNull { it.size } ?: return emptyList()
+        return videos.filter { it.size <= 0 || it.size > (largest - 1) / 4 }
     }
 
     private fun selectExistingMember(
@@ -936,6 +963,15 @@ internal class DebridResolver(
             return file
         }
 
+        // A whole-magnet submission requires the same unique named video
+        // in the cache and the finished transfer. Neither order supplies its ID.
+        fun selectMagnet(files: List<DebridFile>): DebridFile {
+            val file = select(files)
+            if (file !in mainVideos(files) || !IndexedTorBoxResume.coversSeason(file.name, episode.season))
+                throw DebridException.NoMatchingFile
+            return file
+        }
+
         fun checkLink(link: String, file: DebridFile) {
             if (!validExistingLink(link, file.shortName, episode)) throw DebridException.NoMatchingFile
         }
@@ -970,22 +1006,17 @@ internal class DebridResolver(
                 requireCurrentRequest(owner)
             }
         }
-        // AllDebrid uploads a whole magnet. Its general cache check tolerates
-        // incomplete trees, but a submission needs exactly one flat file.
+        // The general cache reader tolerates incomplete trees. A press needs a
+        // complete inventory before it can submit the magnet.
         if (service == DebridService.ALL_DEBRID) {
             val reply = requestForOwner(owner) {
                 getJsonQueryAuth(adUrl(AD_BASE, "/magnet/instant", key, "magnets[]" to hash))
             }
             val rows = reply.optJSONObject("data")?.optJSONArray("magnets")
             val row = rows?.takeIf { it.length() == 1 }?.optJSONObject(0) ?: throw DebridException.NotReady
-            val raw = row.optJSONArray("files")?.takeIf { it.length() == 1 }?.optJSONObject(0)
-                ?: throw DebridException.NoMatchingFile
             if (reply.opt("status") != "success" || !(row.opt("hash") as? String).equals(hash, true) ||
-                row.opt("instant") != true || raw.has("e") || raw.has("files")) throw DebridException.NotReady
-            val path = raw.opt("n") as? String ?: throw DebridException.NoMatchingFile
-            ProviderInventory().path(path)
-            val size = raw.opt("s").toString().toLongOrNull() ?: throw DebridException.NoMatchingFile
-            wanted.select(listOf(DebridFile(0, path, path.mediaLeaf(), size)))
+                row.opt("instant") != true) throw DebridException.NotReady
+            wanted.selectMagnet(adInstantFiles(row.optJSONArray("files") ?: throw DebridException.NoMatchingFile))
         }
         // Premiumize has no hash-addressable account reader. Only its direct-link
         // operation is used, and only for an exact named cache hit.
@@ -1082,7 +1113,7 @@ internal class DebridResolver(
         if (SourceDecisions.creationEnabled && !SourceDecisions.create(
                 current = context[ProviderPlay]?.current?.invoke() == true,
                 explicit = explicit, pending = false, owned = false)) throw DebridException.NotCached
-        // Without a supplied NZB identifier use a conservative file/episode veto. A link may contain credentials.
+        // Only the opaque release digest reaches the submission ledger.
         val release = ProviderSubmissionReceipt.digest(kind, hash, episode?.season, episode?.episode, fileIdx, pattern)
         if (!keys.reserveSubmission(credential.service, credential.snapshot, context[ProviderPlay]?.profile, release))
             throw DebridException.NotCached
@@ -1174,8 +1205,7 @@ internal class DebridResolver(
                 }
             }
         } else {
-            // This route creates a whole magnet, so a pack is never admissible.
-            if (wanted != null) wanted.select(torBoxCheckCache(listOf(hash), owner)[hash].orEmpty(), single = true)
+            if (wanted != null) wanted.selectMagnet(torBoxCheckCache(listOf(hash), owner)[hash].orEmpty())
             reserveCreate("torrent", hash, episode, fileIdx)
             val created = requestForOwner(owner) {
                 postMultipart("$base/createtorrent", apiKey, mapOf("magnet" to magnet))
@@ -1190,7 +1220,8 @@ internal class DebridResolver(
         val id = item.positiveId("id") ?: throw DebridException.NotReady
         val pick = if (wanted == null) torBoxSelection(item, hash, id, episode, fileIdx) else {
             if (!torBoxReady(item) || !(item.opt("hash") as? String).equals(hash, true)) throw DebridException.NotReady
-            wanted.select(torBoxCachedFiles(item.optJSONArray("files")), single = existing == null)
+            val files = torBoxCachedFiles(item.optJSONArray("files"))
+            if (existing == null) wanted.selectMagnet(files) else wanted.select(files)
         }
         val url = requestForOwner(owner) { torBoxRequestDl(base, apiKey, id, pick.id) }
         rememberPlaying(owner, false, hash, episode, fileIdx, null, id, pick)
@@ -1556,8 +1587,15 @@ internal class DebridResolver(
             if (statusCode == 4) {
                 ProviderInventory().files(m.optJSONArray("links"), "filename")
                 links = adLinks(m) ?: throw DebridException.NoMatchingFile
-                if (wanted != null && m.getJSONArray("links").optJSONObject(0)?.opt("size").toString().toLongOrNull() == null)
-                    throw DebridException.NoMatchingFile
+                if (wanted != null) {
+                    val raw = m.getJSONArray("links")
+                    for (i in links.indices) {
+                        val entry = raw.getJSONObject(i)
+                        if (entry.opt("filename") != links[i].filename ||
+                            entry.opt("size").toString().toLongOrNull() != links[i].size)
+                            throw DebridException.NoMatchingFile
+                    }
+                }
                 break
             }
             if (statusCode >= 5) throw DebridException.Provider("status $statusCode")
@@ -1569,7 +1607,7 @@ internal class DebridResolver(
         val files = links.mapIndexed { idx, l ->
             DebridFile(id = idx, name = l.filename, shortName = l.filename.mediaLeaf(), size = l.size)
         }
-        val pick = wanted?.select(files, single = true) ?:
+        val pick = wanted?.selectMagnet(files) ?:
             DebridFileSelection.pick(files, episode, providerFileIdx = fileIdx, requireEpisodeMatch = true)
             ?.takeIf { it.isVideo && it.id in links.indices }
             ?: throw DebridException.NoMatchingFile
@@ -1586,6 +1624,33 @@ internal class DebridResolver(
             wanted.checkUnlock(pick, links[pick.id].link, data, url)
         }
         return pick to url
+    }
+
+    private fun adInstantFiles(entries: JSONArray): List<DebridFile> {
+        val inventory = ProviderInventory()
+        val files = mutableListOf<DebridFile>()
+        fun read(rows: JSONArray, prefix: String, depth: Int) {
+            if (rows.length() == 0 || depth > 8) throw DebridException.NoMatchingFile
+            inventory.rows(rows.length())
+            for (i in 0 until rows.length()) {
+                val row = rows.optJSONObject(i) ?: throw DebridException.NoMatchingFile
+                val name = row.opt("n") as? String ?: throw DebridException.NoMatchingFile
+                val path = prefix + name
+                inventory.path(path)
+                if (name.isBlank() || name.any(Char::isISOControl) || row.has("files") ||
+                    name.split('/', '\\').any { it == ".." || it == "." }) throw DebridException.NoMatchingFile
+                if (row.has("e")) {
+                    val children = row.optJSONArray("e") ?: throw DebridException.NoMatchingFile
+                    read(children, "$path/", depth + 1)
+                } else {
+                    val size = row.opt("s").toString().toLongOrNull() ?: throw DebridException.NoMatchingFile
+                    if (size < 0) throw DebridException.NoMatchingFile
+                    files += DebridFile(files.size, path, path.mediaLeaf(), size)
+                }
+            }
+        }
+        read(entries, "", 0)
+        return files
     }
 
     private fun adLinks(magnet: JSONObject): List<AllDebridLink>? {
@@ -1787,6 +1852,16 @@ internal class DebridResolver(
     /// infohash). Mirrors the Apple `TorBoxUsenetResolver.identifier(forNzbURL:)`.
     fun usenetIdentifier(nzbUrl: String): String = TorBoxUsenetWait.key(nzbUrl, null)
 
+    // Preserve the provider hash when available. Otherwise distinguish postings
+    // without including account paths, credentials, signatures or expiry parameters.
+    private fun articleReceipt(url: String, knownHash: String?): String? {
+        knownHash?.lowercase()?.takeIf { it.matches(Regex("[0-9a-f]{32}")) }?.let { return it }
+        val address = url.toHttpUrlOrNull() ?: return null
+        val ids = listOf("id", "guid", "nzbid").map { address.queryParameter(it) }
+        val leaf = address.pathSegments.lastOrNull { it.isNotBlank() }
+        return ProviderSubmissionReceipt.digest(address.host, address.port, leaf, *ids.toTypedArray())
+    }
+
     /// Which nzb md5s the user's TorBox usenet account has cached, md5 -> files. Empty (no-op) with no TorBox
     /// key. Never throws (fail-soft). Runs on IO. Mirrors the Apple usenet checkCache.
     suspend fun usenetCheckCache(
@@ -1877,7 +1952,7 @@ internal class DebridResolver(
                 knownHash ?: nzbUrl,
                 ProviderCircuitBreaker.Phase.RESOLVE,
                 isHealthyWork = { it === DebridException.NotReady || it === DebridException.NotCached ||
-                    it === DebridException.WaitStopped },
+                    it === DebridException.WaitStopped || it === DebridException.NoMatchingFile },
             ) {
                 val existing = torBoxExisting(base, apiKey, hash, owner)
                 val (id, files) = if (existing != null) {
@@ -1891,7 +1966,7 @@ internal class DebridResolver(
                 } else {
                     if (!allowCreate) throw DebridException.NotCached
                     if (wait?.token?.isStopped == true) throw DebridException.WaitStoppedBeforeJob
-                    reserveCreate("usenet", knownHash?.lowercase()?.takeIf { it.matches(Regex("[0-9a-f]{32}")) },
+                    reserveCreate("usenet", articleReceipt(nzbUrl, knownHash),
                         episode, fileIdx, fileMustInclude)
                     val created = requestForOwner(owner) {
                         issueOnce(
@@ -1923,19 +1998,34 @@ internal class DebridResolver(
                     }
                 }
 
-                // 3. Pick the file, honoring fileMustInclude, then the shared semantic episode/movie heuristic.
-                val pick = pickUsenetFile(files, fileMustInclude, fileIdx, episode)
-                    ?.takeIf { it.isVideo } ?: throw DebridException.NoMatchingFile
-
-                if (pressed != null && (existing == null && files.count { it.isVideo } != 1 ||
-                        selectExistingMember(files, pressed.name, pressed.source.videoSize, episode) != pick))
-                    throw DebridException.NoMatchingFile
+                // 3. A named pack member can distinguish two encodes of the same episode.
+                val candidates = if (pressed != null) mainVideos(files) else files
+                val single = candidates.count { it.isVideo } == 1
+                val pick = if (pressed != null && !single) {
+                    selectExistingMember(files, pressed.name, null, episode).takeIf { it in candidates }
+                        ?: throw DebridException.NoMatchingFile
+                } else {
+                    pickUsenetFile(candidates, fileMustInclude, fileIdx, episode)
+                        ?.takeIf { it.isVideo } ?: throw DebridException.NoMatchingFile
+                }
+                if (pressed != null) {
+                    // A different spelling is safe only for the one video in the
+                    // pressed article. A pack still needs the exact selected name.
+                    val listed = pressed.source.videoSize
+                    val tiny = listed != null && pick.size < 128L * 1024 * 1024 && pick.size <= (listed - 1) / 5
+                    if (episode == null || single && tiny ||
+                        !IndexedTorBoxResume.coversSeason(pick.name, episode.season) ||
+                        pressed.isSupplement(pick.shortName) ||
+                        !WatchedRelease.matchesArticleVideo(pressed.name, pick, episode, single) ||
+                        single && selectExistingMember(files, pick.shortName, null, episode) != pick)
+                        throw DebridException.NoMatchingFile
+                }
 
                 // 4. Request the direct stream URL. The ready callback runs once the link exists.
                 requestForOwner(owner) { usenetRequestDl(base, apiKey, id, pick.id) }
                     .also {
                         if (pressed != null && !validExistingLink(it, pick.shortName, episode)) throw DebridException.NoMatchingFile
-                        rememberPlaying(owner, true, hash, episode, fileIdx, fileMustInclude, id, pick)
+                        rememberPlaying(owner, true, hash, episode, fileIdx, fileMustInclude, id, pick, single)
                         wait?.onUpdate(TorBoxUsenetWait.Update.Ready)
                     }
             }

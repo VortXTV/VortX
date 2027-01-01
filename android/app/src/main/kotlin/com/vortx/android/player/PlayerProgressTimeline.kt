@@ -199,11 +199,12 @@ internal class ViewerEndSeek {
         else null
     }
 
-    // A settled clock can be the landing itself. Only a later playing picture retires the jump.
+    // A seek can land several frames before EOF. Only sustained playback after the
+    // landing restores ordinary progress, even when Next can already use the real EOF.
     fun observe(state: PlayerState) {
         val issued = request ?: return
         val landed = state.seekLandingMs ?: return
-        if (issued.matches(state) && state.hasPlaybackReceipt() && !state.isPaused && state.positionMs > landed)
+        if (issued.matches(state) && state.hasPlaybackReceipt() && !state.isPaused && state.positionMs - landed >= 5_000L)
             request = null
     }
 

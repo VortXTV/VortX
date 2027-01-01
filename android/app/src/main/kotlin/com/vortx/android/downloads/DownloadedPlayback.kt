@@ -241,7 +241,10 @@ internal class DownloadedContinueWatchingRequest private constructor(
                     else -> Copy.Ambiguous
                 }
             }
-            return DownloadedContinueWatchingRequest(item, detailGeneration, target, selection, copy)
+            // A missing local copy still carries the original press into a network lookup.
+            // Exact and ambiguous downloads retain their own stricter card and file checks.
+            val pressed = if (copy == Copy.Absent) admission.capturePress(item) ?: return null else item
+            return DownloadedContinueWatchingRequest(pressed, detailGeneration, target, selection, copy)
                 .takeIf { it.isCurrent() }
         }
     }

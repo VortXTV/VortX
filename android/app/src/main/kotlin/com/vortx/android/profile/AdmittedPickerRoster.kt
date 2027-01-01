@@ -1,5 +1,6 @@
 package com.vortx.android.profile
 
+import com.vortx.android.engine.NativePickerAccess
 import com.vortx.android.engine.VortxNativeSession
 import com.vortx.android.sync.SessionOwnerSnapshot
 
@@ -54,9 +55,24 @@ internal class EpisodeBookViewer(roster: AdmittedPickerRoster, private val acces
 }
 
 /** Launch-local only. A persisted active profile is not a completed chooser handoff. */
-internal data class PickerLaunchSelection(val account: SessionOwnerSnapshot.Account, val profileID: String) {
+internal data class PickerLaunchSelection(
+    val account: SessionOwnerSnapshot.Account, val profileID: String, private val access: NativePickerAccess? = null,
+) {
     fun matches(current: SessionOwnerSnapshot.Account, activeID: String): Boolean =
         account == current && profileID == activeID
+
+    fun renewed(
+        current: SessionOwnerSnapshot.Account, activeID: String, next: NativePickerAccess?,
+        previous: AdmittedPickerRoster?, sameViewer: Boolean, ownPinEdit: Boolean, pending: Boolean,
+    ): PickerLaunchSelection? {
+        if (pending || !matches(current, activeID)) return null
+        if (!sameViewer) {
+            if (previous == null) {
+                if (access?.unchanged(next) != true) return null
+            } else if (!ownPinEdit || !previous.launchConfirmed || access?.onlyPinChanged(next) != true) return null
+        }
+        return PickerLaunchSelection(current, activeID, next)
+    }
 }
 
 internal enum class ProfilePickerEntry { CONTENT, CHOOSE, UNAVAILABLE }

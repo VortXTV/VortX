@@ -19,6 +19,39 @@ import org.junit.Test
 
 /** Calls the actual production correlation primitive. Authored, UNRUN; no native playback claim. */
 class MpvMetadataLoadIdentityTest {
+    @Test fun headerlessMkvNeedsAllBytesOnTheSettledSeekBeforeItsDurationCanFinishTheEpisode() {
+        val evidence = MpvDurationEvidence()
+        val input = MpvMetadataLoadIdentity().apply {
+            begin(1); commandReturned(1, 41L); started(41L); this.loaded()
+        }
+        fun sample(time: Long, offset: Long, revision: Long? = null): Long? {
+            evidence.observe(time * 1000, time * 1000)
+            input.observeFileEnd(1L, { 41L }) { key -> when (key) {
+                "file-size" -> "700000000"
+                "stream-pos" -> offset.toString()
+                "file-format" -> "matroska,webm"
+                "duration", "time-pos", "demuxer-cache-time" -> time.toString()
+                else -> throw AssertionError(key)
+            } }
+            return evidence.confirmEnd(time * 1000, input.readToEnd(1L, revision, requireAllBytes = true))
+        }
+        assertNull(sample(314L, 314000000L))
+        assertNull(sample(699L, 699999999L))
+        assertTrue(input.readToEnd(1L))
+        assertFalse(input.readToEnd(1L, requireAllBytes = true))
+        assertNull(sample(700L, 700000000L, 2L))
+        assertTrue(input.readToEnd(1L, requireAllBytes = true))
+        input.seek(3L)
+        assertNull(sample(700L, 700000000L, 3L))
+        input.settledSeek(1L, 3L)
+        assertNull(sample(700L, 700000000L, 2L))
+        val duration = requireNotNull(sample(700L, 700000000L, 3L))
+        assertEquals(700_000L, duration)
+        val end = PlayerState(positionMs = duration, durationMs = duration, seekLoad = 1L, seekRevision = 3L,
+            seekLandingMs = duration, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        assertTrue(end.reachedMpvEnd(Playable("https://fixture.invalid/show.mkv", "Show")))
+    }
+
     @Test fun onlyExactNativeFileBytesOnThisEntryCanSurviveACleanEnd() {
         fun loaded() = MpvMetadataLoadIdentity().apply {
             begin(1); commandReturned(1, 41L); started(41L); this.loaded()

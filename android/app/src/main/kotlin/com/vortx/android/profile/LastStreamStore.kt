@@ -9,6 +9,7 @@ import com.vortx.android.debrid.DebridService
 import com.vortx.android.debrid.torrentRouteHash
 import com.vortx.android.engine.SourceTitleMatch
 import com.vortx.android.engine.StreamRanking
+import com.vortx.android.engine.EpisodeAudioText
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.directPlaybackUrl
 import com.vortx.android.engine.WatchedRelease.Companion.UpNextEdition
@@ -85,6 +86,8 @@ internal class LastStreamStore(
         val movieAddress: String? = null,
         val movieContainer: String? = null,
         val episodeContainer: String? = null,
+        val copyFamily: String? = null,
+        val copyName: String? = null,
     ) {
         // A record from before the format was saved can borrow it only from
         // a current row that independently reproduces its full-edition digest.
@@ -201,15 +204,17 @@ internal class LastStreamStore(
 
         // A fresh, complete listing may change its age, headings, badge or CDN.
         // This evidence is for a new Continue Watching press, never a link repair.
-        internal fun samePresentedMember(row: StreamSource): Boolean {
+        internal fun samePresentedMember(row: StreamSource) = samePresentedMember(row, duplicateBadge = false)
+
+        internal fun samePresentedMember(row: StreamSource, duplicateBadge: Boolean): Boolean {
             val ref = mediaRef?.takeIf { mediaType == MediaType.SERIES && it.isSeries } ?: return false
             val video = videoKey ?: return false
             if (installation == null || debridService != null || source.isTorrent || source.infoHash != null ||
-                source.addon != row.addon || WatchedRelease.cacheRank(row) > WatchedRelease.cacheRank(source)) return false
+                source.addon != row.addon || !duplicateBadge && WatchedRelease.cacheRank(row) > WatchedRelease.cacheRank(source)) return false
             val before = StreamRanking.episodeSizeBytes(source)
             val after = StreamRanking.episodeSizeBytes(row)
             if (before != null && after != null && kotlin.math.abs(before - after) > before / 50) return false
-            val key = episodeKeyFor(row, video, ref.season ?: return false, ref.episode ?: return false) ?: return false
+            val key = episodeKeyFor(row, video, ref.season ?: return false, ref.episode ?: return false, duplicateBadge) ?: return false
             if (episodeMember != null) return key == episodeMember
             // Older installs saved the full row digest. Replay it with the stored
             // labels only when the service and all other file evidence still agree.
@@ -238,6 +243,48 @@ internal class LastStreamStore(
                 ref.episode ?: return false)
         }
 
+        // Enrich only the redacted, in-memory hint for the file the player presented.
+        // A family can order current rows, never supply an address or a transfer.
+        internal fun presentedMovieHint(row: StreamSource): Record? {
+            if (!hasMovieEvidence || !matches(row) || !sameFile(row)) return null
+            val member = movieKeyFor(row) ?: return null
+            val family = copyFamilyFor(row, playing = true) ?: return null
+            return copy(movieMember = member, copyFamily = family, copyName = digest(row.filename),
+                source = source.copy(videoSize = row.videoSize))
+        }
+
+        // Ranking only, after a complete response from the same installation.
+        internal fun directCopyRank(row: StreamSource) = directCopyRank(row, playing = false)
+
+        internal fun directCopyRank(row: StreamSource, playing: Boolean): Int? {
+            if (copyFamily == null || copyName == null || source.addon != row.addon ||
+                !row.isFeatureCandidate || row.liveEvidence || row.communityJsTransport || row.vortxProvider != null ||
+                row.isMediaServer || row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank() ||
+                StreamRanking.reportsCacheMiss(row) || copyFamily != copyFamilyFor(row, playing)) return null
+            val size = source.videoSize?.takeIf { it >= 1024 } ?: return null
+            val next = row.videoSize ?: return null
+            val name = row.filename ?: return null
+            val previous = WatchedRelease.aliasService(source) ?: return null
+            val current = WatchedRelease.aliasService(row) ?: return null
+            val changed = previous.isNotEmpty() && current.isNotEmpty() && previous != current
+            val same = copyName == digest(name)
+            // A service swap is only for the same already-cached file. An
+            // unchanged name on the original service needs the normal proof.
+            if (same || changed) {
+                if (!same || !changed || !StreamRanking.hasCachedBadge(row) || next != size) return null
+            } else if (next < size / 2 || next - size > size) return null
+            // Validate the new offer independently of the old provider's badge.
+            val offer = if (changed) copy(source = row) else this
+            if (mediaType == MediaType.MOVIE) {
+                if (!hasMovieEvidence || offer.movieKeyFor(row) == null) return null
+            } else {
+                val ref = mediaRef ?: return null
+                if (offer.episodeKeyFor(row, videoKey ?: return null, ref.season ?: return null,
+                        ref.episode ?: return null) == null) return null
+            }
+            return if (same) 0 else if (repack.containsMatchIn(name)) 1 else 2
+        }
+
         internal val hasMovieEvidence get() = mediaType == MediaType.MOVIE && installation != null &&
             videoKey != null && (movieMember != null || fileKey != null) && debridService == null &&
             !source.isTorrent && source.infoHash == null
@@ -250,18 +297,30 @@ internal class LastStreamStore(
         internal fun sameMovieMember(row: StreamSource, onPress: Boolean = false): Boolean {
             if (!hasMovieEvidence || row.addon != source.addon || StreamRanking.reportsCacheMiss(row) &&
                 (!onPress || !StreamRanking.reportsCacheMiss(source) || !sameMovieAddress(row))) return false
-            val before = StreamRanking.episodeSizeBytes(source)
-            val after = StreamRanking.episodeSizeBytes(row)
-            if (before != null && after != null && kotlin.math.abs(before - after) > before / 50) return false
-            // Even without a saved size, a handful of bytes cannot be the presented feature.
-            if (before == null && after != null && after < 1024) return false
-            val key = movieKeyFor(row, legacy = movieMember != null && movieAddress == null) ?: return false
+            if (!movieSizeAgrees(row)) return false
+            // The grouping is presentation on a fresh press. The installation,
+            // member, selectors and service still have to prove the same file.
+            val listed = if (onPress && movieAddress != null && (sameMovieAddress(row) || row.bingeGroup == null ||
+                row.bingeGroup.copyGroup() == source.bingeGroup?.copyGroup())) row.copy(bingeGroup = source.bingeGroup) else row
+            val key = movieKeyFor(listed, legacy = movieMember != null && movieAddress == null) ?: return false
             if (movieMember != null) return movieMember == key
             // Older direct rows can prove the same file only by reproducing their complete digest.
             return fileKey != null && WatchedRelease.aliasService(source) == WatchedRelease.aliasService(row) &&
                 fileKey == fileKeyFor(row.copy(title = source.title, description = source.description,
                     quality = source.quality), videoKey ?: return false)
         }
+
+        private fun movieSizeAgrees(row: StreamSource): Boolean {
+            val before = StreamRanking.episodeSizeBytes(source)
+            val after = StreamRanking.episodeSizeBytes(row) ?: return true
+            return if (before == null) after >= 1024 else kotlin.math.abs(before - after) <= before / 50
+        }
+
+        // A second badge at the same address is not a second grant. Verify its
+        // file evidence only after selecting a playable row in its own right.
+        internal fun duplicateMovieDisplay(row: StreamSource): Boolean =
+            movieMember != null && movieAddress != null && row.addon == source.addon && movieSizeAgrees(row) &&
+                movieMember == movieKeyFor(row.copy(bingeGroup = source.bingeGroup), duplicateBadge = true)
 
         fun sameFile(row: StreamSource): Boolean {
             // An uncached feature needs the current, explicit card admission even
@@ -437,6 +496,9 @@ internal class LastStreamStore(
             ref == null && !playable.isTorrent && !playable.communityJsTransport && playable.headers.isEmpty() &&
             (playable.url == source.url || source.isUsenet)) saved.movieKeyFor(source) else null
         write(saved.copy(episodeMember = member, movieMember = movie, torrentMember = torrent ?: indexed,
+            copyFamily = if (movie != null || member != null) copyFamilyFor(source) else null,
+            copyName = if ((movie != null || member != null) && !source.bingeGroup.isNullOrBlank() &&
+                !source.isUsenet) digest(source.filename) else null,
             episodeContainer = member?.let { episodeContainerFor(source) },
             movieAddress = movie?.let { movieAddressFor(source) },
             movieContainer = movie?.let { source.filename?.movieExtension()
@@ -611,6 +673,8 @@ internal class LastStreamStore(
         record.fileKey?.let { put("fileKey", it) }
         record.episodeMember?.let { put("episodeMember", it) }
         record.episodeContainer?.let { put("episodeContainer", it) }
+        record.copyFamily?.let { put("copyFamily", it) }
+        record.copyName?.let { put("copyName", it) }
         record.movieMember?.let { put("movieMember", it) }
         record.movieAddress?.let { put("movieAddress", it) }
         record.movieContainer?.let { put("movieContainer", it) }
@@ -717,6 +781,8 @@ internal class LastStreamStore(
             fileKey = json.digestOrNull("fileKey"),
             episodeMember = json.digestOrNull("episodeMember"),
             episodeContainer = json.optStringOrNull("episodeContainer")?.takeIf { it in mediaExtensions },
+            copyFamily = json.digestOrNull("copyFamily"),
+            copyName = json.digestOrNull("copyName"),
             movieMember = json.digestOrNull("movieMember"),
             movieAddress = json.digestOrNull("movieAddress"),
             movieContainer = json.optStringOrNull("movieContainer")?.takeIf { it in mediaExtensions },
@@ -846,6 +912,8 @@ internal class LastStreamStore(
 
         private val DELIVERY_ID = Regex("""[A-Za-z0-9_-]+""")
         private val episodeToken = Regex("""[A-Fa-f0-9]{16,128}""")
+        // Short tickets are delivery data only on the direct /play endpoint.
+        private val playbackTicket = Regex("""/play/t[A-Fa-f0-9]{8,128}""")
         private val delivery = Regex("""token|auth|sig|signature|policy|key-pair-id|expires|expire|expiry|exp|e|x-(?:amz|goog)-(?:algorithm|credential|date|expires|signedheaders|signature|security-token)""")
 
         private fun fileSelectors(link: HttpUrl, legacySelectors: Boolean = false): String? {
@@ -936,6 +1004,46 @@ internal class LastStreamStore(
                 row.title, row.description, row.quality) else member
         }
 
+        private val repack = Regex("""(?i)[. _-]repack(?=[. _-](?:2160|1080|720|480)p[. _-])""")
+
+        // Some add-ons append the reported audio after provider, quality
+        // and source. Keep every other grouping field as part of the release.
+        private fun String.copyGroup(): String {
+            val fields = split('|')
+            if (fields.size < 4 || fields.take(3).any { it.isBlank() }) return this
+            return if (fields.drop(3).all { field ->
+                val tag = field.trim().lowercase()
+                tag in EpisodeAudioText.languageNames || tag in setOf("multi", "dual", "multi audio", "dual audio", "unknown", "und")
+            }) fields.take(3).joinToString("|") else this
+        }
+
+        // Bind title, episode, cut, container, picture, encoding and file selectors.
+        // Only a terminal release credit and a repack marker may vary.
+        private val movieHeight = Regex("""[. _-](?:2160p|1080p|720p|576p|480p|4k)(?=[. _-])""")
+        private fun copyFamilyFor(row: StreamSource, playing: Boolean = false): String? {
+            val group = row.bingeGroup?.takeIf { it.isNotBlank() } ?: return null
+            val file = row.filename?.lowercase() ?: return null
+            val link = row.url?.takeIf { it.startsWith("https://") && it == row.directPlaybackUrl("") }
+                ?.toHttpUrlOrNull() ?: return null
+            if (row.isUsenet || row.isTorrent || row.infoHash != null || row.requestHeaders.isNotEmpty() ||
+                row.fileIdx != null || row.fileMustInclude != null || row.videoSize == null) return null
+            val tags = StreamRanking.mediaFileTags(file)
+            val team = tags.team ?: return null
+            val ext = file.movieExtension() ?: return null
+            if (tags.grade == null || !file.endsWith("-$team.$ext")) return null
+            val stem = repack.replace(file.removeSuffix("-$team.$ext"), "")
+            val selectors = fileSelectors(link) ?: return null
+            if (playing) {
+                val height = tags.height ?: WatchedRelease.listedCopyHeight(row) ?: return null
+                // The transient repair hint can compare a height supplied by the add-on.
+                // Keep the title, year, cut, grade and every other release field intact.
+                return digest("playing-movie-copy-v1", row.addon, group.copyGroup(),
+                    movieHeight.replaceFirst(stem, ""), height.toString(), ext, selectors)
+            }
+            if (tags.height == null) return null
+            return digest("resume-copy-v1", row.addon, group.copyGroup(), stem, ext, selectors)
+        }
+
         private fun movieAddressFor(row: StreamSource) =
             digest("movie-address-v1", row.url, *row.usenetUrls.sorted().toTypedArray())
 
@@ -951,7 +1059,7 @@ internal class LastStreamStore(
             return movieSeparators.replace(stem.lowercase(), " ").trim()
         }
 
-        private fun Record.movieKeyFor(row: StreamSource, legacy: Boolean = false): String? {
+        private fun Record.movieKeyFor(row: StreamSource, legacy: Boolean = false, duplicateBadge: Boolean = false): String? {
             if (mediaType != MediaType.MOVIE || mediaRef?.isSeries == true || mediaRef?.season != null ||
                 mediaRef?.episode != null || videoKey == null || !sameVideo(mediaId) || !row.isFeatureCandidate ||
                 row.liveEvidence || row.isMediaServer || row.vortxProvider != null || row.communityJsTransport ||
@@ -1003,8 +1111,9 @@ internal class LastStreamStore(
                 }) return null
             val service = WatchedRelease.aliasService(row) ?: return null
             val previous = WatchedRelease.aliasService(source) ?: return null
-            if (service.isNotEmpty() && previous.isNotEmpty() && service != previous) return null
-            val routes = (listOfNotNull(row.url) + row.usenetUrls).map { url ->
+            if (!duplicateBadge && service.isNotEmpty() && previous.isNotEmpty() && service != previous) return null
+            val originalRoutes = mutableListOf<String>()
+            val currentRoutes = (listOfNotNull(row.url) + row.usenetUrls).map { url ->
                 val link = WatchedRelease.episodeDelivery(url) ?: return null
                 if (!link.episodeLinkAgrees(season = null, episode = null) || link.pathSegments.any { part ->
                         part.any { it in "/\\?#%" || it.isISOControl() } || contradicts(part)
@@ -1013,19 +1122,40 @@ internal class LastStreamStore(
                         "://" in value || link.queryParameterName(i).lowercase() in namedFileFields && value != file
                     }) return null
                 val named = !row.isUsenet && link.pathSegments.lastOrNull()?.let(::namesFile) == true
-                val path = if (!legacy && named) link.pathSegments.dropLast(1) else link.pathSegments
+                val leaf = link.pathSegments.lastOrNull().orEmpty()
+                val opaque = !legacy && (episodeToken.matches(if (row.isUsenet) leaf.removeSuffix(".nzb") else leaf) ||
+                    !row.isUsenet && (playbackTicket.matches(link.encodedPath) ||
+                        leaf.length >= 20 && leaf.episodeRouteLabel() == "q"))
+                val path = if (!legacy && (named || opaque)) link.pathSegments.dropLast(1) else link.pathSegments
                 val segments = path.filterNot { DELIVERY_ID.matches(it) }
-                digest(link.host.takeUnless { named }, fileSelectors(link) ?: return null, *segments.toTypedArray())
+                val host = when {
+                    named -> null
+                    opaque -> "opaque/" + path.joinToString("/")
+                    else -> link.host
+                }
+                val selectors = fileSelectors(link) ?: return null
+                val route = digest(host, selectors, *segments.toTypedArray())
+                // The first v2 writer included the delivery host and any NZB leaf.
+                // Reproduce its full proof with the current address, never a guessed host.
+                if (movieMember != null) originalRoutes += if (opaque && !named) digest(link.host, selectors,
+                    *link.pathSegments.filterNot { DELIVERY_ID.matches(it) }.toTypedArray()) else route
+                route
             }
-            fun key(provider: String) = if (!legacy) digest("movie-member-v2", videoKey, mediaRef?.year?.toString(),
-                whole, source.addon, row.bingeGroup, row.videoHash, row.usenetKnownHash, row.isUsenet.toString(),
-                provider, *routes.sorted().toTypedArray())
+            fun key(provider: String, routes: List<String> = currentRoutes) = if (!legacy)
+                digest("movie-member-v2", videoKey, mediaRef?.year?.toString(),
+                    whole, source.addon, row.bingeGroup, row.videoHash, row.usenetKnownHash, row.isUsenet.toString(),
+                    provider, *routes.sorted().toTypedArray())
             else digest("movie-member-v1", videoKey, name, year, file, source.addon, row.bingeGroup,
                 row.videoHash, row.videoSize?.toString(), row.usenetKnownHash, row.isUsenet.toString(),
                 StreamRanking.knownResolution(row)?.toString(), provider, *routes.sorted().toTypedArray())
-            val presented = key(service.ifEmpty { previous })
+            val provider = if (duplicateBadge) previous else service.ifEmpty { previous }
+            val presented = key(provider)
+            if (movieMember == null || movieMember == presented) return presented
             // A newly printed badge cannot replace a different service inferred from the original URL.
-            return if (movieMember != null && previous.isEmpty() && presented != movieMember) key("") else presented
+            if (previous.isEmpty() && key("") == movieMember) return movieMember
+            if (originalRoutes != currentRoutes && (key(provider, originalRoutes) == movieMember ||
+                    previous.isEmpty() && key("", originalRoutes) == movieMember)) return movieMember
+            return presented
         }
 
         internal fun episodeContainerFor(row: StreamSource): String? =
@@ -1033,7 +1163,8 @@ internal class LastStreamStore(
 
         // Bind only a file the viewer actually played. A fresh URL is usable
         // through the current listing, never persisted or replayed from here.
-        private fun Record.episodeKeyFor(row: StreamSource, video: String, season: Int, number: Int): String? {
+        private fun Record.episodeKeyFor(row: StreamSource, video: String, season: Int, number: Int,
+                                         duplicateBadge: Boolean = false): String? {
             if (row.requestHeaders.isNotEmpty() || row.externalUrl != null || row.ytId != null || row.infoHash != null ||
                 row.fileIdx != null || row.fileMustInclude != null || row.usenetServers.isNotEmpty() ||
                 !row.isUsenet && row.usenetUrls.isNotEmpty() || (row.videoSize ?: 1) <= 0) return null
@@ -1044,13 +1175,14 @@ internal class LastStreamStore(
             if (stem.movieExtension() != null || kind == "m3u8" || kind == "mpd" ||
                 episodeContainer != null && kind != null && episodeContainer != kind) return null
             val previous = WatchedRelease.aliasService(source) ?: return null
-            val service = member.service
+            val service = if (duplicateBadge) previous else member.service
             if (service.isNotEmpty() && previous.isNotEmpty() && service != previous) return null
             val links = (listOfNotNull(row.url) + row.usenetUrls).map { url ->
                 WatchedRelease.episodeDelivery(url) ?: return null
             }
             val savedContainer = if (episodeMember == null) kind else episodeContainer
-            fun key(provider: String, legacy: Boolean): String? {
+            val ticket = !row.isUsenet && links.singleOrNull()?.let { playbackTicket.matches(it.encodedPath) } == true
+            fun key(provider: String, legacy: Boolean, hostBoundTicket: Boolean = false): String? {
                 val routes = links.map { link ->
                     val leaf = link.pathSegments.lastOrNull().orEmpty()
                     val named = !row.isUsenet && (leaf == file ||
@@ -1059,7 +1191,7 @@ internal class LastStreamStore(
                     // opaque CDN token or an indexer's random NZB id is delivery data.
                     val nzb = !legacy && row.isUsenet && leaf.endsWith(".nzb", ignoreCase = true)
                     val token = if (nzb) leaf.dropLast(4) else leaf
-                    val opaque = !legacy && (episodeToken.matches(token) ||
+                    val opaque = !legacy && (ticket && !hostBoundTicket || episodeToken.matches(token) ||
                         token.length >= 20 && token.episodeRouteLabel() == "q")
                     val indexId = nzb && DELIVERY_ID.matches(token)
                     val path = if (opaque || indexId || !legacy && named) link.pathSegments.dropLast(1) else link.pathSegments
@@ -1089,6 +1221,8 @@ internal class LastStreamStore(
             val presented = key(provider, false) ?: return null
             if (episodeMember == null || episodeMember == presented) return presented
             if (previous.isEmpty() && key("", false) == episodeMember) return episodeMember
+            if (ticket && (key(provider, false, hostBoundTicket = true) == episodeMember ||
+                    previous.isEmpty() && key("", false, hostBoundTicket = true) == episodeMember)) return episodeMember
             return if (previous.isEmpty() && key("", true) == episodeMember) episodeMember else key(provider, true)
         }
 

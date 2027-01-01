@@ -627,7 +627,9 @@ class BingeQualityAdmissionTest {
         assertTrue(budget.contains("StreamRanking.admitsBingeSource(candidate, sticky, keepsInstantSource(), allowDebridResolution = true)"))
         assertTrue(budget.contains("fallbacks = if (preserveAudioIntent && keepsInstantSource()) bingeFallbacks(current?.groups.orEmpty(), hint, sticky,"))
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
-        assertTrue(play.contains("val instantOnly = continueWatching != null || (!manualPick && !freshPlayback && keepsInstantSource())"))
+        val instant = play.substringAfter("val instantOnly = ", "").substringBefore("val candidates =")
+        assertTrue(instant.contains("repair != null || continueWatching != null || (!manualPick && !freshPlayback && keepsInstantSource())"))
+        assertTrue(instant.contains("manualPick && preparedAdmission != null"))
         assertTrue(play.contains("BingeCandidates.firstPlayable(candidates, instantOnly)"))
         assertTrue(play.contains("withBingeTransport(instantOnly)"))
         // In-player Next.
@@ -743,7 +745,11 @@ class BingeQualityAdmissionTest {
         val play = vm.substringAfter("private fun play(\n        source: StreamSource,").substringBefore("suspend fun resolveSourceSwitch(")
         assertTrue(play.contains("continuation = !manualPick && bingeQualityFloor != null)"))
         assertTrue(play.contains("bingeMeasuredHeight = selection?.proof?.measuredHeight"))
-        assertEquals(2, Regex("automaticChoice = selection").findAll(retries).count())
+        assertEquals(2, Regex("""bingeQualityFloor = selection.retryFloor\(\), automaticChoice = selection""")
+            .findAll(retries).count())
+        val provider = retries.substringAfter("if (selection.proof.providerEpisode) {", "").substringBefore("\n        }")
+        assertTrue(provider.contains("val copy = selection.providerReplacement() ?: return false"))
+        assertTrue(provider.contains("bingeQualityFloor = selection.qualityFloor(continuationFloor()), automaticChoice = selection)"))
         val switchCommit = vm.substringAfter("suspend fun resolveSourceSwitch(").substringBefore("suspend fun resolveEpisodeSwitch(")
         assertTrue("the player's own hop continues only a binge playback",
             switchCommit.contains("continuation = automaticPick && bingeAnchor?.continuation == true)"))

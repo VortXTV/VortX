@@ -4,12 +4,49 @@ import com.vortx.android.model.Playable
 import com.vortx.android.player.PlaybackStartupEvidence
 import com.vortx.android.player.PlayerState
 import com.vortx.android.player.isJunkPlayerEof
+import com.vortx.android.player.playerEofTailMs
+
+// A file without a declared length can report the timestamp of the last packet
+// read so far. Never use a moving estimate for progress, Next or the EOF ratio.
+// Owned by one load under the same gate as the clock and the file-end witness.
+internal class MpvDurationEvidence {
+    private var firstMs = 0L
+    var provisionalMs = 0L
+        private set
+
+    fun observe(sampleMs: Long, positionMs: Long) {
+        if (sampleMs <= 0L) return
+        if (firstMs == 0L) {
+            firstMs = sampleMs
+            // Sometimes the first positive duration arrives only as the connection ends.
+            if (positionMs > 0L && positionMs >= sampleMs - playerEofTailMs(sampleMs)) provisionalMs = sampleMs
+        } else if (provisionalMs > 0L || sampleMs - firstMs > 1_000L) {
+            provisionalMs = sampleMs
+        }
+    }
+
+    fun confirmEnd(positionMs: Long, readToEnd: Boolean, expectedMs: Long = 0L): Long? {
+        val duration = provisionalMs
+        // A complete but cut file can still have a moving duration that follows the last packet.
+        if (expectedMs > 0L && positionMs < expectedMs - expectedMs / 10L) return null
+        if (!readToEnd || duration <= 0L || duration - positionMs !in -1_000L..playerEofTailMs(duration)) return null
+        firstMs = duration
+        provisionalMs = 0L
+        return duration
+    }
+}
+
+// Even if all outstanding checks succeed, an unverified EOF must enter recovery.
+internal fun PlayerState.canPublishMpvEnd(mounted: Playable?): Boolean =
+    mounted != null && !mounted.isLive && (durationMs > 0L || mounted.isTrailer) &&
+        startupEvidence != PlaybackStartupEvidence.AWAITING && (!seekPending || seekTargetMs != null) &&
+        !hasEnded && !hasError && !isPaused && engineFallbackReason == null
 
 // A dropped connection can also deliver END_FILE. Retire audio checks only for
 // the real tail. A jump uses its target, never the old clock at the other end.
 internal fun PlayerState.reachedMpvEnd(mounted: Playable?): Boolean {
-    if (mounted == null || startupEvidence == PlaybackStartupEvidence.AWAITING) return false
-    val position = if (seekPending) seekTargetMs ?: positionMs else positionMs
+    if (mounted == null || !canPublishMpvEnd(mounted)) return false
+    val position = if (seekPending) (seekTargetMs ?: return false) else positionMs
     return !isJunkPlayerEof(position, durationMs, mounted)
 }
 

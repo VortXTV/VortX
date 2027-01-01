@@ -101,7 +101,7 @@ internal fun Episode.sameEndDestination(current: Episode?) = this == current && 
     hasExplicitSeason && hasExplicitEpisode && season > 0 && episode > 0 && mayAutoAdvance()
 
 internal fun Long.isEndSeekTarget(durationMs: Long) =
-    durationMs > 0L && this in 0L..durationMs && durationMs - this <= 1_000L
+    durationMs > 0L && this in 0L..durationMs && durationMs - this <= 3_000L
 
 internal fun PlayerState.stillEnded(current: PlayerState) =
     hasEnded && current.hasEnded && !current.hasError && current.engineFallbackReason == null &&
@@ -134,8 +134,6 @@ internal fun PlayerState.lastPlayingFrame(previous: PlayerState?, failed: Boolea
     hasPlaybackReceipt() -> this
     else -> null
 }
-
-internal fun episodeClosingWindowMs(durationMs: Long) = minOf(30_000L, durationMs / 50)
 
 /** A failed source can offer a deliberate Next near the end. Never use this to confirm progress or autoplay. */
 internal fun PlayerState.canOfferRecoveryNext(playable: Playable, stalled: Boolean, admittedPositionMs: Long): Boolean {

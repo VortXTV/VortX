@@ -19,6 +19,77 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MpvRuntimeSafetyTest {
+    @Test
+    fun movingOrLateDurationCannotRetireRecoveryOrPublishADroppedEpisodeAsFinished() {
+        val show = Playable("https://fixture.invalid/show.mkv", "Show")
+        val cut = PlayerState(positionMs = 314_000L, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        for (earlySamples in listOf(listOf(0L, 14_000L, 90_000L, 218_000L), emptyList())) {
+            val duration = MpvDurationEvidence()
+            for (sample in earlySamples) duration.observe(sample, (sample - 2_000L).coerceAtLeast(0L))
+            duration.observe(314_100L, cut.positionMs)
+            duration.observe(0L, cut.positionMs)
+            assertEquals(314_100L, duration.provisionalMs)
+            assertNull(duration.confirmEnd(cut.positionMs, readToEnd = false))
+            assertFalse(cut.canPublishMpvEnd(show))
+            assertFalse(cut.reachedMpvEnd(show))
+            for (failed in listOf(true, false)) {
+                val coordinator = EngineFailureCoordinator<PlayerState>()
+                val check = requireNotNull(coordinator.beginAudioCheck())
+                val terminal = cut.copy(hasEnded = cut.canPublishMpvEnd(show), hasError = !cut.canPublishMpvEnd(show))
+                assertEquals(EngineFailureResolution.None, coordinator.onTerminal(terminal, cut.reachedMpvEnd(show)))
+                val failure = EngineFallbackReason.AUDIO_OUTPUT_FAILED.takeIf { failed }
+                val result = coordinator.completeOpportunity(check, failure)
+                if (failure != null) assertEquals(EngineFailureResolution.Demote(failure), result)
+                else assertEquals(EngineFailureResolution.CommitTerminal(cut.copy(hasError = true)), result)
+            }
+        }
+    }
+
+    @Test
+    fun aGrowingLengthNeedsTheCompleteFileAndNinetyPercentOfAnyKnownRuntime() {
+        val evidence = MpvDurationEvidence()
+        evidence.observe(20_000L, 10_000L)
+        evidence.observe(630_000L, 629_999L)
+        assertNull(evidence.confirmEnd(629_999L, readToEnd = true, expectedMs = 700_000L))
+        assertNull(evidence.confirmEnd(630_000L, readToEnd = true, expectedMs = 700_001L))
+        assertNull(evidence.confirmEnd(630_000L, readToEnd = false, expectedMs = 700_000L))
+        assertEquals(630_000L, evidence.confirmEnd(630_000L, readToEnd = true, expectedMs = 700_000L))
+    }
+
+    @Test
+    fun aStableLengthSurvivesRoundingAndAClearOnAFreshLoad() {
+        val duration = MpvDurationEvidence()
+        duration.observe(700_000L, 0L)
+        duration.observe(700_100L, 699_900L)
+        duration.observe(0L, 699_900L)
+        assertEquals(0L, duration.provisionalMs)
+        val source = Playable("https://fixture.invalid/show.mkv", "Show")
+        val state = PlayerState(positionMs = 699_900L, durationMs = 700_100L,
+            startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        assertTrue(state.reachedMpvEnd(source))
+        for (stale in listOf(state.copy(isPaused = true), state.copy(hasEnded = true), state.copy(hasError = true),
+            state.copy(engineFallbackReason = EngineFallbackReason.AUDIO_OUTPUT_FAILED))) {
+            assertFalse(stale.reachedMpvEnd(source))
+            assertFalse(stale.canPublishMpvEnd(source))
+        }
+        assertFalse(state.copy(seekPending = true, seekTargetMs = null).reachedMpvEnd(source))
+    }
+
+    @Test
+    fun liveDisconnectKeepsRecoveryOpenEvenAtTheEndOfThePlaylist() {
+        val channel = Playable("https://fixture.invalid/channel", "Live", isLive = true)
+        for (duration in listOf(0L, 15_000L)) {
+            val state = PlayerState(positionMs = 15_000L, durationMs = duration,
+                startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+            val coordinator = EngineFailureCoordinator<PlayerState>()
+            val check = requireNotNull(coordinator.beginAudioCheck())
+            val terminal = state.copy(hasEnded = true)
+            assertEquals(EngineFailureResolution.None, coordinator.onTerminal(terminal, state.reachedMpvEnd(channel)))
+            assertEquals(EngineFailureResolution.Demote(EngineFallbackReason.AUDIO_OUTPUT_FAILED),
+                coordinator.completeOpportunity(check, EngineFallbackReason.AUDIO_OUTPUT_FAILED))
+        }
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun terminalUsesThePendingSeekTargetAndNeverRetiresAudioForALostConnection() {

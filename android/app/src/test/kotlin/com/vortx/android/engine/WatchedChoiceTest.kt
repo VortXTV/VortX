@@ -522,6 +522,60 @@ class WatchedChoiceTest {
         check("Severance", "2022", "Severance", "Severance (1999) S02", "Severance (1999) S02", false)
     }
 
+    @Test fun seasonDescriptionsStillRejectContradictoryMembersAndEditions() {
+        val show = detail.copy(name = "Ghosts (US)", releaseInfo = "2021")
+        val before = row(1, "Ghosts.US")
+        val checker = WatchedRelease.Companion.EpisodeLabelCheck(show, next)
+        for (description in listOf("Ghosts UK S01-S03 1080p OtherGroup", "Ghosts US (2015-2019) S01-S03",
+            "Ghosts US S02-S03 + Extras", "Ghosts US S03-S01", "Ghosts US S01-S03\nS01E03",
+            "Ghosts US S01E03 1080p", "Ghosts US S01-S03 2160p", "Ghosts US (2024-2021) S01-S03")) {
+            val candidate = row(2, "Ghosts.US").let { it.copy(description = description + "\n" + it.filename) }
+            for (manual in listOf(false, true))
+                assertTrue("$description manual=$manual",
+                    admitted(candidate, watched = before, meta = show, manual = manual).isEmpty())
+            assertTrue("$description resume",
+                continueWatchingSources(null, candidate, listOf(candidate), 1080, next, episodeCheck = checker).isEmpty())
+        }
+    }
+
+    @Test fun releaseNotesAndChecksumsDoNotDisqualifyTheCompleteEpisodeName() {
+        val failures = mutableListOf<String>()
+        fun check(title: String, year: String, folder: String, member: (Int) -> String) {
+            val from = Episode("show:2:5", "Before", 2, 5)
+            val target = Episode("show:2:6", "After", 2, 6)
+            val show = detail.copy(name = title, releaseInfo = year, videos = listOf(from, target))
+            fun file(n: Int) = row(n, name = member(n)).let {
+                it.copy(description = folder.ifEmpty { it.filename!!.removeSuffix(".mkv") } + "\n" + it.filename)
+            }
+            val before = file(5)
+            val offered = file(6)
+            val label = folder.ifEmpty { offered.filename!! }
+            for (manual in listOf(false, true)) {
+                val choices = admitted(offered, watched = before, target = target, from = from, meta = show, manual = manual)
+                if (choices.firstOrNull() != offered.id) failures += "$label manual=$manual"
+            }
+            val checker = WatchedRelease.Companion.EpisodeLabelCheck(show, target)
+            if (continueWatchingSources(null, offered, listOf(offered), 1080, target, episodeCheck = checker) != listOf(offered))
+                failures += "$label resume"
+        }
+        check("Dr. Stone", "2019", "") { "[SubsPlease] Dr. Stone S2 - 0$it (1080p) [1A2B3C45].mkv" }
+        check("Breaking Bad", "2008", "Breaking Bad (2008-2013) S01-S05 1080p BluRay x265-FLUX") {
+            "Breaking.Bad.S02E0$it.1080p.BluRay.x265-FLUX.mkv"
+        }
+        check("The Office (US)", "2005", "The Office 2005-2013 S01-S09") {
+            "The.Office.US.S02E0$it.1080p.WEB-DL.x265-FLUX.mkv"
+        }
+        check("Attack on Titan", "2013", "Attack on Titan (Shingeki no Kyojin) S01-S04 1080p") {
+            "Attack.on.Titan.S02E0$it.1080p.WEB-DL.x265-FLUX.mkv"
+        }
+        for (caption in listOf("Fargo (TV Series) S01-S05 1080p", "Fargo TV Series Seasons 1-5",
+            "Fargo (2014) S01-S05 + Extras (1080p BluRay x265 HEVC 10bit AAC 5.1 Silence)",
+            "Fargo (2014-2024) S01-S05 1080p CustomRelease-NEWGROUP")) {
+            check("Fargo", "2014", caption) { "Fargo.S02E0$it.1080p.BluRay.x265-FLUX.mkv" }
+        }
+        assertTrue(failures.joinToString(), failures.isEmpty())
+    }
+
     @Test fun aNamedBracketCrewCanChangeOnlyOnTheMatchingLiveEdition() {
         val from = Episode("show:4:5", "Before", 4, 5)
         val target = Episode("show:4:6", "After", 4, 6)

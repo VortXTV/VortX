@@ -280,6 +280,9 @@ interface PlayerEngine {
     /// (the chrome hides the control when the mpv engine is not live). Mirrors Apple `setAudioDelay`.
     fun setAudioDelay(seconds: Double) {}
 
+    /** Resolve before every audio-capable load, including a transport reopen inside the engine. */
+    fun setAudioDelayOnLoad(read: () -> Double) {}
+
     /// Apply the persisted [SubtitleStyle] to the live engine (mpv `sub-*` properties / ExoPlayer
     /// `SubtitleView` style). Both concrete engines override; the default is a no-op for any future engine
     /// that renders no subtitles. Mirrors Apple `applySubtitleStyle`.

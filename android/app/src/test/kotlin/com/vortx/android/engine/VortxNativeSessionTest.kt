@@ -21,6 +21,7 @@ import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.Playable
 import com.vortx.android.model.Episode
 import com.vortx.android.profile.AdmittedPickerRoster
+import com.vortx.android.profile.PickerLaunchSelection
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.sync.SessionOwnerSnapshot
 import com.vortx.android.stats.WatchStatsModel
@@ -85,6 +86,7 @@ class VortxNativeSessionTest {
         var next = 0L
         var dispatched = 0
         var receive: (JSONObject) -> Unit = {}
+        var approvedMeta: String? = null
         var progressProfile: String? = null
         fun profile(id: String, owner: Boolean) = JSONObject().put("id", id).put("name", id).put("owner", owner).put("deleted", false)
             .put("account", JSONObject().put("kind", "local_only"))
@@ -103,6 +105,10 @@ class VortxNativeSessionTest {
         override fun delta(handle: Long): String? = error("Session must checkpoint full state, not drain deltas")
         override fun resolve(handle: Long, request: String): String {
             val query = JSONObject(request)
+            if (query.getString("kind") == "meta" && approvedMeta != null) {
+                if (query.getJSONObject("meta").getString("id") != approvedMeta) query.put("meta", JSONObject.NULL)
+                return query.toString()
+            }
             if (query.getString("kind") == "resume_point") {
                 val state = JSONObject(values[handle]!!)
                 return JSONObject().put("kind", "resume_point").put("resume", if (query.getString("id") == state.optString("fixtureVideoId"))
@@ -1907,6 +1913,74 @@ class VortxNativeSessionTest {
             UserProfile("guest", "Guest", "second", pin = "sha256:" + "a".repeat(64))),
         "guest", selectionPending = false, launchConfirmed = true,
     )
+
+    @Test fun aChosenProfileKeepsOnlyItsOwnAcknowledgedPinEditAndUnchangedReopen() {
+        val account = SessionOwnerSnapshot.Account("account-A", 1L)
+        val runtime = Runtime()
+        fun access(pin: String?, change: (JSONObject) -> Unit = {}): NativePickerAccess {
+            val guest = runtime.profile("guest", false).put("pin", pin ?: JSONObject.NULL).also(change)
+            val state = JSONObject().put("activeProfileId", "guest")
+                .put("roster", JSONObject().put("profiles", JSONObject().put("guest", guest)))
+            return requireNotNull(NativePickerAccess.capture(VortxNativeOwner(scope, "guest", 4L), state))
+        }
+        val profile = UserProfile("guest", "Viewer", "sun")
+        val roster = AdmittedPickerRoster(Any(), account, listOf(profile), profile.id, false, true)
+        val first = "sha256:" + "a".repeat(64)
+        val second = "sha256:" + "b".repeat(64)
+        var selected = PickerLaunchSelection(account, profile.id, access(null))
+        for (pin in listOf(first, second, null)) {
+            val saved = access(pin)
+            assertNull(selected.renewed(account, profile.id, saved, roster, false, false, false))
+            assertNull(selected.renewed(account, profile.id, saved, null, false, false, false))
+            assertNull(selected.renewed(account, profile.id, saved, roster, false, true, true))
+            selected = requireNotNull(selected.renewed(account, profile.id, saved, roster, false, true, false))
+            val reopened = access(pin) { it.put("name", "Renamed") }
+            assertNotNull(selected.renewed(account, profile.id, reopened, null, false, false, false))
+            assertNull(selected.renewed(account.copy(generation = 2L), profile.id, reopened, null, false, false, false))
+            assertNull(selected.renewed(account, "owner", reopened, null, false, false, false))
+            assertNull(selected.renewed(account, profile.id, null, null, false, false, false))
+            // Returning to the same policy on the original mount cannot revive a withdrawn grant.
+            assertNull(selected.renewed(account, profile.id, reopened, roster, false, false, false))
+        }
+        for (change in listOf<(JSONObject) -> Unit>(
+            { it.getJSONObject("parental").put("kids", true) },
+            { it.getJSONObject("parental").put("maturityCeiling", 7) },
+            { it.put("locked", true) },
+            { it.put("account", JSONObject().put("kind", "pending_own")) },
+        )) {
+            assertNull(selected.renewed(account, profile.id, access(null, change), null, false, false, false))
+            assertNull(selected.renewed(account, profile.id, access(first, change), roster, false, true, false))
+        }
+    }
+
+    @Test fun sameChildMayUseApprovedMetadataAfterAnAccentChangeUntilTheAgeLimitChanges() = runBlocking {
+        val runtime = Runtime().apply { approvedMeta = "tt-fixture" }
+        val transport = Transport().apply {
+            fixture.getJSONObject("stream").getJSONArray("streams").put(JSONObject().put("url", "https://fixture.invalid/2.mp4"))
+        }
+        catalogFixture(transport, runtime = runtime, configure = {
+            it.selectSecondary()
+            it.secondary().getJSONObject("parental").put("kids", true)
+        }).use { session ->
+            val repo = NativeCatalogRepository { session }
+            val episode = "tt-fixture:1:2"
+            val original = session.read()
+            val merge = JSONObject().put("type", "merge_native_sync").put("document", original.state.getJSONObject("nativeSync"))
+            repo.meta(MediaType.SERIES, "tt-fixture").getOrThrow()
+            runtime.receive = { it.secondary().getJSONObject("settings").put("accent", "ocean") }
+            session.dispatch(listOf(merge), notifyMutation = false)
+            assertNotEquals(original.owner, session.read().owner)
+            assertTrue(original.owner.sameViewer(session.read().owner))
+            assertTrue(repo.subtitles(MediaType.SERIES, episode).isSuccess)
+            assertTrue(repo.subtitles(MediaType.SERIES, "tt-unknown:1:2").isFailure)
+            transport.suppliesResource = { it.getJSONObject("request").getString("resource") != "meta" }
+            assertTrue(repo.streams(MediaType.SERIES, "tt-fixture", episode).getOrThrow().any { it.streams.isNotEmpty() })
+            runtime.receive = { it.secondary().getJSONObject("parental").put("maturityCeiling", 7) }
+            session.dispatch(listOf(merge), notifyMutation = false)
+            assertTrue(repo.subtitles(MediaType.SERIES, episode).isFailure)
+            assertTrue(repo.streams(MediaType.SERIES, "tt-fixture", episode).isFailure)
+        }
+    }
 
     @Test fun changingOnlySecondaryAccessRetiresThePlayerAndOldCallbacksEvenAfterRestoration() = runBlocking {
         val changes = listOf<(JSONObject) -> Unit>(

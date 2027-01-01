@@ -50,6 +50,51 @@ class RegionalSettingsTest {
         assertEquals(normal, store().current)
     }
 
+    @Test fun preferredAudioPressOverridesTheHeardTrackAndCarriesIntoTheNextEpisode() {
+        val played = Playable("https://cdn.invalid/s1e2", "Episode 2", mediaRef = MediaRef(true),
+            inheritedAudioIntent = PlaybackAudioIntent("ja", PlaybackAudioIntent.Role.MAIN))
+        val rows = listOf(PlayerTrack(7, "Main", "jpn"), PlayerTrack(9, "Main", "eng"))
+        for (local in listOf(true, false)) {
+            val prefs = normal.copy(audioLanguages = listOf("ja"))
+            val opening = prefs.forTitle(played, false, rows).preferences
+            assertEquals(7, TrackSelector.select(rows, subs, opening).audioId)
+            val next = prefs.withPreferredLanguage(played, captions = false, code = "en", local = local)
+            val effective = next.forTitle(played, false, rows).preferences
+            val chosen = TrackSelector.preferredAudioId(rows, effective)
+            assertEquals(9, chosen)
+            val intent = PlaybackAudioIntent.fromTrack(rows.single { it.id == chosen })
+            val series = com.vortx.android.ui.viewmodel.PlaybackBingeAudioPreference()
+            series.select(intent.variant ?: intent.language, intent.role)
+            assertEquals("en", series.language)
+            val following = played.copy(url = "https://cdn.invalid/s1e3", inheritedAudioIntent = series.inherited("ja", stableRelease = true))
+            val nextRows = listOf(PlayerTrack(2, "Main", "jpn"), PlayerTrack(4, "Main", "eng"))
+            val atOpening = prefs.forTitle(following, false, nextRows).preferences
+            assertEquals(4, TrackSelector.select(nextRows, subs, atOpening).audioId)
+        }
+    }
+
+    @Test fun aCaptionPolicyPressDoesNotReapplyThePreviousEpisodesDub() {
+        val episode = Playable("https://fixture.invalid/e2", "Episode 2", mediaRef = MediaRef(true),
+            inheritedAudioIntent = PlaybackAudioIntent("ja", PlaybackAudioIntent.Role.MAIN))
+        val captions = listOf(PlayerTrack(20, "Full", "eng"), PlayerTrack(21, "Signs", "eng", forced = true))
+        val prefs = normal.copy(audioLanguages = listOf("en"), subtitleLanguages = listOf("en"))
+        for (english in listOf(false, true)) for (linked in listOf(false, true)) {
+            val rows = listOf(PlayerTrack(7, "Main", "jpn", selected = !english),
+                PlayerTrack(9, "Main", "eng", selected = english))
+            fun effective(policy: TrackPreferences.ForcedPolicy) =
+                prefs.withSubtitlePolicy(episode, policy).forTitle(episode, linked, rows).preferences
+            val off = effective(TrackPreferences.ForcedPolicy.OFF)
+            val signs = effective(TrackPreferences.ForcedPolicy.FORCED)
+            assertEquals(20, TrackSelector.select(rows, captions, off, linked).subtitleId)
+            assertNull(TrackSelector.subtitlePolicyId(rows, captions, off, linked))
+            assertEquals(21, TrackSelector.subtitlePolicyId(rows, captions, signs, linked))
+            assertNull(TrackSelector.subtitlePolicyId(rows, captions.take(1), signs, linked))
+            assertEquals(if (english) 21 else 20,
+                TrackSelector.subtitlePolicyId(rows, captions, signs.copy(followPlayingAudio = true), linked))
+            assertEquals(20, TrackSelector.subtitlePolicyId(rows, captions, effective(TrackPreferences.ForcedPolicy.ALWAYS), linked))
+        }
+    }
+
     @Test fun aSeriesDubIsAnOpeningChoiceAndDoesNotSilenceTheViewersCaptions() {
         val series = Playable("https://cdn.invalid/episode", "Episode", mediaRef = MediaRef(true),
             inheritedAudioIntent = PlaybackAudioIntent("ja", PlaybackAudioIntent.Role.MAIN))

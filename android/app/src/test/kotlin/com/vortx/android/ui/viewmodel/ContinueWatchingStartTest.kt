@@ -145,6 +145,9 @@ class ContinueWatchingStartTest {
             assertTrue(shell, text.contains("ContinueWatchingLaunch("))
             assertTrue(shell, text.contains("continueWatchingCard = resume?.takeIf"))
         }
+        val download = source("../downloads/DownloadedPlayback")
+        assertTrue(download.contains("if (copy == Copy.Absent) admission.capturePress(item) ?: return null else item"))
+        assertTrue(source("ContinueWatchingLaunch").contains("local?.item ?: admission.capturePress(item)"))
         val model = source("viewmodel/DetailViewModel")
         val startup = model.substringAfter("private suspend fun loadMetaAndSources(").substringBefore("private suspend fun loadMetaWithRecovery(")
         assertTrue(startup.indexOf("confirmedContinueSeries(") in 0 until startup.indexOf("loadMetaWithRecovery("))
@@ -162,6 +165,102 @@ class ContinueWatchingStartTest {
         progress = 0f, resumeSeconds = 0.0)
     private val finished = meta.copy(watchedVideoIds = setOf(first.id))
     private fun history(video: String?, offset: Long) = LibraryItemInfo("title", false, false, video, offset, 500_000, 0)
+
+    @Test fun anAcceptedLocalPressKeepsThePositionAtSelectAcrossLaterUpdatesToTheSameVideo() {
+        for (card in listOf(movie, series)) {
+            val target = card.preferredEpisode?.videoIdentity
+            val detail = if (target == null) MetaDetail(card.id, card.type, card.name) else meta
+            fun publication(at: Long) = detail.copy(libraryItem = history(target ?: card.id, at))
+            var viewer = true
+            var row: MetaItem? = card
+            val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), card,
+                row = { row }, viewer = { viewer })
+            val rendered = card.copy(continueWatchingAdmission = grant)
+            row = card.copy(resumeSeconds = 234.567)
+            val pressed = checkNotNull(grant.capturePress(rendered))
+            assertEquals(234_567L, continueWatchingStart(pressed, publication(123_456), target)?.offsetMs)
+            row = card.copy(resumeSeconds = 300.0)
+            assertEquals(300.0, rendered.currentContinueWatchingPosition()!!.resumeSeconds!!, 0.0)
+            assertEquals(234.567, pressed.currentContinueWatchingPosition()!!.resumeSeconds!!, 0.0)
+            assertEquals(234_567L, continueWatchingStart(pressed, publication(234_567), target)?.offsetMs)
+            val ready = Playable("file", "Saved", startPositionMs = 234_567L, mountIdentity = Any())
+            val start = continueWatchingStart(pressed, publication(300_000), target)
+            assertEquals(234_567L, start?.offsetMs)
+            assertSame(ready, start?.delivery(ready, server = false))
+            assertNull(start?.delivery(ready.copy(startPositionMs = 300_000L), server = true))
+            assertNull(continueWatchingStart(pressed, publication(300_000).copy(id = "other"), target))
+            assertNull(continueWatchingStart(pressed, publication(300_000).copy(
+                libraryItem = history(target ?: card.id, 300_000).copy(durationMs = 200_000)), target))
+            if (target != null) assertNull(continueWatchingStart(pressed, publication(300_000), second.id))
+            row = null
+            assertNull(grant.capturePress(rendered))
+            assertEquals(234_567L, continueWatchingStart(pressed, publication(300_000), target)?.offsetMs)
+            viewer = false
+            assertNull(continueWatchingStart(pressed, publication(300_000), target))
+        }
+    }
+
+    @Test fun anAcceptedLocalPressKeepsTheEpisodeAndOffsetThroughRemoteCompletionOrAnotherEpisode() {
+        val episodes = meta.copy(libraryItem = history(first.id, 123_456))
+        val ended = episodes.copy(watchedVideoIds = setOf(first.id), libraryItem = history(first.id, 0))
+        val moved = ended.copy(libraryItem = history(second.id, 6_000).copy(durationMs = 30_000))
+        val next = ended.copy(libraryItem = history(first.id, 0))
+        val film = MetaDetail(movie.id, movie.type, movie.name, libraryItem = history(movie.id, 123_456))
+        val closed = film.copy(libraryItem = history(movie.id, 0).copy(timesWatched = 1, flaggedWatched = 1))
+        fun checkPress(card: MetaItem, detail: MetaDetail, live: MetaDetail, remote: MetaItem?, target: String?, ms: Long) {
+            var viewer = true
+            var row: MetaItem? = card
+            val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), card,
+                row = { row }, viewer = { viewer })
+            val rendered = card.copy(continueWatchingAdmission = grant)
+            val pressed = checkNotNull(grant.capturePress(rendered))
+            assertEquals(ms, continueWatchingStart(pressed, detail, target)?.offsetMs)
+            row = remote
+            assertNull(grant.capturePress(rendered))
+            assertTrue(detail.sameContinueWatchingDetail(live, pressed = true))
+            assertEquals(ms, continueWatchingStart(pressed, live, target)?.offsetMs)
+            assertNull(continueWatchingStart(pressed, live, nextSeason.id))
+            assertNull(continueWatchingStart(pressed, live.copy(id = "other"), target))
+            assertFalse(detail.sameContinueWatchingDetail(live.copy(libraryItem = live.libraryItem!!.copy(removed = true)), true))
+            assertFalse(detail.sameContinueWatchingDetail(live.withEpisodeChoices { listOf(first) }, true))
+            viewer = false
+            assertNull(continueWatchingStart(pressed, live, target))
+        }
+        val other = series.copy(preferredEpisode = PreferredEpisode(1, 2, second.id), resumeSeconds = 6.0)
+        checkPress(series, episodes, ended, upNext, first.id, 123_456L)
+        checkPress(series, episodes, moved, other, first.id, 123_456L)
+        checkPress(upNext, next, moved, other, second.id, 0L)
+        checkPress(upNext, next, episodes, series, second.id, 0L)
+        checkPress(movie, film, closed, null, null, 123_456L)
+    }
+
+    @Test fun aConfirmedSuccessorCannotMoveOnARebuiltInventoryOrReuseAStaleCard() {
+        val id = "tt1234567"
+        val origin = first.copy(id = "$id:1:1")
+        val next = second.copy(id = "$id:1:2")
+        val later = nextSeason.copy(id = "$id:2:1")
+        val card = upNext.copy(id = id, preferredEpisode = PreferredEpisode(1, 1, origin.id, upNext = true))
+        val lib = history(origin.id, 0).copy(id = id)
+        val detail = finished.copy(id = id, videos = listOf(origin, next, later),
+            watchedVideoIds = setOf(origin.id), libraryItem = lib)
+        var row: MetaItem? = card
+        var tap = false
+        val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), card,
+            row = { row }, viewer = { true }, tap = { tap })
+        val rendered = card.copy(continueWatchingAdmission = grant)
+        assertNull(grant.capturePress(rendered))
+        tap = true
+        val pressed = checkNotNull(grant.capturePress(rendered))
+        assertEquals(next.id, cachedContinueEpisode(pressed, detail)?.id)
+        row = null
+        val moved = detail.copy(libraryItem = lib.copy(videoId = next.id, timeOffsetMs = 52_000),
+            watchedVideoIds = setOf(origin.id, next.id))
+        assertEquals(next.id, cachedContinueEpisode(pressed, moved)?.id)
+        assertNull(cachedContinueEpisode(pressed, moved.copy(videos = listOf(origin, later))))
+        assertNull(cachedContinueEpisode(pressed, moved.copy(videos = listOf(origin, next, next))))
+        assertNull(pressed.continueWatchingAdmission!!.capturePress(pressed))
+        assertNull(grant.capturePress(rendered))
+    }
 
     @Test fun cachedInventoryCanStartOnlyTheExactCurrentEpisodeOrConfirmedSuccessor() {
         val id = "tt1234567"

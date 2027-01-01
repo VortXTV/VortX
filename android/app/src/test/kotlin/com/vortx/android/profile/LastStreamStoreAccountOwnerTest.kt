@@ -3,6 +3,7 @@ package com.vortx.android.profile
 import android.content.Context
 import android.content.SharedPreferences
 import com.vortx.android.data.ContinueWatchingOwner
+import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.model.MediaType
@@ -21,6 +22,7 @@ import com.vortx.android.ui.viewmodel.awaitRememberedPublication
 import com.vortx.android.ui.viewmodel.continueWatchingSources
 import com.vortx.android.ui.viewmodel.currentRememberedSource
 import com.vortx.android.ui.viewmodel.missingDirectRelease
+import com.vortx.android.ui.viewmodel.movieAlternates
 import com.vortx.android.ui.viewmodel.orderedForUpNext
 import com.vortx.android.ui.viewmodel.renewedDirectSource
 import java.io.File
@@ -525,6 +527,114 @@ class LastStreamStoreAccountOwnerTest {
         }
     }
 
+    @Test fun directPlaybackTicketsCanMoveHostsWithoutLooseningOriginalV2Proofs() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val descriptor = JSONObject().put("transportUrl", base).put("manifest", JSONObject().put("name", "Same"))
+        val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(base)
+        fun groups(vararg rows: StreamSource) = listOf(StreamGroup("Same", rows.toList(), base, origin))
+        for (kind in listOf("film", "series", "long", "nzb")) {
+            val series = kind == "series"
+            val news = kind == "nzb"
+            val name = if (series) "Show.S02E03.1080p.BluRay.x264-CREW.mkv" else "Heat.1995.1080p.BluRay.x264-CREW.mkv"
+            val link = "https://media.invalid/" + when (kind) {
+                "long" -> "s/" + "a".repeat(64)
+                "nzb" -> "getnzb/" + "b".repeat(32) + ".nzb"
+                else -> "play/t1234abcde"
+            }
+            val row = StreamSource("one", "Same", "[RD+] 1080p", filename = name,
+                url = link.takeUnless { news }, nzbUrl = link.takeIf { news }, bingeGroup = "addon|1080p|BluRay",
+                nativePlaybackToken = "one", sourceInstallation = SourceInstallation(), videoSize = 2_400_000_000L)
+            val type = if (series) MediaType.SERIES else MediaType.MOVIE
+            val played = if (series) Playable(link, "Show", watchPartyVideoId = "tt0001:2:3",
+                mediaRef = MediaRef(true, "tt0001", season = 2, episode = 3))
+            else Playable(link, "Heat", watchPartyVideoId = "tt0001",
+                mediaRef = MediaRef(false, "tt0001", title = "Heat", year = 1995))
+            store().saveReady("tt0001", type, played, row, null, null, "mount", groups(row))
+            val saved = requireNotNull(store().load("tt0001", type))
+            // Written by the original v2 store with this same input, before host rotation.
+            val original = if (series) saved.copy(
+                episodeMember = "efea9f24a8bf356e2375152c88efbeab6e3a2e9ccfeb9ee3a1b58a8307cb84d6")
+            else saved.copy(movieMember = if (news) "52ffab56f7b5f08b8f7440ac9ef14ecff105cfe3346a1a8e463d92f9539abc32"
+                else "cff64e5a9595ad62a08d3648a247d93c3e718930197e86b2aba305f638dd8e1e")
+            fun choose(record: LastStreamStore.Record, vararg entries: StreamSource) =
+                currentRememberedSource(groups(*entries), record, profile)
+            val sameHost = link.replace("t1234abcde", "t2345abcde").replace("a".repeat(64), "b".repeat(64))
+            val live = row.copy(id = "live", sourceInstallation = SourceInstallation(), nativePlaybackToken = "live",
+                url = sameHost.takeUnless { news }, description = "Seeders: 57")
+            val badge = live.copy(id = "badge", nativePlaybackToken = "badge", title = "[TB+] 1080p", bingeGroup = null)
+            assertSame(kind, live, choose(original, live))
+            if (!series) assertSame(kind, live, choose(original, live, badge))
+            val moved = sameHost.replace("media.invalid", "other.invalid")
+            val fresh = live.copy(url = moved.takeUnless { news }, nzbUrl = moved.takeIf { news })
+            assertSame(kind, fresh, choose(saved, fresh))
+            assertNull(kind, choose(original, fresh))
+            assertNull(kind, currentRememberedSource(groups(fresh), saved, profile, allowFreshMember = false))
+            val field = if (series) "S02E03" else "1995"
+            val wrong = live.copy(filename = name.replace(field, if (series) "S02E04" else "1999"))
+            for (record in listOf(saved, original)) {
+                assertNull(kind, choose(record, wrong))
+                assertNull(kind, choose(record, live, wrong.copy(nativePlaybackToken = "other")))
+                assertNull(kind, choose(record, live.copy(nativePlaybackToken = null)))
+                assertNull(kind, choose(record, live.copy(fileIdx = 4)))
+                assertNull(kind, choose(record, live.copy(videoSize = 2_500_000_000L)))
+                assertNull(kind, choose(record, if (news) live.copy(nzbUrl = "$sameHost?index=4")
+                    else live.copy(url = "$sameHost?index=4")))
+            }
+            if (!series) assertNull(kind, choose(saved, fresh.copy(bingeGroup = "addon|1080p|WEB-DL")))
+            if (kind == "film" || series) assertNull(kind, choose(saved, fresh.copy(url = moved.replace("/play/", "/other/"))))
+        }
+    }
+
+    @Test fun theSameMovieAddressSurvivesANewGroupOrDuplicateBadgeOnlyOnThePresentedInstallation() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val descriptor = JSONObject().put("transportUrl", base).put("manifest", JSONObject().put("name", "Same"))
+        val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(base)
+        fun groups(vararg rows: StreamSource) = listOf(StreamGroup("Same", rows.toList(), base, origin))
+        val name = "Heat.1995.1080p.WEB-DL-CREW.mkv"
+        val direct = "https://media.invalid/d/$name?sig=fixture-current"
+        val played = Playable(direct, "Heat", watchPartyVideoId = "tt0001",
+            mediaRef = MediaRef(false, "tt0001", title = "Heat", year = 1995))
+        for (news in listOf(false, true)) {
+            val file = StreamSource("one", "Same", "[RD+] 1080p", filename = name,
+                url = direct.takeUnless { news }, nzbUrl = "https://news.invalid/get?id=25".takeIf { news },
+                nativePlaybackToken = "original", sourceInstallation = SourceInstallation(),
+                videoSize = 2_400_000_000L, bingeGroup = "old")
+            store().saveReady("tt0001", MediaType.MOVIE, played, file, null, null, "film", groups(file))
+            store().saveProgress("tt0001", "film", 76_000, force = true)
+            LastStreamStore.resetOwnerForTest()
+            LastStreamStore.activateAccount("account-a")
+            val saved = requireNotNull(store().load("tt0001", MediaType.MOVIE))
+            val current = file.copy(nativePlaybackToken = "current", sourceInstallation = SourceInstallation())
+            fun choose(vararg rows: StreamSource) = currentRememberedSource(groups(*rows), saved, profile)
+            assertSame(current, choose(current))
+            assertEquals(76_000L, saved.positionMs)
+            val regrouped = current.copy(id = "other", nativePlaybackToken = "other", bingeGroup = "new")
+            assertSame(regrouped, choose(regrouped))
+            val plain = regrouped.copy(bingeGroup = null)
+            assertSame(plain, choose(plain))
+            assertFalse(saved.sameMovieMember(regrouped))
+            for (other in listOf(regrouped, plain, regrouped.copy(title = "[TB+] 1080p"),
+                regrouped.copy(title = "[RD download] 1080p"))) {
+                assertSame(current, choose(current, other))
+                assertSame(current, choose(other, current))
+                assertNull(currentRememberedSource(groups(current), saved, profile, groups(current, other)))
+            }
+            assertNull(choose(regrouped.copy(title = "[TB+] 1080p")))
+            assertNull(choose(regrouped.copy(title = "[RD download] 1080p")))
+            assertNull(choose(if (news) regrouped.copy(nzbUrl = "https://news.invalid/get?id=26")
+                else regrouped.copy(url = direct + "2")))
+            for (bad in listOf(regrouped.copy(filename = name.replace("1995", "2026")),
+                regrouped.copy(filename = name.replace("CREW", "OTHER")), regrouped.copy(videoSize = 2_600_000_000L),
+                regrouped.copy(description = "Bonus"), regrouped.copy(bingeGroup = null, title = "[TB+] 720p"),
+                regrouped.copy(sourceInstallation = SourceInstallation()), regrouped.copy(requestHeaders = mapOf("X" to "1")))) {
+                assertNull(choose(bad, current))
+                assertNull(choose(current, bad))
+            }
+        }
+    }
+
     @Test fun anUncachedMovieNeedsThePresentedAddressAndAnExplicitCardPress() {
         LastStreamStore.activateAccount("account-a")
         val base = "https://addon.invalid/manifest.json"
@@ -719,6 +829,15 @@ class LastStreamStoreAccountOwnerTest {
         // The repository reuses a token for duplicate rows. Saving the new mount
         // must not remove the receipt that just allowed it to resume.
         val repeated = listOf(group(current, twin.copy(nativePlaybackToken = current.nativePlaybackToken)))
+        val episode = Episode("tt0001:2:3", "Title", 2, 3)
+        val english = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+        val original = file.copy(description = "$member\nAudio: Japanese")
+        val hint = requireNotNull(store().directRetryHint("tt0001", MediaType.SERIES, mounted, original,
+            listOf(group(original)), profile))
+        val labelled = current.copy(description = original.description)
+        assertSame(labelled, renewedDirectSource(hint, original, profile, listOf(group(labelled)), listOf(group(labelled))))
+        assertEquals(2, WatchedRelease.upNextAudioRank(labelled, "en", episode, english))
+        assertNull(WatchedRelease.upNextAudioRank(labelled, "en", episode, english.copy(preferredAudioOnly = true)))
         val nextMount = mounted.copy(url = now)
         store().saveReady("tt0001", MediaType.SERIES, nextMount, current, null, null, "next", repeated)
         store().saveProgress("tt0001", "next", 45_000L, force = true)
@@ -842,6 +961,77 @@ class LastStreamStoreAccountOwnerTest {
         present(old.copy(videoHash = null, videoSize = null))
         val weak = requireNotNull(store().load("tt0001", MediaType.SERIES))
         assertNull(currentRememberedSource(listOf(shown), weak, profile))
+    }
+
+    @Test fun presentedMovieAlternatesStayOnOneVisibleInstallationAndTheSameCut() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val descriptor = JSONObject().put("transportUrl", base).put("manifest", JSONObject().put("name", "Same"))
+        val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(base)
+        val installation = SourceInstallation()
+        fun row(team: String, tag: String = "", quality: String = "1080p"): StreamSource {
+            val name = "Example.Film.2019$tag.$quality.WEB-DL.DDP5.1.H.264-$team.mkv"
+            val url = "https://media.invalid/play/$team/$name"
+            return StreamSource(url, "Same", name, url = url, filename = name, videoSize = 1_400_000_000L,
+                bingeGroup = "addon|1080p|WEB-DL", sourceInstallation = installation, nativePlaybackToken = "fixture-$team")
+        }
+        fun group(rows: List<StreamSource>) = StreamGroup("Same", rows, base, origin)
+        val old = row("FLUX")
+        val other = row("NTb")
+        val video = Playable(requireNotNull(old.url), "Example Film", watchPartyVideoId = "movie")
+        val hint = requireNotNull(store().directRetryHint("movie", MediaType.MOVIE, video, old, listOf(group(listOf(old))), profile))
+        assertNull(hint.presentedMovieHint(other))
+        assertNull(hint.directCopyRank(other))
+        val proof = requireNotNull(hint.presentedMovieHint(old))
+        fun copies(rows: List<StreamSource>, shown: List<StreamSource> = rows, blocked: Boolean = false) =
+            proof.movieAlternates(old, listOf(group(rows)), listOf(group(shown)), group(rows), "en", "Example Film",
+                SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))) { blocked }
+        assertEquals(listOf(other), copies(listOf(other)))
+        assertTrue(copies(listOf(other), emptyList()).isEmpty())
+        assertTrue(copies(listOf(other), blocked = true).isEmpty())
+        assertTrue(copies(listOf(other, other), listOf(other)).isEmpty())
+        for (wrong in listOf(row("NTb", quality = "720p"), row("NTb", ".Director.Cut"),
+            other.copy(sourceInstallation = SourceInstallation()), other.copy(nativePlaybackToken = old.nativePlaybackToken),
+            other.copy(requestHeaders = mapOf("Accept" to "video/*")), other.copy(videoSize = 4096L),
+            other.copy(title = other.title + "\nLanguage: Japanese"))) {
+            assertTrue(copies(listOf(wrong)).isEmpty())
+        }
+        assertNull(store().load("movie", MediaType.MOVIE))
+        assertFalse(proof.toString().contains("fixture-"))
+    }
+
+    @Test fun playingMovieCopiesKeepTheFullCutAndYearWhenHeightComesFromTheListing() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val descriptor = JSONObject().put("transportUrl", base).put("manifest", JSONObject().put("name", "Same"))
+        val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(base)
+        val installed = SourceInstallation()
+        fun row(team: String, stem: String = "The.Interview.2019", quality: String = ".1080p"): StreamSource {
+            val file = "$stem$quality.WEB-DL.H.264-$team.mkv"
+            val url = "https://media.invalid/$team/$file"
+            return StreamSource(url, "Same", "[RD+] 1080p", url = url, filename = file, videoSize = 2_000_000_000L,
+                bingeGroup = "same", sourceInstallation = installed, nativePlaybackToken = team)
+        }
+        fun group(rows: List<StreamSource>) = StreamGroup("Same", rows, base, origin)
+        for (old in listOf(row("NTb"), row("NTb", quality = ""))) {
+            val video = Playable(requireNotNull(old.url), "The Interview", watchPartyVideoId = "movie")
+            val hint = requireNotNull(store().directRetryHint("movie", MediaType.MOVIE, video, old,
+                listOf(group(listOf(old))), profile))
+            val proof = requireNotNull(hint.presentedMovieHint(old))
+            fun picks(vararg rows: StreamSource): List<StreamSource> {
+                val installedRows = group(rows.toList())
+                return proof.movieAlternates(old, listOf(installedRows), listOf(installedRows), installedRows,
+                    "en", "The Interview", SourcePrefsSnapshot.DEFAULT) { false }
+            }
+            val peer = row("Flux", quality = "")
+            val larger = row("Other").copy(videoSize = 3_500_000_000L, description = "Audio: English")
+            assertEquals(listOf(peer, larger), picks(larger, peer))
+            for (wrong in listOf(row("Other", "The.Interview.1992.Signature.Edition.2019"),
+                row("Other", "The.Interview.2019.Trailer"), row("Other", "The.Interview.2019.Extended"),
+                peer.copy(title = "[RD+]"), peer.copy(title = "1080p / 720p"), peer.copy(title = "720p")))
+                assertTrue(picks(wrong).isEmpty())
+        }
+        assertNull(store().load("movie", MediaType.MOVIE))
     }
 
     @Test fun retryUsesOneFreshDeliveryOfTheExactFileWithoutRecordingTheFailedStart() {

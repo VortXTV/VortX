@@ -43,52 +43,63 @@ internal fun continueWatchingStart(
     return checkedContinueWatchingStart(item, position, detail, selected, nowMs, previousOffsetMs)
 }
 
+internal fun MetaItem.continueWatchingHistory(detail: MetaDetail): Set<String> {
+    val origin = preferredEpisode?.takeIf { it.upNext }?.videoIdentity ?: return detail.watchedVideoIds
+    return continueWatchingAdmission?.localPress?.watchedForUpNext(origin, detail.watchedVideoIds) ?: detail.watchedVideoIds
+}
+
 private fun checkedContinueWatchingStart(
     item: MetaItem, position: MetaItem, detail: MetaDetail, selected: String?, nowMs: Long, previousOffsetMs: Long? = null,
 ): ContinueWatchingStart? {
     if (item.id.isBlank() || item.id != detail.id || item.type != detail.type || detail.hasEpisodeChoices ||
         item.continueWatchingUnavailableMessage != null || !position.matchesContinueWatchingTarget(item) ||
         !item.validContinueWatchingPosition() || !position.validContinueWatchingPosition()) return null
+    val press = item.continueWatchingAdmission?.localPress
     val lib = detail.libraryItem
     if (lib?.id != null && lib.id != item.id || lib?.timeOffsetMs?.let { it < 0L } == true) return null
     val offset = position.resumeSeconds?.let { (it * 1000).roundToLong() }
     val hint = item.preferredEpisode
     val target = when (item.type) {
         MediaType.MOVIE -> {
-            if (selected != null || item.watched || lib?.flaggedWatched == 1 || hint != null || lib?.videoId?.let {
+            if (selected != null || item.watched || press == null && lib?.flaggedWatched == 1 || hint != null || lib?.videoId?.let {
                     it != item.id && it != detail.movieVideoId
                 } == true) return null
             null
         }
         MediaType.SERIES -> {
             val episode = detail.automaticEpisode(selected) ?: return null
-            if (!episode.mayAutoAdvance(nowMs) || episode.id in detail.watchedVideoIds) return null
+            if (!episode.mayAutoAdvance(nowMs) || press == null && episode.id in detail.watchedVideoIds) return null
             // Equal offsets cannot identify an episode that the rendered card did not name.
             val origin = detail.automaticEpisode(hint?.videoIdentity) ?: return null
             if (hint == null || hint.season != origin.season || hint.episode != origin.episode) return null
-            if (lib?.videoId != null && lib.videoId != origin.id) return null
+            if (press == null && lib?.videoId != null && lib.videoId != origin.id) return null
             if (hint.upNext) {
-                if (origin.id !in detail.watchedVideoIds || (offset ?: 0) != 0L || (lib?.timeOffsetMs ?: 0) != 0L)
+                val watched = item.continueWatchingHistory(detail)
+                if (origin.id !in watched || (offset ?: 0) != 0L || press == null && (lib?.timeOffsetMs ?: 0) != 0L)
                     return null
                 var next = origin
                 do {
                     next = automaticSuccessor(detail.videos, next.id, nowMs) ?: return null
                     if (detail.automaticEpisode(next.id) == null) return null
-                } while (next.id in detail.watchedVideoIds)
-                return if (next == episode) ContinueWatchingStart(episode, 0L) else null
+                } while (next.id in watched)
+                if (next != episode || press?.acceptsSuccessor(episode) == false) return null
+                return ContinueWatchingStart(episode, 0L)
             }
             if (episode != origin) return null
             episode
         }
         else -> return null
     }
-    val current = lib?.timeOffsetMs?.takeIf { it > 0 && (target == null || lib.videoId == target.id) }
-    // Detail and the rail publish independently. A superseded clock we already admitted
-    // can lag behind the rail. An unrelated third value is still a conflict.
-    if (offset != null && current != null && offset != current &&
+    // A finished movie or the next episode's clock and duration cannot override this press.
+    val progress = lib?.takeUnless { press != null && (if (target == null)
+        it.flaggedWatched == 1 || it.isWatched else it.videoId != target.id || target.id in detail.watchedVideoIds) }
+    val current = progress?.timeOffsetMs?.takeIf { it > 0 && (target == null || progress.videoId == target.id) }
+    // Before Select, detail and the rail must agree on a known clock. An accepted
+    // local press keeps its position even when this same video progresses elsewhere.
+    if (press == null && offset != null && current != null && offset != current &&
         current != item.resumeSeconds?.let { (it * 1000).roundToLong() } && current != previousOffsetMs) return null
     val start = offset ?: current ?: return null
-    if (lib != null && lib.durationMs > 0L && start >= lib.durationMs) return null
+    if (progress != null && progress.durationMs > 0L && start >= progress.durationMs) return null
     if (start == 0L && (position.continueWatchingActivityAtMillis == null || (position.progress ?: 0f) > 0f)) return null
     return ContinueWatchingStart(target, start)
 }
@@ -99,13 +110,14 @@ internal fun cachedContinueEpisode(item: MetaItem, detail: MetaDetail, position:
     if (item.type != MediaType.SERIES || item.liveEvidence || detail.liveEvidence || detail.hasEpisodeChoices) return null
     val lib = detail.libraryItem ?: return null
     val hint = item.preferredEpisode ?: return null
-    if (lib.id != item.id || hint.videoIdentity == null || lib.videoId != hint.videoIdentity ||
+    val pressed = item.continueWatchingAdmission?.localPress != null
+    if (lib.id != item.id || hint.videoIdentity == null || !pressed && lib.videoId != hint.videoIdentity ||
         hint.videoIdentity != CanonicalContentIdentity.imdb(item.id, hint.season, hint.episode)) return null
-    val target = detailEpisodeTargetForRoute(detail.videos, hint, null, detail.watchedVideoIds) ?: return null
+    val target = detailEpisodeTargetForRoute(detail.videos, hint, null, item.continueWatchingHistory(detail)) ?: return null
     if (target.id != CanonicalContentIdentity.imdb(item.id, target.season, target.episode)) return null
     val checked = checkedContinueWatchingStart(item, position, detail, target.id, System.currentTimeMillis()) ?: return null
     return checked.episode?.takeIf {
-        checked.offsetMs == lib.timeOffsetMs || item.resumeSeconds?.let { (it * 1000).roundToLong() } == lib.timeOffsetMs
+        pressed || checked.offsetMs == lib.timeOffsetMs || item.resumeSeconds?.let { (it * 1000).roundToLong() } == lib.timeOffsetMs
     }
 }
 
@@ -117,10 +129,12 @@ internal fun continueSourceTarget(
     return admission.canStart() && continueWatchingStart(card, detail, selected) != null
 }
 
-/** A library tick can replace Detail during resolution. Keep all selection and watched facts pinned. */
-internal fun MetaDetail.sameContinueWatchingDetail(live: MetaDetail?): Boolean {
+/** A local press owns its target through progress changes. Selection and inventory still have to match. */
+internal fun MetaDetail.sameContinueWatchingDetail(live: MetaDetail?, pressed: Boolean = false): Boolean {
     if (this === live) return true
     if (live == null || hasEpisodeChoices || live.hasEpisodeChoices || videos !== live.videos) return false
+    if (pressed) return libraryItem?.id == live.libraryItem?.id && libraryItem?.removed == live.libraryItem?.removed &&
+        libraryItem?.temp == live.libraryItem?.temp && copy(libraryItem = live.libraryItem, watchedVideoIds = live.watchedVideoIds) == live
     val prior = libraryItem ?: return false
     val current = live.libraryItem ?: return false
     return prior.copy(timeOffsetMs = current.timeOffsetMs, durationMs = current.durationMs) == current &&
@@ -220,7 +234,8 @@ private fun LastStreamStore.Record.resumeLanguage(prefs: SourcePrefsSnapshot, ke
             (prefs.audioLanguages.isEmpty() || prefs.audioLanguages.any { playbackAudioLanguage(it) == language })
     }
 
-/** Only a new, settled card press may use another installation's direct copy.
+/** A new, settled press can use the exact file elsewhere or another full
+ * release from the original installation's group after the old file leaves.
  * A hidden live match on the original installation is never a missing reply. */
 internal fun relistedDirectSource(
     groups: List<StreamGroup>, raw: List<StreamGroup>, saved: LastStreamStore.Record, profile: String,
@@ -246,22 +261,26 @@ internal fun relistedDirectSource(
     var rank = Int.MAX_VALUE
     for (shown in groups) {
         val key = LastStreamStore.installationKey(shown, profile) ?: continue
-        if (key == prior || !shown.base.startsWith("https://")) continue
+        if (!shown.base.startsWith("https://")) continue
         val group = installations[key]?.singleOrNull() ?: continue
         if (group.base != shown.base || raw.count { it.base == shown.base } != 1) continue
         val published = group.streams.associateBy { it.nativePlaybackToken }
         for (row in shown.streams) {
             val token = row.nativePlaybackToken ?: continue
             if (tokens[token] != 1 || published[token] != row || addresses[row.url] != 1 ||
-                !row.currentContinueLink() || !saved.sameDirectMember(row)) continue
+                !row.currentContinueLink()) continue
+            val copy = if (key == prior) saved.directCopyRank(row) ?: continue
+                else if (saved.sameDirectMember(row)) 0 else continue
             val check = if (episode == null) null else resumeFileLabels(detail, episode, saved, row, false) ?: continue
             val voice = if (episode != null) WatchedRelease.upNextAudioRank(row, language, episode, prefs)
                 else WatchedRelease.upNextAudioRank(row, language, detail.name, prefs)
-            if (voice == null || voice >= rank ||
+            if (voice == null || copy > 0 && voice >= 2) continue
+            val preference = copy * 2 + voice
+            if (preference >= rank ||
                 continueWatchingSources(row, null, emptyList(), floor, episode,
                     requireRemembered = true, episodeCheck = check).isEmpty()) continue
             chosen = row
-            rank = voice
+            rank = preference
             if (rank == 0) return row
         }
         if (prefs.useAddonOrder && chosen != null) break
@@ -520,12 +539,18 @@ internal fun List<StreamSource>.orderedForUpNext(
     }
     if (pinned || choices.size < 2) return place(choices.map { it.row })
     val watched = StreamRanking.episodeSizeBytes(prior.source)
-    val largest = choices.groupBy { it.height }.mapValues { (_, rows) -> rows.maxOf { it.bytes ?: 0L } }
+    val atHeight = choices.groupBy { it.height }
+    val largest = atHeight.mapValues { (_, rows) -> rows.maxOf { it.bytes ?: 0L } }
+    val available = atHeight.mapValues { (_, rows) -> rows.maxOf { if (it.cache == 0) it.bytes ?: 0L else 0L } }
     fun short(copy: UpNextChoice): Boolean {
         val size = copy.bytes ?: return false
         val peer = largest[copy.height] ?: 0L
         val previous = watched?.takeIf { copy.height == hint.format?.height }
-        return WatchedRelease.shortEpisode(size, previous, peer, copy.matching)
+        // A download-only remux is not evidence the smaller cached encode
+        // is a clip. Continue to check tiny files and explicit supplements.
+        val comparable = if (copy.cache == 0 && size >= WatchedRelease.SHORT_VIDEO_BYTES)
+            available[copy.height] ?: 0L else peer
+        return WatchedRelease.shortEpisode(size, previous, comparable, copy.matching)
     }
     // A longer learned name can be a season subtitle or a different show. Only
     // the same team on the same installation can resolve that tie. A translated

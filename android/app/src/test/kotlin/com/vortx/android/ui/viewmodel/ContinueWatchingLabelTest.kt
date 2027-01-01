@@ -1,5 +1,6 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.data.StreamLoadUpdate
 import com.vortx.android.debrid.DebridCoordinator
 import com.vortx.android.debrid.DebridOwnerScope
 import com.vortx.android.debrid.DebridOwnerToken
@@ -20,7 +21,10 @@ import com.vortx.android.profile.ProfileStore
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.sources.SourcePinOrigin
 import com.vortx.android.sources.SourcePrefsSnapshot
+import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.sync.RevisionContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -524,6 +528,98 @@ class ContinueWatchingLabelTest {
         }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun aSlowUnrelatedProviderDoesNotDelayAReplacementFromTheServingInstallation() = kotlinx.coroutines.test.runTest {
+        val old = row("Fargo.S01E05.1080p.WEB-DL.x265-FLUX.mkv")
+        val fresh = old.copy(url = old.url + "?sig=renewed", nativePlaybackToken = "new")
+        val group = group(fresh)
+        val key = checkNotNull(LastStreamStore.installationKey(group, profile))
+        for (target in listOf(previous, null)) {
+            val response = StreamLoadUpdate(listOf(group), 1, 2, terminal = false,
+                selectionReady = false, sourcePublicationId = "fresh",
+                settledEpisodeSources = target?.let { mapOf(installed to it) }.orEmpty(),
+                settledMovieSources = if (target == null) setOf(installed) else emptySet())
+            assertTrue(response.confirmsRepair(target, old, key, profile))
+            assertFalse(response.confirmsRepair(target, fresh, key, profile))
+            assertFalse(response.confirmsRepair(target, old.copy(sourceInstallation = SourceInstallation()), key, profile))
+            assertFalse(response.confirmsRepair(target, old, key, "other"))
+            assertFalse(response.copy(timedOut = true).confirmsRepair(target, old, key, profile))
+            assertFalse(response.copy(groups = listOf(group, group)).confirmsRepair(target, old, key, profile))
+            val fence = SourceRequestFence(profile)
+            val token = fence.begin(profile, target?.id)
+            val complete = MutableStateFlow<SourceRequestFence.Token?>(null)
+            val rows = MutableStateFlow(response.copy(groups = emptyList()))
+            val waiting = async {
+                awaitRememberedPublication(token, MutableStateFlow(EpisodeSourceSettlement(token)),
+                    complete, { fence.accepts(it, profile) }, rows,
+                    mayStartEarly = { _, reply -> reply.confirmsRepair(target, old, key, profile) }) { null }
+            }
+            val started = testScheduler.currentTime
+            kotlinx.coroutines.delay(500)
+            assertFalse(waiting.isCompleted)
+            rows.value = response
+            assertEquals(token to response, waiting.await())
+            assertEquals(500L, testScheduler.currentTime - started)
+        }
+    }
+
+    @Test fun onlyAFreshPressCanUseAnotherFullCopyInTheOriginalGroup() {
+        for (series in listOf(true, false)) {
+            val detail = if (series) show("Fargo", "2014")
+                else MetaDetail("tt0001", MediaType.MOVIE, "Fargo", releaseInfo = "1996")
+            val stem = if (series) "Fargo.S01E05" else "Fargo.1996"
+            val name = "$stem.1080p.WEB-DL.DDP5.1.H.264-FLUX.mkv"
+            val old = row(name).copy(title = "[RD+] Add-on 1080p", videoSize = 1_400_000_000L,
+                bingeGroup = "agg|1080p|web", nativePlaybackToken = "old")
+            val saved = if (series) remembered(detail, old, heard = "en") else {
+                val play = Playable(old.url!!, detail.name, watchPartyVideoId = detail.id,
+                    mediaRef = MediaRef(false, detail.id, title = detail.name, year = 1996))
+                store().saveReady(detail.id, detail.type, play, old, null, null, "film", listOf(group(old)))
+                store().saveProgress(detail.id, "film", 43_000, force = true)
+                LastStreamStore.resetOwnerForTest()
+                LastStreamStore.activateAccount("viewer")
+                checkNotNull(store().load(detail.id, detail.type))
+            }
+            val prefs = SourcePrefsSnapshot.DEFAULT.copy(audioLanguages = listOf("en"))
+            fun choose(vararg rows: StreamSource, hidden: StreamSource? = null): StreamSource? {
+                val shown = group(old).copy(streams = rows.toList())
+                val raw = shown.copy(streams = shown.streams + listOfNotNull(hidden))
+                return relistedDirectSource(listOf(shown), listOf(raw), saved, profile, detail,
+                    previous.takeIf { series }, prefs, 1080)
+            }
+            fun pick(id: String, file: String) = old.copy(id = id, nativePlaybackToken = id, filename = file,
+                url = link(file) + "?sig=new-$id")
+            val other = pick("other", name.replace("FLUX", "NTb"))
+            val same = pick("service", name).copy(title = "[TB+] Add-on 1080p")
+            val repack = pick("repack", name.replace(".1080p.", ".REPACK.1080p."))
+            val english = other.copy(id = "en", nativePlaybackToken = "en", url = other.url + "e", description = "Audio: English")
+            assertSame(stem, other, choose(other))
+            assertSame(english, choose(other, english))
+            val tagged = english.copy(bingeGroup = old.bingeGroup + "|English")
+            assertSame(tagged, choose(tagged))
+            assertSame(tagged, choose(other, tagged))
+            assertNull(choose(tagged.copy(bingeGroup = old.bingeGroup + "|Remux")))
+            assertSame(repack, choose(other, repack))
+            assertSame(same, choose(other, same))
+            assertNull(choose(other, hidden = old))
+            assertNull(choose(other.copy(description = "Audio: German")))
+            for (bad in listOf(other.copy(videoSize = 50_000_000L), other.copy(bingeGroup = "other"),
+                other.copy(title = "[RD download] 1080p"), other.copy(url = other.url + "&file=7"),
+                other.copy(url = old.url), other.copy(requestHeaders = mapOf("Origin" to "test")),
+                other.copy(sourceInstallation = null), other.copy(nativePlaybackToken = null),
+                other.copy(videoSize = null), other.copy(addon = "Different"), other.copy(liveEvidence = true),
+                same.copy(videoSize = 1_000_000_000L), same.copy(title = "[TB download] 1080p"),
+                pick("short", name.replace(".1080p", ".Sample.1080p")),
+                pick("wrong", name.replace("Fargo", "Other").replace("FLUX", "NTb")),
+                pick("foreign", name.replace(".1080p", ".GERMAN.1080p").replace("FLUX", "NTb")),
+                pick("cut", name.replace(".1080p", ".Extended.1080p").replace("FLUX", "NTb")),
+                pick("low", name.replace("1080p", "720p").replace("FLUX", "NTb")),
+                pick("wrong", name.replace("E05", "E06").replace("1996", "2014").replace("FLUX", "NTb")))) {
+                assertNull("$stem ${bad.id} ${bad.title}", choose(bad))
+            }
+        }
+    }
+
     @Test fun aRelistedFilmRetainsTheOriginalSizeAcrossWritesAndRestart() {
         val name = "Fargo.1996.1080p.WEB-DL-FLUX.mkv"
         val file = row(name).copy(videoSize = 2_000_000_000L, nativePlaybackToken = "first")
@@ -993,6 +1089,13 @@ class ContinueWatchingLabelTest {
                 val clip = cached.copy(filename = cached.filename!!.replace("E06.", "E06.$word."))
                 fullFirst(clip.copy(videoSize = 60_000_000))
                 fullFirst(clip.copy(videoSize = null))
+            }
+            val smaller = cached.copy(videoSize = 200_000_000)
+            val download = release("Fargo", 6, "FLUX", "delayed", news).copy(title = "[RD download] 1080p",
+                videoSize = 1_400_000_000L, bingeGroup = family)
+            for (unavailable in listOf(episode, download)) {
+                assertEquals(smaller, ordered(detail, saved, unavailable, smaller).first())
+                assertEquals(smaller, ordered(detail, saved, smaller, unavailable).first())
             }
             fullFirst(cached.copy(videoSize = 60_000_000))
             fullFirst(cached.copy(videoSize = null, description = "60 MB"))

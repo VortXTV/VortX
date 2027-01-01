@@ -22,11 +22,19 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 internal class EpisodeCloudRoutes(private val plan: () -> TorrentRoutePlan?) {
     private var snapshot: TorrentRoutePlan? = null
 
-    fun allows(row: StreamSource): Boolean {
+    private fun service(hash: String, row: StreamSource): DebridService? {
+        if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank()) return null
+        val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return null
+        return if (route.isCurrent()) route.service(hash, row) else null
+    }
+
+    fun allows(row: StreamSource) = row.torrentRouteHash()?.let { service(it, row) } != null
+
+    fun confirms(row: StreamSource, evidence: DebridCacheEvidence): Boolean {
+        if (evidence.eventRevision < 0 || row.accountConfirmedCacheRevision != evidence.eventRevision) return false
         val hash = row.torrentRouteHash() ?: return false
-        if (row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank()) return false
-        val route = snapshot?.takeIf { it.isCurrent() } ?: plan()?.also { snapshot = it } ?: return false
-        return route.isCurrent() && route.service(hash, row) != null
+        val selected = service(hash, row) ?: return false
+        return selected == evidence.torrentServices[hash] || selected in evidence.competing[hash].orEmpty()
     }
 }
 

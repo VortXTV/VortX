@@ -1,6 +1,9 @@
 package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.data.StreamLoadUpdate
+import com.vortx.android.engine.NativeSourceSelection
+import com.vortx.android.engine.VortxAccountScope
+import com.vortx.android.engine.VortxNativeOwner
 import com.vortx.android.model.Episode
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
@@ -16,6 +19,92 @@ import org.junit.Test
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class ContinueWatchingPublicationTest {
+    @Test fun anAutomaticRelistWaitsForOnlyTheFreshPublicationOfTheSamePress() = runTest {
+        val session = Any()
+        val owner = VortxNativeOwner(VortxAccountScope("fixture", "adult"), "adult", 7)
+        fun selection(revision: Long) = NativeSourceSelection(session, owner.copy(selectionRevision = revision))
+        for (episode in listOf("show:1:2", "show:1:3", null)) {
+            val fence = SourceRequestFence("adult")
+            val original = fence.begin("adult", episode)
+            val active = MutableStateFlow(EpisodeSourceSettlement(original))
+            val complete = MutableStateFlow<SourceRequestFence.Token?>(null)
+            val lookup = ContinueWatchingLookup(original, 0)
+            val calls = mutableListOf<Boolean>()
+            val pending = async {
+                lookup.resolve({ lookup.request === fence.currentToken() }) { fresh ->
+                    calls += fresh
+                    awaitRememberedPublication(lookup.request, active, complete, { fence.accepts(it, "adult") },
+                        waitForWatched = episode == "show:1:3") { "current" }
+                }
+            }
+            testScheduler.advanceTimeBy(1_500)
+            val changed = fence.begin("adult", episode)
+            lookup.started(changed, original, selection(0), selection(1))
+            assertTrue(lookup.carriesPress(changed))
+            assertFalse(lookup.carriesPress(original))
+            active.value = EpisodeSourceSettlement(changed)
+            val latest = fence.begin("adult", episode)
+            lookup.started(latest, changed, selection(1), selection(2))
+            active.value = EpisodeSourceSettlement(latest)
+            complete.value = original
+            runCurrent()
+            assertFalse(pending.isCompleted)
+            assertEquals(listOf(false, true), calls)
+            complete.value = changed
+            testScheduler.advanceTimeBy(5_000)
+            assertFalse(pending.isCompleted)
+            complete.value = latest
+            assertEquals(latest to "current", pending.await())
+            assertTrue(lookup.carriesPress(latest))
+            lookup.cancel()
+            assertFalse(lookup.carriesPress(latest))
+        }
+    }
+
+    @Test fun explicitRequestsOwnerChangesAndCancellationNeverGetARelist() = runTest {
+        for (event in listOf("explicit", "viewer", "session", "episode", "profile", "back", "cancel", "unchanged", "skipped")) {
+            val session = Any()
+            val owner = VortxNativeOwner(VortxAccountScope("fixture", "adult"), "adult", 7)
+            val before = NativeSourceSelection(session, owner)
+            val revised = if (event == "unchanged") owner else owner.copy(selectionRevision = 1)
+            val after = NativeSourceSelection(if (event == "session") Any() else session,
+                if (event == "viewer") revised.copy(profileID = "another") else revised)
+            val fence = SourceRequestFence("adult")
+            val first = fence.begin("adult", "two")
+            val lookup = ContinueWatchingLookup(first, 0)
+            var present = true
+            var calls = 0
+            val result = lookup.resolve<String>({ present && lookup.request === fence.currentToken() }) {
+                calls++
+                if (event == "skipped") fence.begin("adult", "three")
+                val next = fence.begin(if (event == "profile") "other" else "adult", if (event == "episode") "three" else "two")
+                lookup.started(next, first.takeUnless { event == "explicit" }, before, after)
+                if (event == "back") present = false
+                if (event == "cancel") lookup.cancel()
+                null
+            }
+            assertNull(event, result)
+            assertEquals(event, 1, calls)
+        }
+    }
+
+    @Test fun continuousRelistingCannotKeepThePressAlivePastItsOuterDeadline() = runTest {
+        val session = Any()
+        val owner = VortxNativeOwner(VortxAccountScope("fixture", "adult"), "adult", 7)
+        fun selection(revision: Long) = NativeSourceSelection(session, owner.copy(selectionRevision = revision))
+        val fence = SourceRequestFence("adult")
+        val lookup = ContinueWatchingLookup(null, 0)
+        lookup.started(fence.begin("adult", "two"), null, null, selection(0))
+        val result = lookup.resolve<String>({ true }) {
+            val first = checkNotNull(lookup.request)
+            kotlinx.coroutines.delay(10_000)
+            lookup.started(fence.begin("adult", "two"), first, selection(first.generation), selection(first.generation + 1))
+            null
+        }
+        assertNull(result)
+        assertEquals(EpisodeResolutionBudget.OUTER_MS, testScheduler.currentTime)
+    }
+
     @Test fun onlyOneCurrentDirectReplyFromTheConfirmedInstallationCanStart() {
         val source = SourceInstallation()
         val episode = Episode("two", "Second", 1, 2)
@@ -59,6 +148,26 @@ class ContinueWatchingPublicationTest {
         contributed.value = true
         assertEquals(token to "confirmed", pending.await())
         assertEquals(12_000L, testScheduler.currentTime)
+    }
+
+    @Test fun resumeAndUpNextKeepTheOriginalPressWhileTheWatchedProviderIsStillReading() = runTest {
+        for (answer in listOf(10_000L, 30_000L, 50_000L)) {
+            val start = testScheduler.currentTime
+            val fence = SourceRequestFence("owner")
+            val token = fence.begin("owner", "show:1:3")
+            val active = MutableStateFlow(EpisodeSourceSettlement(token))
+            val complete = MutableStateFlow<SourceRequestFence.Token?>(null)
+            val rows = MutableStateFlow("rival")
+            val pending = async {
+                awaitRememberedPublication(token, active, complete, { fence.accepts(it, "owner") }, rows,
+                    mayUseAvailable = { _, row -> row == "watched" }, waitForWatched = true) { "finished" }
+            }
+            testScheduler.advanceTimeBy(answer)
+            assertFalse(pending.isCompleted)
+            rows.value = "watched"
+            assertEquals(token to "watched", pending.await())
+            assertEquals(answer, testScheduler.currentTime - start)
+        }
     }
 
     @Test fun aQuietProviderDoesNotHoldAConfirmedDirectReplyUntilThePressExpires() = runTest {

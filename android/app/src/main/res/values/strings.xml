@@ -54,6 +54,12 @@
 
     <!-- Session-only libmpv owned-label DSP. Shared phone/tablet/TV Audio Settings sheet. -->
     <string name="player_audio_preset_title">Audio preset · this player session</string>
+    <string name="player_delay_mine">This profile</string>
+    <string name="player_delay_all">All profiles</string>
+    <string name="player_delay_save">Save %1$s · %2$s</string>
+    <string name="player_delay_forget">Forget %1$s · %2$s</string>
+    <string name="player_delay_bluetooth">Bluetooth</string>
+    <string name="player_delay_output_detail">Expected output · %1$s on this device. A profile setting takes priority.</string>
     <string name="player_save_sound_preset">Save %1$s as my preset</string>
     <string name="player_saved_sound_detail">For this profile on this device. Choose the saved preset to use it again.</string>
     <string name="player_no_saved_sound_preset">No saved preset</string>

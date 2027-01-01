@@ -55,7 +55,10 @@ internal data class ContinueWatchingRequest(
     private val profile: Any,
     private val settings: Long,
     private val credentials: Long,
+    private val budget: EpisodeResolutionBudget = EpisodeResolutionBudget(),
 ) {
+    fun remainingMs() = budget.remainingMs()
+
     fun matches(current: MetaItem, visit: Long): Boolean = generation == visit && current.type == item.type &&
         current.id == item.id && current.preferredEpisode == item.preferredEpisode &&
         current.continueWatchingAdmission === item.continueWatchingAdmission
@@ -86,7 +89,8 @@ internal data class ContinueWatchingRequest(
             }
             val local = DownloadedContinueWatchingRequest.capture(item, generation)
             if (local == null && continueWatchingDownloadTarget(item) != null) return null
-            return ContinueWatchingRequest(item, generation, local, PreparedUpNextStart.pickFor(context, item),
+            val pressed = local?.item ?: admission.capturePress(item) ?: return null
+            return ContinueWatchingRequest(pressed, generation, local, PreparedUpNextStart.pickFor(context, item),
                 local == null, profile, SourceSettingsRevision.revision.value, DebridKeys.credentialRevision.value)
                 .takeIf { it.isCurrent() }
         }
@@ -137,7 +141,7 @@ internal fun ContinueWatchingLaunch(
         var delivered = false
         try {
             if (!admitted()) return@LaunchedEffect
-            val ready = withTimeoutOrNull(EpisodeResolutionBudget.OUTER_MS) {
+            val ready = withTimeoutOrNull(lookup.remainingMs()) {
                 viewModel.playContinueWatching(lookup.item, lookup.upNext, ::admitted)
             } ?: return@LaunchedEffect
             val detail = (viewModel.meta.value as? UiState.Success)?.data ?: return@LaunchedEffect

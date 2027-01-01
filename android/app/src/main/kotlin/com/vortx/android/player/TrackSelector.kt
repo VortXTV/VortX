@@ -182,6 +182,15 @@ object TrackSelector {
     private fun firstMatch(tracks: List<PlayerTrack>, languages: List<String>, reject: List<String>) =
         tracks.filterNot { isRejected(it, reject) }.bestLanguage(languages).firstOrNull()
 
+    /** The episode's heard language seeds automatic opening, never a live preference press. */
+    internal fun preferredAudioId(tracks: List<PlayerTrack>, preferences: TrackPreferences): Int? =
+        select(tracks, emptyList(), preferences.copy(episodeAudio = null)).audioId
+
+    /** A caption-sheet press follows the current settings, without replaying an earlier episode's audio request. */
+    internal fun subtitlePolicyId(
+        audio: List<PlayerTrack>, subtitles: List<PlayerTrack>, preferences: TrackPreferences, linked: Boolean,
+    ): Int? = select(audio, subtitles, preferences.copy(episodeAudio = null), linked).subtitleId?.takeIf { it >= 0 }
+
     internal fun preferredCaption(
         tracks: List<PlayerTrack>, preferences: TrackPreferences,
         languages: List<String> = preferences.subtitleLanguages,

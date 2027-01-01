@@ -46,6 +46,9 @@ class ChosenEpisodeTorrentTest {
         val target = Episode("show:2:7", "Episode 7", 2, 7)
         val episode = DebridResolver.Episode(2, 7)
         var sibling: String? = null
+        var companions = emptyList<String>()
+        var instantFolder: String? = null
+        var badTree = false
         val direct = "https://media.invalid/selected"
         var live = true
         var installed = true
@@ -79,11 +82,21 @@ class ChosenEpisodeTorrentTest {
                 .put("status", if (busy) "downloading" else "downloaded").put("statusCode", if (busy) 2 else 4)
                 .put("download_finished", !busy).put("download_present", true)
             val rows = if (listed) array(transfer, duplicate) else JSONArray()
-            val files = array(file(actual), ambiguous)
+            // The cache and the final inventory deliberately put the chosen file in different positions.
+            val files = if (companions.isEmpty()) array(file(actual), ambiguous) else JSONArray()
+            val instant = array(file(cached), ambiguous)
+            companions.forEachIndexed { i, name ->
+                val extra = file(name).put("id", 41 + i).put("link", "$restricted-$i")
+                instant.put(extra)
+                files.put(extra)
+            }
+            if (companions.isNotEmpty()) files.put(file(actual))
             sibling?.let { files.put(file(it).put("id", 8)) }
             val info = JSONObject(transfer.toString()).put("files", files)
                 .put("links", if (rd) JSONArray().put(restricted) else files)
-            val hit = JSONObject().put("hash", hash).put("instant", true).put("files", array(file(cached), ambiguous))
+            if (badTree) instant.put(JSONObject().put("n", "folder").put("e", "missing"))
+            val inventory = instantFolder?.let { JSONArray().put(JSONObject().put("n", it).put("e", instant)) } ?: instant
+            val hit = JSONObject().put("hash", hash).put("instant", true).put("files", inventory)
             val unlocked = JSONObject().put("filename", actual).put("download", direct).put("link", direct)
             return when (path) {
                 "mylist" -> envelope(if ("id=" in query) info else rows)
@@ -181,6 +194,43 @@ class ChosenEpisodeTorrentTest {
                 assertTrue(value, bad.calls.isEmpty())
             }
         }
+    }
+
+    @Test fun wholeMagnetsUseTheUniqueNamedMemberDespiteSidecarsAndReorderedSeasonPacks() = runBlocking {
+        for (service in listOf(DebridService.TOR_BOX, DebridService.ALL_DEBRID)) {
+            for (extras in listOf(listOf("Show.S02E07.sample.mkv"), listOf("readme.nfo", "Show.S02E07.srt"),
+                listOf("Show.S02E06.mkv", "Show.S02E08.mkv", "readme.nfo"))) {
+                val f = Fixture(service).apply {
+                    companions = extras
+                    if (service == DebridService.ALL_DEBRID && extras.size == 3) instantFolder = "Show/Season 2"
+                }
+                val proof = f.open()
+                assertEquals(f.name, proof.file.shortName)
+                assertEquals(if (service == DebridService.TOR_BOX) 7 else extras.size, proof.file.id)
+                assertTrue(proof.identifies(f.row, f.episode, "viewer", f.direct))
+                assertEquals(1, f.submissions)
+                assertEquals(1, f.calls.count { it == "requestdl" || it == "unlock" })
+            }
+        }
+    }
+
+    @Test fun incompleteOrConflictingPackEvidenceNeverSubmitsAndChangedTransfersNeverOpen() = runBlocking {
+        for (service in listOf(DebridService.TOR_BOX, DebridService.ALL_DEBRID)) {
+            for (problem in listOf("missing", "alias", "season", "changed")) {
+                val f = Fixture(service).apply {
+                    companions = listOf("Show.S02E06.mkv", if (problem == "alias") "Other/$name" else "notes.nfo")
+                    if (problem == "missing") cached = "Show.S02E08.mkv"
+                    if (problem == "season") cached = "Season 03/$name"
+                    if (problem == "changed") actual = "Show.S02E08.mkv"
+                }
+                assertTrue(problem, runCatching { f.open() }.isFailure)
+                assertEquals(problem, if (problem == "changed") 1 else 0, f.submissions)
+                assertTrue(f.calls.none { it == "requestdl" || it == "unlock" })
+            }
+        }
+        val malformed = Fixture(DebridService.ALL_DEBRID).apply { badTree = true }
+        assertTrue(runCatching { malformed.open() }.isFailure)
+        assertEquals(0, malformed.submissions)
     }
 
     @Test fun onePressSelectsOneVerifiedFileAndCannotBeReused() = runBlocking {

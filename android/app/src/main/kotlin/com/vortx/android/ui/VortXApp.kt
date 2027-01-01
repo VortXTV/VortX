@@ -534,6 +534,7 @@ fun VortXApp(
             if (!openDetail(item)) return@resume
             detailGeneration += 1
             pendingDirectResumeTarget = ContinueWatchingRequest.capture(appContext, item, detailGeneration)
+            pendingDirectResumeTarget?.let { liveDetailAdmission = it.item.continueWatchingAdmission }
         }
         val sourceSettingsRevision = rememberDetailSourceRevision(
             latestSourceRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
