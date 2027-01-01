@@ -3724,7 +3724,7 @@ enum StreamRanking {
             || (text.utf8.contains(91) && matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#))
     }
 
-    private static func advertisesCache(_ text: String) -> Bool {
+    static func advertisesCache(_ text: String) -> Bool {
         // "[RD+]"-style plus tags, "⚡" bolt, "(Instant RD)" (instant bound to a service code, so the movie
         // title "Instant Family" is not read as cached, T9), a bounded "cached" inside the technical tags
         // (after the year/resolution marker, so a title word does not force it), "🎫" ticket.

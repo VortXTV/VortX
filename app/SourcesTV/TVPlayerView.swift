@@ -3899,7 +3899,7 @@ struct TVPlayerView: View {
                 // A viewer-selected source and a saved Continue-Watching source retain their established
                 // in-place / one-time re-resolution policy. Automatic playback otherwise hops immediately:
                 // the AV and MPV attempts already consumed this source's one bounded opportunity.
-                if refreshMountedSource((data as? String) ?? "no frame") { return }
+                if refreshMountedSource((data as? String) ?? "no frame", timedOut: "This source did not produce playable media.") { return }
                 if recoverCurrentNativeDebridLink(reason: "fallback MPV produced no frame") {
                     return
                 }
@@ -3910,7 +3910,7 @@ struct TVPlayerView: View {
                 }
                 if hopToNextSource(reason: "fallback MPV produced no frame") { return }
                 if loadErrorMsg.isEmpty { loadErrorMsg = "This source did not produce playable media." }
-                presentTerminalLoadFailure()
+                if !awaitCopy() { presentTerminalLoadFailure() }
                 return
             }
             if finalTransportFallback.takeFallback(failedOwner: loadToken, hasStartedPlaying: hasStartedPlaying) {
@@ -7970,7 +7970,8 @@ struct TVPlayerView: View {
         resumeOverride: Double? = nil,
         allowBeyondFailureBudget: Bool = false,
         rejectedFile: Bool = false,
-        recordFailure: Bool = true
+        recordFailure: Bool = true,
+        closest: (row: CoreStream, base: String)? = nil
     ) -> Bool {
         guard privatePlayback == nil else { return false }
         guard downloadedPlayback == nil else { return false }
@@ -8027,7 +8028,7 @@ struct TVPlayerView: View {
             coordinator.player?.invalidateLoadToken()
             return play(episode: pending.retryVideo, origin: .sourceRecovery, openingRetry: retry)
         }
-        guard let (stream, otherLanguage) = nextUntriedStream() else {
+        guard let (stream, otherLanguage) = closest.map({ ($0.row, nil) }) ?? nextUntriedStream() else {
             DiagnosticsLog.log("player", "source hop unavailable: no untried playable candidate")
             return false
         }
@@ -8051,12 +8052,12 @@ struct TVPlayerView: View {
             "player",
             "source hop \(hops)/\(maxSourceHops) reason=\(safeFailureClass(reason)) next=candidate"
         )
-        guard let key = seriesStickyKey else { return false }
-        let recoveryChoice = SeriesSourceSticky.currentSnapshot(for: key)
-        guard let selectedBase = WatchedRelease.engineBase(
-            for: stream, groups: currentSourceGroups, profile: recoveryChoice.profile,
-            selectedInstallation: recoveryChoice.installation
-        ) else { return false }
+        // A film has no series to remember. Only a copy chosen by `awaitCopy` gets here without one.
+        let recoveryChoice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
+        guard let selectedBase = closest?.base ?? recoveryChoice.flatMap({ choice in
+            WatchedRelease.engineBase(for: stream, groups: currentSourceGroups, profile: choice.profile,
+                                      selectedInstallation: choice.installation)
+        }) else { return false }
         guard switchStream(
             to: stream, url: newURL, targetMeta: sourceTargetMeta,
             userInitiated: false, resumeOverride: resume, selectedBase: selectedBase,
@@ -8073,6 +8074,8 @@ struct TVPlayerView: View {
         copyAudio = otherLanguage.map { ((curMeta ?? meta)?.videoId, $0) }
         exhaustedURLs = tried
         sourceHops = hops
+        // It was chosen without the proof of the watched release, so it is not judged by that.
+        if closest != nil { recoveringWatchedRelease = false; currentEpisodeIsInPlayerAdvance = false }
         resumeSeconds = resume
         midPlayRecoveryCount = 0   // a DIFFERENT source is a different mount: it earns its own mid-play budget
         return true
@@ -9317,7 +9320,7 @@ struct TVPlayerView: View {
             resetRapidBufferingRecovery(reason: "rapid source hop")
             if !hopToNextSource(reason: "rapid cache starvation", resumeOverride: resume) {
                 loadErrorMsg = "Playback kept running out of buffered data on this source."
-                presentTerminalLoadFailure()
+                if !awaitCopy(at: resume) { presentTerminalLoadFailure() }
             }
         }
     }
@@ -9737,7 +9740,7 @@ struct TVPlayerView: View {
             DiagnosticsLog.log("player", "AVPlayer replacement produced no frame within \(Int(avPostReplacementFirstFrameDeadlineSeconds))s generation=\(owner.itemGeneration)")
             if !hopToNextSource(reason: "AVPlayer replacement produced no frame") {
                 loadErrorMsg = "Playback did not recover on this source."
-                presentTerminalLoadFailure()
+                if !awaitCopy() { presentTerminalLoadFailure() }
             }
         }
     }
@@ -10156,10 +10159,10 @@ struct TVPlayerView: View {
                 return
             case .terminal(let proof):
                 DiagnosticsLog.log("player", "AVPlayer stall terminal proof=\(String(describing: proof))")
-                if refreshMountedSource("AVPlayer terminal stall") { return }
+                if refreshMountedSource("AVPlayer terminal stall", timedOut: "Playback stopped on this source.") { return }
                 if !hopToNextSource(reason: "AVPlayer terminal stall") {
                     loadErrorMsg = "Playback stopped on this source."
-                    presentTerminalLoadFailure()
+                    if !awaitCopy() { presentTerminalLoadFailure() }
                 }
                 return
             }
@@ -10172,7 +10175,7 @@ struct TVPlayerView: View {
             DiagnosticsLog.log("player", "stall recovery exhausted")
             if hopToNextSource(reason: "stall budget exhausted") { return }
             loadErrorMsg = "Playback kept stalling on this source."
-            presentTerminalLoadFailure()
+            if !awaitCopy() { presentTerminalLoadFailure() }
             return
         }
         // Seek-nudge tier (Beta 26 workstream B2): a stall whose demuxer still holds a real cushion is
@@ -10676,7 +10679,7 @@ struct TVPlayerView: View {
             // established explicit-pick and Continue Watching recovery contracts before an
             // automatic route spends the source-hop budget. In particular, Continue Watching
             // gets its one same-source re-resolution through `handleLoadFailure`.
-            if refreshMountedSource("no frame") { return }
+            if refreshMountedSource("no frame", timedOut: "This source did not produce playable media.") { return }
             if recoverCurrentNativeDebridLink(reason: "direct AVPlayer and libmpv produced no frame") {
                 return
             }
@@ -10687,7 +10690,7 @@ struct TVPlayerView: View {
             }
             if hopToNextSource(reason: "direct AVPlayer and libmpv produced no frame") { return }
             if loadErrorMsg.isEmpty { loadErrorMsg = "This source did not produce playable media." }
-            presentTerminalLoadFailure()
+            if !awaitCopy() { presentTerminalLoadFailure() }
             return
         }
         if isTorrentPlayback { warmUpTorrent(); return }   // a peerless torrent never errors; warm it up
@@ -10749,7 +10752,7 @@ struct TVPlayerView: View {
         // Auto path (Watch Now / resume): hop to the next-best untried source (quality-drop-capped inside).
         if hopToNextSource(reason: "load timeout") { return }
         if loadErrorMsg.isEmpty { loadErrorMsg = "Timed out, the source never started." }
-        presentTerminalLoadFailure()
+        if !awaitCopy() { presentTerminalLoadFailure() }
     }
 
     /// Demote the active AVFoundation engine to libmpv IN PLACE (the #76 fallback). Tears the AVPlayer
@@ -12507,33 +12510,54 @@ struct TVPlayerView: View {
         return refreshMountedSource("saved link delivered nothing", prepared: fresh)
     }
 
+    /// The add-on has no other address for this file, so playback goes on as with every other source: the same
+    /// link again, then a copy of this release, then the message. A refused link, or one that already had its
+    /// full time, is not opened again.
+    private func leaveDeadLink(_ reason: String, at position: Double, timedOut: String? = nil) {
+        let refused = AppleDirectSourceRefresh.denied(reason)
+        loadTimeout?.cancel()
+        resumeSeconds = position; resumeIsMidPlayRecovery = position > 0
+        hasStartedPlaying = false
+        reconnecting = false
+        // The question is spent, so the other steps for a link that never started follow.
+        if reason == "start timeout" { handleStartTimeout(); return }
+        if refused || timedOut != nil { autoRetryCount = maxAutoRetries }
+        handleLoadFailure(refused ? "This source denied access. Choose another source." : timedOut ?? reason)
+    }
+
     /// Reopen the same release on the current player. No engine selection, source hop or Details reload.
-    private func refreshMountedSource(_ reason: String, prepared: AppleDirectSourceRefresh.Replacement? = nil) -> Bool {
+    /// `timedOut` is the message for a link that already had its full time on this player.
+    private func refreshMountedSource(_ reason: String, prepared: AppleDirectSourceRefresh.Replacement? = nil,
+                                      timedOut: String? = nil) -> Bool {
         guard mayRefreshMountedSource, let load = coordinator.player?.activeLoadToken,
               let meta = curMeta, let failed = curURL, let stream = curSourceStream,
               stream.url == failed.absoluteString else { return false }
-        // A saved link can expire between sessions, and a server reports that as a refusal. Ask the same
-        // add-on once for a fresh address before calling it refused.
-        let savedLink = currentPlaybackIsResume
-            && directSourceRefresh.isAvailable(episode: episodeSwitchGeneration, load: load)
-        if AppleDirectSourceRefresh.denied(reason), !savedLink {
-            loadErrorMsg = "This source denied access. Choose another source."
-            presentTerminalLoadFailure()
+        // A link can expire in the middle of a film, and a server reports that as a refusal. Ask the same
+        // add-on once for a fresh address. Without one the ordinary steps go on, they never end here.
+        let refused = AppleDirectSourceRefresh.denied(reason)
+        let played = hasStartedPlaying
+        let renewed = directSourceRefresh.renew(afterPlayingSince: firstFrameRenderedAt)
+        let position = recoveryResumeTarget()
+        // Only a failure that is handled here may be claimed. Otherwise the caller's own handling would skip it.
+        func claimFailure() {
+            if renewed { midPlayRecoveryCount = 1 } else if played { midPlayRecoveryCount += 1 }
+            if played { midPlayFailureOwner = load }
+        }
+        func withoutLookup() -> Bool {
+            guard refused else { return false }
+            claimFailure()
+            leaveDeadLink(reason, at: position)
             return true
         }
-        guard let (installation, request) = mountedSourceRequest() else { return false }
+        guard let (installation, request) = mountedSourceRequest() else { return withoutLookup() }
         let episode = episodeSwitchGeneration, source = sourceSwitchGeneration
         switch directSourceRefresh.begin(episode: episode, load: load) {
         case .joined: return true
-        case .spent:
-            loadErrorMsg = "This source couldn't resume. Choose another source."
-            presentTerminalLoadFailure()
-            return true
-        case .start: break
+        case .spent: return withoutLookup()
+        case .start: claimFailure()
         }
         let owner = EpisodeSourceOwner(core: core, legacySources: [], legacyIsCurrent: { true })
         let pin = sourcePin, originalInstallation = mountedInstallation
-        let position = recoveryResumeTarget()
         resumeSeconds = position
         resumeIsMidPlayRecovery = position > 0
         pendingAudioReapply = pendingAudioReapply ?? captureSelectedAudioChoice()
@@ -12567,8 +12591,9 @@ struct TVPlayerView: View {
             autoRetryTask = nil
             guard mayRefreshMountedSource, owner.isCurrent, pin == sourcePin,
                   let fresh, !exhaustedURLs.contains(fresh.url) else {
-                loadErrorMsg = "This source couldn't resume. Choose another source."
-                presentTerminalLoadFailure()
+                directSourceRefresh.finish(load)
+                DiagnosticsLog.log("player", "no fresh link, going on with the ordinary steps")
+                leaveDeadLink(reason, at: position, timedOut: timedOut)
                 return
             }
             queueIncomingTransportIntent(paused: playbackDeadlineClock.isPaused)
@@ -12632,7 +12657,7 @@ struct TVPlayerView: View {
             )
             loadErrorMsg = failureMessage
             reconnecting = false
-            if !hopToNextSource(reason: "mid-play failure budget spent", resumeOverride: resume) {
+            if !hopToNextSource(reason: "mid-play failure budget spent", resumeOverride: resume), !awaitCopy(at: resume) {
                 presentTerminalLoadFailure()
             }
             return
@@ -12642,6 +12667,76 @@ struct TVPlayerView: View {
             "mid-play endFileError class=\(safeFailureClass(failureMessage)) -> recovery ladder at \(Int(resume))s (\(midPlayRecoveryCount)/\(maxMidPlayRecoveries))"
         )
         handleLoadFailure(failureMessage)
+    }
+
+    /// What the add-on of this file still has, when no copy is proven to be of the watched release.
+    private func closestCopy() async -> (row: CoreStream, base: String)? {
+        guard pendingAdvance == nil, !curIsTorrent, let meta = curMeta, let stream = curSourceStream,
+              let profile = ProfileStore.shared.activeID?.uuidString,
+              let installation = mountedInstallation ?? WatchedRelease.mountedOrigin(
+                stream: stream, url: curURL, resolvedHash: nil, groups: mountedSourceEvidence, profile: profile,
+                season: meta.season, episode: meta.episode)?.installation else { return nil }
+        let episode = meta.season.flatMap { season in
+            meta.episode.map { AppleCWSeriesEpisode(id: meta.videoId, season: season, episode: $0) }
+        }
+        // A film is only looked for in its own list, never in that of the page behind the player.
+        guard episode != nil || !isEpisodePlaybackContext else { return nil }
+        let groups = episode == nil ? core.streamGroups(forStreamId: meta.videoId) : currentSourceGroups
+        let refused = nextVideo.rejectedSources(episode: meta.videoId)
+        return await AppleCWSourceChoice.copy(of: .init(
+            row: stream, title: meta.name, episodeTitle: allEpisodes.first { $0.id == meta.videoId }?.title, episode: episode, profile: profile, installation: installation,
+            language: BingeAudioContinuityPolicy.canonical(captureSelectedAudioChoice()?.language) ?? copyLanguage
+                ?? seriesStickyKey.flatMap { SeriesSourceSticky.currentSnapshot(for: $0).audioLanguage },
+            height: EpisodicAssetSanityPolicy.decodedFloor(width: videoWidth, height: videoHeight) ?? 0, pin: sourcePin
+        ), in: groups) { row in
+            guard let url = playableURL(for: row), !languageRejectedStreams.contains(row.id) else { return false }
+            return url != curURL && !exhaustedURLs.contains(url) && !refused.contains(url)
+                && EpisodeRedirectVeto.permits(row.url, excluding: refused)
+        }
+    }
+
+    /// Nothing proven is left. The list can still be arriving after a Continue Watching start, and the add-on of this
+    /// file can hold a copy that only its label keeps out. Without either the message follows. False when nothing can.
+    private func awaitCopy(at position: Double? = nil) -> Bool {
+        guard downloadedPlayback == nil, sourceHops < maxSourceHops, curMeta != nil, !isTorrentPlayback, !isTrailer, !isCurrentLiveStream,
+              !awaitedFreshSources || pendingAdvance == nil, BadSourceAutoRetrySetting.isEnabled() else { return false }
+        if let position = position ?? (hasStartedPlaying ? recoveryResumeTarget() : nil) {
+            resumeSeconds = position; resumeIsMidPlayRecovery = true
+            hasStartedPlaying = false
+        }
+        let rounds = awaitedFreshSources ? 1 : 16   // up to ~4s, once, for the list to arrive
+        awaitedFreshSources = true
+        loadTimeout?.cancel()
+        withAnimation { reconnecting = true }
+        autoRetryTask?.cancel()
+        let waitGeneration = sourceSwitchGeneration
+        let waitEpisode = episodeSwitchGeneration
+        let waitMedia = coordinator.player?.activeLoadToken
+        autoRetryTask = Task { @MainActor in
+            @MainActor func isCurrent() -> Bool {
+                !Task.isCancelled && !leftPlayback && !hasStartedPlaying && waitGeneration == sourceSwitchGeneration
+                    && waitEpisode == episodeSwitchGeneration && waitMedia == coordinator.player?.activeLoadToken
+                    && playbackMutationTarget.stillOwnsCurrentContext(core: core)
+            }
+            var searched = 0
+            for _ in 0 ..< rounds {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard isCurrent() else { return }
+                guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }
+                let listed = currentSourceGroups.reduce(0) { $0 + $1.streams.count }
+                guard listed > 0 else { continue }
+                if hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
+                // Reading a long list takes a moment, so it is read again only when it changed.
+                guard listed != searched else { continue }
+                searched = listed
+                let copy = await closestCopy()
+                guard isCurrent() else { return }
+                if let copy, hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
+            }
+            reconnecting = false
+            presentTerminalLoadFailure()
+        }
+        return true
     }
 
     private func handleLoadFailure(_ msg: String) {
@@ -12684,7 +12779,8 @@ struct TVPlayerView: View {
             // manual pick: its stored debrid link expires, so a hard failure must fall through to the failover
             // hop + fresh-sources wait below (get the viewer watching) rather than dead-ending on the overlay.
             if recoverCurrentNativeDebridLink(reason: msg) { return }
-            if currentPickWasExplicit && !currentPlaybackIsResume {
+            // Once the picked source has played, a dead link goes on with a copy of the same release.
+            if currentPickWasExplicit && !currentPlaybackIsResume && midPlayRecoveryCount == 0 {
                 if let message = MediaServerResolve.playbackFailure(selected: curSourceStream?.mediaServerPlaybackURL, active: curURL) {
                     loadErrorMsg = message
                 } else if loadErrorMsg.isEmpty {
@@ -12696,35 +12792,9 @@ struct TVPlayerView: View {
             // The single native-debrid fresh-link chance was consumed above. If it could not prove a usable
             // replacement, the existing explicit terminal / auto-hop policy owns the next step.
             if hopToNextSource(reason: "load failed: \(msg)") { return }
-            // CW-resume of a debrid/direct stream whose stored link expired (debrid URLs are time-limited):
-            // HomeView.directResume kicks off a background reload of the title's streams, but they may not
-            // have arrived yet. Wait briefly for them and retry the hop to a FRESH source, rather than
-            // dead-ending on the "sources didn't load" overlay. One wait-cycle per playback, non-torrent only.
-            if downloadedPlayback == nil, sourceHops < maxSourceHops,
-               curMeta != nil, !isTorrentPlayback, !awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled() {
-                awaitedFreshSources = true
-                withAnimation { reconnecting = true }
-                autoRetryTask?.cancel()
-                let waitGeneration = sourceSwitchGeneration
-                let waitEpisode = episodeSwitchGeneration
-                let waitMedia = coordinator.player?.activeLoadToken
-                autoRetryTask = Task { @MainActor in
-                    for _ in 0 ..< 16 {   // up to ~4s for the background stream load to land
-                        try? await Task.sleep(for: .milliseconds(250))
-                        guard !Task.isCancelled, !leftPlayback,
-                              waitGeneration == sourceSwitchGeneration, waitEpisode == episodeSwitchGeneration,
-                              waitMedia == coordinator.player?.activeLoadToken,
-                              playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return }
-                        guard BadSourceAutoRetrySetting.isEnabled() else { break }
-                        guard sourceHops < maxSourceHops else { break }
-                        guard !currentSourceGroups.isEmpty else { continue }
-                        if hopToNextSource(reason: "fresh sources after wait", recordFailure: false) { reconnecting = false; return }
-                    }
-                    reconnecting = false
-                    presentTerminalLoadFailure()
-                }
-                return
-            }
+            // CW-resume of a debrid/direct stream whose stored link expired (debrid URLs are time-limited): the
+            // background reload of the title's streams may not have arrived yet, so the hop above found nothing.
+            if awaitCopy() { return }
             presentTerminalLoadFailure()
             return
         }
@@ -12770,10 +12840,11 @@ struct TVPlayerView: View {
            mountedRef == nil, !curIsTorrent, !WatchedRelease.admitsDirectURL(curURL ?? url) {
             // A provider action cannot be replayed. Its unused siblings still
             // belong to this advance and are checked under a new one-use grant.
-            if pendingAdvance != nil, !hasStartedPlaying, !currentPickWasExplicit,
-               hopToNextSource(reason: "episode link failed to open") { return }
+            let goesOn = !hasStartedPlaying && (!currentPickWasExplicit || pendingAdvance == nil && midPlayRecoveryCount > 0)
+            if goesOn, hopToNextSource(reason: "episode link failed to open") { return }
             reconnecting = false
             loadErrorMsg = "This link expired. Choose a source to continue."
+            if goesOn, awaitCopy() { return }
             presentTerminalLoadFailure()
             return
         }

@@ -88,9 +88,10 @@ assert "needs watched release evidence" not in resolver and "watchedInstallation
 assert general.count("owner.watchedRelease(choice)") == 2
 assert general.count("owner.watchedRelease(choice).flatMap { $0.release.isEmpty ? nil : $0 }") == 2
 for player in ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]:
-    refused = Path(player).read_text().split("private func refreshMountedSource(", 1)[1].split("presentTerminalLoadFailure()", 1)[0]
-    assert "denied(reason), !savedLink" in refused and "currentPlaybackIsResume" in refused
     whole = Path(player).read_text()
+    # A dead or refused link asks for a fresh one and never ends playback by itself (test-dead-link-ladder.sh).
+    renewal = whole.split("private func refreshMountedSource(", 1)[1].split("\n    }\n", 1)[0]
+    assert "presentTerminalLoadFailure()" not in renewal and "leaveDeadLink(" in renewal
     # Up Next from Home is judged by the last episode only when its record is complete. Otherwise it plays.
     mounted = whole.split("if startedPreparedUpNext {", 1)[1].split("currentPlaybackIsResume = startedFromResume", 1)[0]
     assert "let proven = !initialPreparedUnproven" in mounted, "a file chosen without proof is not judged by it"

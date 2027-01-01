@@ -377,3 +377,69 @@ struct AppleCWSourceChoice: Sendable {
             || count.isUnclear(row) || count.isGuess(row) || !namesShow(row) ? .unsure : .sure
     }
 }
+
+extension AppleCWSourceChoice {
+    /// The file that cannot go on, as the player knows it.
+    struct Ended {
+        let row: CoreStream
+        let title: String
+        let episodeTitle: String?
+        let episode: AppleCWSeriesEpisode?
+        let profile: String
+        let installation: String
+        /// The language that was playing, or the remembered one.
+        let language: String?
+        /// The lines of the picture, for a file whose label names no height.
+        let height: Int
+        let pin: ResolvedPin?
+    }
+
+    /// The last try for a file that ended too early and has no proven copy. Its own add-on may still list the file, or
+    /// another one of the same height, under a label that is no proof. It is chosen as for a Continue Watching press,
+    /// and only among links that open at once. Nothing is asked of a service, and no other add-on takes over.
+    @MainActor
+    static func copy(of ended: Ended, in groups: [CoreStreamSourceGroup], opens: (CoreStream) -> Bool) async
+        -> (row: CoreStream, base: String)? {
+        let file = StreamRanking.episodeFile(ended.row), label = StreamRanking.knownResolution(StreamRanking.signature(ended.row))
+        let quality = [ended.row.name, ended.row.description, ended.row.behaviorHints?.filename].compactMap { $0 }.joined(separator: " ")
+        var saved = LastStreamStore.Entry(
+            videoId: ended.episode?.id ?? "", url: ended.row.url ?? "", title: ended.title, season: ended.episode?.season,
+            episode: ended.episode?.episode, name: ended.title, type: ended.episode == nil ? "movie" : "series",
+            qualityText: quality, bingeGroup: ended.row.behaviorHints?.bingeGroup, savedAt: Date())
+        saved.sourceRow = .init(ended.row)
+        let watched = CWInstalledSource.Continuity(
+            release: ended.row.behaviorHints?.bingeGroup, language: ended.language, team: file.teamKey,
+            grade: file.grade?.rawValue, titles: [ended.title, ended.episodeTitle].compactMap { $0 })
+        let choice = AppleCWSourceChoice(
+            episode: ended.episode, resumes: true, saved: saved, watched: watched, remembers: true,
+            floor: label == nil && file.height == nil ? ended.height
+                : AppleCWCard.minimumHeight(savedRank: label, chosenRank: nil, measuredHeight: file.height),
+            pin: ended.pin)
+        let isKids = ProfileStore.activeIsKids(), service = debridService(of: ended.row)
+        let host = ended.row.url.flatMap(URL.init(string:))?.host
+        let own = groups.compactMap { group -> CoreStreamSourceGroup? in
+            guard PlaybackInstallation.token(for: group.id, profile: ended.profile) == ended.installation else { return nil }
+            return .init(id: group.id, addon: group.addon, streams: group.streams.filter { row in
+                guard row.url != nil, !row.isTorrent, !row.isUsenet, row.mediaServerSelectionID == nil, opens(row) else { return false }
+                // Another service may not hold the file yet. Only its own mark says that it opens without adding anything.
+                if let other = debridService(of: row), other != service,
+                   !StreamRanking.advertisesCache(StreamRanking.signature(row)) { return false }
+                // For a child another team may not bring in another host.
+                return !isKids || choice.isSameFile(row) || choice.isTeam(row)
+                    || row.url.flatMap(URL.init(string:))?.host == host
+            })
+        }
+        guard own.contains(where: { !$0.streams.isEmpty }) else { return nil }
+        guard let row = await reading(choice, .init(groups: own, isComplete: true, waits: false, opensTorrents: false)).pick,
+              let base = own.first(where: { $0.streams.contains(row) })?.id else { return nil }
+        return (row, base)
+    }
+
+    /// The service in a label such as "[RD+]" or "[TB download]".
+    private static func debridService(of row: CoreStream) -> String? {
+        guard let name = row.name?.lowercased(),
+              let mark = name.range(of: #"\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])"#, options: .regularExpression)
+        else { return nil }
+        return String(name[mark].dropFirst())
+    }
+}

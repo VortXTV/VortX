@@ -8,12 +8,26 @@ struct AppleDirectSourceRefresh: Sendable {
     /// A saved link that has delivered nothing after this long may be dead without saying so. Its add-on is
     /// then asked for a fresh one while the saved link keeps loading. Whichever is ready first is used.
     static let savedLinkQuietLimit: TimeInterval = 10
+    static let playedLongEnough: TimeInterval = 60
 
     struct Budget {
         enum Action { case start, joined, spent }
         private var episodeGeneration: Int?
         private var pending: PlayerLoadToken?
         private var unanswered: PlayerLoadToken?
+        private var renewedFor: TimeInterval?
+
+        /// A link that played for a minute and dies later is a new reason to ask. Each first picture counts
+        /// once, so a link that dies straight after opening cannot ask again and again.
+        mutating func renew(afterPlayingSince firstFrame: TimeInterval?,
+                            now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+            guard pending == nil, let firstFrame, firstFrame != renewedFor,
+                  now - firstFrame >= AppleDirectSourceRefresh.playedLongEnough else { return false }
+            renewedFor = firstFrame
+            episodeGeneration = nil
+            unanswered = nil
+            return true
+        }
 
         /// Whether `begin` would ask the add-on, or wait for the answer already on its way.
         func isAvailable(episode: Int, load: PlayerLoadToken) -> Bool {

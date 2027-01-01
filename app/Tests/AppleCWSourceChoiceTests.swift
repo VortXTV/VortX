@@ -91,7 +91,59 @@ enum AppleCWSourceChoiceTests {
             episodes(check)
             opening(check)
             names(check)
+            copies(check)
         }
+    }
+
+    /// A link died while the file played. What its own add-on still lists goes on, never a smaller picture or a download.
+    private static func copies(_ check: (Bool, String) -> Void) {
+        let base = "https://addon.invalid/a", profile = "p", token = PlaybackInstallation.token(for: base, profile: profile)!
+        func copy(of row: CoreStream, _ rows: [CoreStream], movie: Bool = false, heard: String? = "en", height: Int = 1080,
+                  from addon: String = "A") -> CoreStream? {
+            final class Box: @unchecked Sendable { var row: CoreStream? }
+            let box = Box(), ended = AppleCWSourceChoice.Ended(
+                row: row, title: "Example", episodeTitle: movie ? nil : "The Second One",
+                episode: movie ? nil : .init(id: "tt1:1:2", season: 1, episode: 2), profile: profile, installation: token,
+                language: heard, height: height, pin: nil)
+            var done = false
+            Task { @MainActor in
+                box.row = await AppleCWSourceChoice.copy(of: ended, in: [list(addon, rows)]) { $0 != row }?.row
+                done = true
+            }
+            while !done { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) }
+            return box.row
+        }
+        let name = "Example.S01E02.1080p.WEB-DL.H.264-NTb.mkv"
+        let played = file(name, group: "a|1080p", path: "old")
+        let same = file(name, group: "a|1080p", path: "new"), flux = file("Example.S01E02.1080p.WEB-DL.H.264-FLUX.mkv", group: "a|1080p")
+        check(copy(of: played, [played, flux, same]) == same, "the same file at another address goes on")
+        check(copy(of: played, [played, flux]) == flux, "another team of the group when the watched one has none left")
+        check(copy(of: played, [played]) == nil, "the dead link is no copy of itself")
+        check(copy(of: played, [same], from: "B") == nil, "another add-on does not take over")
+        let regrouped = file(name, group: "a|1080p|English", path: "label")
+        check(copy(of: played, [flux, regrouped]) == regrouped, "a label on one side only keeps the same file")
+        let ntb = file("Example.S01E02.The.Second.One.1080p.WEB-DL.H.264-NTb.mkv", group: "z", label: "1080p", path: "x?h=1&f=")
+        check(copy(of: played, [flux, ntb]) == ntb, "an ordinary query without a label")
+        check(copy(of: played, [file("Example.S01E02.720p.WEB-DL.H.264-NTb.mkv", group: "a|1080p", label: "[RD+] 720p")]) == nil, "never a smaller picture")
+        check(copy(of: played, [file("Example.S01E03.1080p.WEB-DL.H.264-NTb.mkv", group: "a|1080p")]) == nil, "never another episode")
+        check(copy(of: played, [torrent(name, hash: "a", group: "a|1080p")]) == nil, "never a torrent")
+        check(copy(of: played, [file(name, group: "a|1080p", label: "[RD download] 1080p")]) == nil, "never a download for the service")
+        check(copy(of: played, [file(name, group: "a|1080p", label: "[TB] 1080p")]) == nil, "never an unmarked file of another service")
+        let box = file(name, group: "a|1080p", label: "[TB+] 1080p")
+        check(copy(of: played, [flux, box]) == box, "a file that another service holds")
+        let german = file("Example.S01E02.GERMAN.1080p.WEB-DL.H.264-FLUX.mkv", group: "a|1080p")
+        check(copy(of: played, [german]) == nil, "never another team in another language")
+        check(copy(of: played, [german, flux]) == flux, "the heard language goes first")
+        let sample = file(name, group: "a|1080p", size: 60_000_000, path: "sample")
+        let full = file(name, group: "a|1080p", size: 2_000_000_000, path: "full")
+        check(copy(of: file(name, group: "a|1080p", size: 2_000_000_000, path: "old"), [sample, full]) == full, "a full file before a small one")
+        let film = file("Example.2020.1080p.BluRay.x264-NTb.mkv", group: "a|1080p", path: "old")
+        let other = file("Example.2020.1080p.BluRay.x264-FLUX.mkv", group: "b|1080p"), again = file("Example.2020.1080p.BluRay.x264-NTb.mkv", group: "a|1080p", path: "new")
+        check(copy(of: film, [film, other, again], movie: true) == again, "a film goes on with the same file")
+        check(copy(of: film, [film, other], movie: true) == other, "a film goes on with another team")
+        check(copy(of: film, [file("Example.2020.480p.DVDRip.x264-NTb.mkv", label: "[RD+] 480p")], movie: true) == nil, "a film never gets smaller")
+        let bare = stream(["name": "Example", "url": "https://cdn.invalid/one.mkv"]), tall = file("Example.2020.1080p.WEB-DL-NTb.mkv")
+        check(copy(of: bare, [file("Example.2020.720p.WEB-DL-NTb.mkv", label: "[RD+] 720p"), tall], movie: true) == tall, "a file without a label keeps the height of its picture")
     }
 
     /// Only names that read like a language are taken out of the rows. That may never change an answer.
