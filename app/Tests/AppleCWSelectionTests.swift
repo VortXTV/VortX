@@ -1286,6 +1286,101 @@ enum AppleCWSelectionTests {
         check(pick(member, [group(primary, [stream(["infoHash": hash, "fileIdx": 3])])]) == nil,
               "different member of the same torrent")
         check(CWPlayedRelease(stream: stream(["infoHash": hash]), installation: token) == nil, "unnumbered torrent")
+        // A series never played on this device: nothing is remembered and some add-ons are still silent.
+        do {
+            check(AppleCWCard.listWait(left: .seconds(9.6)) > 6.5 && AppleCWCard.listWait(left: .seconds(9.6)) < 6.7,
+                  "the list decides before the press ends")
+            check(AppleCWCard.listWait(left: .seconds(2)) == 0 && AppleCWCard.listWait(left: .seconds(-1)) == 0, "no time left is no wait")
+            check(AppleCWCard.listWait(left: .seconds(90)) == SourceSettlementPolicy.maximumWait, "never longer than usual")
+            let peer = stream(["infoHash": hash, "name": "2160p REMUX", "behaviorHints": ["filename": "Example.S01E02.2160p.REMUX.mkv"]])
+            let post = nzb(2, "E02"), ready = link("sig=ready&exp=4102444800", name: "[RD+] 1080p")
+            let waiting = link("sig=wait&exp=4102444800", name: "[RD download] 2160p Uncached", file: "Example.S01E02.2160p.WEB-DL.mkv")
+            let wrong = link("sig=wrong&exp=4102444800", name: "[RD+] 2160p", file: "Example.S01E03.2160p.WEB-DL.mkv")
+            func first(_ rows: [CoreStream]) -> CoreStream? {
+                AppleCWCard.readyLink(in: [group(other, rows)], episode: episode, waits: true, pin: nil, cached: [])
+            }
+            check(first([peer, post, waiting, wrong, ready]) == ready, "a ready link of the right episode, whatever ranks above it")
+            check(first([peer, post, waiting, wrong]) == nil, "nothing ready opens the sources")
+            check(first([ready, better]) == better, "the better ready link first")
+            let italian = link("sig=it&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.iTALiAN.mkv")
+            let unlabelled = link("sig=un&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.mkv")
+            let both = link("sig=mu&exp=4102444800", name: "[RD+] 1080p", file: "Example.S01E02.1080p.WEB-DL.MULTi.iTALiAN.ENGLiSH.mkv")
+            TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                check(AppleCWCard.namesOnlyOtherLanguages(italian), "another language waits for the add-ons that are still silent")
+                check(![ready, unlabelled, both].contains { AppleCWCard.namesOnlyOtherLanguages($0) }, "own, unknown and mixed languages start")
+            }
+            TrackPreferences.$audioLanguagesOverride.withValue(["en", "it"]) {
+                check(!AppleCWCard.namesOnlyOtherLanguages(italian), "a second chosen language counts")
+            }
+            TrackPreferences.$audioLanguagesOverride.withValue([]) {
+                check(!AppleCWCard.namesOnlyOtherLanguages(italian), "no chosen language refuses nothing")
+            }
+            check(AppleCWCard.namesOnlyOtherLanguages(ready, heard: "it") && !AppleCWCard.namesOnlyOtherLanguages(italian, heard: "it"),
+                  "the language that was heard decides, when it is known")
+            // Something is remembered, but not which add-on it came from.
+            func ofTeam(_ team: String, _ heading: String = " 1080p", group: String = "own") -> CoreStream {
+                let height = heading.contains("2160p") ? "2160p" : "1080p"
+                return stream(["url": "https://cdn.invalid/\(group.hashValue)\(team)\(height).mkv", "name": "[RD+]" + heading,
+                               "behaviorHints": ["filename": "Example.S01E02.\(height).WEB-DL.H.264" + (team.isEmpty ? "" : (team.contains("-") ? "." : "-") + team) + ".mkv",
+                                                 "bingeGroup": group]])
+            }
+            let follows = stream(["url": "https://cdn.invalid/own.mkv", "name": "[RD+] 1080p",
+                                  "behaviorHints": ["filename": "Example.S01E02.1080p.WEB-DL.mkv", "bingeGroup": "own"]])
+            func known(_ rows: [CoreStream], binge: String? = "own", team: String? = nil, floor: Int = 0, waits: Bool = true) -> CoreStream? {
+                let file = team.flatMap { team in
+                    rows.first { StreamRanking.episodeFile($0).teamKey == StreamRanking.episodeFile(ofTeam(team)).teamKey }
+                } ?? ofTeam(team ?? "")
+                let key = team == nil ? nil : StreamRanking.episodeFile(ofTeam(team!)).teamKey
+                return AppleCWCard.readyLink(in: [group(other, rows)], episode: episode,
+                    watched: .init(release: binge, language: "en", team: key, grade: StreamRanking.episodeFile(file).grade?.rawValue),
+                    after: "Example.S01E01.1080p.WEB-DL.H.264-TeamOne.mkv", floor: floor, waits: waits, pin: nil, cached: [])
+            }
+            let dubbed = stream(["url": "https://cdn.invalid/dub.mkv", "name": "[RD+] 1080p",
+                                 "behaviorHints": ["filename": "Example.S01E02.1080p.WEB-DL.iTALiAN.mkv", "bingeGroup": "own"]])
+            check(known([dubbed, ready], waits: false) == ready, "another team in the heard language before the own team in another one")
+            check(known([dubbed, italian]) == nil && known([dubbed, italian], waits: false) == dubbed,
+                  "the own group in another language plays when nothing better came")
+            check(known([italian], waits: false) == nil && known([italian], binge: nil, waits: false) == nil,
+                  "another team in another language stays refused")
+            let only = [group(other, [peer, italian])]
+            TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                check(AppleCWCard.readyLink(in: only, episode: episode, waits: true, pin: nil, cached: []) == nil
+                    && AppleCWCard.readyLink(in: only, episode: episode, waits: false, pin: nil, cached: []) == italian,
+                      "with nothing remembered the only ready file plays at the end")
+            }
+            check(known([better, ready, follows]) == follows, "the remembered group comes before a better picture")
+            check(known([better, ready]) == better, "without it the best ready link")
+            // One group for every team, as some add-ons send it. The name of the team in the file tells them apart.
+            let mine = ofTeam("TeamOne"), theirs = ofTeam("TeamTwo", " 2160p"), moved = ofTeam("TeamOne", group: "elsewhere")
+            let mineDub = ofTeam("iTALiAN-TeamOne"), theirsDub = ofTeam("iTALiAN-TeamTwo")
+            check(known([theirs, mine], team: "TeamOne") == mine, "the watched team before another one of the same group")
+            check(known([theirs, moved], team: "TeamOne") == moved, "the watched team also from an add-on with other groups")
+            check(known([theirs, mineDub], team: "TeamOne", waits: false) == theirs, "another team in the heard language before the own dub")
+            check(known([mineDub, theirsDub], team: "TeamOne") == nil && known([theirsDub, mineDub], team: "TeamOne", waits: false) == mineDub,
+                  "the watched team in another language plays at the end")
+            check(known([theirsDub], team: "TeamOne", waits: false) == nil, "another team in another language stays refused, same group or not")
+            var onlyHeard = StubPrefs()
+            onlyHeard.preferredAudioOnly = true
+            onlyHeard.noFiltersActive = false
+            SourcePreferences.$stub.withValue(onlyHeard) {
+                TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                    check(known([mineDub], team: "TeamOne", waits: false) == nil && known([mineDub, mine], team: "TeamOne") == mine,
+                          "only the viewer's own audio language stays a limit")
+                }
+            }
+            let listed = ofTeam("TeamTwo", group: "addon|1080p|WEB-DL|Italian")
+            check(known([listed], binge: "addon|1080p|WEB-DL|English", team: "TeamOne", waits: false) == nil,
+                  "a language named only in the group counts")
+            // The proof reads one add-on and wants the language named. What it refuses still plays when nothing else came.
+            let proof = WatchedRelease(installed: [(primary, "Same name")], profile: viewer, installation: nil, addon: "Same name",
+                                       release: "own", language: "en", resolution: 1080, measured: 1080, instant: true)
+            for (base, row) in [(primary, mine), (other, mine), (primary, mineDub)] {
+                check(proof?.groups([group(base, [row])]).isEmpty == true && known([row], team: "TeamOne", waits: false) == row,
+                      "the watched release without the proof's label or add-on still plays")
+            }
+            check(known([ready, follows], floor: 2160) == nil && known([ready, better], floor: 2160) == better,
+                  "never below the height that was watched")
+        }
         guard failures == 0 else { exit(1) }
         print("PASS  \(checks) Continue Watching release selection checks")
     }
