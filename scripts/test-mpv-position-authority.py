@@ -41,7 +41,7 @@ fixture = fixture.replace("// EXTRACTED_MODELS", "\n".join(declaration(models, m
     "struct PlayerLoadToken:", "struct PlayerTimePositionEvent:", "struct PlayerLoadProvenanceState:"
 ]))
 fixture = fixture.replace("// EXTRACTED_RECOVERY", "\n".join(declaration(recovery, marker) for marker in [
-    "struct SeekEOFRecoveryExhaustion:", "struct SeekEOFRecoveryPolicy<"
+    "struct SeekEOFRecoveryExhaustion:", "struct SeekEOFTerminalParkPolicy<", "struct SeekEOFRecoveryPolicy<"
 ]))
 fixture = fixture.replace("// EXTRACTED_CONTROLLER_METHODS", "\n".join(declaration(source, marker) for marker in methods))
 build = root / "app/build/mpv-position-authority"

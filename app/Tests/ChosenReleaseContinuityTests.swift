@@ -154,10 +154,11 @@ import Foundation
                                  to: "invalidate")
             precondition(anchor.contains("let stream = currentStream")
                          && anchor.contains("seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,")
-                         && anchor.contains("decodedResolution: decoded, labelResolution: label, addon: origin?.addon")
+                         && anchor.contains("decodedResolution: capped(decoded), labelResolution: capped(label), addon: origin?.addon")
+                         && anchor.contains("currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile.flatMap")
                          && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup")
                          && anchor.contains("installation: origin?.installation")
-                         && anchor.contains("displayedHeight: summary?.height"),
+                         && anchor.contains("displayedHeight: capped(summary?.height)"),
                          "\(name) anchors the series to its actual installation, release and measured picture")
             precondition(anchor.contains("seriesItemAnchored = origin != nil")
                          && player.contains("WatchedRelease.mountedOrigin("),

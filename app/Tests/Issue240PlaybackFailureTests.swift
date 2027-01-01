@@ -103,7 +103,8 @@ enum Issue240PlaybackFailureTests {
             check("\(name) opting out skips backoff but still offers same-file renewal and manual recovery",
                   exhausted.contains("recoverCurrentNativeDebridLink(") && exhausted.contains("presentTerminalLoadFailure()")
                     && timed.contains("BadSourceAutoRetrySetting.isEnabled()") && timed.contains("handleLoadFailure(")
-                    && method("handleStartTimeout").contains("if bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled()"))
+                    && method("handleStartTimeout").contains("if reopenSlowPick() { return }")
+                    && method("reopenSlowPick").contains("bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled() else { return false }"))
             let waiting = method("awaitCopy")
             let wait = section(waiting, from: "guard downloadedPlayback == nil", to: "awaitedFreshSources = true")
             check("\(name) a disabled retry cannot wait for late alternatives or spend a source hop",

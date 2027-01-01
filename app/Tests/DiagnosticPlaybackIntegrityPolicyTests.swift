@@ -1056,7 +1056,7 @@ private enum DiagnosticPlaybackIntegrityPolicyTests {
                    && gate.contains("pendingAdvance?.terminal = true") && gate.contains("playbackDeadlineClock.isPaused"),
                    "\(path): refused or exhausted quality recovery cannot commit a known downgrade")
             expect(source.contains("let decoded = EpisodicAssetSanityPolicy.decodedFloor(")
-                   && source.contains("decodedResolution: decoded"),
+                   && source.contains("decodedResolution: capped(decoded)"),
                    "\(path): the accepted decoder sets the next episode's baseline")
             expect(!gate.contains("VXProbeRedaction") || gate.contains("VXProbeRedaction.identityToken"),
                    "\(path): diagnostics carry no raw identity")
