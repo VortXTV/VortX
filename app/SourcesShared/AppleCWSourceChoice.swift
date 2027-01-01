@@ -442,7 +442,11 @@ struct AppleCWSourceChoice: Sendable {
         if let name, name.lowercased() == own?.lowercased() { return .sure }
         let played = Self.film(own, [saved?.sourceRow?.name, saved?.sourceRow?.description], known: known)
         guard let film = Self.film(name, [row.name, row.description], known: known) else {
-            // Nothing tells which film this is. That is usual where the watched row did not say it either.
+            // Nothing tells which film this is. That is usual where the watched row did not say it either. A child gets
+            // no file with a title, a year and a height that could be those of another film.
+            if ProfileStore.activeIsKids(), Self.films([row.name, row.description], known: known).contains(where: \.film.isRelease) {
+                return .wrong
+            }
             return played == nil ? .sure : .unsure
         }
         // A new edition names its own year after that of the film, and a remake can be from that very year.
@@ -484,11 +488,15 @@ struct AppleCWSourceChoice: Sendable {
     /// and tells the most, or one that reads like the name of a release.
     private static func film(_ name: String?, _ texts: [String?], known: Set<String>) -> Film? {
         if let name { return film(name, known: known) }
-        let lines = texts.compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }
-            .map { $0.trimmingCharacters(in: .whitespaces) }.map { (text: $0, film: film($0, known: known)) }
+        let lines = films(texts, known: known)
         let named = lines.map(\.film).filter { $0.title.isSuperset(of: known) }
         return named.first(where: \.isRelease) ?? named.first { $0.year != nil } ?? named.first
             ?? lines.first { $0.film.isRelease && $0.text.range(of: releaseLine, options: .regularExpression) != nil }?.film
+    }
+
+    private static func films(_ texts: [String?], known: Set<String>) -> [(text: String, film: Film)] {
+        texts.compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }
+            .map { $0.trimmingCharacters(in: .whitespaces) }.map { ($0, film($0, known: known)) }
     }
 
     /// What stands before the first year or technical word, and that year. Words of the title are neither. Without any
