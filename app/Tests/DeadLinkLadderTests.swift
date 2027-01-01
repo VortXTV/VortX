@@ -50,7 +50,7 @@ final class Clock { var isPaused = false; func setPaused(_ paused: Bool, now: Ti
 enum StreamRanking { static func signature(_ row: CoreStream) -> String { row.url ?? "" }
     static func knownResolution(_ name: String) -> Int? { [2160, 1080, 720, 480].first { name.contains("\($0)p") } } }
 struct Starts { func restore(_ id: String, resume: Bool) {} }; struct Join { func withdraw() -> Bool { true } }
-struct Sanity { var rejected: PlayerLoadToken?; func isRejected(owner: PlayerLoadToken) -> Bool { rejected == owner } }
+struct Sanity { var owner: PlayerLoadToken?, rejected: PlayerLoadToken?; func isRejected(owner: PlayerLoadToken) -> Bool { rejected == owner } }
 typealias CoreBridge = Core
 typealias PlaybackMutationTarget = Target
 @MainActor protocol PlayerEngine: AnyObject {
@@ -128,7 +128,11 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     var pendingAdvance: Pending?, currentPickWasExplicit = false, currentPlaybackIsResume = false
     var downloadedPlayback: Int?, awaitedFreshSources = true
     var origin = "addon", arriving: [CoreStreamSourceGroup] = []
-    var currentSourceGroups: [CoreStreamSourceGroup] { [.init(streams: copies + looser, id: origin)] + arriving }
+    var hideSourcesOnce = false
+    var currentSourceGroups: [CoreStreamSourceGroup] {
+        if hideSourcesOnce { hideSourcesOnce = false; return [] }
+        return [.init(streams: copies + looser, id: origin)] + arriving
+    }
     var afterRanking: (() -> Void)?, rankingDelay = 5
     var nextVideo = NextVideo(), privatePlayback: Int?
     var isEpisodePlaybackContext: Bool { curMeta?.usesSeriesLifecycle == true }
@@ -288,6 +292,10 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             q.afterRanking = { q.looser = [c] }
             _ = q.awaitCopy(); await settle(q)
             check(q.opened == ["C.mkv"], "a withdrawn copy never opens")
+            let back = playing(looser: [b], alive: [b])
+            back.afterRanking = { back.hideSourcesOnce = true }
+            _ = back.awaitCopy(remainingPolls: 2); await settle(back)
+            check(back.opened == ["B.mkv"] && back.looked == 2, "an identical copy can return after withdrawal during ranking")
             for first in [a, b] {
                 let last = playing(looser: [first], alive: [c])
                 last.afterRanking = { last.looser = [c] }
@@ -576,6 +584,18 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
                       slow.coordinator.player?.activeLoadToken == token && slow.opened.isEmpty,
                       "the slow original resumes exactly once, lookup=\(lookup): \(slow.sought)")
                 slow.autoRetryTask?.cancel()
+            }
+            for scrub in [false, true] {
+                let key = UUID(), waiting = playing(answers: [fresh], alive: [fresh])
+                waiting.currentTime = 0; waiting.hasStartedPlaying = false; waiting.firstFrameRenderedAt = nil; waiting.watchedFile = nil
+                waiting.assetSanityAttempt.owner = waiting.coordinator.player?.activeLoadToken
+                waiting.initialResumeLookup = (key, 0, waiting.curURL)
+                if scrub { _ = waiting.jump(.absolute(1200)) }
+                else { waiting.answer(1200, lookup: key) }
+                check(waiting.assetSanityRequestedResume == 1200, "save the requested spot on the active load before a 404, scrub=\(scrub)")
+                waiting.handleLoadFailure(dead)
+                await settle(waiting)
+                check(waiting.opened == ["Fresh.mkv"] && at(waiting) == 1200, "retry at the requested spot after an early answer, scrub=\(scrub)")
             }
             do {
                 let key = UUID(), early = playing(minutes: 4.0 / 60, answers: [fresh], alive: [fresh])

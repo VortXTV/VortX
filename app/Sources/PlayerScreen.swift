@@ -8365,7 +8365,11 @@ struct PlayerScreen: View {
                     guard isCurrent() else { return }
                     guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break pollsLoop }
                     guard let copy, copyGroups.contains(where: { $0.id == copy.base && $0.streams.contains(copy.row) })
-                    else { continue }
+                    else {
+                        // A withdrawn candidate can reappear unchanged on the next poll.
+                        if copy != nil { searched = nil }
+                        continue
+                    }
                     if permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
                        hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
                     break

@@ -1937,6 +1937,10 @@ struct TVPlayerView: View {
                             pendingLibmpvResumeSeek = target > 5 ? target : nil
                             return
                         }
+                        // A failed first link must retry at the position we just received.
+                        if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
+                            assetSanityRequestedResume = target
+                        }
                         startLoadTimeout()
                         if relative {
                             appliedResume = true
@@ -11684,6 +11688,9 @@ struct TVPlayerView: View {
                 if !hasStartedPlaying {
                     resumeSeconds = max(0, value)
                     currentTime = max(0, value)
+                    if let owner = coordinator.player?.activeLoadToken, assetSanityAttempt.owner == owner {
+                        assetSanityRequestedResume = max(0, value)
+                    }
                     startLoadTimeout()
                     maybeResume()
                     maybeRouteToDefaultExternalPlayer()
@@ -12957,7 +12964,11 @@ struct TVPlayerView: View {
                     guard isCurrent() else { return }
                     guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break pollsLoop }
                     guard let copy, copyGroups.contains(where: { $0.id == copy.base && $0.streams.contains(copy.row) })
-                    else { continue }
+                    else {
+                        // A withdrawn candidate can reappear unchanged on the next poll.
+                        if copy != nil { searched = nil }
+                        continue
+                    }
                     if permitsCopy(copy.row, refused: nextVideo.rejectedSources(episode: curMeta?.videoId)),
                        hopToNextSource(reason: "closest copy", recordFailure: false, closest: copy) { reconnecting = false; return }
                     break
