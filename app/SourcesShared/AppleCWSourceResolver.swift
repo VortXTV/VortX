@@ -304,26 +304,39 @@ extension AppleCWCard {
     }
 
     /// The best link that plays at once: no torrent, no newsgroup post, no media server and nothing marked as not cached.
-    /// The remembered group leads. Another language comes last: only once the wait is over, and with something
-    /// remembered only from that group.
+    /// The watched team leads, then its group. Another language comes last: only once the wait is over, and with
+    /// something remembered only from the release that was watched.
     static func readyLink(in groups: [CoreStreamSourceGroup], episode: AppleCWSeriesEpisode?, continuity: String? = nil,
-                          remembers: Bool = false, binge: String? = nil, heard: String? = nil, floor: Int = 0, waits: Bool,
+                          watched: CWInstalledSource.Continuity? = nil, after file: String? = nil, floor: Int = 0, waits: Bool,
                           pin: ResolvedPin?, cached: Set<String>) -> CoreStream? {
-        func best(own: Bool, foreign: Bool) -> CoreStream? {
-            let rows = groups.map { group in
-                CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
-                    $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.mediaServerSelectionID == nil
-                        && (!own || $0.behaviorHints?.bingeGroup == binge)
-                        && StreamRanking.isCachedSource($0) && acceptsMedia($0, episode: episode)
-                        && meetsHistoryFloor($0, floor: floor, remembered: false)
-                        && namesOnlyOtherLanguages($0, heard: heard) == foreign
-                })
-            }
-            return StreamRanking.best(rows, continuity: continuity, pin: pin, debridCachedHashes: cached)
+        // Ranked first, then asked from the top until one fits. Reading the episode and language of every row of a long
+        // list stops the screen.
+        let ranked = StreamRanking.rankedCandidates(groups.map { group in
+            CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: group.streams.filter {
+                $0.url != nil && !$0.isTorrent && !$0.isUsenet && $0.mediaServerSelectionID == nil
+                    && StreamRanking.isCachedSource($0) && meetsHistoryFloor($0, floor: floor, remembered: false)
+            })
+        }, continuity: continuity, pin: pin, debridCachedHashes: cached)
+        // Whether a row names only other languages. Nothing for a file of another episode.
+        var known: [Int: Bool?] = [:]
+        func isForeign(_ index: Int) -> Bool? {
+            if let answer = known[index] { return answer }
+            let row = ranked[index]
+            let answer: Bool? = acceptsMedia(row, episode: episode)
+                ? namesOnlyOtherLanguages(row, heard: watched?.language) || watched?.namesAnotherLanguage(row) == true : nil
+            known[index] = .some(answer)
+            return answer
         }
-        if let link = (binge == nil ? nil : best(own: true, foreign: false)) ?? best(own: false, foreign: false) { return link }
-        guard !waits, binge != nil || !remembers else { return nil }
-        return best(own: binge != nil, foreign: true)
+        func best(foreign: Bool, _ belongs: (CoreStream) -> Bool) -> CoreStream? {
+            ranked.indices.first { belongs(ranked[$0]) && isForeign($0) == foreign }.map { ranked[$0] }
+        }
+        guard let watched else { return best(foreign: false) { _ in true } ?? (waits ? nil : best(foreign: true) { _ in true }) }
+        // One group can stand for every team, so the watched team goes before the rest of its group.
+        if let link = best(foreign: false, { watched.isWatchedTeam($0, after: file) })
+            ?? best(foreign: false, { watched.release != nil && $0.behaviorHints?.bingeGroup == watched.release })
+            ?? best(foreign: false, { _ in true }) { return link }
+        // Another language only from the release that was watched, never from another team in the same group.
+        return waits ? nil : best(foreign: true, watched.isWatchedRelease)
     }
 
     /// While add-ons are still silent, a file that names only other languages can wait for one in the viewer's language.
@@ -462,7 +475,7 @@ struct CWInstalledSource: Sendable {
 
         /// Every label counts on its own, as it does for Next Episode. A heading in the heard language does not
         /// make up for a file name in another one. A file without a label or with several languages is fine.
-        private func namesAnotherLanguage(_ row: CoreStream) -> Bool {
+        func namesAnotherLanguage(_ row: CoreStream) -> Bool {
             guard let language else { return false }
             if releaseNamesAnotherLanguage(row, than: language) { return true }
             func mismatch(_ row: CoreStream) -> Bool {
@@ -1286,6 +1299,9 @@ enum AppleCWSourceResolver {
         // With its usual wait one slow add-on hid every source that was already there.
         let list = SourceListModel(settlementMaximumWait: AppleCWCard.listWait(left: ContinuousClock.now.duration(to: deadline)))
         let remembers = saved != nil || choice.installation != nil || choice.bingeGroup != nil
+        let watched = CWInstalledSource.Continuity(release: choice.bingeGroup, language: choice.audioLanguage,
+                                                   team: choice.releaseTeamKey, grade: choice.sourceGrade,
+                                                   titles: [title.name, videos.first { $0.id == target.id }?.title].compactMap { $0 })
         let floor = AppleCWCard.minimumHeight(savedRank: saved?.qualityText.flatMap(StreamRanking.knownResolution),
                                                chosenRank: choice.resolution, measuredHeight: choice.measuredResolution)
         let search = TorBoxSearchSource(), index = SourceIndexServeSource()
@@ -1335,6 +1351,16 @@ enum AppleCWSourceResolver {
             }
             let providers = cache.providerSnapshot
             let groups = list.groups
+            let waits = partial && ContinuousClock.now < lastCall
+            func isSilent(_ installation: String) -> Bool {
+                CWInstalledSource.isInstalled(installation, profile: choice.profile, installed: owner.installed, disabled: disabled)
+                    && !groups.contains { PlaybackInstallation.token(for: $0.id, profile: choice.profile) == installation }
+            }
+            func readyLink() -> CoreStream? {
+                AppleCWCard.readyLink(in: groups, episode: target.episode, continuity: saved?.qualityText,
+                                      watched: remembers ? watched : nil, after: saved?.sourceRow?.filename, floor: floor,
+                                      waits: waits, pin: pin, cached: providers.hashes)
+            }
             let selected: CoreStream?
             var selectedOrigin: SourceOrigin?
             if let match = immediate ?? saved?.resumeMatch(for: card, target: target, in: groups, profile: choice.profile,
@@ -1348,17 +1374,17 @@ enum AppleCWSourceResolver {
             } else if target.episode != nil, let proof = owner.watchedRelease(choice), !proof.release.isEmpty {
                 let eligible = proof.groups(groups, cachedHashes: providers.hashes, advancing: target.seconds == nil,
                                             matchesTarget: { AppleCWCard.acceptsMedia($0, episode: target.episode) })
+                // The proof reads one add-on and wants the language named. While that one can still answer it goes first.
+                // Without such a file the press plays what it would play with less known, by the same order.
                 selected = StreamRanking.best(eligible, continuity: saved?.qualityText, binge: choice.bingeGroup,
                                               pin: pin, debridCachedHashes: providers.hashes)
+                    ?? (waits && isSilent(proof.installation) ? nil : readyLink())
             } else if partial, remembers {
                 // The watched add-on is gone or was never recorded, so no silent one is known to hold that release.
-                selected = AppleCWCard.readyLink(in: groups, episode: target.episode, continuity: saved?.qualityText,
-                                                 remembers: true, binge: choice.bingeGroup, heard: choice.audioLanguage, floor: floor,
-                                                 waits: ContinuousClock.now < lastCall, pin: pin, cached: providers.hashes)
+                selected = readyLink()
             } else if !remembers, let best = list.best, best.isTorrent, providers.evidence(for: best) == nil {
                 // No service holds this torrent and this press never starts one from other people's devices.
-                selected = AppleCWCard.readyLink(in: groups, episode: target.episode, waits: partial && ContinuousClock.now < lastCall,
-                                                 pin: pin, cached: providers.hashes)
+                selected = readyLink()
             } else if let best = list.best, !AppleCWCard.acceptsMedia(best, episode: target.episode) {
                 // A dead or mislabeled winner cannot authorize a different installation,
                 // release, server edition or peer transfer. Try its playable direct siblings.
@@ -1379,7 +1405,7 @@ enum AppleCWSourceResolver {
             } else {
                 selected = list.best
             }
-            if partial, selectedOrigin == nil, selected.map({ ContinuousClock.now < lastCall
+            if partial, selectedOrigin == nil, selected.map({ waits
                 && AppleCWCard.namesOnlyOtherLanguages($0, heard: choice.audioLanguage) }) ?? true { continue }
             if partial { VXProbe.log("cw-resume", "starting before every add-on answered, remembered=\(remembers)") }
             guard let proposed = selected,
