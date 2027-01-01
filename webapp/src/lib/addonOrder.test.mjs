@@ -3234,6 +3234,37 @@ for (const when of ["cold", "pending", "ready"]) {
   });
 }
 
+test("Next waits for the watched provider at 32 seconds without extending unrelated providers", async t => {
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.continuity.measured(1920, 1080);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const read = globalThis.fetch, signals = new Map();
+  t.after(() => { globalThis.fetch = read; });
+  globalThis.fetch = (url, options) => {
+    signals.set(new URL(url).hostname.split(".")[0].toLowerCase(), options.signal);
+    return read(url, options);
+  };
+  wait("alpha", "bravo", "charlie");
+  try {
+    play.onNextEpisode();
+    await tick();
+    now = 32_000;
+    t.mock.timers.tick(now);
+    assert.equal(signals.get("bravo").aborted, true);
+    assert.equal(signals.get("charlie").aborted, true);
+    assert.equal(signals.get("alpha").aborted, false);
+    await finish("alpha");
+    assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  } finally { await finish("alpha", "bravo", "charlie"); }
+});
+
 test("when the watched provider finishes last, Next retains the complete list in saved order", async () => {
   globalThis.episodePlays = [];
   streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });

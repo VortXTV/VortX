@@ -160,7 +160,8 @@ interface SourceListSnapshot {
 }
 
 type WatchedReply = { group: StreamGroup; at: number };
-type ResumeLookup = { key: string; ready: () => boolean; matched?: Stream; retried?: boolean };
+const CONTINUE_WINDOW_MS = 50_000;
+type ResumeLookup = { key: string; ready: () => boolean; until: number; matched?: Stream; retried?: boolean };
 
 interface DetailLookup extends StreamLookup {
   retainStream?: (transport: string) => () => boolean;
@@ -685,7 +686,7 @@ export async function openDetail(
       const stillHere = () => !!page.resuming && !document.hidden && routeHere() && metadataCurrent() &&
         (!offered?.chooseSource || offered.current());
       const key = !offered?.chooseSource && offered?.entry.resumeId === sourceId && resumeFile(page);
-      const resume: ResumeLookup | undefined = key ? { key, ready } : undefined;
+      const resume: ResumeLookup | undefined = key ? { key, ready, until: performance.now() + CONTINUE_WINDOW_MS } : undefined;
       const loaded = await loadStreams(type, sourceId, stillHere, undefined, !!key, key ? undefined : initial, resume);
       if (loaded && !offered?.chooseSource && page.groups.some(temporaryListing)) {
         await retryResumeListing(page, sourceId, () => stillHere() && ready() && page.openEpisode === target.episode, resume);
@@ -1386,7 +1387,7 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
   let match: StreamGroup | undefined;
   const nextReplies = new Map<string, StreamGroup>();
   const fastResume = resume && !roles?.selected.size && order.addons.length > 1 ? resume : undefined;
-  const priority = fastResume && resumeProvider(fastResume.key);
+  const priority = resume && resumeProvider(resume.key);
   let finish: ((groups: StreamGroup[]) => void) | undefined;
   let requestedList = false;
   const advance = () => {
@@ -1519,7 +1520,8 @@ function findStreams(owner: DetailState, type: string, id: string, episode: Vide
       acceptsStation: transport => acceptsStation(owner, transport), titleId: owner.id,
       get foreground() { return owner.openEpisode === episode; },
       watchedInstallation: listing?.watchedInstallation ?? priority,
-      continuing: owner.openEpisode === episode && (!!watched || !!owner.resuming),
+      continuingUntil: owner.openEpisode === episode && (watched || owner.resuming)
+        ? resume?.until ?? performance.now() + CONTINUE_WINDOW_MS : undefined,
       movieVideoID: listing?.movieVideoID,
       onGroup: order.addons.length > 1 ? onGroup : undefined,
     });
@@ -1657,7 +1659,7 @@ async function retryResumeListing(page: DetailState, id: string, ready: () => bo
     if (page.groups.some(group => group.streams.length) && (!selected.length || homeResumePick(page, resume?.retried))) return;
     const retry = selected.length ? selected : failed;
     const installed = addons.filter(addon => retry.some(group => group.transportUrl === addon.transportUrl));
-    if (!installed.length) return;
+    if (!installed.length || (resume && performance.now() + delay >= resume.until)) return;
     await new Promise<void>(resolve => {
       const finish = () => {
         clearTimeout(timer);
@@ -1667,10 +1669,10 @@ async function retryResumeListing(page: DetailState, id: string, ready: () => bo
       const timer = setTimeout(finish, delay);
       signal.addEventListener("abort", finish, { once: true });
     });
-    if (!active()) return;
+    if (!active() || (resume && performance.now() >= resume.until)) return;
     const results = await fetchStreams(installed, page.type, id, {
       current: active, refind: true, signal, titleId: page.id, onDemand: page.onDemand ?? page.fromQueue,
-      continuing: true, watchedInstallation: preferred,
+      continuingUntil: resume?.until, watchedInstallation: preferred,
       movieVideoID: movieVideoID(page.type, id, page.meta, page.openEpisode, false),
     });
     if (!active()) return;

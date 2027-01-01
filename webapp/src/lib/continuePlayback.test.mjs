@@ -700,8 +700,8 @@ test("Details, modifiers, context menus and removal never consume a resume actio
   assert.deepEqual(f.requests, []);
 });
 
-for (const meta of [series, movie]) for (const cancel of [false, true]) {
-  test("one Home press can wait twenty seconds for its provider: " + meta.type + ", cancel " + cancel, async t => {
+for (const meta of [series, movie]) for (const cancel of [false, true]) for (const seconds of [20, 32]) {
+  test("one Home press can wait " + seconds + " seconds for its provider: " + meta.type + ", cancel " + cancel, async t => {
     const f = await setup(t, meta);
     const pending = deferred(), read = globalThis.fetch;
     const requests = [];
@@ -718,7 +718,7 @@ for (const meta of [series, movie]) for (const cancel of [false, true]) {
     assert.equal(requests.length, 1);
     assert.equal(requests[0].aborted, false);
     if (cancel) f.host.querySelector("[data-cancel-resume]").click();
-    t.mock.timers.tick(8000);
+    t.mock.timers.tick(seconds * 1000 - 12000);
     pending.resolve([media]);
     await tick();
     assert.equal(requests.length, 1);
@@ -726,6 +726,44 @@ for (const meta of [series, movie]) for (const cancel of [false, true]) {
     if (!cancel) assert.equal(f.plays[0].options.startSeconds, 31.25);
   });
 }
+
+test("a slow saved release gets one 50-second budget across a transient error and its retry", async t => {
+  const before = await rememberPlay(t, series, paired("oldSecret"));
+  const f = await setup(t, series, undefined, false, null, null, before.local);
+  const pending = deferred(), read = globalThis.fetch, requests = [];
+  f.streams = pending.promise;
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = (url, options) => {
+    if (new URL(url).pathname.includes("/stream/")) {
+      requests.push(options.signal);
+      if (requests.length === 1) {
+        now = 22_000;
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+    }
+    return read(url, options);
+  };
+  t.after(() => { globalThis.fetch = read; });
+  await f.click();
+  now += 1500;
+  t.mock.timers.tick(1500);
+  await tick();
+  assert.equal(requests.length, 2);
+  now = 49_999;
+  t.mock.timers.tick(26_499);
+  assert.equal(requests[1].aborted, false);
+  now++;
+  t.mock.timers.tick(1);
+  assert.equal(requests[1].aborted, true);
+  pending.resolve([paired("fresh")]);
+  await tick();
+  t.mock.timers.tick(60_000);
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(f.plays, []);
+});
 
 for (const mode of ["first", "second", "third", "exhausted", "empty", "denied", "cancel", "profile", "route", "progress"]) {
   test("Home retries only a temporary missed listing for the same press (" + mode + ")", async t => {

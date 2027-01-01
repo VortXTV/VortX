@@ -1043,7 +1043,7 @@ interface StreamListing extends ResourceRead, PlaybackIdentity {
   current: () => boolean;
   onGroup?: (group: StreamGroup, pending: number) => void;
   watchedInstallation?: (transport: string) => boolean;
-  continuing?: boolean;
+  continuingUntil?: number;
 }
 
 /** Keep the success-only projection for standalone callers. A mounted listing also receives
@@ -1090,10 +1090,11 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     let group: StreamGroup;
     try {
       const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
-      // A specific resume or episode press can wait for its provider without
-      // starting the same slow read over. Other add-ons keep their usual budget.
-      const continuing = listing?.continuing && (candidates.length === 1 || listing.watchedInstallation?.(transportUrl));
-      const deadline = continuing ? performance.now() + 25_000 : requestID !== id ? performance.now() + REQUEST_TIMEOUT_MS : undefined;
+      // Only the watched installation (or a sole provider without a saved identity)
+      // gets the longer deadline. Alternate IDs and retries share that same budget.
+      const until = listing?.continuingUntil;
+      const continuing = until !== undefined && (listing?.watchedInstallation?.(transportUrl) ?? candidates.length === 1);
+      const deadline = continuing ? until : requestID !== id ? performance.now() + REQUEST_TIMEOUT_MS : undefined;
       let blocked = false, hidden = false;
       const observe = isLiveType(type) ? (headers: Headers, redirected: boolean) => {
         blocked ||= redirected || !recordingHeaders(key => headers.get(key));
