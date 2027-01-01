@@ -255,6 +255,41 @@ struct PlaybackMutationTarget: Equatable {
         untuned.observeOutput("TV")
         precondition(untuned.opening(0.4, session: episode) == 0.4)
 
+        let switching = PlayerAudioDelaySession()
+        switching.observeOutput("TV")
+        switching.adjusted(0.3, session: episode, load: fileForTemporary, overSaved: false)
+        switching.observeOutput("Bluetooth")
+        switching.didSave(0)
+        precondition(switching.opening(0, session: episode) == 0)
+        switching.observeOutput("TV")
+        precondition(switching.opening(nil, session: episode) == 0.3, "saving on a different output preserves the first correction")
+        switching.observeOutput("Bluetooth")
+        switching.adjusted(-0.1, session: episode, load: fileForTemporary, overSaved: true)
+        precondition(switching.opening(0, session: episode) == -0.1)
+        precondition(switching.opening(0, session: next) == 0, "a one-off adjustment to a saved output ends with the episode")
+        switching.observeOutput("TV")
+        precondition(switching.opening(nil, session: next) == 0.3)
+
+        switching.observeOutput("Bluetooth")
+        switching.restoreDefault()
+        precondition(switching.opening(-0.2, session: next) == -0.2, "clearing a personal override restores the shared value")
+        switching.observeOutput("TV")
+        precondition(switching.opening(nil, session: next) == 0.3, "clearing another output preserves the first correction")
+
+        let sitting = PlayerAudioDelaySession()
+        sitting.observeOutput("TV")
+        sitting.adjusted(-0.2, session: episode, load: fileForTemporary, overSaved: false)
+        precondition(sitting.opening(nil, session: nil) == -0.2, "pending automatic or manual Next keeps session timing")
+        precondition(sitting.opening(nil, session: next) == -0.2)
+        reused.open(delay: nil)
+        sitting.recall(nil, session: next, load: reused.activeLoadToken!, player: reused,
+                       viewer: viewer, core: core, revision: 1)
+        precondition(reused.seconds == -0.2, "an engine created for Next gets the same temporary correction")
+        sitting.replayingEpisode = true
+        precondition(sitting.opening(nil, session: next) == -0.2)
+        sitting.replayingEpisode = false
+        precondition(PlayerAudioDelaySession().opening(nil, session: next) == nil, "closing the player discards it")
+
         let start = PlayerAudioDelaySession()
         start.observeOutput("speaker A")
         precondition(start.opening(nil, session: episode) == nil, "an untouched player keeps its options")

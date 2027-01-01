@@ -94,14 +94,12 @@ struct PlayerAudioDelayControl {
     }
 }
 
-/// A manual change belongs to the current movie or episode. Keep it on a new
-/// source for that title, then return to the device preference on the next one.
+/// An unsaved adjustment follows unconfigured outputs until the player closes.
+/// On a calibrated output, a temporary override lasts for this title only.
 @MainActor
 final class PlayerAudioDelaySession {
     private var applied: PlayerLoadToken?
     private var manualSession: String?
-    // A normal one-off adjustment still follows the episode between untuned
-    // outputs. A saved value (even zero) and edits on it belong to one output.
     private var temporary: (origin: String?, seconds: Double)?
     private var manual: [String?: Double] = [:]
     private var hasOffset = false
@@ -140,26 +138,25 @@ final class PlayerAudioDelaySession {
     }
 
     /// A pending episode still shares the old session ID until its first
-    /// accepted frame. Do not copy its manual adjustment to the next file,
-    /// or lose it if the viewer cancels that switch.
+    /// accepted frame. Keep its output override only if the switch is cancelled.
     func opening(_ saved: Double?, session: String?) -> Double? {
         let canCarry = !replayingEpisode && session == manualSession
-        let correction = manual[output] ?? (temporary?.origin == output || saved == nil ? temporary?.seconds : nil)
-        let next = canCarry ? correction ?? saved : saved
+        let follows = temporary?.origin == output || saved == nil ? temporary?.seconds : nil
+        let next = (canCarry ? manual[output] : nil) ?? follows ?? saved
         if let next, next != 0 { hasOffset = true }
         return next ?? (hasOffset || wroteAtRuntime ? 0 : nil)
     }
 
     func didSave(_ seconds: Double) {
         manual[output] = seconds
-        temporary = nil
+        if temporary?.origin == output { temporary = nil }
     }
 
     /// A clear from the player also restores the inherited value on this file.
     func restoreDefault() {
         applied = nil
         manual[output] = nil
-        temporary = nil
+        if temporary?.origin == output { temporary = nil }
         lastProbe = nil
     }
 
@@ -169,7 +166,6 @@ final class PlayerAudioDelaySession {
         guard session != manualSession else { return }
         manualSession = session
         manual.removeAll()
-        temporary = nil
     }
 
     func adjusted(_ seconds: Double, session: String, load: PlayerLoadToken?, overSaved: Bool) {
