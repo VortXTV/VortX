@@ -162,11 +162,14 @@ import Foundation
             precondition(anchor.contains("seriesItemAnchored = origin != nil")
                          && player.contains("WatchedRelease.mountedOrigin("),
                          "\(name) records only a proven scoped mount after its first frame")
-            let untried = section(player, from: "private func nextUntriedStream() -> CoreStream? {", to: "let remaining =")
+            let untried = section(player, from: "private func nextUntriedStream()", to: "let remaining =")
             precondition(untried.contains("guard let key = seriesStickyKey")
                          && untried.contains("seriesItemAnchored || decodedQualityGateApplies")
                          && untried.contains("origin.installation == choice.installation")
-                         && untried.contains("let audioCheck = pendingAdvance.map")
+                         && untried.contains("let target = pendingAdvance?.meta ?? curMeta")
+                         && untried.contains("let audioCheck = target.map")
+                         && untried.contains("let repairing = pendingAdvance == nil && (seriesItemAnchored || recoveringWatchedRelease)")
+                         && untried.contains("watching: repairing ? currentStream : nil")
                          && untried.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,")
                          && untried.contains("audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,")
                          && untried.contains("matchesTarget: { s in")
@@ -176,8 +179,13 @@ import Foundation
             // A file that only has another language goes on in a copy of its own. The remembered language stays.
             let played = section(player, from: "private var playedOtherLanguage: String? {", to: "\n    }\n")
             let hop = section(player, from: "private func hopToNextSource(", to: "\n    }\n")
-            precondition(played.contains("pendingAdvance == nil, seriesItemAnchored, !SourcePreferences.reading.preferredAudioOnly")
+            precondition(played.contains("pendingAdvance == nil, !SourcePreferences.reading.preferredAudioOnly")
+                         && played.contains("seriesItemAnchored ? BingeAudioContinuityPolicy.canonical(captureSelectedAudioChoice()?.language)")
+                         && played.contains("recoveringWatchedRelease ? copyLanguage : nil")
+                         && untried.components(separatedBy: "return nextUntriedStream(heard: nil)").first?
+                            .contains("if let heard = playedOtherLanguage, let stream = nextUntriedStream(heard: heard) { return (stream, heard) }") == true
                          && !played.contains("recordAudio(")
+                         && hop.contains("let (stream, otherLanguage) =")
                          && hop.contains("copyAudio = otherLanguage.map")
                          && player.contains("heard: copyLanguage) else {")
                          && player.contains("if explicit { copyAudio = nil }"),

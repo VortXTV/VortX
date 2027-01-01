@@ -11253,18 +11253,20 @@ struct PlayerScreen: View {
         return nextUntriedStream() != nil
     }
 
-    private func nextUntriedStream() -> CoreStream? {
+    private func nextUntriedStream() -> (stream: CoreStream, heard: String?)? {
         guard BadSourceAutoRetrySetting.isEnabled() else { return nil }
-        return nextUntriedStream(heard: nil) ?? playedOtherLanguage.flatMap { nextUntriedStream(heard: $0) }
+        if let heard = playedOtherLanguage, let stream = nextUntriedStream(heard: heard) { return (stream, heard) }
+        return nextUntriedStream(heard: nil).map { ($0, nil) }
     }
 
     /// The file that plays may only have another language than the remembered one. A copy of it goes on in that
     /// language, and the remembered one stays for the next episode.
     private var playedOtherLanguage: String? {
-        guard pendingAdvance == nil, seriesItemAnchored, !SourcePreferences.reading.preferredAudioOnly,
-              let playing = captureSelectedAudioChoice().flatMap({ BingeAudioContinuityPolicy.canonical($0.language) }),
-              let key = seriesStickyKey, let remembered = SeriesSourceSticky.currentSnapshot(for: key).audioLanguage,
-              BingeAudioContinuityPolicy.canonical(remembered) != playing else { return nil }
+        guard pendingAdvance == nil, !SourcePreferences.reading.preferredAudioOnly, let key = seriesStickyKey else { return nil }
+        let selected = seriesItemAnchored ? BingeAudioContinuityPolicy.canonical(captureSelectedAudioChoice()?.language) : nil
+        guard let playing = selected ?? (recoveringWatchedRelease ? copyLanguage : nil),
+              BingeAudioContinuityPolicy.canonical(SeriesSourceSticky.currentSnapshot(for: key).audioLanguage) != playing
+        else { return nil }
         return playing
     }
 
@@ -11285,12 +11287,13 @@ struct PlayerScreen: View {
         let keepInstant = choice.keepsInstantSource || mountedInstant
         let target = pendingAdvance?.meta ?? curMeta
         let conflictingURLs = nextVideo.rejectedSources(episode: target?.videoId)
-        let audioCheck = pendingAdvance.map {
-            SourceTitleMatch.Target(title: $0.meta.name, season: $0.meta.season, episode: $0.meta.episode)
+        let audioCheck = target.map {
+            SourceTitleMatch.Target(title: $0.name, season: $0.season, episode: $0.episode)
         }
+        let repairing = pendingAdvance == nil && (seriesItemAnchored || recoveringWatchedRelease)
         let eligible = proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,
                                     audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,
-                                    matchesTarget: { s in
+                                    watching: repairing ? currentStream : nil, matchesTarget: { s in
             guard s != curSourceStream, !languageRejectedStreams.contains(s.id),
                   WatchedRelease.matchesEpisode(s, season: target?.season, episode: target?.episode),
                   !StreamRanking.continuityLanguageMismatch(s, desired: heard ?? choice.audioLanguage),
@@ -11401,7 +11404,7 @@ struct PlayerScreen: View {
             $0 + $1.streams.filter { playableURL(for: $0) != nil }.count
         }
         let srcProbeUntried = nextUntriedStream()
-        guard let stream = srcProbeUntried,
+        guard let (stream, otherLanguage) = srcProbeUntried,
               let newURL = playableURL(for: stream) else {
             srcProbe("hopToNextSource(\(reason)) FALSE: hops=\(sourceHops)/\(maxSourceHops) untriedFound=\(srcProbeUntried != nil ? "Y" : "N") totalPlayableCandidates=\(srcProbeCandidateCount) exhausted=\(exhaustedURLs.count) -> caller shows error overlay")
             return false
@@ -11416,7 +11419,6 @@ struct PlayerScreen: View {
         let subtitleChoice = userPickedSubtitle ? captureSubtitleChoice() : nil
         guard let key = seriesStickyKey else { return false }
         let recoveryChoice = SeriesSourceSticky.currentSnapshot(for: key)
-        let otherLanguage = nextUntriedStream(heard: nil) == nil ? playedOtherLanguage : nil
         guard let selectedBase = WatchedRelease.engineBase(
             for: stream, groups: currentSourceGroups, profile: recoveryChoice.profile,
             selectedInstallation: recoveryChoice.installation
