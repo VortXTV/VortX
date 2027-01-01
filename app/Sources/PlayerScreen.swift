@@ -11270,7 +11270,7 @@ struct PlayerScreen: View {
 
     /// The language that copy is opened for.
     private var copyLanguage: String? {
-        pendingAdvance == nil && copyAudio?.videoID == (curMeta ?? meta)?.videoId ? copyAudio?.language : nil
+        pendingAdvance == nil && copyAudio?.videoID == curMeta?.videoId ? copyAudio?.language : nil
     }
 
     private func nextUntriedStream(heard: String?) -> CoreStream? {
@@ -11429,7 +11429,7 @@ struct PlayerScreen: View {
             return false
         }
         incomingEpisodeChoice = recoveryChoice
-        copyAudio = otherLanguage.map { ((curMeta ?? meta)?.videoId, $0) }
+        copyAudio = otherLanguage.map { (curMeta?.videoId, $0) }
         pendingAudioReapply = audioChoice
         pendingSubtitleReapply = subtitleChoice
         userPickedSubtitle = subtitleChoice != nil
