@@ -11700,6 +11700,26 @@ struct TVPlayerView: View {
         }
         // Remux and Aether can mount at the saved position before the first frame.
         // Other players let maybeResume issue the first seek once the duration arrives.
+        // A replacement can have a load token before libmpv can accept a seek.
+        // Keep the viewer's new position for the duration and first-frame callbacks.
+        if case .absolute(let value) = intent, !hasStartedPlaying, !isCurrentLiveStream,
+           pendingAdvance == nil, pendingLibmpvResumeSeek == nil,
+           let mpv = coordinator.player as? MPVMetalViewController,
+           let owner = mpv.activeLoadToken, assetSanityAttempt.owner == owner {
+            guard value.isFinite else { return true }
+            let target = max(0, value)
+            retireAbandonedResumeForUserSeek()
+            failedResumeSeekRetry = nil
+            appliedResume = false
+            resumeSeconds = target
+            resumeIsMidPlayRecovery = true
+            assetSanityRequestedResume = target
+            suppressedResumeFloor = nil
+            currentTime = target; lastSaved = target
+            if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
+            maybeResume()
+            return true
+        }
         let mountedOrigin = isAetherEngineActive
             || (coordinator.player as? AVPlayerEngineController)?.remuxStartupSignal.pendingOrMounted == true
         if case .relative(let delta) = intent, !isCurrentLiveStream, pendingLibmpvResumeSeek == nil,
@@ -12853,7 +12873,7 @@ struct TVPlayerView: View {
         // The failed file takes its track list with it.
         pendingAudioReapply = pendingAudioReapply ?? captureSelectedAudioChoice()
         if userPickedSubtitle { pendingSubtitleReapply = pendingSubtitleReapply ?? captureSubtitleChoice() }
-        if !awaitingAccountResume {
+        if !awaitingAccountResume || resume > 60 {
             resumeSeconds = resume
             resumeIsMidPlayRecovery = true   // maybeResume must honor the live play head near the end
         }
@@ -16933,8 +16953,8 @@ struct TVPlayerView: View {
               playbackMutationTarget.stillOwnsCurrentContext(core: core) else { return false }
         withAnimation { showOptions = false }
         // A search ran its own clock. Restore the pause of the file the viewer kept.
-        let paused = hasStartedPlaying ? isPaused
-            : (coordinator.player as? MPVMetalViewController)?.requestedPauseIntent ?? playbackDeadlineClock.isPaused
+        let paused = (coordinator.player as? MPVMetalViewController)?.requestedPauseIntent
+            ?? (hasStartedPlaying ? isPaused : playbackDeadlineClock.isPaused)
         playbackDeadlineClock.setPaused(paused, now: ProcessInfo.processInfo.systemUptime)
         clearPendingManualEpisodeNavigation(reason: "keeping current episode")
         _ = nextSourceJoin?.withdraw()

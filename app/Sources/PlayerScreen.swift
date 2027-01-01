@@ -13500,8 +13500,8 @@ struct PlayerScreen: View {
         withAnimation { panel = nil }
         // A search had started the clock. The file that stays may still be paused. A search for another link has
         // stopped its file by itself, which is no wish of the viewer.
-        let paused = hasStartedPlaying ? isPaused
-            : (coordinator.player as? MPVMetalViewController)?.requestedPauseIntent ?? playbackDeadlineClock.isPaused
+        let paused = (coordinator.player as? MPVMetalViewController)?.requestedPauseIntent
+            ?? (hasStartedPlaying ? isPaused : playbackDeadlineClock.isPaused)
         playbackDeadlineClock.setPaused(paused, now: ProcessInfo.processInfo.systemUptime)
         clearPendingManualEpisodeNavigation(reason: "keeping current episode")
         _ = nextSourceJoin?.withdraw()

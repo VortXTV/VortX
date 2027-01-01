@@ -18,6 +18,10 @@ for host in TV Touch; do
         echo '}'
         sed -n '/^enum SeekEOFRecoveryContinuationPolicy {/,/^}$/p' app/Sources/Player/CacheShedPolicy.swift
         sed -n '/^enum DeferredResumeUserSeekPolicy {/,/^}$/p' app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
+        sed -n '/^enum InitialResumeUserIntentPolicy {/,/^}$/p' app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
+        echo 'enum DeferredResumeFloorPolicy {'
+        sed -n '/^    static func armedFloor(/,/^    }$/p' app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
+        echo '}'
         echo 'extension EpisodicAssetSanityPolicy {'
         sed -n '/^    enum Recovery: Equatable {/,/^    }$/p; /^    static func recovery($/,/^    }$/p' app/SourcesShared/DiagnosticPlaybackIntegrityPolicy.swift
         echo '}'
@@ -53,18 +57,18 @@ for host in TV Touch; do
         else
             echo '    func holdIssuedSeek(at target: Double) {}'
             echo '    func maybeResume() {}'
+            sed -n '/^    private func seekAfterFirstFrame(/,/^    }$/p' "$source"
             echo '    func bindInitialResume(to url: URL, live: Bool, continuing: Bool) {}'
             echo '    func answer(_ resumeSeconds: Double, lookup: UUID) {}'
             # An episode that resolves to the running one keeps the timer of a link that is still opening.
             grep -qF 'if isOpening { startLoadTimeout() } else { resumeDeadLinkSearch() }' "$source"
         fi
+        # Exercise the seek branch until it submits a target to the newly opened file.
+        sed -n '/^    private func cancelPending.*ResumeForUserSeek(/,/^    }$/p' "$source" |
+            sed '/if trackerResume != nil/d; /repeatedBuffering.reset()/d'
         echo '    func jump(_ intent: DeferredResumeUserSeekPolicy.Intent) -> Bool {'
-        sed -n '/^        \/\/ Nothing can be sought while another link is looked for/,/^        }$/p' "$source"
-        if [[ "$host" == TV ]]; then
-            sed -n '/^        if let pending = initialResumeLookup, awaitingAccountResume {/,/^        }$/p' "$source"
-        fi
-        echo '        return false'
-        echo '    }'
+        sed -n '/^        \/\/ Nothing can be sought while another link is looked for/,/^    }$/p' "$source" |
+            sed 's/launch: resumeSeconds)/launch: resumeSeconds ?? 0)/'
         # The engine says nothing about the position of a file that it has stopped for good.
         sed -n '/^    private nonisolated func emit(/,/^    }$/p' app/Sources/Player/MPVMetalViewController.swift |
             grep -qF 'if name == MPVProperty.timePos, self.seekEOFTerminalPark.owner == capturedToken { return }'
@@ -75,12 +79,10 @@ for host in TV Touch; do
         echo '        if !hasStartedPlaying {'
         sed -n '/^                    hasStartedPlaying = true$/,/^                    if isReplacingDeadLink, pendingLibmpvResumeSeek != nil/p' "$source"
         echo '            firstFrame()'
-        if [[ "$host" == TV ]]; then
-            echo '            guard let owner = coordinator.player?.activeLoadToken else { return }'
-            echo '            let event = (loadToken: owner, seconds: currentTime)'
-            echo '            let d = event.seconds'
-            sed -n '/^                    if let t = pendingLibmpvResumeSeek {$/,/^                    }$/p' "$source"
-        fi
+        echo '            guard let owner = coordinator.player?.activeLoadToken else { return }'
+        echo '            let event = (loadToken: owner, seconds: currentTime)'
+        echo '            let d = event.seconds'
+        sed -n '/^                    if let t = pendingLibmpvResumeSeek {$/,/^                    }$/p' "$source"
         echo '        }'
         echo '    }'
         # The reload itself belongs to the engine. Its refusal of a one-use address is part of this ladder.

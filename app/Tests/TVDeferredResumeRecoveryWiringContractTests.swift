@@ -204,7 +204,7 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
               && tv.contains("!loadFailed, !isCurrentLiveStream,")
               && tv.contains("session == playbackSessionID, curURL == initialResumeLookup?.route, curMeta == m,")
               && !tv.contains("!loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream")
-              && tv.contains("resumeSeconds == 0 && hasStartedPlaying && step != 0")
+              && tv.contains("resumeSeconds == 0 && ((hasStartedPlaying && step != 0) || isReplacingDeadLink)")
               && tv.contains("issueSeek(to: target, reason: \"relative\")"),
               "a running title without a saved spot applies the accumulated taps to the playhead")
         check(earlySeek.contains("case .relative(let delta) = intent, !isCurrentLiveStream, pendingLibmpvResumeSeek == nil")

@@ -79,7 +79,15 @@ typealias PlaybackMutationTarget = Target
     func parkAfterExhaustedSeekEOF(_ exhaustion: SeekEOFRecoveryExhaustion) { stopped = true; parked = activeLoadToken }
 }
 // The TV ladder uses a direct libmpv link. Other resume lanes must stay idle.
-@MainActor final class AVPlayerEngineController: Engine { var achievedRemuxTimelineOriginSeconds: Double? { nil } }
+@MainActor final class AVPlayerEngineController: Engine {
+    var remuxStartupSignal: (pendingOrMounted: Bool, id: Int) { (false, 0) }
+    var achievedRemuxTimelineOriginSeconds: Double? { nil }
+}
+struct ResumeAttempt {
+    var targetSeconds: Double?
+    mutating func invalidate() { targetSeconds = nil }
+    func begin(owner: PlayerLoadToken?) {}
+}
 enum TVLocalNNTPShortResumePolicy {
     static func admits(target: Double, duration: Double, ownedTarget: Double?, ownerMatches: Bool) -> Bool { false }
 }
@@ -154,12 +162,17 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     var abandonedAt: Double?, inFlightSeekIssuedAt = 0.0
     var initialResumeLookup: (id: UUID, step: Double, route: URL?)?
     var playbackSessionID = UUID(), appliedInitialResume = false
+    let isAetherEngineActive = false
+    var postFrameResumeSeekWatchdogOwner: PlayerLoadToken?, postFrameResumeSeekWatchdogTarget: Double?
+    var deferredResumeAttempt = ResumeAttempt(), pendingMPVPreview = ResumeAttempt()
+    var holdOpening = false
     var sought: [Double] { coordinator.player?.sought ?? [] }
     var startedTimeout = 0, recoveryPauseTarget = 0.0, recoveryPauseIntent = false
     var recoveryPauseOwner: PlayerLoadToken?, localNNTPShortResume: (owner: PlayerLoadToken, target: Double)?
     var retiredResumePersistenceFloor: Int?, permitsDecoderResumeSeek = true
     func issueSeek(to target: Double, reason: String) { coordinator.player?.seek(to: target) }
     func armPostFrameResumeSeekWatchdog(target: Double, owner: PlayerLoadToken) {}
+    func armPostFrameResumeSeekWatchdog(target: Double) {}
     var libmpvResumeWatchdog: Task<Void, Never>?
     var resumeTimers = 0
     func startLibmpvResumeWatchdog(target: Double) { resumeTimers += 1 }
@@ -209,6 +222,11 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         openedWith.append(audioDelay.opening(-0.2, session: playbackSessionID.uuidString))
         let token = PlayerLoadToken()
         opened.append(u.lastPathComponent); coordinator.player?.activeLoadToken = token
+        if holdOpening {
+            assetSanityAttempt.owner = token
+            assetSanityRequestedResume = openedAt.last ?? 0
+            return token
+        }
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(3))
             guard coordinator.player?.activeLoadToken == token, !loadFailed else { return }
@@ -342,11 +360,20 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         for paused in [true, false] {
             let p = playing()
             p.isPaused = paused
+            (p.coordinator.player as? MPVMetalViewController)?.requestedPauseIntent = paused
             p.playbackDeadlineClock.isPaused = paused
             p.beginEpisodeSearchClock()
             p.pendingAdvance = Pending()
             check(p.keepMountedEpisode("running") && p.playbackDeadlineClock.isPaused == paused,
                   "withdrawing a normal episode search restores the mounted clock, paused=\(paused)")
+            // libmpv parks the file to repair a seek. The user's pause is still authoritative.
+            let repair = playing()
+            repair.isPaused = !paused
+            (repair.coordinator.player as? MPVMetalViewController)?.requestedPauseIntent = paused
+            repair.beginEpisodeSearchClock()
+            repair.pendingAdvance = Pending()
+            check(repair.keepMountedEpisode("running") && repair.playbackDeadlineClock.isPaused == paused,
+                  "cancel Next during a parked seek, actual pause intent=\(paused)")
         }
         do {
             let p = playing(alive: [b]); p.awaitedFreshSources = false
@@ -554,10 +581,44 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             let r = playing(answers: [nil], alive: [a]); r.fail(dead); try? await Task.sleep(for: .milliseconds(1)); _ = r.jump(intent); await settle(r)
             check(r.hasStartedPlaying && r.openedAt.last == target, "\(label): the same link starts there: \(r.openedAt)")
         }
-        do { let p = playing(); check(!p.jump(.relative(10)), "a playing file is sought as ever") }
+        do {
+            let p = playing()
+            p.appliedInitialResume = true
+            check(!p.jump(.relative(10)), "a playing file is sought as ever")
+        }
         do {   // The file had not reached its saved spot, so it goes back to the last one that was seen.
             let p = playing(answers: [nil], looser: [b], alive: [b]); p.hasLookup = false; p.autoRetryCount = 2; p.fail(dead); p.abandonedAt = 600
             _ = p.jump(.absolute(1500)); await settle(p); check(at(p) == 1500, "a jump beats the spot that was given up: \(at(p))")
+        }
+        // Hold the replacement between the new load and its first picture. A seek sent
+        // to libmpv now would be lost. Supply length before or after the scrub.
+        for saved in [0.0, 1200] {
+            for elapsed in [3.0, 8] {
+                for gotLength in [false, true] {
+                    for target in [900.0, 0] {
+                        let p = playing(minutes: elapsed / 60, answers: [fresh], alive: [fresh])
+                        p.curMeta = PlaybackMeta(usesSeriesLifecycle: false, season: nil, episode: nil)
+                        p.holdOpening = true
+                        p.resumeSeconds = saved
+                        p.currentTime = saved + elapsed
+                        p.fail(dead)
+                        for _ in 0..<100 where p.opened.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+                        let label = "resume \(saved), failed at +\(elapsed), length \(gotLength), scrub to \(target)"
+                        check(p.opened == ["Fresh.mkv"] && !p.hasStartedPlaying && !p.isReplacingDeadLink,
+                              "the new link is opening: \(label)")
+                        p.duration = gotLength ? 2400 : 0
+                        if gotLength { p.maybeResume() }
+                        let held = p.jump(.absolute(target))
+                        check(held && p.sought.isEmpty && p.assetSanityRequestedResume == target,
+                              "hold until the first picture: \(label)")
+                        p.duration = 2400
+                        p.maybeResume()
+                        p.tick(); p.tick()
+                        check(p.sought == (target == 0 ? [] : [target]) && p.currentTime == target,
+                              "honour just the new target: \(label), got \(p.sought) at \(p.currentTime)")
+                    }
+                }
+            }
         }
         if HOST == "TV" {   // The bar notes its target after the jump. No tick of a dead file would clear it.
             let p = playing(answers: [nil], looser: [b], alive: [b]); p.fail(refused); _ = p.jump(.absolute(1500)); p.holdIssuedSeek(at: 1500)
@@ -607,6 +668,16 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
                 early.answer(1800, lookup: key)
                 check(early.opened == ["Fresh.mkv"] && early.sought == [1810], "the replacement receives the saved spot plus the step: \(early.sought)")
             }
+            for elapsed in [61.0, 300, 900] {
+                let key = UUID(), p = playing(minutes: elapsed / 60, answers: [fresh], alive: [fresh])
+                p.currentTime = elapsed
+                p.initialResumeLookup = (key, 0, p.curURL)
+                p.fail(dead)
+                await settle(p)
+                p.answer(0, lookup: key)
+                check(p.opened == ["Fresh.mkv"] && p.resumeSeconds == elapsed && p.sought.isEmpty,
+                      "a late empty reply cannot restart \(elapsed) seconds of playback")
+            }
             for step in [0.0, 10.0, -10.0] {
                 let key = UUID(), late = playing(minutes: 20.0 / 60, answers: [fresh], alive: [fresh])
                 late.currentTime = 20; late.initialResumeLookup = (key, step, late.curURL)
@@ -646,7 +717,15 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             _ = p.awaitCopy(); p.isPaused = true; check(p.keepMountedEpisode("running"), "the running episode is kept")
             check(p.playbackDeadlineClock.isPaused == viewerPaused, "the clock goes by the viewer, paused \(viewerPaused)"); await settle(p)
         }
-        if HOST == "Touch" { let p = playing(); p.isPaused = true; _ = p.keepMountedEpisode("running"); check(p.playbackDeadlineClock.isPaused, "a paused file stays paused") }
+        for paused in [false, true] {
+            let p = playing()
+            let player = AVPlayerEngineController()
+            player.activeLoadToken = p.coordinator.player?.activeLoadToken
+            p.coordinator.player = player
+            p.isPaused = paused
+            check(p.keepMountedEpisode("running") && p.playbackDeadlineClock.isPaused == paused,
+                  "the mounted native player retains its pause state")
+        }
         // The next episode is held to what was watched, and a wide picture has fewer lines than its name says.
         do {
             let p = playing(); p.videoWidth = 1920; p.videoHeight = 800; p.watchedFile = nil; p.tick(); p.curSourceStream = .init(url: b)
