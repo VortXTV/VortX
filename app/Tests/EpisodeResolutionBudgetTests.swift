@@ -79,6 +79,7 @@ import Foundation
             precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
             precondition(source.components(separatedBy: "ifExhausted: {").count - 1 == expected)
             precondition(source.components(separatedBy: "recoverDirectNext(v, choice: choice, rank: rank)").count - 1 == expected)
+            precondition(source.components(separatedBy: "answeredFromPreparation: {").count - 1 == expected)
         }
         // A provider returned 129 raw rows and zero acceptable releases after a pause.
         // A second list must replace the first, and must not start another playback budget.
@@ -152,6 +153,18 @@ import Foundation
         let opening = EpisodeResolutionBudget(episodeID: "episode2", origin: .sourceRecovery, now: 100)
         let sibling = await recovery(opening, audioRetry: true)
         precondition(sibling?.candidates == ["direct"] && recoveredListings == [1])
+        // Rows kept from preparation spent no question. Without a usable one the add-on is asked exactly once.
+        for (kept, usable, listings) in [(true, 2, 2), (false, 2, 1), (true, 1, 1)] {
+            var listing = 0
+            let result: Pick? = await opening.collectRanked(firstDeadline: 125, refindEnabled: { false },
+                isCurrent: { true }, now: { 120 }, verifiedMemberRetry: true,
+                answeredFromPreparation: { kept && listing == 1 }) { deadline, refind in
+                listing += 1
+                precondition(refind == (listing == 2) && deadline == (refind ? 145 : 125))
+                return (listing, listing == usable ? ["copy"] : [])
+            }
+            precondition(listing == listings && result?.candidates == (usable == listings ? ["copy"] : []))
+        }
         let expired = await recovery(opening, now: opening.candidateDeadline, audioRetry: true)
         precondition(expired?.candidates.isEmpty == true && recoveredListings.isEmpty)
         let audio = EpisodeResolutionBudget(episodeID: "episode2", origin: .languageRecovery, now: 100)

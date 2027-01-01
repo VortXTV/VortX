@@ -77,6 +77,7 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         verifiedMemberRetry: Bool = false,
         verifiedSelection: Bool = false,
+        answeredFromPreparation: () -> Bool = { false },
         ifExhausted: () -> (groups: Groups, candidates: [Candidate])? = { nil },
         collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
     ) async -> (groups: Groups, candidates: [Candidate])? {
@@ -87,7 +88,16 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         // Only the transferred attempt can use the remaining copies. The
         // failed address/file is already excluded. Never re-list twice here.
         if (origin == .languageRecovery || origin == .sourceRecovery), verifiedMemberRetry, now() < candidateDeadline {
-            return ifExhausted() ?? first
+            if let rest = ifExhausted() { return rest }
+            // Rows kept from preparation spent no question of this attempt, so its one listing is still due.
+            guard answeredFromPreparation() else { return first }
+            let current = now()
+            let deadline = min(current + (firstDeadline - startedAt), candidateDeadline - Self.fallbackSeconds)
+            guard deadline > current else { return first }
+            guard let fresh = await collect(deadline, true),
+                  !Task.isCancelled, isCurrent() else { return nil }
+            guard fresh.candidates.isEmpty, now() < candidateDeadline else { return fresh }
+            return ifExhausted() ?? fresh
         }
         guard origin == .automatic || (verifiedSelection && (origin == .manual || origin == .retry)) else { return first }
         // The alternate only reads the final listing. Never use the initial reply when

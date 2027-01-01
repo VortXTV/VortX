@@ -821,6 +821,59 @@ final class EpisodeFixtureProtocol: URLProtocol, @unchecked Sendable {
         let refetch = await advance(providers, refind: true, fetch: fetch)
         check(await probe.starts.count > refound && refetch == issued,
               "explicit re-find cannot use another opening's reply")
+        // A prepared start never asked the add-on. Its pick fails, and the whole prepared answer is still here.
+        var opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.accept([.init(id: group.id, addon: group.addon, streams: [group.streams[1]])], videoID: "E8")
+        opened.keepPrepared(group, seriesID: "TITLE")
+        check(!opened.needsPanel && opened.groups?.first?.streams.count == 1 && !opened.answeredFromPreparation,
+              "a prepared answer waits in the background and leaves the panel alone")
+        let silent: EpisodeSourceCollection.Fetch = { _, _, _ in .failed }
+        func hop(_ inventory: [EpisodeSourceProvider], series: String = "TITLE",
+                 cause: EpisodeSourceReceipt.DirectNext.RefusedFile.Cause = .unavailable,
+                 fetch operation: @escaping EpisodeSourceCollection.Fetch) async -> [CoreStreamSourceGroup]? {
+            let next = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+            next.directNext = .init(seriesID: series, title: "Series", season: 1, episode: 8, current: .init(id: "E7"),
+                                    excluded: [], audio: "en", rejected: [.init(cause: cause, location: 1, filename: nil, videoHash: nil)])
+            next.inheritRemaining(from: opened)
+            opened = next
+            return await EpisodeSourceCollection.collect(seriesID: "TITLE", videoID: "E8", season: 1, episode: 8,
+                title: nil, providers: inventory, wantedAddon: "7", deadline: ProcessInfo.processInfo.systemUptime + 1,
+                isSignedIn: false, purpose: .advance(next), fetch: operation, fetchMetadata: metadata, isCurrent: { owner.isCurrent })
+        }
+        let watchedOnly = [EpisodeSourceProvider(source: providers[1].source, videoID: "E8", streamID: "E8",
+                                                 metadataID: nil, matchesWatchedInstallation: true)]
+        var asked = await probe.starts.count
+        for turn in 1...2 {
+            let kept = await hop(watchedOnly, fetch: fetch)
+            check(await probe.starts.count == asked && kept == [group] && opened.answeredFromPreparation,
+                  "copy \(turn) after a dead prepared pick comes from the prepared answer without a new question")
+        }
+        let renewed = await hop(watchedOnly, fetch: fetch)
+        check(await probe.starts.count == asked + 1 && renewed?.first?.streams.map(\.id) == ["E8"] && !opened.answeredFromPreparation,
+              "two more dead copies are reason enough to ask the add-on again")
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        for _ in 1...2 { _ = await hop(watchedOnly, fetch: fetch) }
+        let unanswered = await hop(watchedOnly, fetch: silent)
+        check(unanswered == [group] && opened.answeredFromPreparation,
+              "an add-on that does not answer in time leaves the prepared copies in use")
+        asked = await probe.starts.count
+        let stays = await hop(watchedOnly, fetch: fetch)
+        check(await probe.starts.count == asked && stays == [group], "a silent add-on is not waited for a second time")
+        for (name, prepare, series, cause) in [
+            ("another series", "other", "TITLE", EpisodeSourceReceipt.DirectNext.RefusedFile.Cause.unavailable),
+            ("a file in the wrong language", "TITLE", "TITLE", .audio)
+        ] {
+            opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+            opened.keepPrepared(group, seriesID: prepare)
+            let none = await hop(watchedOnly, series: series, cause: cause, fetch: silent)
+            check(none?.isEmpty == true, "no prepared answer after \(name)")
+        }
+        opened = EpisodeSourceReceipt(videoID: "E8", owner: owner)
+        opened.keepPrepared(group, seriesID: "TITLE")
+        let elsewhere = await hop([.init(source: providers[0].source, videoID: "E8", streamID: "E8",
+                                         metadataID: nil, matchesWatchedInstallation: true)], fetch: silent)
+        check(elsewhere?.isEmpty == true, "a prepared answer belongs to the installation that gave it")
         retry.directNext = nil
         seed()
         let unscoped = providers.map { record in

@@ -3185,6 +3185,21 @@ struct TVPlayerView: View {
         presentTerminalLoadFailure()
     }
 
+    /// The opening episode belongs to its file, not to the player that tried it first. When AVPlayer hands
+    /// the same link to libmpv, the new player issues a token of its own. Without this move its failure
+    /// reads as somebody else's (no next copy is tried) and its first picture never publishes the episode.
+    private func moveOpeningEpisode(from retiringOwner: PlayerLoadToken?, to loadToken: PlayerLoadToken) {
+        guard let retiringOwner, pendingAdvance?.issued == true,
+              pendingAdvance?.loadToken == retiringOwner else { return }
+        pendingAdvance?.loadToken = loadToken
+        pendingAdvance?.terminal = false
+        pendingAdvance?.deferredDuration = nil
+        pendingAdvance?.deferredTrackList = false
+        if !currentPickWasExplicit, incomingEpisodeChoice?.audioLanguage != nil {
+            incomingAudioHold.begin(coordinator.player, loadToken: loadToken)
+        }
+    }
+
     private func handleProperty(_ name: String, _ data: Any?, loadToken: PlayerLoadToken? = nil) {
         guard !loadFailed else { return }   // terminal UI owns the parked source until an accepted Retry
         // A trailer can continue to emit audio ticks or another EOF while its
@@ -3207,6 +3222,7 @@ struct TVPlayerView: View {
                             currentContext: resumeSurfaceContext(engine: isAVPlayerActive ? .avPlayer : .libmpv)) {
             recoveryPauseOwner = nil
             bindIncomingTransportIntent(to: loadToken)
+            moveOpeningEpisode(from: transfer.retiringOwner, to: loadToken)
             if enginePauseForSurface(engine: isAVPlayerActive ? .avPlayer : .libmpv) {
                 recoveryPauseOwner = loadToken
                 recoveryPauseTarget = resumeSeconds ?? currentTime
@@ -10868,6 +10884,8 @@ struct TVPlayerView: View {
                 return
             }
             adoptResumeSurfaceIfCurrent(loadToken: mpvToken)
+            // A player that has not reported anything yet still owns the episode at the start deadline.
+            moveOpeningEpisode(from: demotedEngineLoadToken, to: mpvToken)
             // Read the current selection at the admitted continuation, not when teardown began; a speed
             // change during the AV handoff must win and a failed/superseded mount must remain inert.
             mpv.setSpeed(playSpeed)
@@ -16867,6 +16885,7 @@ struct TVPlayerView: View {
                 let winner = CoreStreamSourceGroup(id: baseID, addon: pre.addon ?? choice?.addon ?? "",
                                                    streams: [pre.stream] + siblings)
                 handoff.accept([winner], videoID: v.id)
+                handoff.keepPrepared(pre.answer, seriesID: m.libraryId)
                 let preparedGroups = [winner] + pre.alternatives.filter { $0.id != baseID }
                 retainEpisodeSources(preparedGroups, titleID: m.libraryId, videoID: v.id, owner: sourceOwner)
                 // The prepared source must issue immediately. Only device-local resume authorities are read
@@ -17083,6 +17102,7 @@ struct TVPlayerView: View {
                 refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
                 isCurrent: admitted, verifiedMemberRetry: handoff.directNext?.rejected.isEmpty == false,
                 verifiedSelection: handoff.directNext?.selectedByViewer == true,
+                answeredFromPreparation: { handoff.answeredFromPreparation },
                 ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
                 collect: rankedSources
             ) else { return }
@@ -17362,6 +17382,8 @@ struct TVPlayerView: View {
         let preparedResumeOrigin: Double
         let addon: String?
         let alternatives: [CoreStreamSourceGroup]
+        /// Everything the watched add-on offered, so a pick that will not open does not need a new question.
+        let answer: CoreStreamSourceGroup?
         var isRawTorrent: Bool { debridRef == nil && stream.isTorrent }
         let choice: SeriesSourceSticky.Snapshot?
         var preparedRemux: VortXPreparedRemuxAttachment?
@@ -17668,6 +17690,7 @@ struct TVPlayerView: View {
                     preparedResumeOrigin: preparedResumeOrigin,
                     addon: selected.addon,
                     alternatives: selected.alternatives,
+                    answer: completeGroups.first { $0.id == selected.addonBase },
                     choice: choice,
                     preparedRemux: nil,
                     preparedAt: Date()
@@ -18268,7 +18291,7 @@ struct TVPlayerView: View {
                 generation: key.generation, stream: alternate.stream, selection: alternate.selection, debridRef: nil,
                 signature: StreamRanking.signature(alternate.stream), bingeGroup: alternate.stream.behaviorHints?.bingeGroup,
                 addonBase: held.addonBase, preparedResumeOrigin: held.preparedResumeOrigin, addon: held.addon,
-                alternatives: [], choice: choice, preparedRemux: nil, preparedAt: held.preparedAt)
+                alternatives: [], answer: held.answer, choice: choice, preparedRemux: nil, preparedAt: held.preparedAt)
             DiagnosticsLog.log("binge", "next video retained another verified delivery")
         }, authorized: {
             !loadFailed && !leftPlayback && !isCurrentLiveStream && !switchingEpisode && pendingAdvance == nil

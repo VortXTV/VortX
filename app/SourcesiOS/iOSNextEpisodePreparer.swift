@@ -163,7 +163,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             resume: retained.resume, debridRef: nil, engineAddonBase: retained.engineAddonBase,
             preparationRequest: request, torrentPreparationLease: nil, preparedRemux: attachment,
             supplyingAddon: retained.supplyingAddon, preparedAlternatives: retained.preparedAlternatives,
-            transport: transport))
+            preparedAnswer: retained.preparedAnswer, transport: transport))
     }
 
     /// The bounded head every next-episode warm reads.
@@ -281,12 +281,15 @@ final class iOSNextEpisodePreparer: ObservableObject {
             }
         }
         guard admitted() else { attachment?.abandon(reason: "iOS preparation cancelled after transport readiness"); return nil }
+        let engineAddonBase = iOSEngineAddonBase(for: best, in: displayGroups)
+        let answer = groups.first { $0.id == engineAddonBase }
         return PlayerEpisodeStream(stream: best, url: url, meta: playbackMeta,
             title: "\(context.seriesName)  ·  S\(video.season ?? context.defaultSeason)E\(video.episodeNumber)",
-            resume: resume, debridRef: nil, engineAddonBase: iOSEngineAddonBase(for: best, in: displayGroups),
+            resume: resume, debridRef: nil, engineAddonBase: engineAddonBase,
             preparationRequest: request, torrentPreparationLease: nil, preparedRemux: attachment,
             supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon),
             preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups,
-                ranked: candidates.filter { EpisodePreparationSelection($0) != nil }, selected: best), transport: transport)
+                ranked: candidates.filter { EpisodePreparationSelection($0) != nil }, selected: best),
+            preparedAnswer: answer, transport: transport)
     }
 }

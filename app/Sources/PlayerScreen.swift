@@ -136,6 +136,8 @@ struct PlayerEpisodeStream {
     var supplyingAddon: String? = nil
     /// Bounded, already ranked alternatives for the first frame, before source hydration can run.
     var preparedAlternatives: [CoreStreamSourceGroup] = []
+    /// Everything the watched add-on offered, so a pick that will not open does not need a new question.
+    var preparedAnswer: CoreStreamSourceGroup? = nil
     /// The final media URL this value's warm was redirected to, for libmpv to open at the advance. In memory
     /// only; `url` stays the identity everywhere.
     var transport: PreparedTransport? = nil
@@ -5684,6 +5686,23 @@ struct PlayerScreen: View {
         presentTerminalLoadFailure()
     }
 
+    /// The opening episode belongs to its file, not to the player that tried it first. When AVPlayer hands
+    /// the same link to libmpv, the new player issues a token of its own. Without this move its failure
+    /// reads as somebody else's (no next copy is tried) and its first picture never publishes the episode.
+    private func moveOpeningEpisode(from retiringOwner: PlayerLoadToken?, to loadToken: PlayerLoadToken) {
+        guard let retiringOwner, pendingAdvance?.issued == true,
+              pendingAdvance?.loadToken == retiringOwner else { return }
+        pendingAdvance?.loadToken = loadToken
+        pendingAdvance?.terminal = false
+        pendingAdvance?.deferredDuration = nil
+        pendingAdvance?.deferredTrackList = false
+        pendingAdvance?.deferredSeekable = nil
+        BingeHandoff.recorder.bind(owner: loadToken)
+        if !currentPickWasExplicit, incomingEpisodeChoice?.audioLanguage != nil {
+            incomingAudioHold.begin(coordinator.player, loadToken: loadToken)
+        }
+    }
+
     private func handleProperty(_ name: String, _ data: Any?, loadToken: PlayerLoadToken? = nil) {
         #if os(iOS) && !CINEMA_UI_SMOKE_RENDERER
         if googleCast.state.owned { return } // the paused local decoder cannot overwrite receiver telemetry
@@ -5711,6 +5730,7 @@ struct PlayerScreen: View {
            transfer.accepts(observedOwner: loadToken, activeOwner: coordinator.player?.activeLoadToken,
                             currentContext: resumeSurfaceContext(engine: isAVPlayerActive ? .avPlayer : .libmpv)) {
             recoveryPauseOwner = nil
+            moveOpeningEpisode(from: transfer.retiringOwner, to: loadToken)
             if enginePauseForSurface(engine: isAVPlayerActive ? .avPlayer : .libmpv) {
                 recoveryPauseOwner = loadToken
                 recoveryPauseTarget = avSurfaceResumeOrigin ?? currentTime
@@ -10092,6 +10112,8 @@ struct PlayerScreen: View {
             let mpv = mounted.controller
             let token = mounted.token
             adoptResumeSurfaceIfCurrent(loadToken: token)
+            // A player that has not reported anything yet still owns the episode at the start deadline.
+            moveOpeningEpisode(from: demotedEngineLoadToken, to: token)
             // The selected rate is live SwiftUI state. Apply it only after this exact handoff has admitted
             // its mounted controller and token, before any watchdog or resume work can advance the new mount.
             mpv.setSpeed(speed)
@@ -12437,7 +12459,8 @@ struct PlayerScreen: View {
                   nextVideo.allowReplacement(for: key, with: alternate.selection.url) else { return }
             preparedEpisode = PlayerEpisodeStream(stream: alternate.stream, url: alternate.selection.url,
                 meta: held.meta, title: held.title, resume: held.resume, engineAddonBase: held.engineAddonBase,
-                preparationRequest: held.preparationRequest, supplyingAddon: held.supplyingAddon)
+                preparationRequest: held.preparationRequest, supplyingAddon: held.supplyingAddon,
+                preparedAnswer: held.preparedAnswer)
             DiagnosticsLog.log("binge", "next video retained another verified delivery")
         }, authorized: {
             !loadFailed && !playbackExited && !effectivelyLive && !skipEditActive && !castOwnsPlayback && episodeAdvanceInFlightTarget == nil
@@ -13728,6 +13751,7 @@ struct PlayerScreen: View {
                 deferredEpisodeSourceHydration = sourceReceipt.needsPanel ? (meta: es.meta, receipt: sourceReceipt) : nil
                 if usingPreparedEpisode, sourceReceipt.groups == nil {
                     sourceReceipt.accept([winner], videoID: videoId)
+                    sourceReceipt.keepPrepared(es.preparedAnswer, seriesID: es.meta.libraryId)
                 }
             }
             if issued, resumeAfterLanguageRetry {

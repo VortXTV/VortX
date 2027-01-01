@@ -234,6 +234,29 @@ import Foundation
                 }
             }
         }
+        do {
+            // The server of the prepared pick is down. The same team's unlabelled copy was in that answer too.
+            let pick = row("2160p.WEB-DL.English", release: "watched", path: "down")
+            let sibling = row("2160p.WEB-DL", release: "watched", path: "up")
+            let foreign = row("2160p.WEB-DL.French", release: "watched", team: "Other", path: "foreign")
+            let answer = CoreStreamSourceGroup(id: base, addon: addon, streams: [pick, foreign, sibling])
+            for complete in [true, false] {
+                let start = receipt([pick])
+                start.accept([.init(id: base, addon: addon, streams: [pick])], videoID: video.id)
+                if complete { start.keepPrepared(answer, seriesID: meta.libraryId) }
+                let again = start.openingRetry(after: pick, url: pick.playableURL, choice: choice, maxHops: 4)
+                let retry = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+                let resumed = retry.resumeDirectNext(again, choice: choice)
+                let kept = retry.remainingReply(seriesID: meta.libraryId,
+                    provider: .init(source: .init(base: base, name: addon), videoID: video.id, streamID: video.id,
+                                    metadataID: nil, matchesWatchedInstallation: true))
+                let rows = owner.automaticGroups(retry.groups ?? [], choice: choice, season: 1, episode: 2,
+                    directOnly: false, cold: retry, checkingAudioFor: meta.name).flatMap(\.streams)
+                check(resumed && kept == (complete ? answer : nil) && rows == (complete ? [sibling] : []),
+                      complete ? "a dead prepared pick continues with the same team's other copy"
+                          : "the pick alone leaves nothing to continue with")
+            }
+        }
         for language in ["", ".English"] {
             let tags = "2160p.WEB-DL" + language
             let kept = row(tags, release: "watched", size: nil)
