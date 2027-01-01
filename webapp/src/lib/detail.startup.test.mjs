@@ -477,6 +477,71 @@ for (const kind of ["app", "legacy", "second", "web", "native"]) {
       assert.equal(back.store.completedEpisodeIds(first.id, [first.resumeId]).has(first.resumeId), action === "end");
     });
   }
+  for (const scenario of ["no spot", "saved here", "TV further on"]) {
+    test("a pause before the account replies saves once, keeping any later TV spot · " + kind + " " + scenario, async t => {
+      const f = await savedViewer(t, kind), { item } = f;
+      if (scenario !== "no spot") {
+        f.warm.store.recordProgress(item, 39, 260, f.warm.store.captureProgressAdmission(item, true));
+        for (const key of localStorage.values.keys()) if (key.startsWith("vortx.web.sync-intents.")) localStorage.removeItem(key);
+        f.advance(5000);
+      }
+      const play = await f.start();
+      const { video, player, fire } = await openingVideo(t, play, item);
+      fire("seeked");
+      f.advance(105000);
+      video.currentTime = 105;
+      fire("timeupdate");
+      f.advance(3000);
+      video.currentTime = 108;
+      video.paused = true;
+      fire("pause");
+      const uploaded = () => play.store.webProgressEntries().find(row => row.v === item.resumeId);
+      assert.notEqual(uploaded()?.t, 108, "the viewer is still unconfirmed");
+      f.advance(80000);
+      const expected = scenario === "TV further on" ? 200 : 108;
+      if (expected === 200) f.answer(expected);
+      f.apply(play);
+      await tick();
+      assert.equal(play.store.cwPosition(item.resumeId), expected);
+      const first = uploaded();
+      assert.equal(first?.t, expected, "saved at confirmation, before leaving");
+      f.advance(7200000);
+      window.dispatchEvent(new Event("vortx:playback-viewer-checked"));
+      window.dispatchEvent(new Event("pagehide"));
+      player.close();
+      assert.deepEqual(uploaded(), first, "leaving hours later does not refresh the time");
+      const back = await f.start();
+      f.apply(back);
+      assert.equal(back.store.cwPosition(item.resumeId), expected);
+    });
+  }
+  for (const button of ["pl-rew", "pl-ff"]) {
+    test("the last settled jump while paused survives a late viewer reply · " + kind + " " + button, async t => {
+      const f = await savedViewer(t, kind), play = await f.start();
+      const { video, player, fire } = await openingVideo(t, play, f.item);
+      f.advance(100000);
+      video.currentTime = 100;
+      fire("timeupdate");
+      video.paused = true;
+      fire("pause");
+      f.advance(1000);
+      document.getElementById(button).dispatchEvent(new FakeEvent("click"));
+      fire("seeked");
+      const position = video.currentTime;
+      assert.ok(button === "pl-rew" ? position < 100 : position > 100);
+      f.advance(70000);
+      f.apply(play);
+      await tick();
+      const uploaded = () => play.store.webProgressEntries().find(row => row.v === f.item.resumeId);
+      assert.equal(uploaded()?.t, position);
+      f.advance(1800000);
+      if (button === "pl-ff") window.dispatchEvent(new Event("pagehide"));
+      player.close();
+      const back = await f.start();
+      f.apply(back);
+      assert.equal(back.store.cwPosition(f.item.resumeId), position);
+    });
+  }
   test("a silent account keeps the starting clock and the advanced spot · " + kind, async t => {
     const f = await savedViewer(t, kind);
     const { item } = f;

@@ -217,6 +217,7 @@ interface DetailState {
   renderedSources?: SourceListSnapshot;
   shortlist?: ReturnType<typeof sourceShortlist>;
   measured?: ReturnType<typeof sourceMeasurements>;
+  playedFromListing?: { row: Stream; receipt: string; context: string };
   marks?: ReturnType<typeof sourceMarks>;
   mix?: MixVisit;
   queue?: QueueVisit;
@@ -5524,6 +5525,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     badSourceAutoRetry: () => current() && siblingsCurrent() && retry?.permitsRetry() === true,
     viewerSelectedSource: choice === "viewer",
     sourceFacts, usenetRecovery: recovery, directRecovery,
+    replayFromListing: !!directRecovery && (choice === "best" || choice === "viewer") &&
+      owner?.playedFromListing?.row === stream && owner.playedFromListing.receipt === member() &&
+      owner.playedFromListing.context === originalContext,
     ...((episodeChain || copies) && { recoveryForEpisode: (url: string) => repairs.get(url)?.repair }),
     receiverEligible: owner && meta && !kids && !privatePlayback ? url => {
       const row = byUrl.get(url);
@@ -5887,6 +5891,10 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       }
       if (played && played.url === url && outcome.kind === "played") {
         running = repairs.get(url)?.selected ?? played;
+        if (owner && directRecovery && running === stream && sameListing() && !kids &&
+            (played === stream || directRecovery.confirmed(played))) {
+          owner.playedFromListing = { row: stream, receipt: member(), context: originalContext };
+        }
         heard = activeAudio ? { row: played, language: () => activeAudio.current() ? activeAudio.language : undefined } : undefined;
         if (activeAudio?.current()) markShown();
         confirmQueue(played);

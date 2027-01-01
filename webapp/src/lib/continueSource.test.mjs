@@ -742,6 +742,21 @@ test("only the saved catalogue, year and episode can bridge a new spelling", asy
   }
 });
 
+test("reopening an earlier episode uses its own file even when Home shows the later card", async t => {
+  const { setup, series } = await import("./continuePlayback.fixtures.mjs");
+  const [first, second, third] = series.videos.map(video => video.id);
+  const initial = await setup(t, series, second);
+  const oldFile = "a".repeat(64), newFile = "b".repeat(64);
+  initial.store.recordProgress({ ...series, resumeId: second }, 63, 260, () => true, oldFile);
+  initial.store.recordProgress({ ...series, resumeId: third }, 32, 260, () => true, newFile);
+  const restored = await setup(t, series, second, false, null, null, initial.local);
+  assert.equal(restored.store.continueWatching().filter(row => row.id === series.id).length, 1);
+  assert.equal(restored.store.cwSource(series.type, series.id, second), oldFile);
+  assert.equal(restored.store.cwSource(series.type, series.id, third), newFile);
+  assert.equal(restored.store.cwSource(series.type, series.id, first), undefined);
+  assert.equal(restored.store.cwSource(series.type, "tt999", second), undefined);
+});
+
 test("a full local history keeps catalogue witnesses across reload and hides them from shared progress", async t => {
   const { rememberProvider, resumeRelease } = await import("./continueSource.ts");
   const { setup, movie } = await import("./continuePlayback.fixtures.mjs");

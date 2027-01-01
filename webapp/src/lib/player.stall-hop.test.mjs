@@ -1040,6 +1040,57 @@ function loadedNews(video, width = 1920, height = 1080) {
   video.dispatchEvent(new Event("playing"));
 }
 
+for (const type of ["movie", "series"]) for (const message of ["HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410", "", "MEDIA_ELEMENT_ERROR: Format error"]) {
+  test("Watch again can renew the one previously played " + type + " link, " + (message || "hidden status"), withClock(async () => {
+    let requests = 0;
+    const { choices, options } = newsSession(async () => { requests++; return CHAIN[2]; }, {
+      item: { id: "tt1", name: "Harbour", type, resumeId: type === "movie" ? "tt1" : "tt1:1:1" },
+      startSeconds: 77, replayFromListing: true,
+    });
+    options.directRecovery = { ...options.usenetRecovery, expired: () => false, opening: url => url === CHAIN[0] };
+    delete options.usenetRecovery;
+    await player.play(CHAIN[0], "Harbour", options);
+    const stale = current();
+    stale.currentSrc = stale.src;
+    assert.equal(requests, 0, "a working link needs no new listing");
+    stale.error = { code: 4, message };
+    stale.dispatchEvent(new Event("error"));
+    stale.dispatchEvent(new Event("error"));
+    await settle();
+    assert.equal(requests, 1);
+    assert.equal(current().src, CHAIN[2]);
+    loadedNews(current());
+    assert.equal(current().currentTime, 77);
+    assert.deepEqual(choices, []);
+  }));
+}
+
+test("a failed Watch again can request the same file on explicit Retry", withClock(async () => {
+  let requests = 0, resets = 0;
+  const { choices, options } = newsSession(async () => ++requests === 1 ? null : CHAIN[2],
+    { startSeconds: 77, replayFromListing: true });
+  options.directRecovery = { ...options.usenetRecovery, expired: () => false, opening: () => true, rearm() { resets++; } };
+  delete options.usenetRecovery;
+  await player.play(CHAIN[0], "Harbour", options);
+  current().currentSrc = current().src;
+  current().error = { code: 4, message: "HTTP 410" };
+  current().dispatchEvent(new Event("error"));
+  await settle();
+  assert.equal(requests, 1);
+  const notice = state.host.children.find(node => node.attributes?.["aria-label"] === "Episode unavailable");
+  const retry = notice?.children.find(child => child.id === "pl-retry-episode");
+  assert.ok(retry);
+  retry.click();
+  retry.click();
+  await settle();
+  assert.equal(resets, 1);
+  assert.equal(requests, 2);
+  assert.equal(current().src, CHAIN[2]);
+  loadedNews(current());
+  assert.equal(current().currentTime, 77);
+  assert.deepEqual(choices, []);
+}));
+
 test("direct renewal waits for Resume, retains the last good position and refreshes once", withClock(async () => {
   let attempts = 0;
   const { choices, options } = newsSession(async () => { attempts++; return CHAIN[2]; });

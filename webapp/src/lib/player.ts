@@ -135,6 +135,8 @@ export interface PlayOptions {
   badSourceAutoRetry?: () => boolean;
   /** Same-file direct links, requested only after this play fails. */
   usenetRecovery?: FileRecovery;
+  /** A second press on a file that already played from this title's current listing. */
+  replayFromListing?: boolean;
   /** One freshly listed, identical direct file after a network failure. */
   directRecovery?: FileRecovery & {
     expired: () => boolean;
@@ -2772,7 +2774,14 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       asking = false;
       if (finished || chain || holding) return;
     }
-    if (failed && direct) {
+    // Browsers often hide an expired link behind a generic format error. A
+    // known file may ask its own add-on once instead of replaying that URL.
+    const replay = failed && !playedHeight && !chain && !networkReturn && sessionIndex === 0 &&
+      sessionOptions.replayFromListing && direct && !direct.measuredOnly && direct.opening?.(url) &&
+      sameDelivery(true) && !!video.error && [2, 4].includes(video.error.code) &&
+      (/\b(?:401|403|404|410)\b/i.test(video.error.message?.slice(0, 1024) ?? "") ||
+        (video.error.code === 4 && /^(?:MEDIA_ELEMENT_ERROR:\s*Format error\.?)?$/i.test(video.error.message?.trim() ?? "")));
+    if (failed && direct && !replay) {
       const message = video.error?.message?.slice(0, 1024) ?? "";
       const denied = fileAccessDenied(video.error);
       const expired = (video.error?.code === 4 || denied) && direct.expired();
@@ -2791,7 +2800,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     // retry temporary failures together after 1.5s, 5s and 10s.
     // A failed initial range request must keep the requested resume position.
     const transient = timedOut || transientFileFailure(video.error);
-    if ((failed || timedOut) && !networkReturn && !playedHeight && transient && direct?.opening?.(url) && allowed() &&
+    if (!replay && (failed || timedOut) && !networkReturn && !playedHeight && transient && direct?.opening?.(url) && allowed() &&
         canRepair(true) && !direct.expired()) {
       const offset = viewerTime ?? pendingStart() ?? sessionStartSeconds ?? (at > 0 && Number.isFinite(at) ? at : position ?? 0);
       // A different release can be attempted after the watched team exhausts
@@ -2908,6 +2917,19 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       if (!target || !allowed() || (!reopen && sessionFallbacks.includes(target)) ||
           (chain && !episodeDirect(target, sessionFallbacks[0], sessionOptions)) ||
           (sessionOptions.privatePlayback && !privateDirect(target, sessionOptions))) {
+        if (replay && !target && allowed()) {
+          finished = true;
+          offerFileRetry(host, signal, item.type === "movie" ? "movie" : "episode", () => {
+            if (!finished || pending || signal.aborted || !owns() || deferred() || episodeAdvance === "requested" ||
+                !allowed() || !sameDelivery(true) || video.ended) return false;
+            direct.rearm?.(url);
+            if (!direct.opening?.(url)) return false;
+            finished = false;
+            void retry();
+            return true;
+          }, () => { if (finished && owns()) chooseAfterFailure(guard); });
+          return true;
+        }
         if (renewRefused) {
           finished = true;
           controller?.toast("No fresh link yet. Choose another source or try again.");
@@ -3573,6 +3595,7 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
     completed = false;
     last = now;
     recordProgress(item, video.currentTime, video.duration, admitted, source?.(), nextAfterFinish, landed, leaving);
+    pausedAt = video.paused && confirmed && !confirmed() ? video.currentTime : undefined;
   };
   video.addEventListener("timeupdate", () => update());
   const finish = () => {
@@ -3607,9 +3630,19 @@ function wireProgress(video: HTMLVideoElement, item: CWItem, admitted: () => boo
   });
   // Backgrounding the tab and Back can come between the five-second samples.
   const confirmed = sessionProgressAdmission.confirmed;
+  let pausedAt: number | undefined;
   const flush = () => { if (confirmed && !confirmed() && !atCredits) update(false, true); };
   onProgressReady?.(() => { completed = offered = atCredits = false; }, flush);
   if (confirmed && subAbort) {
+    // A paused video has no clock ticks after the viewer is confirmed. Save
+    // at the pause, then publish only that same settled frame on the first reply.
+    video.addEventListener("pause", flush, { signal: subAbort.signal });
+    window.addEventListener("vortx:playback-viewer-checked", () => {
+      if (pausedAt === undefined || !confirmed()) return;
+      const sameFrame = video.paused && video.currentTime === pausedAt;
+      pausedAt = undefined;
+      if (sameFrame && !atCredits) update(false, true);
+    }, { signal: subAbort.signal });
     window.addEventListener("pagehide", flush, { signal: subAbort.signal });
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") flush();

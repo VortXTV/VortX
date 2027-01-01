@@ -1671,18 +1671,20 @@ export function cwSource(type: string, id: string, resumeId: string, follows?: (
     const target = mediaTarget();
     if (!target || target.kids || hasWatchClockWarning()) return;
     const temporary = heldProgress(target);
-    const local = temporary?.rows.find(({ row }) => row.type === type && row.id === id && row.resumeId === resumeId);
+    const exact = (row: CWEntry) => row.type === type && row.id === id && row.resumeId === resumeId;
+    const local = temporary?.rows.find(({ row }) => exact(row));
     const held = local && (!target.profile || episodeProgress().includes(local.row)) ? local : undefined;
-    if (!held) {
-      const row = episodeProgress(target).find(entry => entry.type === type && entry.id === id && entry.resumeId === resumeId);
-      if (row && waitingSources.has(row)) return waitingSources.get(row);
-      if (row?.upNextAfter && row.upNextSource) return follows?.(row.upNextAfter) ? row.upNextSource : undefined;
-    }
+    // Home folds a series to one card. A previous episode can still own a
+    // different saved file, tied to its exact position and the current viewer.
+    const played = held ? undefined : episodeProgress(target).find(exact);
+    if (played && !liveLocks().allowsTitle(played)) return;
+    if (played && waitingSources.has(played)) return waitingSources.get(played);
+    if (played?.upNextAfter && played.upNextSource) return follows?.(played.upNextAfter) ? played.upNextSource : undefined;
     const files = held ? undefined : sourceMemory(target.key(CW_KEY));
     if (temporary && !target.profile && !held && !files?.playbackOnly &&
         (!temporary.awaitingProjection || awaitingNative?.())) return;
     if (!held && !files && !follows) return;
-    const row = held?.row ?? continueWatching().find(entry => entry.type === type && entry.id === id && entry.resumeId === resumeId);
+    const row = held?.row ?? played ?? continueWatching().find(exact);
     // Only the release ranking pass can reuse a finished episode's choice.
     // A playhead lookup or a fast exact-link retry must never see it.
     if (row?.upNextAfter) {
