@@ -1097,6 +1097,11 @@ enum VortXFMP4FragmentParser {
     }
 
     static func videoSampleFormat(inInit data: Data, trackID: UInt32) -> VideoSampleFormat? {
+        videoSampleEntry(inInit: data, trackID: trackID)?.format
+    }
+
+    private static func videoSampleEntry(inInit data: Data, trackID: UInt32)
+        -> (format: VideoSampleFormat, configuration: Range<Data.Index>)? {
         guard trackID != 0,
               let top = boxes(in: data, range: data.startIndex..<data.endIndex),
               let moov = top.first(where: { $0.type == "moov" }),
@@ -1143,7 +1148,7 @@ enum VortXFMP4FragmentParser {
                 lengthSize = Int(data[config.payload.lowerBound + 4] & 0x03) + 1
             }
             guard lengthSize == 1 || lengthSize == 2 || lengthSize == 4 else { return nil }
-            return VideoSampleFormat(codec: codec, packetFormat: .lengthPrefixed(lengthSize))
+            return (VideoSampleFormat(codec: codec, packetFormat: .lengthPrefixed(lengthSize)), config.payload)
         }
         return nil
     }
@@ -1226,33 +1231,68 @@ enum VortXFMP4FragmentParser {
     static func proveFirstMediaFragment(_ data: Data,
                                         trackID: UInt32,
                                         requireFirstSampleSync: Bool) -> MediaRangeProof? {
+        guard let (end, summary) = firstVideoFragment(
+            in: data, trackID: trackID, extent: data.endIndex),
+              !requireFirstSampleSync || summary.firstSampleIsSync == true else { return nil }
+        return MediaRangeProof(
+            mediaEnd: end - data.startIndex,
+            fragmentCount: 1,
+            sampleCount: summary.sampleCount,
+            firstSampleIsSync: summary.firstSampleIsSync,
+            firstSampleBytes: Data(data[summary.firstSampleRange]))
+    }
+
+    static func previewKeyframe(initialization: Data, segmentLength: Int,
+                                read: (Int) throws -> Data) -> (configuration: Data, sample: Data)? {
+        guard let id = videoTrackID(inInit: initialization),
+              let entry = videoSampleEntry(inInit: initialization, trackID: id),
+              entry.format.codec == .hevc, entry.configuration.count <= 262_144,
+              segmentLength > 0,
+              var prefix = try? read(min(65_536, segmentLength)),
+              let range = previewSampleRange(inPrefix: prefix, trackID: id, segmentLength: segmentLength)
+        else { return nil }
+        if range.upperBound > prefix.count {
+            let missing = range.upperBound - prefix.count
+            guard let rest = try? read(missing), rest.count == missing else { return nil }
+            prefix.append(rest)
+        }
+        return (Data(initialization[entry.configuration]), Data(prefix[range]))
+    }
+
+    /// The segment lease is immutable. Read its headers first so a thumbnail
+    /// needs just one key frame, even in a multi-megabyte video fragment.
+    static func previewSampleRange(inPrefix prefix: Data, trackID: UInt32, segmentLength: Int) -> Range<Int>? {
+        guard prefix.startIndex == 0, segmentLength >= prefix.count,
+              let (_, summary) = firstVideoFragment(in: prefix, trackID: trackID, extent: segmentLength),
+              summary.firstSampleIsSync == true, summary.firstSampleRange.count <= 16_777_216,
+              summary.firstSampleRange.lowerBound <= 262_144 else { return nil }
+        return summary.firstSampleRange
+    }
+
+    private static func firstVideoFragment(in data: Data, trackID: UInt32, extent: Int)
+        -> (end: Int, summary: FragmentSummary)? {
         guard trackID != 0, !data.isEmpty else { return nil }
         var cursor = data.startIndex
         var pending: FragmentSummary?
         while cursor < data.endIndex {
-            guard let box = box(in: data, start: cursor, limit: data.endIndex) else { return nil }
+            // Only the final mdat may extend beyond a prefix. Every parsed box
+            // and child, including the full moof, must be in the loaded bytes.
+            guard let box = declaredBox(in: data, start: cursor, limit: extent),
+                  box.type == "mdat" || box.end <= data.endIndex else { return nil }
             cursor = box.end
             switch box.type {
             case "styp", "sidx", "emsg", "prft", "free", "skip":
                 guard pending == nil else { return nil }
             case "moof":
                 guard pending == nil,
-                      let summary = fragmentSummary(
-                          in: data, moof: box, trackID: trackID) else { return nil }
+                      let summary = fragmentSummary(in: data, moof: box, trackID: trackID,
+                                                    sampleLimit: extent) else { return nil }
                 pending = summary
             case "mdat":
                 guard let summary = pending,
                       summary.firstSampleRange.lowerBound >= box.payload.lowerBound,
                       summary.firstSampleRange.upperBound <= box.payload.upperBound else { return nil }
-                let firstSampleBytes = Data(data[summary.firstSampleRange])
-                guard !firstSampleBytes.isEmpty,
-                      !requireFirstSampleSync || summary.firstSampleIsSync == true else { return nil }
-                return MediaRangeProof(
-                    mediaEnd: box.end - data.startIndex,
-                    fragmentCount: 1,
-                    sampleCount: summary.sampleCount,
-                    firstSampleIsSync: summary.firstSampleIsSync,
-                    firstSampleBytes: firstSampleBytes)
+                return (box.end, summary)
             default:
                 return nil
             }
@@ -1391,7 +1431,8 @@ enum VortXFMP4FragmentParser {
 
     private static func fragmentSummary(in data: Data,
                                         moof: Box,
-                                        trackID: UInt32) -> FragmentSummary? {
+                                        trackID: UInt32,
+                                        sampleLimit: Data.Index? = nil) -> FragmentSummary? {
         guard let children = boxes(in: data, range: moof.payload) else { return nil }
         var matched: FragmentSummary?
         for traf in children where traf.type == "traf" {
@@ -1426,7 +1467,7 @@ enum VortXFMP4FragmentParser {
             let (sampleStart, startOverflow) = moof.start.addingReportingOverflow(Int(firstDataOffset))
             guard !startOverflow, sampleStart >= data.startIndex else { return nil }
             let (sampleEnd, endOverflow) = sampleStart.addingReportingOverflow(firstSize)
-            guard !endOverflow, sampleEnd <= data.endIndex else { return nil }
+            guard !endOverflow, sampleEnd <= (sampleLimit ?? data.endIndex) else { return nil }
             matched = FragmentSummary(
                 sampleCount: totalSamples,
                 firstSampleIsSync: firstFlags.map { ($0 & 0x0001_0000) == 0 },
@@ -1538,8 +1579,13 @@ enum VortXFMP4FragmentParser {
     }
 
     private static func box(in data: Data, start: Data.Index, limit: Data.Index) -> Box? {
-        guard start >= data.startIndex, limit <= data.endIndex, start <= limit,
-              start + 8 <= limit else { return nil }
+        guard limit <= data.endIndex else { return nil }
+        return declaredBox(in: data, start: start, limit: limit)
+    }
+
+    private static func declaredBox(in data: Data, start: Data.Index, limit: Data.Index) -> Box? {
+        let available = min(data.endIndex, limit)
+        guard start >= data.startIndex, start <= available, available - start >= 8 else { return nil }
         let size32 = be32(data, start)
         var headerSize = 8
         let size64: UInt64
@@ -1547,7 +1593,7 @@ enum VortXFMP4FragmentParser {
         case 0:
             return nil
         case 1:
-            guard start + 16 <= limit else { return nil }
+            guard available - start >= 16 else { return nil }
             size64 = be64(data, start + 8)
             headerSize = 16
         default:

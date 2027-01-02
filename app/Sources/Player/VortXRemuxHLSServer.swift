@@ -631,6 +631,24 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
             recoveryInitAvailable: snapshot.initDataHDR != nil)
     }
 
+    /// Fetch a single closed, HDR10-compatible base picture from this mount.
+    /// No remote read or alternate playlist request. An eviction is a missed tick.
+    func previewKeyframe(at playerSeconds: Double) -> (configuration: Data, sample: Data)? {
+        let snapshot = stream.hlsSnapshot()
+        guard playerSeconds.isFinite, playerSeconds >= 0,
+              let signal = snapshot.signaling, signal.dolbyVision, signal.videoRange == "PQ",
+              signal.supplementalCodec?.hasSuffix("/db1p") == true,
+              snapshot.hdrRecoveryInitSettled, let initialization = snapshot.initDataHDR,
+              let segment = snapshot.segments.last(where: { $0.start <= playerSeconds }),
+              playerSeconds < segment.end, playerSeconds - segment.start <= 10,
+              let lease = stream.openHLSResource(.video(segmentID: segment.id)) else { return nil }
+        defer { lease.close() }
+        guard lease.length == segment.byteLength else { return nil }
+        return VortXFMP4FragmentParser.previewKeyframe(
+            initialization: initialization, segmentLength: lease.length,
+            read: { try lease.read(maxLength: $0) })
+    }
+
     /// The classifier's published signalling, or nil before classify finishes.
     ///
     /// Exposed for one reason: a HOSTED session's client has to fire its own Dolby Vision panel switch. The

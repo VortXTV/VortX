@@ -883,6 +883,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// output after presentation settles, leaving colour conversion to the JPEG renderer.
     private var videoOutput: AVPlayerItemVideoOutput?
     private lazy var captureContext = CIContext(options: nil)
+    private var keyframeCaptureInFlight = false
     private(set) var videoSizeMode = UserDefaults.standard.string(forKey: "stremiox.videoSize") ?? "original"
     // Cached AVMediaSelection groups + their MPVTrack views (loaded async once the item is ready). The
     // MPVTrack.id is the option's index in the group; mpv's -1 = off (deselect the group).
@@ -2091,17 +2092,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
              loadToken: loadToken)
     }
 
-    private func preparePreviewOutput(for item: AVPlayerItem) -> AVPlayerItemVideoOutput {
-        #if os(tvOS)
-        // Let native Dolby Vision negotiate its display before attaching a wide-colour preview tap.
-        if contentIsDolbyVision && !isRemuxMounted {
+    /// Adding any video output, including a wide-colour one after first frame,
+    /// can change the display renderer's Dolby Vision processing for this item.
+    private func preparePreviewOutput(for item: AVPlayerItem, dolbyVision: Bool,
+                                      verifiedNativeFormat: Bool = false) -> AVPlayerItemVideoOutput? {
+        guard !contentIsDolbyVision, !dolbyVision else {
             item.appliesPerFrameHDRDisplayMetadata = true
-            return AVPlayerItemVideoOutput(outputSettings: [
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                AVVideoAllowWideColorKey: true
-            ])
+            return nil
         }
-        #endif
+        // A native file can be unlabelled. Let the selected track prove its
+        // format before attaching an output. Remuxes have already been classified.
+        guard isRemuxMounted || verifiedNativeFormat else { return nil }
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
         ])
@@ -2131,7 +2132,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     mount: forwardBufferMount,
                     hasProducedFirstFrame: false)
         }
-        let output = preparePreviewOutput(for: newItem)
+        let output = preparePreviewOutput(for: newItem, dolbyVision: wantsDVRemux)
         #if os(tvOS)
         // TRUE DOLBY VISION: switch the panel into DV mode BEFORE the item is attached (Apple Tech Talk 503:
         // "perform this switch before assigning the AVPlayerItem"; current tvOS can even reject mismatched
@@ -2196,7 +2197,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// The only initial-item attach point. There is no suspension inside this main-actor method, but each
     /// side effect still rechecks token + generation so the ownership contract stays explicit and auditable.
     private func attachPreparedItem(_ newItem: AVPlayerItem,
-                                    output: AVPlayerItemVideoOutput,
+                                    output: AVPlayerItemVideoOutput?,
                                     loadToken: PlayerLoadToken,
                                     generation: UInt64) {
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
@@ -2223,7 +2224,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     #if os(tvOS)
     private func beginNativeDVPreAttach(asset: AVAsset,
                                         item newItem: AVPlayerItem,
-                                        output: AVPlayerItemVideoOutput,
+                                        output: AVPlayerItemVideoOutput?,
                                         loadToken: PlayerLoadToken,
                                         generation: UInt64) {
         nativePreAttachTask?.cancel()
@@ -2263,7 +2264,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
 
     private func completeNativeDVPreAttach(criteria: AVDisplayCriteria?,
                                           item newItem: AVPlayerItem,
-                                          output: AVPlayerItemVideoOutput,
+                                          output: AVPlayerItemVideoOutput?,
                                           loadToken: PlayerLoadToken,
                                           generation: UInt64,
                                           reason: String) {
@@ -2311,7 +2312,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func finishNativeDVAttachment(_ newItem: AVPlayerItem,
-                                          output: AVPlayerItemVideoOutput,
+                                          output: AVPlayerItemVideoOutput?,
                                           loadToken: PlayerLoadToken,
                                           generation: UInt64,
                                           reason: String) {
@@ -2465,10 +2466,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             VortXRemuxForwardBufferPolicy.preferredDuration(
                 mount: .remoteRemux,
                 hasProducedFirstFrame: false)
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        newItem.add(output)
+        let output = preparePreviewOutput(for: newItem, dolbyVision: signalling.dolbyVision)
         #if os(tvOS)
         if !wantsPlainRemux, signalling.dolbyVision, signalling.frameRate > 0,
            signalling.width > 0, signalling.height > 0 {
@@ -2751,11 +2749,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             VortXRemuxForwardBufferPolicy.preferredDuration(
                 mount: forwardBufferMount,
                 hasProducedFirstFrame: false)
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        freshItem.add(output)
-        videoOutput = output
+        videoOutput = preparePreviewOutput(
+            for: freshItem, dolbyVision: remuxHLSServer?.signaling?.dolbyVision == true
+                || remuxRemoteMount?.carriesDolbyVision == true)
 
         #if os(tvOS)
         // A hosted server is a Mac, so it cannot switch the Apple TV panel when this master is requested.
@@ -2858,11 +2854,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             VortXRemuxForwardBufferPolicy.preferredDuration(
                 mount: forwardBufferMount,
                 hasProducedFirstFrame: false)
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        freshItem.add(output)
-        videoOutput = output
+        videoOutput = preparePreviewOutput(
+            for: freshItem, dolbyVision: remuxHLSServer?.signaling?.dolbyVision == true
+                || remuxRemoteMount?.carriesDolbyVision == true)
         replaceContributionPlayerItem(with: freshItem)
         publishSubtitleContributionLoad(for: loadToken)
         armReplacementReadyDeadline(for: freshItem, loadToken: loadToken)
@@ -5447,7 +5441,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 guard current() else { return }
                 let ranges = Set(formats.map { format -> String in
                     let codec = CMFormatDescriptionGetMediaSubType(format)
-                    if codec == 0x64766831 || codec == 0x64766865 {
+                    let atoms = CMFormatDescriptionGetExtension(
+                        format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)
+                        as? [String: Any]
+                    if codec == 0x64766831 || codec == 0x64766865
+                        || atoms?["dvvC"] != nil || atoms?["dvcC"] != nil || atoms?["dvwC"] != nil {
                         return PlaybackMetadataFacts.DynamicRange.dolbyVision.rawValue
                     }
                     let transfer = CMFormatDescriptionGetExtension(
@@ -5460,6 +5458,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     }
                     return PlaybackMetadataFacts.DynamicRange.unknown.rawValue
                 })
+                if !self.isRemuxMounted, !formats.isEmpty, self.videoOutput == nil {
+                    self.videoOutput = self.preparePreviewOutput(
+                        for: item,
+                        dolbyVision: ranges.contains(PlaybackMetadataFacts.DynamicRange.dolbyVision.rawValue),
+                        verifiedNativeFormat: true)
+                }
                 if ranges.count == 1, let observed = ranges.first {
                     let base = PlaybackMetadataFacts.DynamicRange(rawValue: observed) ?? .unknown
                     #if os(tvOS) || os(iOS)
@@ -5786,18 +5790,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard let output = videoOutput, let item, player.currentItem === item,
               let token = activeLoadToken, pendingLoadIsCurrent(loadToken: token, generation: itemGeneration),
               !fatalErrorEmitted, !terminalLatch.hasEmitted else { return nil }
-        #if os(tvOS)
-        if contentIsDolbyVision, !isRemuxMounted, !item.outputs.contains(where: { $0 === output }) {
-            guard HDRDisplayMode.nativeDisplaySwitchSettled, hasProducedPlayableVideoFrame else { return nil }
-            item.add(output)
-            DiagnosticsLog.log("dv", "native preview output attached after presentation wideColor=true")
-        }
-        #endif
         return output
     }
 
     func captureFrameJPEGData(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) {
-        guard let output = previewOutputForCurrentItem() else { completion(nil); return }
+        guard let output = previewOutputForCurrentItem() else {
+            captureRemuxKeyframe(maxWidth: maxWidth, completion: completion)
+            return
+        }
         let time = player.currentTime()
         // Protected (FairPlay) or not-yet-rendered frames return nil here; fail soft (skip this capture tick).
         guard let pixelBuffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else {
@@ -5812,6 +5812,38 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         DispatchQueue.global(qos: .utility).async {
             let data = Self.encodeJPEG(from: image, maxWidth: maxWidth, context: ctx)
             DispatchQueue.main.async { delivery.deliver(data) }
+        }
+    }
+
+    /// Decode one base picture outside AVPlayer from the local mux's closed
+    /// segment. Native and hosted streams without local bytes use saved previews.
+    private func captureRemuxKeyframe(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) {
+        let generation = itemGeneration
+        let seconds = player.currentTime().seconds
+        guard !keyframeCaptureInFlight, let server = remuxHLSServer, let token = activeLoadToken,
+              pendingLoadIsCurrent(loadToken: token, generation: generation),
+              let item, player.currentItem === item, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              !player.isOutputObscuredDueToInsufficientExternalProtection, hasProducedPlayableVideoFrame,
+              !seekEndBoundary.isPending, seconds.isFinite else { completion(nil); return }
+        keyframeCaptureInFlight = true
+        let context = captureContext
+        let delivery = AVPlayerFrameCaptureCompletion(completion)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let data: Data? = autoreleasepool {
+                guard let frame = server.previewKeyframe(at: seconds),
+                      let image = RemuxPreviewDecoder.image(configuration: frame.configuration, sample: frame.sample)
+                else { return nil }
+                return Self.encodeJPEG(from: image, maxWidth: maxWidth, context: context)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.keyframeCaptureInFlight = false
+                guard let self, self.remuxHLSServer === server,
+                      self.pendingLoadIsCurrent(loadToken: token, generation: generation),
+                      let current = self.item, self.player.currentItem === current,
+                      !self.player.isOutputObscuredDueToInsufficientExternalProtection,
+                      !self.fatalErrorEmitted, !self.terminalLatch.hasEmitted else { delivery.deliver(nil); return }
+                delivery.deliver(data)
+            }
         }
     }
 
@@ -6122,8 +6154,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     if enabled {
                         let fields = PlaybackPictureProbe.display(
                             metadata: item.appliesPerFrameHDRDisplayMetadata, view: self.subtitleOverlay)
-                        if probe.changed(fields) {
-                            VXProbe.log("avplayer", "stage=picture \(fields)")
+                        let outputs = item.outputs.compactMap { $0 as? AVPlayerItemVideoOutput }
+                        let pixelFormat = outputs.isEmpty ? "none" : (outputs.first === self.videoOutput ? "BGRA" : "unknown")
+                        let picture = "\(fields) outputs=\(outputs.count)/\(pixelFormat)"
+                        if probe.changed(picture) {
+                            VXProbe.log("avplayer", "stage=picture \(picture)")
                         }
                     }
                 }

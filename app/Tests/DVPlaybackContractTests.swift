@@ -174,7 +174,7 @@ private struct StartupWiringRule {
         StartupWiringRule(
             name: "initial item forward-buffer assignment", usesServer: false,
             start: "let newItem = AVPlayerItem(asset: newAsset)",
-            end: "let output = preparePreviewOutput(for: newItem)",
+            end: "let output = preparePreviewOutput(for: newItem,",
             exactSection: """
             if isRemuxMounted {
                 newItem.preferredForwardBufferDuration =
@@ -219,7 +219,7 @@ private struct StartupWiringRule {
         StartupWiringRule(
             name: "HDR replacement forward-buffer restore", usesServer: false,
             start: "freshItem.preferredForwardBufferDuration =",
-            end: "let output = AVPlayerItemVideoOutput(",
+            end: "videoOutput = preparePreviewOutput(",
             exactSection: """
             freshItem.preferredForwardBufferDuration =
                 VortXRemuxForwardBufferPolicy.preferredDuration(
@@ -300,7 +300,7 @@ private struct StartupWiringRule {
         StartupWiringRule(
             name: "remote initial adaptive buffer", usesServer: false,
             start: "let newItem = AVPlayerItem(asset: AVURLAsset(url: mount.playlistURL))",
-            end: "let output = AVPlayerItemVideoOutput(",
+            end: "let output = preparePreviewOutput(",
             exactSection: """
             let newItem = AVPlayerItem(asset: AVURLAsset(url: mount.playlistURL))
             newItem.preferredForwardBufferDuration =
