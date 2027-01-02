@@ -330,6 +330,8 @@ def frameworks(key, report, payload, app=None):
             binary = app / path
             require(binary.is_file() and binary.resolve() == app.resolve() / path and
                     direct.digest(binary) == row["rawSha256"], "packaged Aether framework bytes changed")
+            if name == "VortXAetherKit":
+                aether.verify_shipping_kit(report["ref"], binary)
 
 
 def apple_build_log(steps, log, tag):

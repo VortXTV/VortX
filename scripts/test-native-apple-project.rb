@@ -71,10 +71,21 @@ NativeAppleSwift6Policy::ROSTERS.fetch('native').each do |target|
     objects[id] = { 'isa' => 'XCBuildConfiguration', 'name' => configuration, 'buildSettings' => {} }
   end
 end
+objects['project']['packageReferences'] = ['aether']
+objects['aether'] = { 'isa' => 'XCRemoteSwiftPackageReference',
+                      'repositoryURL' => project_spec.dig('packages', 'AetherEngine', 'url'),
+                      'traits' => project_spec.dig('packages', 'AetherEngine', 'traits') }
 generated_fixture = { 'rootObject' => 'project', 'objects' => objects }
 abort 'generated policy omits target configurations' unless NativeAppleSwift6Policy.validate_generated!(generated_fixture, 'native').length == 12
 policy_checks += 1
 mutations = {
+  'missing dual layer' => ->(pbx) { pbx['objects']['aether']['traits'].delete('DualLayerDolbyVision') },
+  'unapproved decoder' => ->(pbx) { pbx['objects']['aether']['traits'] << 'TrueHDObjectAudio' },
+  'direct TrueHD package' => ->(pbx) {
+    pbx['objects']['project']['packageReferences'] << 'truehd'
+    pbx['objects']['truehd'] = { 'isa' => 'XCRemoteSwiftPackageReference',
+                                 'repositoryURL' => 'https://github.com/superuser404notfound/LibTrueHD.git' }
+  },
   'target Swift 5' => ->(pbx) { pbx['objects']['VortXMac-Release']['buildSettings']['SWIFT_VERSION'] = '5.0' },
   'SDK-specific Swift 5' => ->(pbx) { pbx['objects']['VortXTV-Release']['buildSettings']['SWIFT_VERSION[sdk=appletvos*]'] = '5.0' },
   # Keep project/target lists consistent so only the exact configuration-roster
@@ -138,6 +149,8 @@ begin
   spec = YAML.safe_load(File.read(output), permitted_classes: [], permitted_symbols: [], aliases: false)
   NativeAppleSwift6Policy.validate!(spec)
   abort 'native generator changed shared Swift policy' unless spec.fetch('settings') == project_spec.fetch('settings')
+  abort 'unexpected generated Aether components' unless spec.dig('packages', 'AetherEngine', 'traits') ==
+    %w[DolbyVisionFelCurves DolbyVisionStillReshaping DTSXObjectAudio DualLayerDolbyVision] && !spec.fetch('packages').key?('LibTrueHD')
   policy_checks += 1
   apps = %w[VortXiOSNative VortXMac VortXTV VortXTVLite]
   expected = apps + %w[VortXTopShelf VortXAetherKit]

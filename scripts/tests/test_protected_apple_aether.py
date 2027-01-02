@@ -558,6 +558,43 @@ class TraitGatedPackages(ResolutionCase):
                     self.resolve(FIXTURE_REF, pins)
 
 
+class ShippingKitComponents(unittest.TestCase):
+    @mock.patch.dict(VERIFIER.PACKAGES_BY_REF, {FIXTURE_REF: dict(VERIFIER.AETHER_7_85)})
+    def test_image_and_live_symbols_are_required_for_each_implementation(self):
+        required = (b"FelCurveLookahead", b"DolbyVisionStillConverter", b"DTSXObjectAudioDecoder",
+                    b"DoviFelComposer", b"DualLayerVideoDecoder")
+        forbidden = (b"TrueHDObjectAudioDecoder", b"_truehd_atmos_decoder_new")
+        image = b"\0".join((*required, b"DualLayerDolbyVision", b"TrueHDObjectAudio"))
+        def link(markers):
+            live = "".join("0x1000 0x8 [  3] " + marker.decode() + "\n" for marker in markers)
+            return ("# Object files:\n[  2] /obj/TrueHDObjectAudioDecoder.o\n# Symbols:\n" + live +
+                    "# Dead Stripped Symbols:\n0x1000 0x8 [  2] TrueHDObjectAudioDecoder\n")
+        with tempfile.TemporaryDirectory() as directory:
+            kit = Path(directory) / "VortXAetherKit"
+            kit.write_bytes(image)
+            VERIFIER.verify_shipping_kit(FIXTURE_REF, kit, link(required))
+            for marker in forbidden:
+                with self.subTest(symbol=marker), self.assertRaisesRegex(ValueError, "unapproved TrueHD"):
+                    VERIFIER.verify_shipping_kit(FIXTURE_REF, kit, link((*required, marker)))
+            for marker in required:
+                with self.subTest(symbol=marker), self.assertRaisesRegex(ValueError, "missing release Aether"):
+                    VERIFIER.verify_shipping_kit(FIXTURE_REF, kit, link([m for m in required if m != marker]))
+            for marker in forbidden:
+                kit.write_bytes(image + b"\0" + marker)
+                with self.subTest(binary=marker), self.assertRaisesRegex(ValueError, "unapproved TrueHD"):
+                    VERIFIER.verify_shipping_kit(FIXTURE_REF, kit)
+            for marker in required:
+                kit.write_bytes(image.replace(marker, b""))
+                with self.subTest(missing=marker), self.assertRaisesRegex(ValueError, "missing release Aether"):
+                    VERIFIER.verify_shipping_kit(FIXTURE_REF, kit)
+            VERIFIER.verify_shipping_kit(BETA4, kit)
+            VERIFIER.verify_shipping_kit(BETA3, kit)
+            for ref, graph in VERIFIER.PACKAGES_BY_REF.items():
+                if ref != BETA4 and graph == VERIFIER.AETHER_7_85:
+                    with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "missing release Aether"):
+                        VERIFIER.verify_shipping_kit(ref, kit)
+
+
 class TraitGatedTrueHDNeverLinks(unittest.TestCase):
     """Whatever the lock says, the LibTrueHD decoder must never reach the Aether kit's link."""
 

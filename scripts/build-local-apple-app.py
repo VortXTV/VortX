@@ -21,6 +21,7 @@ import tempfile
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 APP = ROOT / "app"
+FILM_ORDERS = "webapp/src/lib/filmOrders.json"
 TARGETS = {
     "VortXiOSNative": ("com.stremiox.app.native-dev", "generic/platform=iOS", "ios-arm64", "iphoneos"),
     "VortXMac": ("com.stremiox.mac-dev", "platform=macOS,arch=arm64", "macos-arm64", ""),
@@ -319,6 +320,12 @@ def prepare_packages(args, work, pins):
     return dest
 
 
+def film_orders_file():
+    path = ROOT / FILM_ORDERS
+    require(path.is_file() and path.resolve(strict=True) == path)
+    return path
+
+
 def make_spec(spec, work, kit, mpvkit, revision, pins):
     # These constraints guide the online resolver. Locally the staged AetherEngine
     # manifest already refers to these dependencies by path, with no extra products.
@@ -328,7 +335,7 @@ def make_spec(spec, work, kit, mpvkit, revision, pins):
         pin = pins[name.lower()]
         require(spec["packages"][name] == {"url": pin["location"], "exactVersion": pin["state"]["version"]})
     aether_traits = spec["packages"]["AetherEngine"].get("traits")
-    require(aether_traits == ["DolbyVisionFelCurves", "DolbyVisionStillReshaping", "DTSXObjectAudio"])
+    require(aether_traits == ["DolbyVisionFelCurves", "DolbyVisionStillReshaping", "DTSXObjectAudio", "DualLayerDolbyVision"])
     spec["name"] = PROJECT
     spec["options"]["createIntermediateGroups"] = False
     spec["packages"] = {
@@ -352,10 +359,15 @@ def make_spec(spec, work, kit, mpvkit, revision, pins):
             entitlement["path"] = name + ".entitlements"
             if "com.apple.security.application-groups" in entitlement["properties"]:
                 entitlement["properties"]["com.apple.security.application-groups"] = ["group.com.stremiox.tv.dev"]
+        orders = {"path": "../" + FILM_ORDERS, "buildPhase": "resources"}
+        require(target["sources"].count(orders) == int(name in TARGETS))
         for index, source in enumerate(target["sources"]):
             item = {"path": source} if isinstance(source, str) else source
             path = (APP / item["path"]).resolve()
-            require(path.is_relative_to(APP) or path == ROOT / "CHANGELOG.md")
+            if item == orders:
+                require(path == film_orders_file())
+            else:
+                require(path.is_relative_to(APP) or path == ROOT / "CHANGELOG.md")
             item["path"] = os.path.relpath(path, work)
             target["sources"][index] = item
         if "SWIFT_OBJC_BRIDGING_HEADER" in settings:
@@ -397,7 +409,7 @@ def build_inputs(args):
     app_inputs = ("Sources", "SourcesShared", "SourcesTV", "SourcesiOS", "SourcesAetherBridge",
                   "SourcesAetherKit", "Resources", "ResourcesTV")
     inputs = [APP / folder for folder in app_inputs]
-    inputs.extend([ROOT / "CHANGELOG.md", SCRIPTS / "embed-aether-frameworks.sh",
+    inputs.extend([ROOT / "CHANGELOG.md", film_orders_file(), SCRIPTS / "embed-aether-frameworks.sh",
                    args.kit / "VortxEngine.xcframework", args.kit / "vortx-streaming-server"])
     require(all(path.resolve(strict=True) == path for path in inputs))
     return inputs

@@ -128,8 +128,8 @@ packages:
   AetherEngine:
     url: https://github.com/superuser404notfound/AetherEngine
     exactVersion: "7.85.0"
-    # Runtime opt-ins. Curve folding uses the native playback route, not the dual-layer compositor.
-    traits: [DolbyVisionFelCurves, DolbyVisionStillReshaping, DTSXObjectAudio]
+    # FEL curves are the default. Dual layer is an experimental playback choice.
+    traits: [DolbyVisionFelCurves, DolbyVisionStillReshaping, DTSXObjectAudio, DualLayerDolbyVision]
   # AetherEngine allows newer patches. On a fresh resolve, request the same versions
   # whose commits we verify. Only AetherEngine should link these packages.
   FFmpegBuild:

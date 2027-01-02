@@ -3,6 +3,7 @@
 # This checks declared settings, not external xcconfig/command-line overrides
 # or a compiler/build result. Inspect generated projects and real build receipts too.
 module NativeAppleSwift6Policy
+  SHIPPING_AETHER_TRAITS = %w[DolbyVisionFelCurves DolbyVisionStillReshaping DTSXObjectAudio DualLayerDolbyVision].freeze
   REQUIRED = {
     'SWIFT_VERSION' => '6.0',
     'SWIFT_STRICT_CONCURRENCY' => 'complete',
@@ -61,6 +62,15 @@ module NativeAppleSwift6Policy
     objects = project.fetch('objects')
     root = objects.fetch(project.fetch('rootObject'))
     raise ArgumentError, 'expected an Xcode project' unless root.fetch('isa') == 'PBXProject'
+    if scope == 'native'
+      packages = root.fetch('packageReferences', []).map { |id| objects.fetch(id) }
+      aether = packages.select { |row| row['repositoryURL'] == 'https://github.com/superuser404notfound/AetherEngine' }
+      unless aether.length == 1 && aether.first['isa'] == 'XCRemoteSwiftPackageReference' &&
+             aether.first['traits'] == SHIPPING_AETHER_TRAITS &&
+             packages.none? { |row| row['repositoryURL'].to_s.match?(%r{/LibTrueHD(?:\.git)?\z}i) }
+        raise ArgumentError, 'unexpected generated Aether components'
+      end
+    end
     defaults = generated_configurations(objects, root)
     raise ArgumentError, 'expected exactly Debug and Release configurations' unless defaults.keys.sort == %w[Debug Release]
     targets = root.fetch('targets').map { |id| objects.fetch(id) }

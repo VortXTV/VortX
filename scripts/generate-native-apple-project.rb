@@ -32,6 +32,8 @@ abort 'MPVKit Package.swift is missing' unless File.file?(File.join(mpvkit, 'Pac
 
 spec = YAML.safe_load(File.read(File.join(app, 'project.yml')), permitted_classes: [], permitted_symbols: [], aliases: false)
 NativeAppleSwift6Policy.validate!(spec)
+abort 'unexpected release Aether components' unless spec.dig('packages', 'AetherEngine', 'traits') == NativeAppleSwift6Policy::SHIPPING_AETHER_TRAITS &&
+  !spec.fetch('packages').key?('LibTrueHD')
 native_targets = %w[VortXiOSNative VortXMac VortXTV VortXTVLite]
 # VortXAetherKit is the AetherEngine player framework every Apple app embeds and loads at runtime (see project.yml).
 retained_targets = native_targets + ['VortXTopShelf', 'VortXAetherKit']

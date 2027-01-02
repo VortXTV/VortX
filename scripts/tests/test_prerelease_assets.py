@@ -296,6 +296,7 @@ class Frameworks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check(report)
 
+    @patch.dict(verify.aether.PACKAGES_BY_REF, {"refs/tags/v0.0.0-candidate.1": dict(verify.aether.AETHER_7_85)})
     def test_exact_apple_payload_and_framework_binding(self):
         with tempfile.TemporaryDirectory() as temp:
             app = Path(temp)
@@ -306,14 +307,27 @@ class Frameworks(unittest.TestCase):
                     relative = f"{prefix}{name}.framework/{name}"
                     file = app / relative
                     file.parent.mkdir(exist_ok=True, parents=True)
-                    file.write_bytes(b"fixture")
+                    file.write_bytes(b"FelCurveLookahead\0DolbyVisionStillConverter\0DTSXObjectAudioDecoder"
+                                     b"\0DoviFelComposer\0DualLayerVideoDecoder" if name == "VortXAetherKit" else b"fixture")
                     libraries[name] = {"path": relative, "architectures": ["arm64"], "rawSha256": verify.direct.digest(file),
                                        "normalizedSha256": "4" * 64}
                     payload[relative] = {"sha256": "4" * 64}
                 provider = {"platform": platform, "variant": variant, "libraryIdentifier": "apple-arm64",
                             "upstreamSha256": "5" * 64, "processedSha256": "6" * 64, "arm64Sha256": "7" * 64}
-                proof = {"provider": provider, "binaries": libraries}
+                proof = {"ref": "refs/tags/v0.0.0-candidate.1", "provider": provider, "binaries": libraries}
                 verify.frameworks(key, proof, payload, app)
+                kit = libraries["VortXAetherKit"]
+                binary = app / kit["path"]
+                original = binary.read_bytes()
+                for altered, reason in ((original.replace(b"DoviFelComposer", b""), "missing release Aether"),
+                                        (original + b"\0TrueHDObjectAudioDecoder", "unapproved TrueHD")):
+                    binary.write_bytes(altered)
+                    digest = verify.direct.digest(binary)
+                    changed = {**kit, "rawSha256": digest, "normalizedSha256": digest}
+                    report = {**proof, "binaries": {**libraries, "VortXAetherKit": changed}}
+                    with self.subTest(key=key, reason=reason), self.assertRaisesRegex(ValueError, reason):
+                        verify.frameworks(key, report, {**payload, kit["path"]: {"sha256": digest}}, app)
+                binary.write_bytes(original)
                 for field in ("libraryIdentifier", "upstreamSha256", "processedSha256", "arm64Sha256"):
                     incomplete = {k: v for k, v in provider.items() if k != field}
                     for row in (incomplete, {**provider, field: "../bad"}):
@@ -322,10 +336,11 @@ class Frameworks(unittest.TestCase):
                 for row in ({**libraries[name], "rawSha256": "bad"}, {**libraries[name], "extra": 1}):
                     with self.assertRaises(ValueError):
                         verify.frameworks(key, {**proof, "binaries": {**libraries, name: row}}, payload)
+                previous = file.read_bytes()
                 file.write_bytes(b"tampered")
                 with self.assertRaises(ValueError):
                     verify.frameworks(key, proof, payload, app)
-                file.write_bytes(b"fixture")
+                file.write_bytes(previous)
                 libraries[name]["path"] = "../untrusted"
                 with self.assertRaises(ValueError):
                     verify.frameworks(key, proof, payload, app)
