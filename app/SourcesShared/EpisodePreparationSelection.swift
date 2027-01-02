@@ -508,7 +508,8 @@ struct WatchedRelease: Sendable {
                 || (filename != nil && AppleCWCard.permitsMediaLocation(
                     url, season: season, episode: episode, filename: filename)) else { return false }
         }
-        guard let description = episodeDescription(stream, season: numbers.season, episode: numbers.episode) else { return true }
+        guard let description = episodeDescription(stream, season: numbers.season, episode: numbers.episode)
+            .map(StreamRanking.joiningLanguageLists) else { return true }
         // Matching episode numbers cannot reconcile two different filenames.
         // A provider may decorate the same file with a leading icon or label.
         if description.contains(where: \.isNewline), let member = memberLeaf(stream) {
@@ -2341,7 +2342,8 @@ extension WatchedRelease {
                   !StreamRanking.isEpisodeSupplement(row, watched: current.behaviorHints?.videoSize ?? 0, episodeTitle: episodeTitle),
                   let member = Self.memberLeaf(row),
                   target.followsFileCount || CWInstalledSource.agreesWithCatalogue(row.behaviorHints?.filename, following: watchedName,
-                                                                                     show: target.title, season: target.season, episode: target.episode),
+                                                                                     show: target.title, season: target.season, episode: target.episode,
+                                                                                     opensSeason: target.opensSeason),
                   (!target.crossesGap && Self.carriesNumber(row.behaviorHints?.filename, of: target.title, following: watchedName))
                     || Self.confirmsEpisode(row, season: target.season, episode: target.episode)
             else { return false }
@@ -2603,7 +2605,8 @@ extension EpisodeSourceReceipt {
         directNext = DirectNext(seriesID: meta.libraryId, title: meta.name, season: season, episode: episode,
                                 current: current, excluded: exhausted.union([url]), audio: TrackLanguage(audio ?? "")?.base ?? "und",
                                 watchedURL: url, numberedCurrent: WatchedRelease.confirmsEpisode(current, meta: meta),
-                                currentCachedService: currentService, followsFileCount: Self.usesFileCount(current, meta))
+                                currentCachedService: currentService, followsFileCount: Self.usesFileCount(current, meta),
+                                opensSeason: episode == 1 && meta.season != season)
         directNext?.episodeTitle = episodeTitle
     }
 
@@ -2634,13 +2637,14 @@ extension EpisodeSourceReceipt {
               (target.season != meta.season || target.episode != meta.episode),
               rows.lazy.filter({ $0.id == row.id || ($0.season == row.season && $0.episode == row.episode) }).prefix(2).count == 1
         else { return }
+        let follows = WatchedRelease.isSuccessor(videoID, after: meta.videoId, in: rows.map { ($0.id, $0.season, $0.episode) })
         directNext = DirectNext(seriesID: meta.libraryId, title: meta.name, season: target.season, episode: target.episode,
                                 current: current, excluded: exhausted.union([url]), audio: watched.observedAudio,
                                 watchedURL: url, numberedCurrent: WatchedRelease.confirmsEpisode(current, meta: meta),
                                 currentCachedService: currentService, selectedByViewer: true,
                                 followsFileCount: Self.usesFileCount(current, meta),
-                                crossesGap: meta.season != target.season && !WatchedRelease.isSuccessor(
-                                    videoID, after: meta.videoId, in: rows.map { ($0.id, $0.season, $0.episode) }))
+                                crossesGap: meta.season != target.season && !follows,
+                                opensSeason: target.episode == 1 && meta.season != target.season && follows)
         directNext?.episodeTitle = episodeTitle
     }
 
@@ -3121,7 +3125,7 @@ extension EpisodeSourceReceipt {
                               watchedURL: target.watchedURL, numberedCurrent: target.numberedCurrent,
                               currentCachedService: target.currentCachedService,
                               selectedByViewer: target.selectedByViewer, followsFileCount: target.followsFileCount,
-                              crossesGap: target.crossesGap)
+                              crossesGap: target.crossesGap, opensSeason: target.opensSeason)
         let retry = MemberRetry()
         retry.unspent = self
         retry.pending = (videoID, owner, choice, next)

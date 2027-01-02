@@ -181,6 +181,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var selectedByViewer = false
         var followsFileCount = false
         var crossesGap = false
+        var opensSeason = false // the very next episode, and the first of its season
     }
     // One selection belongs to a single pending reply. Changing the episode,
     // exclusions, issued file, or accepted groups invalidates its duplicate checks.

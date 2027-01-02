@@ -212,18 +212,19 @@ import Foundation
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
         let provider = EpisodeSourceProvider(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
                                              metadataID: nil, matchesWatchedInstallation: true)
-        func file(_ key: String, _ name: String, route: (Int, Int)? = nil) -> CoreStream {
+        func file(_ key: String, _ name: String, route: (Int, Int)? = nil, note: String = "") -> CoreStream {
             let address = route.map {
                 "https://addon.example.org/streaming_provider/D-abc123/playback/torbox/" +
                     String(repeating: key == "before" ? "a" : "b", count: 40) + "/\($0.0)/\($0.1)/" + name
             } ?? "https://cdn.example.org/stream/\(key)/play.mkv"
             return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
-                "url": address, "name": "⚡ 1080p",
+                "url": address, "name": "⚡ 1080p", "description": note.isEmpty ? note : name + note,
                 "behaviorHints": ["filename": name, "bingeGroup": "watched", "videoSize": 745537536]]))
         }
         func play(_ old: String, _ choices: [String], _ expected: String?, panel: Bool,
-                  from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2), requests: Int? = nil, route: (Int, Int)? = nil) async {
-            let playing = file("before", old, route: route == nil ? nil : from), title = "Example Chronicles"
+                  from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2), requests: Int? = nil, route: (Int, Int)? = nil,
+                  note: String = "") async {
+            let playing = file("before", old, route: route == nil ? nil : from, note: note), title = "Example Chronicles"
             let source = PlaybackMeta(libraryId: "series", videoId: "first", type: "series", name: title,
                                       poster: nil, season: from.0, episode: from.1)
             let meta = PlaybackMeta(libraryId: source.libraryId, videoId: "next", type: "series", name: title,
@@ -246,7 +247,7 @@ import Foundation
                 ticket.expectDirectNext(from: source, route: .init(after: 0, rows: rows), rows: rows,
                                         current: playing, url: playing.playableURL, exhausted: [], audio: "en")
             }
-            let group = CoreStreamSourceGroup(id: base, addon: addon, streams: choices.enumerated().map { file("file\($0.offset)", $0.element, route: route) })
+            let group = CoreStreamSourceGroup(id: base, addon: addon, streams: choices.enumerated().map { file("file\($0.offset)", $0.element, route: route, note: note) })
             ticket.acceptWatched(group, seriesID: meta.libraryId, provider: provider, deadline: .infinity)
             func rank(_ list: [CoreStreamSourceGroup]) -> [CoreStream] {
                 StreamRanking.rankedCandidates(list, continuity: nil, binge: choice.bingeGroup, pin: nil,
@@ -314,6 +315,31 @@ import Foundation
                 await play(name(running), [name(later)], nil, panel: panel, from: (2, 5), to: (2, 6))
             }
             await play(name("- 05"), [name("2 - 06")], nil, panel: panel, from: (1, 5), to: (1, 6))
+            // The number of a sequel is not the number of the episode.
+            await play(name("- 01"), [name("2 - 02"), name("- 02")], name("- 02"), panel: panel, from: (1, 1), to: (1, 2))
+            for wrong in ["2 - 02", "2 Finale - 02", "2 E02", "2 Episode 02"] {
+                await play(name("- 01"), [name(wrong)], nil, panel: panel, from: (1, 1), to: (1, 2))
+                await play(usual.replacingOccurrences(of: "S02E05", with: "S01E01"), [name(wrong)], nil, panel: panel, from: (1, 1), to: (1, 2))
+            }
+            await play(name("- 05 - Quiet Name"), [name("- 06 - 6 Days")], name("- 06 - 6 Days"), panel: panel, from: (1, 5), to: (1, 6))
+            // A catalogue can list the second season as a show of its own, which starts at season one again.
+            for mark in ["S2", "2nd Season", "Season 2"] {
+                await play(name(mark + " - 05"), [name(mark + " - 07"), name(mark + " - 06")], name(mark + " - 06"),
+                           panel: panel, from: (1, 5), to: (1, 6))
+                await play(name("- 05"), [name(mark + " - 06")], nil, panel: panel, from: (1, 5), to: (1, 6))
+                // A slash between languages is no folder that belongs to season two.
+                for note in ["Japanese / English", "Multi Audio / 🇬🇧 / 🇯🇵", "👤 50 💾 1.4 GB Japanese / English ⚙️ Nyaa"] {
+                    await play(name(mark + " - 05"), [name(mark + " - 06")], name(mark + " - 06"),
+                               panel: panel, from: (1, 5), to: (1, 6), note: "\n" + note)
+                }
+            }
+            // A count can run on past the end of a season. Anything but the very next number stays out.
+            for (running, next, later) in [("- 12", "- 13", "- 14"), ("E12", "E13", "E14"), ("Episode 12", "Episode 13", "Episode 14"),
+                                           ("- 12", "- 13", "2 - 13")] {
+                await play(name(running), [name(later), name(next)], name(next), panel: panel, from: (1, 12), to: (2, 1))
+                await play(name(running), [name(later)], nil, panel: panel, from: (1, 12), to: (2, 1))
+            }
+            await play(name("- 12"), [name("- 13")], nil, panel: panel, from: (2, 12), to: (2, 1))
             let old = "Example.Chronicles.S02E03.1080p.WEB-TeamOne.mkv"
             let other = "Example.Chronicles.S02E04.1080p.WEB-TeamTwo.mkv"
             let daily = "Example.Chronicles.2024.12.06.1080p.WEB-TeamOne.mkv"

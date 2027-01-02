@@ -2078,6 +2078,18 @@ enum StreamRanking {
         return tracks.count == fields.count ? tracks : nil
     }
 
+    /// The slash in "Japanese / English" opens no folder. Only the slash goes, and only in front of a known language.
+    static func joiningLanguageLists(_ text: String) -> String {
+        let fields = text.components(separatedBy: " / ")
+        return fields.dropFirst().reduce(into: fields[0]) { joined, field in
+            let word = field.split(whereSeparator: \.isWhitespace).first.map {
+                $0.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
+            } ?? ""
+            let language = declaredAudioCodes[word] != nil || episodeAudioLabels[word] != nil
+            joined += (language && !field.prefix { !$0.isNewline }.contains(where: \.isNumber) ? " " : " / ") + field
+        }
+    }
+
     static func groupAudioTracks(_ fields: ArraySlice<Substring>) -> [String]? {
         guard !fields.isEmpty, fields.count <= 12 else { return nil }
         let line = "Audio: " + fields.joined(separator: "|")

@@ -105,6 +105,29 @@ struct TrailerPreviewAudio {
         retryPending = requested
     }
 
+    /// The engine may run a request that was sent without waiting after a later one. So only one mute is on its way
+    /// at a time, and sound waits until the engine has answered it.
+    private var muteReply: UInt64?
+    private var mutes: UInt64 = 0
+    var mutePending: Bool { muteReply != nil }
+    var mayUnmute: Bool { requested && !mutePending }
+
+    /// The number for a new mute, or nil while one is still on its way.
+    mutating func beginMute() -> UInt64? {
+        guard muteReply == nil else { return nil }
+        mutes += 1
+        muteReply = mutes
+        return mutes
+    }
+
+    mutating func muteRefused() { muteReply = nil }
+
+    mutating func muteFinished(_ reply: UInt64) -> Bool {
+        guard muteReply == reply else { return false }
+        muteReply = nil
+        return true
+    }
+
     mutating func takeSidecarRetry(hasTrack: Bool) -> Bool {
         guard requested, !customTrack, !hasTrack, !retriedSidecar else { return false }
         retriedSidecar = true

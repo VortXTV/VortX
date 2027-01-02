@@ -263,6 +263,29 @@ enum TrailerPlaybackPolicyTests {
             precondition(TrailerPreviewAudio.output(muted: false, volume: 50, driver: driver, rate: 48000) == .noOutput)
         }
         precondition(TrailerPreviewAudio.output(muted: false, volume: 50, driver: "coreaudio", rate: nil) == .noOutput)
+        // A mute is sent without waiting, and the engine may answer it out of order. Sound waits for that answer.
+        var order = TrailerPreviewAudio()
+        order.requestSound(true)
+        precondition(order.mayUnmute, "nothing is on its way")
+        order.requestSound(false)
+        let mute = order.beginMute()
+        precondition(mute != nil && !order.mayUnmute && order.beginMute() == nil, "one mute at a time")
+        order.requestSound(true)
+        precondition(!order.mayUnmute, "a newer unmute must not overtake the mute")
+        precondition(!order.muteFinished(mute! + 1) && !order.mayUnmute, "another reply changes nothing")
+        precondition(order.muteFinished(mute!) && order.mayUnmute, "and it follows the answer")
+        precondition(!order.muteFinished(mute!), "an answer counts once")
+        order.requestSound(false)
+        let second = order.beginMute()
+        precondition(second != nil && second != mute, "an old answer cannot release a new mute")
+        order.requestSound(true)
+        order.requestSound(false)
+        precondition(order.muteFinished(second!) && !order.mayUnmute, "sound the viewer took back stays off")
+        // The engine refused the request, so there is no answer to wait for.
+        let refused = order.beginMute()
+        order.muteRefused()
+        order.requestSound(true)
+        precondition(refused != nil && order.mayUnmute && !order.muteFinished(refused!))
         // A failed session or output reset must be recoverable. Lifting the idle gate or
         // leaving the scene cancels outstanding repairs, even if a late callback arrives.
         precondition(!sound.takeActivationRetry())

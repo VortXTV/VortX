@@ -739,23 +739,40 @@ struct CWInstalledSource: Sendable {
     /// The watched copy followed the catalogue. A file marked only "E07" or "- 07" cannot
     /// stand in for episode six just because the title, encode and team all fit.
     static func agreesWithCatalogue(_ name: String?, following previous: String?, show: String,
-                                    season: Int, episode: Int) -> Bool {
+                                    season: Int, episode: Int, opensSeason: Bool = false) -> Bool {
         guard let name, !namesEpisode(name) else { return true } // The chooser checks explicit labels.
-        guard let number = runningNumber(name) ?? looseNumber(name)?.number ?? plainNumber(name, of: show)
-        else { return true } // Dates and named parts have their own checks.
-        if let mark = seasonMark(name), mark != season { return false }
-        guard number == episode || (number == season * 100 + episode && plainNumber(name, of: show) != nil) else { return false }
+        func read(_ file: String?) -> Int? { runningNumber(file) ?? looseNumber(file)?.number ?? plainNumber(file, of: show) }
+        guard let number = read(name) else { return true } // Dates and named parts have their own checks.
+        // A catalogue can list a second season as a show of its own. Then the running file carries the same "S2".
+        if let mark = seasonMark(name), mark != season, seasonMark(previous) != mark { return false }
         let words = nameWords(name), title = nameWords(show), old = previous.map(nameWords) ?? []
+        let place = zip(old, words).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset
+        let lead = wordsBeforeNumber(name)
+        // After "Example - 01" the two in "Example 2 - 02" belongs to the sequel.
+        if let place, let lead, place < lead, count(words[place]) != nil, seasonMark(name) == nil, looseNumber(name) == nil {
+            return false
+        }
+        // A count can run on past the end of a season: "Example - 12", then "Example - 13" for S02E01.
+        if opensSeason, episode == 1, let last = read(previous), last > 1, number == last + 1 { return true }
+        guard number == episode || (number == season * 100 + episode && plainNumber(name, of: show) != nil) else { return false }
         // Spelled like the running file up to the episode: "Example 2 - 06" goes on after "Example 2 - 05".
-        if let place = zip(old, words).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset,
-           count(old[place]) != nil, count(words[place]) == number { return true }
+        if let place, count(old[place]) != nil, count(words[place]) == number { return true }
         guard !title.isEmpty, words.starts(with: title), let next = words.dropFirst(title.count).first else { return true }
         // "Example 2 - 06" and "Example OVA - 06" belong to different runs of Example.
         if ["ova", "ona", "oad", "special", "specials", "movie"].contains(next), season != 0 { return false }
         if let leading = count(next) {
-            return leading == number && words.dropFirst(title.count + 1).first.flatMap(count) == nil
+            return leading == number && words.dropFirst(title.count + 1).first.flatMap(count) == nil && (lead ?? 0) <= title.count
         }
         return true
+    }
+
+    /// How many words stand in front of the episode in "Example 2 - 06", "Example 2 E06" and "Example 2 Episode 06".
+    private static func wordsBeforeNumber(_ name: String) -> Int? {
+        for form in [#"[ _]\p{Pd}[ _]+[0-9]{1,4}(?![0-9])"#,
+                     #"(?i)(?<![a-z0-9])(?:e|ep|episode|episodio|épisode|folge)[ ._#]{0,3}[0-9]{1,4}(?![0-9])"#] {
+            if let field = name.range(of: form, options: .regularExpression) { return nameWords(String(name[..<field.lowerBound])).count }
+        }
+        return nil
     }
 
     /// A plain number is useful only after proving the title, or the same spelling as the mounted file.
