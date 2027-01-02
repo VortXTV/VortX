@@ -350,6 +350,24 @@ extension CoreCWItem {
     private var serverSelection: String?
     /// The page picked the displayed title itself. Any card, public or private, takes that over.
     private(set) var showsSeed = false
+    /// Home moved on to the displayed title by itself. Any card takes that over.
+    @Published private(set) var showsReel = false
+
+    private func retireReel() {
+        if showsReel { showsReel = false }
+    }
+
+    /// A title no card holds. The text block stays as the focused row left it.
+    func present(_ hero: FocusedHero) {
+        guard let access = accessForFocus() else { return }
+        cancelPending()
+        serverSelection = nil
+        showsSeed = false
+        if !showsReel { showsReel = true }
+        let settled = Self.resolve(hero, access: access)
+        if self.hero != settled { self.hero = settled }
+        enrichIfNeeded(settled)
+    }
 
     func focusServer(_ key: String, hero: FocusedHero?) {
         if let hero { focus(hero) } else { resetFocus() }
@@ -369,6 +387,7 @@ extension CoreCWItem {
         artworkSuspended = false
         serverSelection = nil
         showsSeed = false
+        retireReel()
         cancelPending()
         for request in enrichments.values { request.task.cancel() }
         enrichments.removeAll()
@@ -393,6 +412,7 @@ extension CoreCWItem {
     func focus(_ hero: FocusedHero, showsDetails: Bool = true) {
         serverSelection = nil
         showsSeed = false
+        retireReel()
         guard let access = accessForFocus() else { return }
         if pendingHero == hero {
             pendingDetails = showsDetails

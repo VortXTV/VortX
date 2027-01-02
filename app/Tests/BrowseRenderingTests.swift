@@ -71,9 +71,9 @@ final class URLSession: Sendable {
         print("Preview eligibility rejects empty and fully offscreen geometry")
 
         let auto = TrailerTiming("auto")
-        precondition(auto.beforeRequest(homeTV: true) == .seconds(3))
+        precondition(auto.beforeRequest(homeTV: true) == .seconds(1))
         precondition(auto.beforeRequest(homeTV: false) == .zero)
-        precondition(auto.revealDelay(tv: false) == 0.4 && auto.revealDelay(tv: true) == 2.5)
+        precondition(auto.revealDelay(tv: false) == 0.4 && auto.revealDelay(tv: true) == 0.8)
         for value in ["-1", "0", "2", "NaN", "99", ""] { precondition(TrailerTiming(value) == auto) }
         for seconds in [1, 3, 5, 10] {
             let timing = TrailerTiming(String(seconds))

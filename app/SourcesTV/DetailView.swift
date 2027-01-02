@@ -3825,19 +3825,28 @@ struct TVBackdropRequest: Equatable {
         if decoded != nil { decoded = nil }
     }
 
-    func load(_ request: TVBackdropRequest, isCurrent: @MainActor () -> Bool,
+    /// A 4K original takes seconds to arrive. `draft` is the same picture in a small size, shown until then.
+    func load(_ request: TVBackdropRequest, draft: String? = nil, isCurrent: @MainActor () -> Bool,
               fetch: @MainActor (String, Int) async -> Artwork?) async {
         guard !Task.isCancelled else { return }
         guard isCurrent(), !request.candidates.isEmpty else { retire(); return }
         let attempt = UUID()
         ticket = attempt
         if decoded != nil, display(for: request) == nil { decoded = nil }
+        if let draft, decoded?.request != request {
+            let small = await fetch(draft, HeroArtworkQualityPolicy.mobileLongEdge)
+            guard ticket == attempt, !Task.isCancelled else { return }
+            guard isCurrent() else { retire(); return }
+            if let small { decoded = (request, small) }
+        }
         let image: Artwork? = await ArtworkFallbackPolicy.firstAvailable(request.candidates) { url in
             guard self.ticket == attempt, isCurrent() else { return nil }
             return await fetch(url, request.maxPixel)
         }
         guard ticket == attempt, !Task.isCancelled else { return }
-        guard isCurrent(), let image else { retire(); return }
+        guard isCurrent() else { retire(); return }
+        // Without the original, its small copy stays. Another title's picture never does.
+        guard let image else { return decoded?.request == request && draft != nil ? () : retire() }
         decoded = (request, image)
     }
 }
@@ -3910,7 +3919,8 @@ struct FullBleedBackdrop: View {
                 if request.focus != nil {
                     guard await rendering.readyForArtwork(), isCurrent() else { return }
                 }
-                await frame.load(request, isCurrent: isCurrent) { url, size in
+                let draft = HeroArtworkQualityPolicy.draftURL(url, maxPixel: maxPixel)
+                await frame.load(request, draft: draft, isCurrent: isCurrent) { url, size in
                     await PosterImageLoader.load(url, maxPixel: CGFloat(size), grant: request.focus?.grant)
                 }
             }

@@ -57,6 +57,16 @@ private enum DecodedImageLRUConcurrencyProbe {
         check("lookalike TMDB host is unchanged",
               HeroArtworkQualityPolicy.preferredURL(lookalike, maxPixel: 3_840) == lookalike)
 
+        check("a 4K TMDB hero has a small copy to show first",
+              [w1280, original ?? "", url.absoluteString].allSatisfy {
+                  HeroArtworkQualityPolicy.draftURL($0, maxPixel: 3_840) == w1280
+              })
+        check("an HD hero, other providers and posters have none",
+              [HeroArtworkQualityPolicy.draftURL(w1280, maxPixel: 1_920), HeroArtworkQualityPolicy.draftURL(metahub, maxPixel: 3_840),
+               HeroArtworkQualityPolicy.draftURL(lookalike, maxPixel: 3_840), HeroArtworkQualityPolicy.draftURL(nil, maxPixel: 3_840),
+               HeroArtworkQualityPolicy.draftURL("https://image.tmdb.org/t/p/w500/poster.jpg", maxPixel: 3_840)]
+                .allSatisfy { $0 == nil })
+
         let small = HeroArtworkQualityPolicy.decodedCacheIdentity(url: url, maxPixel: 1_280)
         let large = HeroArtworkQualityPolicy.decodedCacheIdentity(url: url, maxPixel: 3_840)
         check("decoded cache separates 1280 and 4K variants", small != large)

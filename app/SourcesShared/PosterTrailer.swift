@@ -50,9 +50,38 @@ struct PosterTrailer: Equatable, Sendable {
         await find(sources: sources, explicit: explicit, selection: selection, current: current)?.request
     }
 
-    /// `isLocalized` is a clip picked for the viewer's own language.
+    /// What a page plays behind a title: the whole trailer, or the clip a provider or the catalogue names.
+    struct Preview {
+        var request: TrailerRequest?
+        var clip: DirectTrailerSource.Clip?
+    }
+
+    /// The title's own public pages hold the whole trailer. They are asked only after a provider has confirmed the
+    /// title, and while the rest of that lookup still runs. A filter and an add-on's own file keep their clip.
+    @MainActor func preview(sources: [URL], selection: TrailerAutoplay,
+                            current: @escaping @MainActor @Sendable () -> Bool) async -> Preview? {
+        let languages = TMDBClient.preferredTrailerLanguages
+        func whole(hasLocalized: Bool) async -> DirectTrailerSource.Clip? {
+            await DirectTrailerSource.shared.clip(id: id, type: type, languages: languages, hasLocalized: hasLocalized)
+        }
+        var early: Task<Void, Never>?
+        defer { early?.cancel() }
+        let found = await find(sources: sources, explicit: false, selection: selection, current: current) {
+            if !selection.requiresSelection { early = Task { _ = await whole(hasLocalized: false) } }
+        }
+        guard !Task.isCancelled, current(), let found else { return nil }
+        if selection.requiresSelection || found.request?.directURL != nil {
+            return found.request.map { Preview(request: $0) }
+        }
+        let clip = await whole(hasLocalized: found.isLocalized)
+        guard !Task.isCancelled, current(), clip != nil || found.request != nil else { return nil }
+        return Preview(request: found.request, clip: clip)
+    }
+
+    /// `isLocalized` is a clip picked for the viewer's own language. A nil request is a confirmed title without one.
     @MainActor private func find(sources: [URL], explicit: Bool, selection: TrailerAutoplay = .init(),
-                                 current: @escaping @MainActor @Sendable () -> Bool) async -> (request: TrailerRequest?, isLocalized: Bool)? {
+                                 current: @escaping @MainActor @Sendable () -> Bool,
+                                 confirmed: @MainActor () -> Void = {}) async -> (request: TrailerRequest?, isLocalized: Bool)? {
         let deadline = Date().addingTimeInterval(explicit ? 8 : 4)
         var matched = false, isLocalized = false, refusedDirect = false
         var videoID: String?
@@ -64,6 +93,7 @@ struct PosterTrailer: Equatable, Sendable {
             guard !Task.isCancelled, current(), !meta.indicatesLive,
                   meta.trailerStreams?.contains(where: { $0.indicatesLive || LiveTypes.contains($0.declaredType ?? "") }) != true,
                   LiveStationPrivacy.permitsPreview(meta, endpoint: url) else { return nil }
+            if !matched { confirmed() }
             matched = true
             if !explicit && selection.requiresSelection { break }
             guard let request = TrailerRequest.from(meta: meta, explicit: explicit) else { continue }
@@ -91,12 +121,15 @@ struct PosterTrailer: Equatable, Sendable {
                 let videos = await TMDBClient.titleVideos(metaID: id, type: type, limit: .max)
                 guard !Task.isCancelled, current() else { return nil }
                 if let key = selection.selectedID(from: videos), let selected = videos.first(where: { $0.key == key }),
-                   videoID == nil || languages.contains(selected.language) { videoID = key }
+                   videoID == nil || languages.contains(selected.language) {
+                    videoID = key
+                    isLocalized = languages.contains(selected.language)
+                }
             }
         }
         // An explicit tap with a rejected direct-only hint may still find a public
         // clip for the matched title. Never pass the rejected address to playback.
-        guard let videoID else { return explicit && refusedDirect ? (nil, false) : nil }
+        guard let videoID else { return explicit && !refusedDirect ? nil : (nil, false) }
         return (TrailerRequest(title: title, youTubeID: videoID, directURL: nil), isLocalized)
     }
 

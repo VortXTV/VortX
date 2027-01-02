@@ -204,7 +204,7 @@ enum HomeCinemaCharacterTests {
         expect(heroSource.contains("if heroTrailerBlockReason == nil, let hero")
             && heroSource.contains("TrailerAutoplayView(metaID: hero.id, type: hero.type")
             && preview.contains("guard appeared, onScreen, isEnabled, !covered")
-            && preview.contains(".id(request)") && preview.contains(".task { await resolve() }")
+            && preview.contains(".id(request)") && preview.contains(".task(id: attempt) {\n                await resolve()")
             && answer.count >= 2 && !lateAnswer.contains("await ")
             && lateAnswer.contains("guard isCurrent() else { return }")
             && lateAnswer.contains("guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }"),
@@ -212,7 +212,8 @@ enum HomeCinemaCharacterTests {
         expect(detailSource.contains("if detailTrailerBlockReason == nil, let m = meta")
             && detailSource.contains("if playbackGate.playerActive || presentation != nil")
             && detailSource.contains("TrailerAutoplayView(metaID: m.id, type: m.type")
-            && preview.contains("guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive, let fallback else { return }"),
+            && preview.contains("guard isCurrent(), !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }")
+            && preview.contains("guard let fallback else { return }"),
                "the shared Detail preview closes its outer gate before presentation and refuses late lookup completion")
         expect(homeChanges == 0 && modelChanges > 0 && tintChanges > 0,
                "Home is stable while banner rotation and tint changes reach their observers")

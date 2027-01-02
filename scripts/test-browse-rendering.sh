@@ -66,3 +66,25 @@ swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
     app/SourcesShared/{BrowseRendering,ProfileAddonPreferences,TrailerAutoplay}.swift "$dir/PreviewClock.swift" \
     app/Tests/{BusyTaskPool,TVPreviewFocusTests}.swift -o "$dir/preview-clock"
 "$dir/preview-clock"
+{
+    sed -n '/^\/\/\/ Main queue waits that end/,/^}$/p' app/Tests/TVPreviewFocusTests.swift
+    sed -n '/^@MainActor final class HomeReel:/,/^}$/p' app/SourcesTV/HomeReel.swift
+    cat app/Tests/HomeReelTests.swift
+} > "$dir/Reel.swift"
+swiftc -j 2 -parse-as-library -swift-version 6 -warnings-as-errors \
+    app/SourcesShared/BrowseRendering.swift "$dir/Reel.swift" -o "$dir/reel"
+"$dir/reel"
+python3 - <<'WIRING'
+from pathlib import Path
+settings = Path("app/SourcesTV/SettingsView.swift").read_text()
+assert settings.count("RestartAppButton()\n") == 2, "the older entry stays beside the streaming server"
+top = settings.split('Text("Settings").screenTitleStyle()\n', 1)[1]
+assert top.lstrip().startswith("RestartAppButton()"), "the first thing below the title"
+home = Path("app/SourcesTV/HomeView.swift").read_text()
+parts = [".modifier(HomeReelHost(", ".modifier(HomeReelSelect(", ".trailerExpandControl()", ".trailerIdleScope(fadesPage: true)"]
+places = [home.index(part) for part in parts]
+assert places == sorted(places), "Select and the clock of the page read the fade around them"
+assert "reel.trailerEnded(whole ? .finished : .unavailable)" in home and "reel.trailerMoves(moving)" in home
+assert "TrailerContinuesKey.self, value: reel.isRolling" in home
+print("Home reel and Restart App wiring passed")
+WIRING
