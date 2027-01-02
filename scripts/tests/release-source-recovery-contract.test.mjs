@@ -409,13 +409,67 @@ test('normal and historical native selection wiring rejects scoped workflow muta
   }
 });
 
-test('only the Apple build job receives the extended CI wall-clock budget', () => {
-  const build = workflow.split('  build-tvos:\n')[1].split('  attach-release:\n')[0];
-  assert.match(build, /^    timeout-minutes: 360$/m);
-  assert.equal((workflow.match(/^    timeout-minutes: 360$/gm) ?? []).length, 1);
-  const smoke = build.split('      - name: Smoke-test tvOS launch in a simulator (fail closed)\n')[1];
-  assert.match(smoke.split('        run: |')[0], /^        timeout-minutes: 75$/m);
-  assert.match(workflow.split('  attach-release:\n')[1], /^    timeout-minutes: 35$/m);
+test('five Apple parts only for an incremental Beta 5 or a default full integration rehearsal', () => {
+  const build = workflow.split('  build-tvos:\n')[1].split('  assemble-apple:\n')[0];
+  const matrix = build.split('        apple_job: >-\n')[1].split('\n    if:')[0].trim().replace(/\s+/g, ' ');
+  assert.equal(matrix, "${{ fromJSON(github.event_name == 'workflow_dispatch' && " +
+    "((github.ref == 'refs/tags/v0.5.8-beta.5' && inputs.prerelease_id != '') || " +
+    "(github.ref == 'refs/heads/beta-native-engine-integration-20261008' && inputs.prerelease_id == '' && " +
+    "inputs.native_only == true && inputs.tvos_test_only != true && inputs.apple_only != true && " +
+    "inputs.publish_release != true && inputs.publish_existing_055 != true && inputs.release_tag == '' && " +
+    "inputs.recovery_source_commit == '' && inputs.resume_handoff == '' && inputs.release_id == '' && " +
+    "inputs.altstore_note == '' && inputs.mpvkit_artifacts_url == '' && inputs.mpvkit_artifacts_sha256 == '')) && " +
+    "'[\"build-tvos\",\"ios-device\",\"macos-device\",\"tvos-simulator\",\"ios-simulator\"]' || '[\"build-tvos\"]') }}");
+  assert.match(build, /^    name: \$\{\{ matrix\.apple_job \}\}$/m);
+  assert.match(build, /^    timeout-minutes: \$\{\{ matrix\.apple_job == 'build-tvos' && 360 \|\| 240 \}\}$/m);
+  const smoke = step('Smoke-test tvOS launch in a simulator (fail closed)');
+  const ios = step('Gate iOS-simulator link + dSYM (fail closed)');
+  assert.match(smoke, /^        if: strategy\.job-total == 1 \|\| matrix\.apple_job == 'tvos-simulator'$/m);
+  assert.match(ios, /^        if: inputs\.tvos_test_only != true && \(strategy\.job-total == 1 \|\| matrix\.apple_job == 'ios-simulator'\)$/m);
+  for (const gate of [smoke, ios]) assert.match(gate, /^        timeout-minutes: 120$/m);
+  for (const name of ['Build tvOS (Full)', 'Build tvOS (Lite)', 'Save verified native SDK component before unrelated later gates',
+    'Save cargo dependency cache (release tags only)', 'Upload the immutable feed handoff']) {
+    assert.match(step(name), /^        if: .*matrix\.apple_job == 'build-tvos'$/m, name);
+  }
+  for (const name of ['Retain app dSYMs to the private symbols vault (guarded)', 'Upload the immutable app handoff']) {
+    assert.match(step(name), /^        if: .*strategy\.job-total == 1$/m, name);
+  }
+  for (const name of ['Build iOS', 'Build macOS', 'Final-sign macOS before native app acceptance']) {
+    const role = name === 'Build iOS' ? 'ios-device' : 'macos-device';
+    assert(step(name).includes("if: inputs.tvos_test_only != true && (strategy.job-total == 1 || matrix.apple_job == '" + role + "')"));
+  }
+  for (const name of ['Package the IPAs', 'Verify exact native app selection and linked inputs',
+    'Verify packaged Apple Aether linkage', 'Audit bundle symlinks (fail closed)']) {
+    assert.match(step(name), /^        if: .*\(matrix\.apple_job == 'build-tvos' \|\| matrix\.apple_job == 'ios-device' \|\| matrix\.apple_job == 'macos-device'\)$/m, name);
+  }
+  const assembler = workflow.split('  assemble-apple:\n')[1].split('  attach-release:\n')[0];
+  assert.match(assembler, /^    needs: build-tvos\n    if: needs\.build-tvos.outputs\.split == 'true'$/m);
+  assert.match(assembler, /^    permissions:\n      contents: read\n      actions: read$/m);
+  assert.doesNotMatch(assembler, /secrets\.|environment:|: write|always\(\)/);
+  assert.match(assembler, /^        run: python3 -B scripts\/verify_prerelease_build.py assemble-apple$/m);
+  assert.match(assembler, /^          name: VortX-tvOS-ci$/m);
+  assert.match(step('Upload verified Apple part'), /apple-part\/\*/);
+  const attach = workflow.split('  attach-release:\n')[1];
+  assert.match(attach, /^    needs: \[build-tvos\]$/m);
+  assert.match(attach, /^    timeout-minutes: 35$/m);
+});
+
+test('native app acceptance checks exactly the products built on each Apple runner', () => {
+  for (const [role, split, testOnly, expected] of [
+    ['build-tvos', false, true, ['tvos']],
+    ['build-tvos', false, false, ['tvos', 'tvos-lite', 'ios', 'macos']],
+    ['build-tvos', true, false, ['tvos', 'tvos-lite']],
+    ['ios-device', true, false, ['ios']],
+    ['macos-device', true, false, ['macos']],
+  ]) {
+    const run = spawnSync('/bin/bash', ['-c', 'python3() { printf "%s\\n" "$*"; }\n' +
+      script('Verify exact native app selection and linked inputs')], { encoding: 'utf8', env: {
+      NATIVE_PACKAGE_VERIFIER_DIR: '/reviewed verifier', APPLE_JOB: role,
+      VORTX_APPLE_SPLIT: String(split), TVOS_TEST_ONLY: String(testOnly),
+    } });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(run.stdout.trim().split('\n').map(line => line.match(/--receipt out\/native-(.+)\.json$/)?.[1]), expected);
+  }
 });
 
 test('signing precedes first native app acceptance and packaging contains no signing mutation', () => fixture(dir => {
@@ -430,6 +484,7 @@ codesign() { printf 'codesign:%s\\n' "$*"; }
 ${script(signing)}
 python3() { printf 'accept:%s\\n' "$*"; }
 ${script(acceptance)}`], { encoding: 'utf8', cwd: repoRoot, env: { ...process.env, TVOS_TEST_ONLY: 'false', NATIVE_PACKAGE_VERIFIER_DIR: '/reviewed verifier',
+    APPLE_JOB: 'build-tvos', VORTX_APPLE_SPLIT: 'false',
     GITHUB_EVENT_NAME: 'workflow_dispatch', GITHUB_REF: 'refs/heads/main', AETHER_RELEASE_MODE: 'unprotected',
     RELEASE_TAG: '', RECOVERY_SOURCE: '' } });
   assert.equal(result.status, 0, result.stderr);

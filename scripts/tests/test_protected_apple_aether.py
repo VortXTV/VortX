@@ -517,7 +517,7 @@ class TraitGatedPackages(ResolutionCase):
             for key, (name, location, version, revision) in packages.items():
                 with self.subTest(ref=ref, package=name):
                     if key in VERIFIER.TRAIT_GATED:
-                        if ref in (*REFS_782, BETA4, BETA5):
+                        if ref in (*REFS_782, BETA4, BETA5, VERIFIER.TRIAL_REF):
                             self.assertEqual((name, location, version, revision), PINS_782[key])
                         else:
                             self.assertEqual((version, revision), (None, None))
@@ -999,7 +999,7 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertEqual(VERIFIER.CURRENT_PACKAGES, SELECTED_PINS)
         self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_85)
         self.assertEqual(VERIFIER.AETHER_7_82, PINS_782)
-        self.assertEqual([ref for ref, pins in VERIFIER.PACKAGES_BY_REF.items() if pins == SELECTED_PINS], [BETA4, BETA5])
+        self.assertEqual([ref for ref, pins in VERIFIER.PACKAGES_BY_REF.items() if pins == SELECTED_PINS], [BETA4, BETA5, VERIFIER.TRIAL_REF])
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
             with self.subTest(ref=ref):
                 self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in REFS_782)
@@ -1044,7 +1044,7 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertIn('cmp "$package/LICENSES/README.md" app/Resources/licenses/aether-engine/FFmpegBuild-README.md', block)
 
     def test_every_protected_ref_keeps_its_reviewed_map(self):
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), set(PROTECTED_REFS))
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), set(PROTECTED_REFS) | {VERIFIER.TRIAL_REF})
         for ref in HISTORICAL:
             with self.subTest(ref=ref):
                 self.assertIs(VERIFIER.PACKAGES_BY_REF[ref], VERIFIER.AETHER_7_53)
@@ -1095,10 +1095,15 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertEqual(resolve.count('echo "mode=protected" >> "$GITHUB_OUTPUT"'), 1)
         # Protected is reported only after the exact pins resolved and verified.
         self.assertLess(resolve.index('--output "$EVIDENCE/aether-resolved.json"'), resolve.index("mode=protected"))
-        condition = "\n        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'\n"
-        for name in ("Verify packaged Apple Aether linkage", "Upload protected Apple Aether release evidence"):
+        for name, roles in (
+            ("Verify packaged Apple Aether linkage",
+             "(matrix.apple_job == 'build-tvos' || matrix.apple_job == 'ios-device' || matrix.apple_job == 'macos-device')"),
+            ("Upload protected Apple Aether release evidence", "matrix.apple_job == 'build-tvos'"),
+        ):
             with self.subTest(step=name):
                 block = step_block(workflow, name)
+                condition = ("\n        if: github.event_name == 'workflow_dispatch' && "
+                             f"steps.aether_release.outputs.mode == 'protected' && {roles}\n")
                 self.assertTrue(("\n" + block).startswith(condition), block[:200])
                 self.assertNotIn("refs/tags/", block)
         signing = step_block(workflow, "Final-sign macOS before native app acceptance")
@@ -1109,7 +1114,18 @@ class SourceTreeContracts(unittest.TestCase):
         # Same refs as the lists these steps used to carry: recovery dispatches run only from main, so every
         # PACKAGES_BY_REF tag reaches the resolve step, and the map holds exactly the reviewed refs.
         self.assertIn('[ "$GITHUB_REF" = refs/heads/main ]', step_block(workflow, "Validate immutable Beta 1 source recovery"))
-        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), set(PROTECTED_REFS))
+        self.assertEqual(set(VERIFIER.PACKAGES_BY_REF), set(PROTECTED_REFS) | {VERIFIER.TRIAL_REF})
+
+    def test_only_the_full_rehearsal_protects_the_integration_branch(self):
+        self.assertEqual(VERIFIER.TRIAL_REF, "refs/heads/beta-native-engine-integration-20261008")
+        with mock.patch.dict(os.environ, {"GITHUB_REF": VERIFIER.TRIAL_REF, "RELEASE_TAG": "",
+                                         "VORTX_APPLE_SPLIT": "false"}):
+            self.assertEqual(VERIFIER.release_build_mode(), "unprotected")
+            os.environ["VORTX_APPLE_SPLIT"] = "true"
+            self.assertEqual(VERIFIER.release_build_mode(), "protected")
+            os.environ["RELEASE_TAG"] = "v0.5.7"
+            with self.assertRaises(ValueError):
+                VERIFIER.release_build_mode()
 
     def test_every_ref_a_protected_step_lists_is_a_reviewed_package_map_ref(self):
         # The non-Aether protected steps keep their own ref lists. A ref added to one of them and forgotten in

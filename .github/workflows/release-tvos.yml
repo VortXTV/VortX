@@ -183,9 +183,25 @@ jobs:
           NODE
 
   build-tvos:
+    # Each leg independently admits the dispatch and verifies the pinned SDK and Aether.
+    # Keep old dispatches on one runner. The full rehearsal is restricted to the integration branch.
+    name: ${{ matrix.apple_job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        apple_job: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' &&
+              ((github.ref == 'refs/tags/v0.5.8-beta.5' && inputs.prerelease_id != '') ||
+               (github.ref == 'refs/heads/beta-native-engine-integration-20261008' && inputs.prerelease_id == '' &&
+                inputs.native_only == true && inputs.tvos_test_only != true && inputs.apple_only != true &&
+                inputs.publish_release != true && inputs.publish_existing_055 != true && inputs.release_tag == '' &&
+                inputs.recovery_source_commit == '' && inputs.resume_handoff == '' && inputs.release_id == '' &&
+                inputs.altstore_note == '' && inputs.mpvkit_artifacts_url == '' && inputs.mpvkit_artifacts_sha256 == '')) &&
+              '["build-tvos","ios-device","macos-device","tvos-simulator","ios-simulator"]' || '["build-tvos"]') }}
     if: github.event_name != 'release' && inputs.resume_handoff == '' && inputs.publish_existing_055 != true
     outputs:
       source_sha: ${{ env.BUILD_SOURCE_SHA }}
+      split: ${{ env.VORTX_APPLE_SPLIT }}
       apps_id: ${{ steps.apps_handoff.outputs.artifact-id }}
       feed_id: ${{ steps.feed_handoff.outputs.artifact-id }}
     # Environment gate for the token-bearing build job (trust boundary): the `engine-ci` environment
@@ -209,11 +225,11 @@ jobs:
     # out at Xcode 26.6). The image default is Xcode 27.1 with the 27.0 tvOS and macOS SDKs, so the first
     # step after checkout selects the one reviewed Xcode 27.2 (27B52) and its 27.2 SDKs or fails.
     runs-on: xcode-27
-    # A cold build took 218 minutes for 0.5.8 Beta 3. The app sources have grown by a third since and
-    # a new tag starts with no engine cache, so the same steps need close to 300 minutes. A re-run
-    # keeps this limit. 360 minutes is the longest a hosted job may run.
-    timeout-minutes: 360
+    # The cold 27.2 launch check alone took 68m29s after 39 minutes of preparation.
+    timeout-minutes: ${{ matrix.apple_job == 'build-tvos' && 360 || 240 }}
     env:
+      APPLE_JOB: ${{ matrix.apple_job }}
+      VORTX_APPLE_SPLIT: ${{ strategy.job-total > 1 }}
       # Non-dispatch events have no dispatch inputs. The dispatch input is kept for compatibility with the
       # release tooling; an explicit false is rejected before anything is fetched or built.
       VORTX_NATIVE_ONLY: ${{ github.event_name != 'workflow_dispatch' || inputs.native_only }}
@@ -535,7 +551,7 @@ jobs:
           python3 -B -c "import runpy; runpy.run_path('scripts/verify-protected-apple-aether.py')['identity']()"
 
       - name: Verify protected Apple legacy archive recovery
-        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: strategy.job-total > 1 || inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.14-candidate.2' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -642,7 +658,7 @@ jobs:
           echo "tvos_sdk=$TVOS_SDK" >> "$GITHUB_OUTPUT"
 
       - name: Verify protected Apple update checking and presentation
-        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: strategy.job-total > 1 || inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -663,7 +679,7 @@ jobs:
           echo 'Apple update checker and presentation contracts: verified'
 
       - name: Verify protected Apple trailer seek containment
-        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: strategy.job-total > 1 || inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -683,7 +699,7 @@ jobs:
           "$work/preview-seek-tests"
 
       - name: Verify protected Apple short playback history
-        if: inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
+        if: strategy.job-total > 1 || inputs.prerelease_id != '' || github.ref == 'refs/tags/v0.5.6-beta.15-candidate.6' || github.ref == 'refs/tags/v0.5.7' || github.ref == 'refs/tags/v0.5.8-beta.1-candidate.1' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.2' ||
           github.ref == 'refs/tags/v0.5.8-beta.1-candidate.3' ||
           github.ref == 'refs/tags/v0.5.8-beta.2-candidate.1' ||
@@ -850,7 +866,7 @@ jobs:
       # Release tags only (see the header): this holds the engine-prelocalize archives with every
       # engine symbol, and a branch-scoped entry would be restorable by pull requests.
       - name: Save verified native SDK component before unrelated later gates
-        if: startsWith(github.ref, 'refs/tags/') && steps.cache-ffi-xcframework.outputs.cache-hit != 'true'
+        if: startsWith(github.ref, 'refs/tags/') && steps.cache-ffi-xcframework.outputs.cache-hit != 'true' && matrix.apple_job == 'build-tvos'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0, exact existing cache action source
         with:
           path: |
@@ -878,7 +894,7 @@ jobs:
       # The last cargo build of this job is done, so every engine dependency download is present.
       # Release tags only (see the header), under the exact key the restore step computed.
       - name: Save cargo dependency cache (release tags only)
-        if: startsWith(github.ref, 'refs/tags/') && steps.cache-cargo.outputs.cache-hit != 'true'
+        if: startsWith(github.ref, 'refs/tags/') && steps.cache-cargo.outputs.cache-hit != 'true' && matrix.apple_job == 'build-tvos'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0, exact existing cache action source
         with:
           path: |
@@ -985,13 +1001,13 @@ jobs:
       # Separate evidence only. Never add raw logs or generated sources to public
       # artifacts, and never expand the immutable app/feed/release asset lists.
       - name: Retain account backup ABI evidence
-        if: ${{ always() && steps.account_backup_abi.outcome != 'skipped' }}
+        if: ${{ always() && steps.account_backup_abi.outcome != 'skipped' && matrix.apple_job == 'build-tvos' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-account-backup-abi-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/account-backup-abi-evidence/*.json
           if-no-files-found: error
-          retention-days: 14
+          retention-days: ${{ strategy.job-total > 1 && github.ref_type == 'branch' && 1 || 14 }}
       # END protected account backup ABI gates
 
       # The self-built player stack. `app/Vendor/MPVKit-DVFEL/artifacts/` is gitignored and reproducing it
@@ -1059,6 +1075,7 @@ jobs:
           case "$MODE" in
             protected) ;;
             unprotected)
+              test "$VORTX_APPLE_SPLIT" != true
               echo "Not a release build ($GITHUB_REF); protected Aether pins are not resolved"
               echo "mode=unprotected" >> "$GITHUB_OUTPUT"
               exit 0 ;;
@@ -1196,9 +1213,8 @@ jobs:
       # A device Release product cannot be installed into CoreSimulator. Build the same current
       # source as a Release simulator product and require it to remain alive after first launch.
       - name: Smoke-test tvOS launch in a simulator (fail closed)
-        # This cold simulator build compiles the whole app before the launch can run. It took 32 minutes
-        # for 0.5.8 Beta 3 and grows with the app sources.
-        timeout-minutes: 75
+        if: strategy.job-total == 1 || matrix.apple_job == 'tvos-simulator'
+        timeout-minutes: 120
         env:
           # The exact tvOS SDK the toolchain step verified; the simulator runtime must equal it.
           TVOS_SDK: ${{ steps.toolchain.outputs.tvos_sdk }}
@@ -1375,6 +1391,7 @@ jobs:
           echo "launch smoke verified: $BUNDLE_ID process $APP_PID remained alive with no new VortX crash report"
 
       - name: Build tvOS (Full)
+        if: matrix.apple_job == 'build-tvos'
         run: |
           xcodebuild -project app/VortX.xcodeproj -scheme VortXTV \
             ${AETHER_RELEASE_PACKAGES:+-clonedSourcePackagesDirPath} ${AETHER_RELEASE_PACKAGES:+"$AETHER_RELEASE_PACKAGES"} \
@@ -1389,7 +1406,7 @@ jobs:
             SIMKL_CLIENT_SECRET="${{ secrets.SIMKL_CLIENT_SECRET }}" build
 
       - name: Build tvOS (Lite)
-        if: inputs.tvos_test_only != true
+        if: inputs.tvos_test_only != true && matrix.apple_job == 'build-tvos'
         run: |
           xcodebuild -project app/VortX.xcodeproj -scheme VortXTVLite \
             ${AETHER_RELEASE_PACKAGES:+-clonedSourcePackagesDirPath} ${AETHER_RELEASE_PACKAGES:+"$AETHER_RELEASE_PACKAGES"} \
@@ -1404,7 +1421,7 @@ jobs:
             SIMKL_CLIENT_SECRET="${{ secrets.SIMKL_CLIENT_SECRET }}" build
 
       - name: Build iOS
-        if: inputs.tvos_test_only != true
+        if: inputs.tvos_test_only != true && (strategy.job-total == 1 || matrix.apple_job == 'ios-device')
         run: |
           xcodebuild -project app/VortX.xcodeproj -scheme VortXiOSNative \
             ${AETHER_RELEASE_PACKAGES:+-clonedSourcePackagesDirPath} ${AETHER_RELEASE_PACKAGES:+"$AETHER_RELEASE_PACKAGES"} \
@@ -1425,7 +1442,8 @@ jobs:
       # grep DETECTS and fails the build (the opposite of suppressing a warning); nothing is filtered
       # from the log, which is streamed in full via tee.
       - name: Gate iOS-simulator link + dSYM (fail closed)
-        if: inputs.tvos_test_only != true
+        timeout-minutes: 120
+        if: inputs.tvos_test_only != true && (strategy.job-total == 1 || matrix.apple_job == 'ios-simulator')
         run: |
           set -euo pipefail
           LOG="$RUNNER_TEMP/ios-sim-dsym.log"
@@ -1469,7 +1487,7 @@ jobs:
           echo "iOS-simulator link + dSYM gate passed: no newer-minOS, no missing-OSO"
 
       - name: Build macOS
-        if: inputs.tvos_test_only != true
+        if: inputs.tvos_test_only != true && (strategy.job-total == 1 || matrix.apple_job == 'macos-device')
         run: |
           # ARCHS=arm64 (not just destination arch): a macOS Release build otherwise compiles the universal
           # ARCHS_STANDARD (arm64 + x86_64), and the VortxEngine.xcframework macOS slice is arm64-only, so the
@@ -1489,7 +1507,7 @@ jobs:
             SIMKL_CLIENT_SECRET="${{ secrets.SIMKL_CLIENT_SECRET }}" build
 
       - name: Final-sign macOS before native app acceptance
-        if: inputs.tvos_test_only != true
+        if: inputs.tvos_test_only != true && (strategy.job-total == 1 || matrix.apple_job == 'macos-device')
         env:
           # Set only by the resolve step, from the verifier's PACKAGES_BY_REF (release_build_mode).
           AETHER_RELEASE_MODE: ${{ steps.aether_release.outputs.mode }}
@@ -1526,31 +1544,40 @@ jobs:
           fi
 
       - name: Verify exact native app selection and linked inputs
+        if: (matrix.apple_job == 'build-tvos' || matrix.apple_job == 'ios-device' || matrix.apple_job == 'macos-device')
         env:
           TVOS_TEST_ONLY: ${{ inputs.tvos_test_only }}
         run: |
           set -euo pipefail
-          python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
-            --app app/build/ci/Build/Products/Release-appletvos/VortXTV.app --platform tvos \
-            --link-map app/build/ci/Build/Intermediates.noindex/VortX.build/Release-appletvos/VortXTV.build/VortXTV-arm64.map \
-            --receipt out/native-tvos.json
+          if [ "$APPLE_JOB" = build-tvos ]; then
+            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
+              --app app/build/ci/Build/Products/Release-appletvos/VortXTV.app --platform tvos \
+              --link-map app/build/ci/Build/Intermediates.noindex/VortX.build/Release-appletvos/VortXTV.build/VortXTV-arm64.map \
+              --receipt out/native-tvos.json
+            if [ "$TVOS_TEST_ONLY" != true ]; then
+              python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
+                --app app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app --platform tvos \
+                --link-map app/build/ci-lite/Build/Intermediates.noindex/VortX.build/Release-appletvos/VortXTVLite.build/VortXTVLite-arm64.map \
+                --receipt out/native-tvos-lite.json
+            fi
+          fi
           if [ "$TVOS_TEST_ONLY" != true ]; then
-            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
-              --app app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app --platform tvos \
-              --link-map app/build/ci-lite/Build/Intermediates.noindex/VortX.build/Release-appletvos/VortXTVLite.build/VortXTVLite-arm64.map \
-              --receipt out/native-tvos-lite.json
-            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
-              --app app/build/ci-ios/Build/Products/Release-iphoneos/VortXiOSNative.app --platform ios \
-              --link-map app/build/ci-ios/Build/Intermediates.noindex/VortX.build/Release-iphoneos/VortXiOSNative.build/VortXiOSNative-arm64.map \
-              --receipt out/native-ios.json
-            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
-              --app app/build/ci-mac/Build/Products/Release/VortX.app --platform macos \
-              --link-map app/build/ci-mac/Build/Intermediates.noindex/VortX.build/Release/VortXMac.build/VortX-arm64.map \
-              --receipt out/native-macos.json
+            if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = ios-device ]; then
+              python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
+                --app app/build/ci-ios/Build/Products/Release-iphoneos/VortXiOSNative.app --platform ios \
+                --link-map app/build/ci-ios/Build/Intermediates.noindex/VortX.build/Release-iphoneos/VortXiOSNative.build/VortXiOSNative-arm64.map \
+                --receipt out/native-ios.json
+            fi
+            if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = macos-device ]; then
+              python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify --manifest out/native-build-inputs.json \
+                --app app/build/ci-mac/Build/Products/Release/VortX.app --platform macos \
+                --link-map app/build/ci-mac/Build/Intermediates.noindex/VortX.build/Release/VortXMac.build/VortX-arm64.map \
+                --receipt out/native-macos.json
+            fi
           fi
 
       - name: Verify packaged Apple Aether linkage
-        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'
+        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected' && (matrix.apple_job == 'build-tvos' || matrix.apple_job == 'ios-device' || matrix.apple_job == 'macos-device')
         run: |
           set -euo pipefail
           check_app() {
@@ -1561,12 +1588,19 @@ jobs:
               --key "$key" --app "$derived/Build/Products/$app" --derived "$derived" \
               --native-receipt "out/native-$key.json" --output "$AETHER_RELEASE_EVIDENCE/aether-$key.json" "$@"
           }
-          check_app tvos app/build/ci Release-appletvos/VortXTV.app
-          check_app tvos-lite app/build/ci-lite Release-appletvos/VortXTVLite.app
-          check_app ios app/build/ci-ios Release-iphoneos/VortXiOSNative.app
-          check_app macos app/build/ci-mac Release/VortX.app --macos-signing-proof "$AETHER_MACOS_SIGNING_PROOF"
+          if [ "$APPLE_JOB" = build-tvos ]; then
+            check_app tvos app/build/ci Release-appletvos/VortXTV.app
+            check_app tvos-lite app/build/ci-lite Release-appletvos/VortXTVLite.app
+          fi
+          if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = ios-device ]; then
+            check_app ios app/build/ci-ios Release-iphoneos/VortXiOSNative.app
+          fi
+          if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = macos-device ]; then
+            check_app macos app/build/ci-mac Release/VortX.app --macos-signing-proof "$AETHER_MACOS_SIGNING_PROOF"
+          fi
 
       - name: Verify tvOS device artifact metadata (fail closed)
+        if: matrix.apple_job == 'build-tvos'
         env:
           TVOS_TEST_ONLY: ${{ inputs.tvos_test_only }}
         run: |
@@ -1722,18 +1756,27 @@ jobs:
       # escapes its bundle (the shipped `fonts/fonts -> /Users/daksh/...` link was all three on CI),
       # while allowing the legitimate RELATIVE framework symlinks that VortXMac's bundle contains.
       - name: Audit bundle symlinks (fail closed)
+        if: (matrix.apple_job == 'build-tvos' || matrix.apple_job == 'ios-device' || matrix.apple_job == 'macos-device')
         env:
           TVOS_TEST_ONLY: ${{ inputs.tvos_test_only }}
         run: |
-          if [ "$TVOS_TEST_ONLY" = "true" ]; then
-            bash scripts/audit-bundle-symlinks.sh "app/build/ci/Build/Products/Release-appletvos/VortXTV.app"
-          else
-            bash scripts/audit-bundle-symlinks.sh \
-              "app/build/ci/Build/Products/Release-appletvos/VortXTV.app" \
-              "app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app" \
-              "app/build/ci-ios/Build/Products/Release-iphoneos/VortXiOSNative.app" \
-              "app/build/ci-mac/Build/Products/Release/VortX.app"
+          set -euo pipefail
+          apps=()
+          if [ "$APPLE_JOB" = build-tvos ]; then
+            apps+=("app/build/ci/Build/Products/Release-appletvos/VortXTV.app")
+            if [ "$TVOS_TEST_ONLY" != true ]; then
+              apps+=("app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app")
+            fi
           fi
+          if [ "$TVOS_TEST_ONLY" != true ]; then
+            if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = ios-device ]; then
+              apps+=("app/build/ci-ios/Build/Products/Release-iphoneos/VortXiOSNative.app")
+            fi
+            if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = macos-device ]; then
+              apps+=("app/build/ci-mac/Build/Products/Release/VortX.app")
+            fi
+          fi
+          bash scripts/audit-bundle-symlinks.sh "${apps[@]}"
 
       # Private-symbols RETENTION. Keep the five shipped app dSYMs for later crash symbolication in a
       # PRIVATE symbols vault, keyed by the exact release tag + built commit. Must run BEFORE "Package
@@ -1742,7 +1785,7 @@ jobs:
       # repo. GUARDED: with no SYMBOL_VAULT_TOKEN (provisioned separately) or no release tag to key by,
       # the step SKIPS cleanly (exit 0) and changes nothing, so it is a no-op on ordinary pushes today.
       - name: Retain app dSYMs to the private symbols vault (guarded)
-        if: inputs.tvos_test_only != true
+        if: inputs.tvos_test_only != true && strategy.job-total == 1
         env:
           # Distinct from GITHUB_TOKEN and ENGINE_REPO_TOKEN: a narrowly scoped token for the symbols
           # vault only. Absent today (provisioned separately), which makes the step skip.
@@ -1807,7 +1850,7 @@ jobs:
           echo "private dSYM retention complete: $VAULT $VAULT_TAG"
 
       - name: Package Full tvOS test IPA
-        if: inputs.tvos_test_only == true
+        if: inputs.tvos_test_only == true && matrix.apple_job == 'build-tvos'
         run: |
           set -euo pipefail
           mkdir -p out/full/Payload
@@ -1819,19 +1862,30 @@ jobs:
           shasum -a 256 out/VortX-tvOS-ci.ipa | tee out/SHA256SUMS-ci.txt
 
       - name: Package the IPAs
-        if: inputs.tvos_test_only != true
+        if: inputs.tvos_test_only != true && (matrix.apple_job == 'build-tvos' || matrix.apple_job == 'ios-device' || matrix.apple_job == 'macos-device')
         run: |
           set -euo pipefail
-          mkdir -p out/full/Payload out/lite/Payload out/ios/Payload
-          mv app/build/ci/Build/Products/Release-appletvos/VortXTV.app out/full/Payload/
-          mv app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app out/lite/Payload/
-          mv app/build/ci-ios/Build/Products/Release-iphoneos/VortXiOSNative.app out/ios/Payload/
-          (cd out/full && zip -qry ../VortX-tvOS-ci.ipa Payload)
-          (cd out/lite && zip -qry ../VortX-tvOS-lite-ci.ipa Payload)
-          (cd out/ios && zip -qry ../VortX-iOS-ci.ipa Payload)
-          unzip -tqq out/VortX-tvOS-ci.ipa
-          unzip -tqq out/VortX-tvOS-lite-ci.ipa
-          unzip -tqq out/VortX-iOS-ci.ipa
+          if [ "$APPLE_JOB" = build-tvos ]; then
+            mkdir -p out/full/Payload out/lite/Payload
+            mv app/build/ci/Build/Products/Release-appletvos/VortXTV.app out/full/Payload/
+            mv app/build/ci-lite/Build/Products/Release-appletvos/VortXTVLite.app out/lite/Payload/
+            (cd out/full && zip -qry ../VortX-tvOS-ci.ipa Payload)
+            (cd out/lite && zip -qry ../VortX-tvOS-lite-ci.ipa Payload)
+            unzip -tqq out/VortX-tvOS-ci.ipa
+            unzip -tqq out/VortX-tvOS-lite-ci.ipa
+            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-tvos.json \
+              --artifact out/VortX-tvOS-ci.ipa --platform tvos --receipt out/native-package-tvos.json
+            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-tvos-lite.json \
+              --artifact out/VortX-tvOS-lite-ci.ipa --platform tvos --receipt out/native-package-tvos-lite.json
+          fi
+          if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = ios-device ]; then
+            mkdir -p out/ios/Payload
+            mv app/build/ci-ios/Build/Products/Release-iphoneos/VortXiOSNative.app out/ios/Payload/
+            (cd out/ios && zip -qry ../VortX-iOS-ci.ipa Payload)
+            unzip -tqq out/VortX-iOS-ci.ipa
+            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-ios.json \
+              --artifact out/VortX-iOS-ci.ipa --platform ios --receipt out/native-package-ios.json
+          fi
           # Reclaim disk before building the .dmg: the IPAs are zipped now, so the tvOS/iOS build
           # trees and the unzipped payloads are dead weight, and the macos-26 runner disk is
           # tight (four MPVKit-GPL builds). Without this, `hdiutil create` failed with
@@ -1844,45 +1898,72 @@ jobs:
           rm -f /tmp/mpvkit.zip
           rm -rf app/Vendor/MPVKit-DVFEL/artifacts
           df -h / | tail -1
-          # Package the already signed and accepted Mac app without mutating it.
-          MAC_APP="app/build/ci-mac/Build/Products/Release/VortX.app"
-          codesign --verify --deep --strict "$MAC_APP"
-          DMG_STAGE="$(mktemp -d)"
-          mv "$MAC_APP" "$DMG_STAGE/"
-          ln -s /Applications "$DMG_STAGE/Applications"
-          bash scripts/package-macos-dmg.sh "$DMG_STAGE" out/VortX-macOS-ci.dmg
-          python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-tvos.json \
-            --artifact out/VortX-tvOS-ci.ipa --platform tvos --receipt out/native-package-tvos.json
-          python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-tvos-lite.json \
-            --artifact out/VortX-tvOS-lite-ci.ipa --platform tvos --receipt out/native-package-tvos-lite.json
-          python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-ios.json \
-            --artifact out/VortX-iOS-ci.ipa --platform ios --receipt out/native-package-ios.json
-          python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-macos.json \
-            --artifact out/VortX-macOS-ci.dmg --platform macos --receipt out/native-package-macos.json
-          shasum -a 256 out/VortX-tvOS-ci.ipa out/VortX-tvOS-lite-ci.ipa out/VortX-iOS-ci.ipa out/VortX-macOS-ci.dmg | tee out/SHA256SUMS-ci.txt
+          if [ "$VORTX_APPLE_SPLIT" != true ] || [ "$APPLE_JOB" = macos-device ]; then
+            # Package the already signed and accepted Mac app without mutating it.
+            MAC_APP="app/build/ci-mac/Build/Products/Release/VortX.app"
+            codesign --verify --deep --strict "$MAC_APP"
+            DMG_STAGE="$(mktemp -d)"
+            mv "$MAC_APP" "$DMG_STAGE/"
+            ln -s /Applications "$DMG_STAGE/Applications"
+            bash scripts/package-macos-dmg.sh "$DMG_STAGE" out/VortX-macOS-ci.dmg
+            python3 "$NATIVE_PACKAGE_VERIFIER_DIR"/verify-native-apple-package.py verify-archive --app-receipt out/native-macos.json \
+              --artifact out/VortX-macOS-ci.dmg --platform macos --receipt out/native-package-macos.json
+          fi
+          if [ "$VORTX_APPLE_SPLIT" != true ]; then
+            shasum -a 256 out/VortX-tvOS-ci.ipa out/VortX-tvOS-lite-ci.ipa out/VortX-iOS-ci.ipa out/VortX-macOS-ci.dmg | tee out/SHA256SUMS-ci.txt
+          fi
           if [ -n "${AETHER_RELEASE_PACKAGES:-}" ]; then
             shopt -s dotglob nullglob
             entries=("$AETHER_RELEASE_EVIDENCE"/*)
-            [ "${#entries[@]}" -eq 7 ] || { echo "::error::unexpected Apple Aether evidence roster"; exit 1; }
-            for key in resolved tvos-simulator ios-simulator tvos tvos-lite ios macos; do
+            keys=(resolved tvos-simulator ios-simulator tvos tvos-lite ios macos)
+            if [ "$VORTX_APPLE_SPLIT" = true ]; then
+              case "$APPLE_JOB" in
+                build-tvos) keys=(resolved tvos tvos-lite) ;;
+                ios-device) keys=(resolved ios) ;;
+                macos-device) keys=(resolved macos) ;;
+                *) exit 1 ;;
+              esac
+            fi
+            [ "${#entries[@]}" -eq "${#keys[@]}" ] || { echo "::error::unexpected Apple Aether evidence roster"; exit 1; }
+            for key in "${keys[@]}"; do
               entry="$AETHER_RELEASE_EVIDENCE/aether-$key.json"
               [ -f "$entry" ] && [ ! -L "$entry" ] && [ -s "$entry" ] || { echo "::error::missing or invalid Apple Aether evidence $key"; exit 1; }
             done
           fi
 
       - name: Upload protected Apple Aether release evidence
-        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected'
+        if: github.event_name == 'workflow_dispatch' && steps.aether_release.outputs.mode == 'protected' && matrix.apple_job == 'build-tvos'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-Apple-Aether-release-evidence
           path: ${{ env.AETHER_RELEASE_EVIDENCE }}/aether-*.json
           if-no-files-found: error
+          retention-days: ${{ strategy.job-total > 1 && github.ref_type == 'branch' && 1 || 0 }}
+
+      # Never point the upload at a build tree. Only boxed apps and the reviewed JSON records are allowed.
+      - name: Collect verified Apple part
+        if: strategy.job-total > 1
+        env:
+          MODE: ${{ steps.aether_release.outputs.mode }}
+        run: |
+          set -euo pipefail
+          test "$MODE" = protected
+          python3 -B scripts/verify_prerelease_build.py collect-apple
+
+      - name: Upload verified Apple part
+        if: strategy.job-total > 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VortX-Apple-${{ matrix.apple_job }}-part-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/apple-part/*
+          if-no-files-found: error
+          retention-days: ${{ github.ref_type == 'branch' && 1 || 14 }}
 
       # Build the feed from the exact immutable tag checkout while this job still has read-only
       # authority. The later release-write job receives only these bytes and never executes a
       # repository script or checks out a mutable branch with contents:write.
       - name: Build the content-addressed release feed artifact
-        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && (github.ref == format('refs/tags/{0}', inputs.release_tag) || steps.recovery.conclusion == 'success')
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && (github.ref == format('refs/tags/{0}', inputs.release_tag) || steps.recovery.conclusion == 'success') && matrix.apple_job == 'build-tvos'
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
           ALTSTORE_NOTE: ${{ inputs.altstore_note }}
@@ -1936,7 +2017,7 @@ jobs:
 
       - name: Upload the immutable app handoff
         id: apps_handoff
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && strategy.job-total == 1
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-tvOS-ci
@@ -1955,11 +2036,38 @@ jobs:
 
       - name: Upload the immutable feed handoff
         id: feed_handoff
-        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && matrix.apple_job == 'build-tvos'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: VortX-release-feed
           path: feed-artifact
+  # Never hand a partial set to the prerelease verifier. No engine access, feed or release permissions.
+  assemble-apple:
+    needs: build-tvos
+    if: needs.build-tvos.outputs.split == 'true'
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify and assemble Apple parts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE_ID: ${{ inputs.prerelease_id }}
+        run: python3 -B scripts/verify_prerelease_build.py assemble-apple
+      - name: Upload the verified Apple set
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VortX-tvOS-ci
+          path: ${{ runner.temp }}/assembled-apple/*
+          if-no-files-found: error
+          retention-days: ${{ github.ref_type == 'branch' && 1 || 14 }}
+
   # The release write lane is draft-only until every trusted local byte and the staged edge receipt
   # pass. It is keyed by release tag so independent cuts cannot cancel one another's pending work.
   # It never checks out a branch or executes a repository script with contents:write.

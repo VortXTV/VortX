@@ -155,7 +155,7 @@ const build = source.match(/^  build-tvos:\n([\s\S]*?)^  attach-release:/m)?.[1]
 assert.ok(build, 'build job must remain distinct from the release-write job');
 const expression = build.match(/^      VORTX_NATIVE_ONLY: \$\{\{ (.+) \}\}$/m)?.[1];
 assert.ok(expression, 'build job must define its single compatibility selector');
-assert.equal((build.match(/inputs\.native_only/g) ?? []).length, 1,
+assert.equal((build.split('    runs-on: xcode-27')[1].match(/inputs\.native_only/g) ?? []).length, 1,
   'build consumers must not route independently from absent push inputs');
 const evaluate = new Function('github', 'inputs', 'return (' + expression + ');');
 const step = (name) => {
@@ -171,10 +171,9 @@ const run = (block) => {
 };
 assert.equal((build.match(/^          NATIVE_ONLY:/gm) ?? []).length, 0,
   'removed engine selector must not gate a native shell or package proof');
-for (const name of ['Capture exact native SDK and player inputs before app compilation',
-  'Verify exact native app selection and linked inputs']) {
-  assert.equal(step(name).match(/^        if: (.+)$/m), null, name + ': proof must be unconditional');
-}
+assert.doesNotMatch(step('Capture exact native SDK and player inputs before app compilation'), /^        if:/m);
+assert.match(step('Verify exact native app selection and linked inputs'),
+  /^        if: \(matrix\.apple_job == 'build-tvos' \|\| matrix\.apple_job == 'ios-device' \|\| matrix\.apple_job == 'macos-device'\)$/m, 'must always verify on the runner that built the devices');
 for (const name of ['Generate the Xcode project', 'Smoke-test tvOS launch in a simulator (fail closed)',
   'Gate iOS-simulator link + dSYM (fail closed)', 'Package Full tvOS test IPA', 'Package the IPAs']) {
   assert(!/\$NATIVE_ONLY|\$VORTX_NATIVE_ONLY/.test(run(step(name))),
@@ -1191,7 +1190,7 @@ for (const asset of ['VortX-tvOS-ci.ipa', 'VortX-tvOS-lite-ci.ipa', 'VortX-iOS-c
 }
 const inputCleanup = publicPackaging.indexOf('rm -rf app/Vendor/MPVKit-DVFEL/artifacts');
 const signCheck = publicPackaging.indexOf('codesign --verify --deep --strict "$MAC_APP"');
-const dmg = publicPackaging.indexOf('\n          bash scripts/package-macos-dmg.sh');
+const dmg = publicPackaging.search(/^ +bash scripts\/package-macos-dmg\.sh /m);
 assert(payloadCleanup < inputCleanup && inputCleanup < signCheck && signCheck < dmg);
 assert(!publicPackaging.includes('rm -rf app/build/ci-mac'));
 const packager = fs.readFileSync(require('node:path').join(require('node:path').dirname(process.argv[2]), '../../scripts/package-macos-dmg.sh'), 'utf8');

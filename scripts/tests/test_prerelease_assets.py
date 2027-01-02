@@ -48,8 +48,8 @@ def plan(lane="apple"):
                       for name in assets.packages(TAG, lane)}}
 
 
-def hosted_steps(lane):
-    required, skipped = verify.required_steps(lane)
+def hosted_steps(lane, role=None):
+    required, skipped = verify.apple_steps(role) if role else verify.required_steps(lane)
     text = (ROOT / assets.WORKFLOWS[lane]).read_text()
     stamp = "2026-12-15T01:11:00Z"
     return [{"name": name, "conclusion": "skipped" if name in skipped else "success", "status": "completed",
@@ -308,12 +308,13 @@ class Frameworks(unittest.TestCase):
             verify.apple_build_log(steps, log, TAG)
             history = ["Portable watch history round trips, escaping, limits, owner-free export and merge fields passed",
                        "PASS history import is scoped, repeatable, preserves newer progress and survives reopening"]
-            for tag in (BETA4, LATEST):
+            tv_steps = {step["name"]: step for step in hosted_steps("apple", verify.DEVICE)}
+            for tag, sequence in ((BETA4, steps), (LATEST, tv_steps)):
                 with self.subTest(tag=tag), self.assertRaises(ValueError):
-                    verify.apple_build_log(steps, log, tag)
+                    verify.apple_build_log(sequence, log, tag)
             log.write_text(valid + "".join("2026-12-15T01:11:00Z " + m + "\n" for m in history))
-            for tag in (BETA4, LATEST):
-                verify.apple_build_log(steps, log, tag)
+            verify.apple_build_log(steps, log, BETA4)
+            verify.apple_build_log(tv_steps, log, LATEST)
             for marker in markers[-2:]:
                 for replacement in ["", marker.replace("30", "0").replace(": OK", ": FAILED"), marker + "\n2026-12-15T01:11:00Z " + marker]:
                     log.write_text(valid.replace(marker, replacement))
@@ -601,6 +602,158 @@ class Workflow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify.job_steps([job, {"name": "attach-release", "conclusion": "success"}], plan(lane))
 
+
+    def test_current_apple_build_binds_five_producers_and_assembler_to_one_attempt(self):
+        candidate = {**plan(), "tag": LATEST, "attempt": 1, "build": "314"}
+        jobs = []
+        for number, role in enumerate(("build-tvos", "ios-device", "macos-device",
+                                       "tvos-simulator", "ios-simulator", "assemble-apple"), start=1):
+            required, skipped = verify.apple_steps(role)
+            self.assertFalse(set(required) & set(skipped))
+            steps = [{"name": name, "status": "completed", "conclusion": "success"} for name in required]
+            steps += [{"name": name, "status": "completed", "conclusion": "skipped"} for name in skipped]
+            jobs.append({"id": number, "name": role, "run_id": 812, "run_attempt": 1, "head_sha": SOURCE,
+                         "status": "completed", "conclusion": "success", "steps": steps})
+        primary, _ = verify.job_steps(list(reversed(jobs)), candidate)
+        self.assertEqual(primary, jobs[0])
+        for i, job in enumerate(jobs):
+            others = jobs[:i] + jobs[i+1:]
+            for invalid in (others, [*jobs, job], [*jobs, {**job, "conclusion": "skipped"}],
+                            [*jobs, {**job, "name": "unexpected"}]):
+                with self.assertRaises(ValueError):
+                    verify.job_steps(invalid, candidate)
+            for change in ({"run_attempt": 2}, {"run_id": 813}, {"head_sha": "3" * 40}, {"status": "queued"},
+                           {"id": others[0]["id"]}, {"conclusion": "failure"}, {"conclusion": "skipped"},
+                           {"steps": jobs[(i + 1) % len(jobs)]["steps"]}):
+                with self.assertRaises(ValueError):
+                    verify.job_steps([*others, {**job, **change}], candidate)
+            for step in job["steps"]:
+                rest = [s for s in job["steps"] if s is not step]
+                other = "success" if step["conclusion"] == "skipped" else "skipped"
+                for changed in (rest, [*rest, step, step], [*rest, {**step, "conclusion": other}]):
+                    with self.subTest(role=job["name"], step=step["name"]), self.assertRaises(ValueError):
+                        verify.job_steps([*others, {**job, "steps": changed}], candidate)
+
+        assembling = [*jobs[:-1], {**jobs[-1], "status": "in_progress", "conclusion": None, "steps": []}]
+        _, results = verify.job_steps(assembling, candidate, assembling=True)
+        self.assertEqual(set(results), set(verify.PARTS))
+        for invalid in (assembling, [*assembling, jobs[-1]]):
+            with self.assertRaises(ValueError):
+                verify.job_steps(invalid, candidate)
+        with self.assertRaises(ValueError):
+            verify.job_steps(assembling[:-1], candidate, assembling=True)
+        trial = {**candidate, "trial": True}
+        with self.assertRaises(ValueError):
+            verify.job_steps(assembling, trial, assembling=True)
+        for job in assembling[:-1]:
+            next(step for step in job["steps"] if step["name"] == verify.ADMIT)["conclusion"] = "skipped"
+        verify.job_steps(assembling, trial, assembling=True)
+        with self.assertRaises(ValueError):
+            verify.job_steps(assembling, candidate, assembling=True)
+
+    def test_current_apple_set_includes_six_link_records_and_only_the_four_boxed_apps(self):
+        root = Path("apple-parts")
+        parts = verify.apple_part_index(root)
+        self.assertEqual(set(parts) | {"SHA256SUMS-ci.txt"}, verify.direct.file_matrix(LATEST, assets.version(LATEST))[1])
+        self.assertEqual(len(parts), 17)
+        for role, keys in verify.PARTS.items():
+            for key in keys:
+                self.assertEqual(parts[f"native-{key}.json"], root / role / f"native-{key}.json")
+            names = verify.apple_part_names(role)
+            if role in verify.SIMULATORS:
+                self.assertEqual(names, {"native-build-inputs.json", "aether-resolved.json",
+                                         f"native-{role}.json", f"aether-{role}.json"})
+            self.assertFalse(any(name.endswith((".app", ".dSYM", ".a", ".h")) for name in names))
+        self.assertEqual(parts["VortX-iOS-ci.ipa"].parent.name, "ios-device")
+        self.assertEqual(parts["VortX-macOS-ci.dmg"].parent.name, "macos-device")
+
+    def test_collect_apple_rejects_link_and_unexpected_evidence_and_ignores_rest_of_build_tree(self):
+        role = "ios-simulator"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            aether, out = root / "aether", root / "out"
+            aether.mkdir()
+            out.mkdir()
+            for name in verify.apple_part_names(role):
+                ((aether if name.startswith("aether-") else out) / name).write_text("{}")
+            (out / "symbols.dSYM").write_text("private")
+            verify.collect_apple(role, out, aether, root / "ok")
+            self.assertEqual({path.name for path in (root / "ok").iterdir()}, verify.apple_part_names(role))
+            extra = aether / "extra.json"
+            extra.write_text("{}")
+            with self.assertRaises(ValueError):
+                verify.collect_apple(role, out, aether, root / "extra")
+            extra.unlink()
+            receipt = out / "native-ios-simulator.json"
+            receipt.unlink()
+            receipt.symlink_to(out / "native-build-inputs.json")
+            with self.assertRaises(ValueError):
+                verify.collect_apple(role, out, aether, root / "link")
+
+    def test_apple_assembler_and_every_original_part_require_their_own_upload_log(self):
+        candidate = {**plan(), "tag": LATEST, "build": "314"}
+        workflow, _, handoff, _, _ = verify.direct.LANES["apple"]
+        jobs, downloads = [], {}
+        responses = {f"actions/workflows/{workflow}": {"id": 31, "path": assets.WORKFLOWS["apple"]}}
+        markers = {
+            "macos-device": "Protected Mac Aether link output sealed across final signing",
+            "tvos-simulator": "launch smoke verified: com.stremiox.tv process 123 remained alive with no new VortX crash report",
+            "ios-simulator": "iOS-simulator link + dSYM gate passed: no newer-minOS, no missing-OSO",
+        }
+        for number, role in enumerate((*verify.PARTS, verify.ASSEMBLER), start=1):
+            steps = hosted_steps("apple", role)
+            stamp = steps[-1]["started_at"]
+            jobs.append({"id": number, "name": role, "status": "completed", "conclusion": "success", "run_id": 812,
+                         "run_attempt": 2, "head_sha": SOURCE, "steps": steps})
+            if role == verify.ASSEMBLER:
+                name = handoff
+                members = verify.direct.file_matrix(LATEST, assets.version(LATEST))[1]
+                messages = []
+            else:
+                name = f"VortX-Apple-{role}-part-812-2"
+                members = verify.apple_part_names(role)
+                messages = [verify.admission_marker(candidate)]
+                if role in markers:
+                    messages.append(markers[role])
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w") as zipped:
+                for member in members:
+                    zipped.writestr(member, member)
+            body = output.getvalue()
+            sha = hashlib.sha256(body).hexdigest()
+            aid = 100 + number
+            artifact = {"name": name, "id": aid, "expired": False, "digest": "sha256:" + sha,
+                        "size_in_bytes": len(body), "created_at": stamp, "workflow_run": {
+                            "id": 812, "head_branch": LATEST, "head_sha": SOURCE, "repository_id": 111, "head_repository_id": 111}}
+            responses[f"actions/runs/812/artifacts?name={name}&per_page=100"] = {"total_count": 1, "artifacts": [artifact]}
+            responses[f"actions/artifacts/{aid}"] = artifact
+            downloads[f"actions/artifacts/{aid}/zip"] = body
+            messages += [f"SHA256 digest of uploaded artifact is {sha}",
+                         f"Artifact {name} successfully finalized. Artifact ID {aid}",
+                         f"Artifact {name} has been successfully uploaded! Final size is {len(body)} bytes. Artifact ID is {aid}"]
+            downloads[f"actions/jobs/{number}/logs"] = "".join(f"{stamp} {line}\n" for line in messages).encode()
+        responses["actions/runs/812/attempts/2/jobs?per_page=100"] = {"total_count": len(jobs), "jobs": jobs}
+
+        def check():
+            with tempfile.TemporaryDirectory() as tmp, patch.object(assets, "api", responses.__getitem__), \
+                    patch.object(verify.direct, "api_download", lambda key, path, limit: path.write_bytes(downloads[key])):
+                result = candidate.copy()
+                steps, log = verify.authenticate(run("apple", head_branch=LATEST), result, Path(tmp))
+                self.assertEqual(result["artifact"], 106)
+                self.assertEqual(log.name, "build-tvos.log")
+                self.assertIn(verify.direct.BETA12_APPLE_EVIDENCE, steps)
+                self.assertEqual(len(list((Path(tmp) / "apple").iterdir())), 18)
+        check()
+        for job in jobs:
+            key = f"actions/jobs/{job['id']}/logs"
+            for needle in [b"SHA256 digest", markers.get(job["name"], "Artifact ID").encode()]:
+                with self.subTest(role=job["name"], needle=needle), \
+                        patch.dict(downloads, {key: downloads[key].replace(needle, b"absent")}), self.assertRaises(ValueError):
+                    check()
+            pointer = responses[f"actions/artifacts/{job['id'] + 100}"]["workflow_run"]
+            for field, bad in (("head_branch", "main"), ("head_sha", "0" * 40), ("id", 811), ("head_repository_id", 110)):
+                with self.subTest(role=job["name"], field=field), patch.dict(pointer, {field: bad}), self.assertRaises(ValueError):
+                    check()
 
     def test_actual_apple_dispatch_and_aether_receipt_keep_opt_in_separate(self):
         workflow = (ROOT / assets.WORKFLOWS["apple"]).read_text()

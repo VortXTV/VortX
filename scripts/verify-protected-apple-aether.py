@@ -66,6 +66,7 @@ CURRENT_PACKAGES = AETHER_7_85
 BETA3_REF = "refs/tags/v0.5.8-beta.3"
 BETA4_REF = "refs/tags/v0.5.8-beta.4"
 BETA5_REF = "refs/tags/v0.5.8-beta.5"
+TRIAL_REF = "refs/heads/beta-native-engine-integration-20261008"
 BETA3_RECOVERY = BETA3_REF + "-candidate.1"
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
@@ -87,6 +88,7 @@ PACKAGES_BY_REF = {
     BETA3_REF: AETHER_7_82,
     BETA4_REF: AETHER_7_85,
     BETA5_REF: AETHER_7_85,
+    TRIAL_REF: AETHER_7_85,
     BETA3_RECOVERY: AETHER_7_82,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
@@ -194,6 +196,9 @@ def release_build_mode():
     """
     ref = os.environ["GITHUB_REF"]
     release_tag = checked_release_tag(ref)
+    if ref == TRIAL_REF:
+        require(not release_tag, "a rehearsal cannot be a release dispatch")
+        return "protected" if os.environ.get("VORTX_APPLE_SPLIT") == "true" else "unprotected"
     if not release_tag and not RELEASE_REF.fullmatch(ref):
         return "unprotected"
     require(ref in PACKAGES_BY_REF,

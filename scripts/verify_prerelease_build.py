@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -203,47 +204,189 @@ def required_steps(lane):
     return (ADMIT, *(name for name in required if name != "Verify protected Beta 2 artifact-only dispatch")), skipped
 
 
-def job_steps(jobs, plan):
-    required, skipped = required_steps(plan["lane"])
-    selected = [job for job in jobs if job["name"] == direct.LANES[plan["lane"]][1]]
-    require(len(selected) == 1 and all(job is selected[0] or job["conclusion"] == "skipped" for job in jobs),
-            "unexpected platform job or coordinator ran")
-    job = selected[0]
-    require(job["status"] == "completed" and job["conclusion"] == "success" and job["head_sha"] == plan["source"] and
-            job["run_id"] == plan["run"] and job["run_attempt"] == plan["attempt"], "wrong platform job attempt")
-    steps = {}
-    for name in (*required, *skipped):
-        rows = [step for step in job["steps"] if step["name"] == name]
-        expected = "skipped" if name in skipped else "success"
-        require(len(rows) == 1 and rows[0]["status"] == "completed" and rows[0]["conclusion"] == expected,
-                f"expected {expected} for {name}")
-        steps[name] = rows[0]
-    return job, steps
+SIMULATORS = {
+    "tvos-simulator": "Smoke-test tvOS launch in a simulator (fail closed)",
+    "ios-simulator": "Gate iOS-simulator link + dSYM (fail closed)",
+}
+DEVICE = direct.LANES["apple"][1]
+PARTS = {DEVICE: ("tvos", "tvos-lite"), "ios-device": ("ios",), "macos-device": ("macos",),
+         **{role: (role,) for role in SIMULATORS}}
+ASSEMBLER = "assemble-apple"
+ASSEMBLE = "Verify and assemble Apple parts"
+FINAL_UPLOAD = "Upload the verified Apple set"
+COLLECT = "Collect verified Apple part"
+PART_UPLOAD = "Upload verified Apple part"
+TRIAL = "refs/heads/beta-native-engine-integration-20261008"
+SIGN = "Final-sign macOS before native app acceptance"
+ACCEPT = "Verify exact native app selection and linked inputs"
+AUDIT = "Audit bundle symlinks (fail closed)"
+PACKAGE = "Package the IPAs"
+APPLE_CHECKS = {
+    DEVICE: ("Build tvOS (Full)", "Build tvOS (Lite)", ACCEPT, direct.BETA12_AETHER_VERIFY,
+             "Verify tvOS device artifact metadata (fail closed)", AUDIT, PACKAGE, direct.BETA12_AETHER_EVIDENCE),
+    "ios-device": ("Build iOS", ACCEPT, direct.BETA12_AETHER_VERIFY, AUDIT, PACKAGE),
+    "macos-device": ("Build macOS", SIGN, ACCEPT, direct.BETA12_AETHER_VERIFY, AUDIT, PACKAGE),
+    **{role: (step,) for role, step in SIMULATORS.items()},
+}
 
 
-def authenticate(run, plan, work):
-    lane, source, tag = plan["lane"], plan["source"], plan["tag"]
-    workflow, _, artifact_name, _, upload = direct.LANES[lane]
-    meta = assets.api(f"actions/workflows/{workflow}")
-    require(meta["path"] == assets.WORKFLOWS[lane] and meta["id"] == plan["workflow_id"], "workflow identity changed")
-    jobs = assets.api(f"actions/runs/{plan['run']}/attempts/{plan['attempt']}/jobs?per_page=100")
-    require(jobs["total_count"] == len(jobs["jobs"]), "missing platform jobs")
-    job, steps = job_steps(jobs["jobs"], plan)
-    rows = assets.api(f"actions/runs/{plan['run']}/artifacts?name={artifact_name}&per_page=100")
+def split_apple(plan):
+    return plan["lane"] == "apple" and plan["tag"] == CURRENT
+
+
+def apple_steps(role, trial=False):
+    if role == ASSEMBLER:
+        return (ASSEMBLE, FINAL_UPLOAD), ()
+    required, skipped = required_steps("apple")
+    separate = {name for steps in APPLE_CHECKS.values() for name in steps}
+    omitted = separate.difference(APPLE_CHECKS[role]) | {"Upload the immutable app handoff"}
+    if role != DEVICE:
+        omitted.add(direct.BETA12_APPLE_EVIDENCE)
+    if trial:
+        omitted.add(ADMIT)
+    return ((*(name for name in required if name not in omitted), COLLECT, PART_UPLOAD),
+            (*skipped, *sorted(omitted)))
+
+
+def job_steps(jobs, plan, *, assembling=False):
+    primary = direct.LANES[plan["lane"]][1]
+    split = split_apple(plan)
+    roles = (*PARTS, ASSEMBLER) if split else (primary,)
+    selected = {job["name"]: job for job in jobs if job["name"] in roles}
+    require(len(selected) == len(roles) and sum(job["name"] in roles for job in jobs) == len(roles) and
+            all(job["name"] in roles or job["conclusion"] == "skipped" for job in jobs),
+            "missing, duplicate or unexpected platform job")
+    if split:
+        require(len({positive(job["id"]) for job in selected.values()}) == len(roles), "duplicate Apple job ID")
+    by_role = {}
+    for role, job in selected.items():
+        require(job["head_sha"] == plan["source"] and job["run_id"] == plan["run"] and
+                job["run_attempt"] == plan["attempt"], "wrong platform job attempt")
+        if assembling and role == ASSEMBLER:
+            require(job["status"] == "in_progress" and job["conclusion"] is None, "unexpected assembler")
+            continue
+        require(job["status"] == "completed" and job["conclusion"] == "success", "unsuccessful platform job")
+        required, skipped = apple_steps(role, plan.get("trial", False)) if split else required_steps(plan["lane"])
+        steps = {}
+        for name in (*required, *skipped):
+            rows = [step for step in job["steps"] if step["name"] == name]
+            expected = "skipped" if name in skipped else "success"
+            require(len(rows) == 1 and rows[0]["status"] == "completed" and rows[0]["conclusion"] == expected,
+                    f"expected {expected} for {role} / {name}")
+            steps[name] = rows[0]
+        by_role[role] = steps
+    return selected[primary], by_role
+
+
+def apple_part_names(role):
+    packages = direct.file_matrix(CURRENT, assets.version(CURRENT))[0]
+    names = {"native-build-inputs.json", "aether-resolved.json"}
+    for key in PARTS[role]:
+        names.update((f"native-{key}.json", f"aether-{key}.json"))
+        if key in packages:
+            names.update((packages[key], f"native-package-{key}.json"))
+    if role == DEVICE:
+        names.update(("native-ci-dispatch.json", "native-workflow-provenance.json"))
+    return names
+
+
+def collect_apple(role, output, aether, destination):
+    names = apple_part_names(role)
+    require({entry.name for entry in aether.iterdir()} == {name for name in names if name.startswith("aether-")},
+            "unexpected Aether evidence roster")
+    destination.mkdir()
+    for name in sorted(names):
+        path = (aether if name.startswith("aether-") else output) / name
+        require(not path.is_symlink() and path.is_file() and path.stat().st_size > 0, "invalid Apple part member")
+        if name.endswith(".json"):
+            direct.read_json(path)
+        shutil.copyfile(path, destination / name)
+
+
+def artifact_for(plan, repo_id, name):
+    rows = assets.api(f"actions/runs/{plan['run']}/artifacts?name={name}&per_page=100")
     require(rows["total_count"] == len(rows["artifacts"]) == 1, "expected one immutable platform handoff")
     artifact_id = positive(rows["artifacts"][0]["id"])
     artifact = assets.api(f"actions/artifacts/{artifact_id}")
     pointer = artifact["workflow_run"]
-    require(artifact["id"] == artifact_id and artifact["name"] == artifact_name and artifact["expired"] is False and
+    branch = TRIAL.removeprefix("refs/heads/") if plan.get("trial") else assets.build_tag(plan)
+    require(artifact["id"] == artifact_id and artifact["name"] == name and artifact["expired"] is False and
             positive(artifact["size_in_bytes"]) <= assets.MAX_ARCHIVE and re.fullmatch("sha256:[0-9a-f]{64}", artifact["digest"]) and
-            pointer["id"] == plan["run"] and pointer["head_sha"] == source and pointer["head_branch"] == assets.build_tag(plan) and
-            pointer["repository_id"] == pointer["head_repository_id"] == run["repository"]["id"],
+            pointer["id"] == plan["run"] and pointer["head_sha"] == plan["source"] and pointer["head_branch"] == branch and
+            pointer["repository_id"] == pointer["head_repository_id"] == repo_id,
             "invalid or stale handoff metadata")
-    log = work / "job.log"
-    direct.api_download(f"actions/jobs/{positive(job['id'])}/logs", log, 512 * 1024**2)
-    direct.unique_step_marker(log, steps[ADMIT], "Verified incremental beta ", re.escape(admission_marker(plan)))
-    with log.open() as stream:
-        direct.upload_proof(artifact, steps[upload], stream)
+    return artifact
+
+
+def attempt_jobs(plan):
+    jobs = assets.api(f"actions/runs/{plan['run']}/attempts/{plan['attempt']}/jobs?per_page=100")
+    require(jobs["total_count"] == len(jobs["jobs"]), "missing platform jobs")
+    return jobs["jobs"]
+
+
+def apple_parts(jobs, plan, by_role, work, repo_id, *, assembling=False):
+    logs = {}
+    for job in jobs:
+        role = job["name"]
+        if role not in by_role:
+            continue
+        steps = by_role[role]
+        if role == ASSEMBLER:
+            direct.require_step_order(steps, (ASSEMBLE, FINAL_UPLOAD))
+        else:
+            checks = ("Show toolchain", "Verify complete native engine ABI", direct.BETA12_LIVE_ABI,
+                      direct.BETA12_APPLE_GATE, direct.BETA12_AETHER_RESOLVE,
+                      "Capture exact native SDK and player inputs before app compilation", *APPLE_CHECKS[role],
+                      COLLECT, PART_UPLOAD)
+            direct.require_step_order(steps, checks if plan.get("trial") else (ADMIT, *checks))
+        if not assembling:
+            log = work / f"{role}.log"
+            direct.api_download(f"actions/jobs/{positive(job['id'])}/logs", log, 512 * 1024**2)
+            logs[role] = log
+            if role == ASSEMBLER:
+                continue
+            direct.unique_step_marker(log, steps[ADMIT], "Verified incremental beta ", re.escape(admission_marker(plan)))
+            if role == "tvos-simulator":
+                direct.unique_step_marker(log, steps[SIMULATORS[role]], "launch smoke verified:",
+                                          r"launch smoke verified: com\.stremiox\.tv process [1-9][0-9]* remained alive with no new VortX crash report")
+            elif role == "ios-simulator":
+                message = "iOS-simulator link + dSYM gate passed: no newer-minOS, no missing-OSO"
+                direct.unique_step_marker(log, steps[SIMULATORS[role]], message, re.escape(message))
+            elif role == "macos-device":
+                message = "Protected Mac Aether link output sealed across final signing"
+                direct.unique_step_marker(log, steps[SIGN], message, re.escape(message))
+        name = f"VortX-Apple-{role}-part-{plan['run']}-{plan['attempt']}"
+        artifact = artifact_for(plan, repo_id, name)
+        if not assembling:
+            with logs[role].open() as stream:
+                direct.upload_proof(artifact, steps[PART_UPLOAD], stream)
+        archive = work / f"{role}.zip"
+        direct.api_download(f"actions/artifacts/{artifact['id']}/zip", archive, artifact["size_in_bytes"])
+        direct.extract_exact(archive, artifact, apple_part_names(role), work / role)
+    return logs
+
+
+def authenticate(run, plan, work):
+    lane, tag = plan["lane"], plan["tag"]
+    workflow, _, artifact_name, _, upload = direct.LANES[lane]
+    meta = assets.api(f"actions/workflows/{workflow}")
+    require(meta["path"] == assets.WORKFLOWS[lane] and meta["id"] == plan["workflow_id"], "workflow identity changed")
+    jobs = attempt_jobs(plan)
+    job, by_role = job_steps(jobs, plan)
+    steps = by_role[job["name"]]
+    artifact = artifact_for(plan, run["repository"]["id"], artifact_name)
+    artifact_id = artifact["id"]
+    if split_apple(plan):
+        logs = apple_parts(jobs, plan, by_role, work, run["repository"]["id"])
+        log = logs[DEVICE]
+        upload_log, upload_step = logs[ASSEMBLER], by_role[ASSEMBLER][FINAL_UPLOAD]
+    else:
+        log = work / "job.log"
+        direct.api_download(f"actions/jobs/{positive(job['id'])}/logs", log, 512 * 1024**2)
+        direct.unique_step_marker(log, steps[ADMIT], "Verified incremental beta ", re.escape(admission_marker(plan)))
+        upload_log, upload_step = log, steps[upload]
+    with upload_log.open() as stream:
+        direct.upload_proof(artifact, upload_step, stream)
     archive = work / "handoff.zip"
     direct.api_download(f"actions/artifacts/{artifact_id}/zip", archive, artifact["size_in_bytes"])
     _, apple, android = direct.file_matrix(tag, assets.version(tag))
@@ -251,6 +394,7 @@ def authenticate(run, plan, work):
     direct.extract_exact(archive, artifact, roster, work / lane)
     plan.update(artifact=artifact_id, archive_sha256=artifact["digest"][7:], archive_size=artifact["size_in_bytes"])
     return steps, log
+
 
 
 def verify_android(plan, files, directory, gate, steps, log):
@@ -337,14 +481,17 @@ def frameworks(key, report, payload, app=None):
 
 
 def apple_build_log(steps, log, tag):
-    direct.require_step_order(steps, (ADMIT, "Show toolchain", direct.BETA15_APPLE_UPDATE, direct.BETA15_APPLE_TRAILER,
-                              direct.BETA15_APPLE_SHORT_HISTORY, "Verify complete native engine ABI",
-                              direct.BETA12_LIVE_ABI, direct.BETA12_APPLE_GATE, direct.BETA12_APPLE_EVIDENCE,
-                              "Generate the Xcode project", direct.BETA12_AETHER_RESOLVE,
-                              "Capture exact native SDK and player inputs before app compilation", "Build tvOS (Full)",
-                              "Final-sign macOS before native app acceptance", "Verify exact native app selection and linked inputs",
-                              direct.BETA12_AETHER_VERIFY, "Package the IPAs", direct.BETA12_AETHER_EVIDENCE,
-                              "Upload the immutable app handoff"))
+    sequence = (ADMIT, "Show toolchain", direct.BETA15_APPLE_UPDATE, direct.BETA15_APPLE_TRAILER,
+                direct.BETA15_APPLE_SHORT_HISTORY, "Verify complete native engine ABI",
+                direct.BETA12_LIVE_ABI, direct.BETA12_APPLE_GATE, direct.BETA12_APPLE_EVIDENCE,
+                "Generate the Xcode project", direct.BETA12_AETHER_RESOLVE,
+                "Capture exact native SDK and player inputs before app compilation", "Build tvOS (Full)")
+    if tag == CURRENT:
+        direct.require_step_order(steps, (*sequence, ACCEPT, direct.BETA12_AETHER_VERIFY, PACKAGE,
+                                          direct.BETA12_AETHER_EVIDENCE, COLLECT, PART_UPLOAD))
+    else:
+        direct.require_step_order(steps, (*sequence, SIGN, ACCEPT, direct.BETA12_AETHER_VERIFY, PACKAGE,
+                                          direct.BETA12_AETHER_EVIDENCE, "Upload the immutable app handoff"))
     prefix = direct.BETA15_APPLE_SHORT_HISTORY_MARKER
     direct.unique_step_marker(log, steps[direct.BETA15_APPLE_SHORT_HISTORY], prefix,
                               re.escape(prefix) + r"[1-9][0-9]{0,3} checks passed")
@@ -359,7 +506,8 @@ def apple_build_log(steps, log, tag):
                          (direct.BETA15_APPLE_SHORT_HISTORY, direct.BETA15_APPLE_WATCHED_CALLSITE_MARKER),
                          (direct.BETA12_LIVE_ABI, direct.BETA15_APPLE_HOST_PREFS_MARKER),
                          ("Final-sign macOS before native app acceptance", "Protected Mac Aether link output sealed across final signing")):
-        direct.unique_step_marker(log, steps[name], marker, re.escape(marker))
+        if tag != CURRENT or name != SIGN:
+            direct.unique_step_marker(log, steps[name], marker, re.escape(marker))
 
 
 def live_abi(log, step, proof):
@@ -369,38 +517,71 @@ def live_abi(log, step, proof):
                               re.escape("Verified unchanged header " + proof["sdkHeaderSha256"]))
 
 
-def verify_apple(plan, files, directory, gate, steps, log):
-    apple_build_log(steps, log, plan["tag"])
-    helper = load_tool("verify-apple-direct-test-release")
-    pointer = {"runId": plan["run"], "attempt": plan["attempt"]}
-    source, tag = plan["source"], plan["tag"]
-    identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": source, **pointer}
-    build_ref = "refs/tags/" + assets.build_tag(plan)
-    dispatch = {**identity, "event": "workflow_dispatch", "ref": build_ref,
-                "inputs": expected_inputs("apple", tag, plan["release_id"])}
-    require(direct.canonical(direct.read_json(directory / "native-ci-dispatch.json")) == direct.canonical(dispatch),
-            "unexpected Apple dispatch receipt")
-    require(direct.read_json(directory / "native-workflow-provenance.json") ==
-            {**identity, "tag": "", "verifierSha256": direct.digest(ROOT / "scripts/verify-native-apple-package.py")},
-            "wrong native verifier or Apple workflow")
-    abi = gate(f"VortX-account-backup-abi-evidence-{plan['run']}-{plan['attempt']}",
-               {"gate.json", "eligibility.json", "workflow-step.json", "converter.json", "service.json", "restore.json"},
-               direct.BETA12_APPLE_EVIDENCE)
-    proof = direct.protected_apple_gate(abi, pointer, tag, source)
-    inputs = direct.read_json(directory / "native-build-inputs.json")
+def apple_inputs(inputs, tag, helper):
     index = {(row["kind"], row.get("slice"), row.get("target")): direct.sha(row["sha256"]) for row in inputs["inputs"]}
     required = {(kind, arch, None) for kind in ("header", "engine") for arch in helper.NATIVE.ENGINE_SLICES.values()}
     required |= {("mpv", arch, target) for arch in helper.NATIVE.MPV_SLICES.values() for target in helper.NATIVE.MPV_TARGETS}
     required |= {("mac-server", None, None), ("mpv-manifest", None, None)}
     require(inputs["schema"] == 1 and set(index) == required and
             inputs["engineSourceRevision"] == direct.receipt_engine(tag) and inputs["features"] == helper.EXPECTED_NATIVE_FEATURES and
-            len(index) == len(inputs["inputs"]) and index["engine", "macos-arm64", None] == proof["sdkArchiveSha256"] and
+            len(index) == len(inputs["inputs"]), "wrong Apple SDK inputs")
+    return index
+
+
+def runner_inputs(directory, tag, helper, device, resolved):
+    # Rust archives are built independently on each runner. Check them against their own
+    # link map but require the same engine pin, generated header and pinned player bytes.
+    index = apple_inputs(direct.read_json(directory / "native-build-inputs.json"), tag, helper)
+    require(all(index[key] == value for key, value in device.items() if key[0] not in ("engine", "mac-server")),
+            "Apple job used different headers or player inputs")
+    require(direct.canonical(direct.read_json(directory / "aether-resolved.json")) == direct.canonical(resolved),
+            "Apple job used different Aether packages or workflow")
+    return index
+
+
+def verify_apple(plan, files, directory, gate, steps, log):
+    apple_build_log(steps, log, plan["tag"])
+    pointer = {"runId": plan["run"], "attempt": plan["attempt"]}
+    source, tag = plan["source"], plan["tag"]
+    helper = load_tool("verify-apple-direct-test-release")
+    abi = gate(f"VortX-account-backup-abi-evidence-{plan['run']}-{plan['attempt']}",
+               {"gate.json", "eligibility.json", "workflow-step.json", "converter.json", "service.json", "restore.json"},
+               direct.BETA12_APPLE_EVIDENCE)
+    proof = direct.protected_apple_gate(abi, pointer, tag, source)
+    inputs = direct.read_json(directory / "native-build-inputs.json")
+    index = apple_inputs(inputs, tag, helper)
+    require(index["engine", "macos-arm64", None] == proof["sdkArchiveSha256"] and
             {value for key, value in index.items() if key[0] == "header"} == {proof["sdkHeaderSha256"]} and
             proof["coordinatorSha256"] == direct.digest(ROOT / "scripts/run-protected-account-backup-abi.py"),
             "protected ABI evidence does not match the Apple SDK")
     live_abi(log, steps[direct.BETA12_LIVE_ABI], proof)
-    names = {"aether-resolved.json", *(f"aether-{key}.json" for key in direct.BETA12_AETHER_APPS)}
+    split = split_apple(plan)
+    names = {"aether-resolved.json", *(f"aether-{key}.json" for key in direct.BETA12_AETHER_APPS
+                                       if not split or key in PARTS[DEVICE])}
     aether_reports = gate("VortX-Apple-Aether-release-evidence", names, direct.BETA12_AETHER_EVIDENCE)
+    verify_apple_payloads(plan, files, directory, aether_reports)
+
+
+def verify_apple_payloads(plan, files, directory, aether_reports):
+    split = split_apple(plan)
+    if split:
+        for name, path in apple_part_index(directory.parent).items():
+            require(direct.digest(directory / name) == direct.digest(path), "assembled Apple member differs from its producer")
+        for name, data in aether_reports.items():
+            require((directory.parent / DEVICE / name).read_bytes() == data, "primary Apple proof differs")
+    helper = load_tool("verify-apple-direct-test-release")
+    pointer = {"runId": plan["run"], "attempt": plan["attempt"]}
+    source, tag = plan["source"], plan["tag"]
+    identity = {"schemaVersion": 1, "sourceCommit": source, "workflowCommit": source, **pointer}
+    build_ref = TRIAL if plan.get("trial") else "refs/tags/" + assets.build_tag(plan)
+    dispatch = {**identity, "event": "workflow_dispatch", "ref": build_ref,
+                "inputs": direct.APPLE_INPUTS if plan.get("trial") else expected_inputs("apple", tag, plan["release_id"])}
+    require(direct.canonical(direct.read_json(directory / "native-ci-dispatch.json")) == direct.canonical(dispatch),
+            "unexpected Apple dispatch receipt")
+    require(direct.read_json(directory / "native-workflow-provenance.json") ==
+            {**identity, "tag": "", "verifierSha256": direct.digest(ROOT / "scripts/verify-native-apple-package.py")},
+            "wrong native verifier or Apple workflow")
+    index = apple_inputs(direct.read_json(directory / "native-build-inputs.json"), tag, helper)
     resolved = json.loads(aether_reports["aether-resolved.json"])
     resolution_sha = hashlib.sha256(aether_reports["aether-resolved.json"]).hexdigest()
     identity["ref"] = build_ref
@@ -413,7 +594,14 @@ def verify_apple(plan, files, directory, gate, steps, log):
     package_names = direct.file_matrix(tag, assets.version(tag))[0]
     for key in direct.BETA12_AETHER_APPS:
         platform = {"tvos-lite": "tvos", "ios-simulator": "ios-sim", "tvos-simulator": "tvos-sim"}.get(key, key)
-        receipt = directory / f"native-{key}.json"
+        runner, linked, report_sha = directory, index, resolution_sha
+        if split and key not in PARTS[DEVICE]:
+            role = next(role for role, keys in PARTS.items() if key in keys)
+            runner = directory.parent / role
+            linked = runner_inputs(runner, tag, helper, index, resolved)
+            report_sha = direct.digest(runner / "aether-resolved.json")
+            aether_reports[f"aether-{key}.json"] = (runner / f"aether-{key}.json").read_bytes()
+        receipt = runner / f"native-{key}.json"
         raw = direct.read_json(receipt)
         accepted = helper._portable_receipt(raw, platform)
         require(accepted["engineSourceRevision"] == direct.receipt_engine(tag) and accepted["version"] == assets.version(tag) and
@@ -425,9 +613,9 @@ def verify_apple(plan, files, directory, gate, steps, log):
                 targets = [key for key, binary in helper.NATIVE.MPV_TARGETS.items() if binary == name]
                 require(len(targets) == 1, "unexpected linked player archive")
                 binding = ("mpv", helper.NATIVE.MPV_SLICES[platform], targets[0])
-            require(index[binding] == value, "linked Apple input differs from captured SDK")
+            require(linked[binding] == value, "linked Apple input differs from captured SDK")
         aether_proof = json.loads(aether_reports[f"aether-{key}.json"])
-        aether_receipt(key, aether_proof, identity, resolved["packageResolvedSha256"], resolution_sha, receipt)
+        aether_receipt(key, aether_proof, identity, resolved["packageResolvedSha256"], report_sha, receipt)
         if key not in package_names:
             frameworks(key, aether_proof, accepted["bundlePayload"])
             continue
@@ -442,6 +630,59 @@ def verify_apple(plan, files, directory, gate, steps, log):
                                           "acceptedAppReceipt": accepted}, key)
         with helper.open_app(package, helper.ARTIFACTS[key][0]) as app:
             frameworks(key, aether_proof, accepted["bundlePayload"], app)
+
+
+def apple_part_index(work):
+    """Each upload has its own compiler inputs. Only the TV manifest is the public set's main manifest."""
+    roster = direct.file_matrix(CURRENT, assets.version(CURRENT))[1] - {"SHA256SUMS-ci.txt"}
+    members = {}
+    for role in PARTS:
+        for name in apple_part_names(role) & roster:
+            if name == "native-build-inputs.json" and role != DEVICE:
+                continue
+            require(name not in members, "ambiguous Apple part")
+            members[name] = work / role / name
+    require(set(members) == roster, "incomplete Apple set")
+    return members
+
+
+def assemble_apple(plan, work, destination):
+    directory = work / "apple"
+    directory.mkdir()
+    for name, original in apple_part_index(work).items():
+        shutil.copyfile(original, directory / name)
+    files = {name: directory / name for name in assets.packages(CURRENT, "apple")}
+    plan["files"] = {name: {"size": path.stat().st_size, "sha256": direct.digest(path)} for name, path in files.items()}
+    (directory / "SHA256SUMS-ci.txt").write_text("".join(
+        f"{plan['files'][name]['sha256']}  out/{name}\n" for name in sorted(files)))
+    reports = {path.name: path.read_bytes() for path in (work / DEVICE).glob("aether-*.json")}
+    verify_apple_payloads(plan, files, directory, reports)
+    directory.rename(destination)
+
+
+def assemble_dispatch():
+    ref = os.environ["GITHUB_REF"]
+    trial = ref == TRIAL
+    rid = os.environ["PRERELEASE_ID"]
+    source = direct.sha(os.environ["GITHUB_SHA"], 40)
+    require(os.environ["GITHUB_REPOSITORY"] == assets.REPO and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and
+            git("rev-parse", "HEAD").decode().strip() == source and
+            ((trial and rid == "") or (ref == "refs/tags/" + CURRENT and re.fullmatch("[1-9][0-9]*", rid))),
+            "unexpected Apple assembly dispatch")
+    plan = {"lane": "apple", "tag": CURRENT, "trial": trial, "source": source,
+            "run": positive(int(os.environ["GITHUB_RUN_ID"])), "attempt": positive(int(os.environ["GITHUB_RUN_ATTEMPT"])),
+            "build": source_build(CURRENT, (ROOT / "app/project.yml").read_text(), (ROOT / "android/app/build.gradle.kts").read_text())}
+    if not trial:
+        plan["release_id"] = positive(int(rid))
+    jobs = attempt_jobs(plan)
+    _, by_role = job_steps(jobs, plan, assembling=True)
+    root = Path(os.environ["RUNNER_TEMP"])
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        work = Path(temp)
+        apple_parts(jobs, plan, by_role, work, positive(int(os.environ["GITHUB_REPOSITORY_ID"])), assembling=True)
+        assemble_apple(plan, work, root / "assembled-apple")
+    print("Verified all five Apple producers and four packaged apps for this dispatch.")
+
 
 
 def distribution(row, source, plans):
@@ -533,6 +774,13 @@ def verify(event):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "collect-apple":
+        collect_apple(os.environ["APPLE_JOB"], ROOT / "out", Path(os.environ["AETHER_RELEASE_EVIDENCE"]),
+                      Path(os.environ["RUNNER_TEMP"]) / "apple-part")
+        sys.exit(0)
+    if sys.argv[1] == "assemble-apple":
+        assemble_dispatch()
+        sys.exit(0)
     if sys.argv[1] == "preflight":
         tag = sys.argv[2]
         reviewed_tag(tag)
