@@ -29,8 +29,10 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var beforeEngineEntry: (() -> Void)?
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
     var requestedAudioDelaySeconds = 0.0
+    var needsForegroundVideoRestore = false
+    func restoreForegroundVideo() async throws {}
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool,
-              audioDelaySeconds: Double, admission: (() -> Bool)? = nil) async throws {
+              audioDelaySeconds: Double, preferredAudioLanguages: [String], admission: (() -> Bool)? = nil) async throws {
         beforeEngineEntry?()
         guard admission?() != false else { throw CancellationError() }
         requestedAudioDelaySeconds = audioDelaySeconds

@@ -153,6 +153,15 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
 
     private var nextLoadAdmission: (() -> Bool)?
     private var nextAudioDelay: (() -> Double)?
+    private var nextAudioLanguages: [String] = []
+    private var foregroundTask: Task<Void, Never>?
+    private var playAfterRestore = false
+
+    public var ownsAudioSessionActivation: Bool { true }
+
+    public func prepareAudioLanguagesForNextLoad(_ languages: [String]) {
+        nextAudioLanguages = languages
+    }
 
     public func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double) {
         nextAudioDelay = read
@@ -166,6 +175,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
                      completion: @escaping (NSError?) -> Void) {
         let admission = nextLoadAdmission
         let delay = nextAudioDelay
+        let languages = nextAudioLanguages
         cancelLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -183,7 +193,8 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
             }
             do {
                 try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay,
-                                      audioDelaySeconds: delay?() ?? 0, admission: admission)
+                                      audioDelaySeconds: delay?() ?? 0, preferredAudioLanguages: languages,
+                                      admission: admission)
                 completion(Task.isCancelled || generation != loadGeneration || admission?() == false ? Self.error(.cancelled) : nil)
             } catch is CancellationError {
                 completion(Self.error(.cancelled))
@@ -201,6 +212,10 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         scrubTask = nil
         nextLoadAdmission = nil
         nextAudioDelay = nil
+        nextAudioLanguages = []
+        foregroundTask?.cancel()
+        foregroundTask = nil
+        playAfterRestore = false
         cancelSubtitlePreparation()
         loadGeneration &+= 1
         player.onSeekEvent = nil
@@ -216,8 +231,35 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         if hadEnteredSession { player.stop() }
     }
 
-    public func play() { if isLoadAdmitted() { player.play() } }
-    public func pause() { player.pause() }
+    public func restoreForegroundVideo(current: @escaping (Bool) -> Bool) {
+        guard foregroundTask == nil, acceptsCallbacks, player.needsForegroundVideoRestore else { return }
+        let generation = loadGeneration
+        playAfterRestore = false
+        foregroundTask = Task { @MainActor [weak self] in
+            guard let self, generation == loadGeneration else { return }
+            defer { if generation == loadGeneration { foregroundTask = nil } }
+            guard !Task.isCancelled, acceptsCallbacks, current(false) else { return }
+            do {
+                try await player.restoreForegroundVideo()
+                guard !Task.isCancelled, generation == loadGeneration, acceptsCallbacks,
+                      playAfterRestore, current(true) else { return }
+                player.play()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, generation == loadGeneration, acceptsCallbacks, current(false) else { return }
+                onState?(.failed, error.localizedDescription)
+            }
+        }
+    }
+
+    public func play() {
+        guard isLoadAdmitted() else { return }
+        if foregroundTask != nil { playAfterRestore = true } else { player.play() }
+    }
+    public func pause() {
+        if foregroundTask != nil { playAfterRestore = false } else { player.pause() }
+    }
     public func stop() { cancelLoad() }
     public func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
         issueSeek(seconds, exact: exact, outcome: nil, completion: completion)

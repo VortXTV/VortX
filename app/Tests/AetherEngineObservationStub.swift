@@ -40,6 +40,7 @@ public struct LoadOptions {
     public var generatesBackgroundScrubPreviews = true
     public var httpHeaders: [String:String] = [:]
     public var autoplay = true
+    public var preferredAudioLanguages: [String] = []
     public var isLive = false
     public var audioDelaySeconds = 0.0
     public init() {}
@@ -155,6 +156,21 @@ public final class AetherPlayerView: NSView {}
     public var softwareHostFramesEnqueued = 0
     /// 7.82.0: on by default; on iOS it also picks the native AVPlayer's background policy (AE#1080).
     public var backgroundPlaybackEnabled = true
+    public var nativeAudioSessionActivationEnabled = false
+    public private(set) var activatedAtLoad = false
+    public var needsForegroundVideoRestore = false
+    public private(set) var restoredAutoplay: [Bool] = []
+    public var duringRestore: (() -> Void)?
+    public func reloadAtCurrentPosition(applying change: (inout LoadOptions) -> Void) async throws {
+        change(&lastOptions)
+        restoredAutoplay.append(lastOptions.autoplay)
+        needsForegroundVideoRestore = false
+        state = .loading
+        duringRestore?()
+        await Task.yield()
+        try Task.checkCancellation()
+        state = lastOptions.autoplay ? .playing : .paused
+    }
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()
     public var seekEvents: AnyPublisher<SeekEvent,Never> { seekSubject.eraseToAnyPublisher() }
     public func send(_ event: SeekEvent) { seekSubject.send(event) }
@@ -162,6 +178,8 @@ public final class AetherPlayerView: NSView {}
     public func bind(view: AetherPlayerView) {}
     public func load(url: URL, startPosition: Double?, options: LoadOptions) async throws {
         lastOptions = options
+        activatedAtLoad = nativeAudioSessionActivationEnabled
+        needsForegroundVideoRestore = false
         audioDelaySeconds = options.audioDelaySeconds
         state = .loading; hasFirstFrameReadyForDisplay = false; clock.currentTime = startPosition ?? 0
     }

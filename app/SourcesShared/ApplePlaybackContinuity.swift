@@ -40,6 +40,7 @@ final class ApplePlaybackContinuity<Owner: Equatable> {
         var pictureInPicture = false
         var startingPictureInPicture = false
         var restoreAfterPark = false
+        var restoreVideo: (@MainActor (@escaping @MainActor (Bool) -> Bool) -> Void)?
         var host: Host?
         var pause: @MainActor () -> Void = {}
         var play: @MainActor () -> Void = {}
@@ -65,6 +66,7 @@ final class ApplePlaybackContinuity<Owner: Equatable> {
     private var lastEpisode: Owner?
     private var parked: (owner: Owner, publication: UUID?)?
     private var awaitingAudio: Owner?
+    private var backgroundVideo: Owner?
     private var continuation: Background?
     private var grant: UUID?
     private(set) var inBackground = false
@@ -94,6 +96,7 @@ final class ApplePlaybackContinuity<Owner: Equatable> {
         current = nil
         interrupted = nil
         lastEpisode = nil
+        backgroundVideo = nil
         localMount = nil
         cancelResume()
         if inBackground { retire() }
@@ -136,6 +139,7 @@ final class ApplePlaybackContinuity<Owner: Equatable> {
         localMount = nil
         cancelResume()
         guard let input = current?() else { retire(); return }
+        backgroundVideo = input.authorized && input.restoreVideo != nil ? input.owner : nil
         if let host = input.host, input.authorized {
             localMount = (input.owner, host.publication, host.proxy)
         }
@@ -196,6 +200,20 @@ final class ApplePlaybackContinuity<Owner: Equatable> {
         inBackground = false
         continuation = nil
         releaseGrant()
+        // A viewer-paused video needs its picture back too. Do not send Play until the
+        // SDK has reclaimed the parked selection. A replaced listener needs a new URL.
+        defer { backgroundVideo = nil }
+        guard let owner = backgroundVideo, let screen, canRestoreVideo(owner, playing: false) else { return }
+        current?()?.restoreVideo? { [weak self] playing in
+            self?.screen == screen && self?.canRestoreVideo(owner, playing: playing) == true
+        }
+    }
+
+    private func canRestoreVideo(_ owner: Owner, playing: Bool) -> Bool {
+        guard !inBackground, interrupted == nil, let input = current?(), input.owner == owner,
+              input.authorized, !input.startingPictureInPicture, !input.pictureInPicture,
+              !(hostStopped && localMount?.owner == owner) else { return false }
+        return !playing || !input.viewerPaused
     }
 
     func cancelResume() {

@@ -157,6 +157,8 @@ public final class VortXAetherPlayer {
     public init(preferences: UserDefaults = .standard) throws {
         self.preferences = preferences
         engine = try AetherEngine()
+        // This kit mounts a bare layer. The engine activates after the display gate.
+        engine.nativeAudioSessionActivationEnabled = true
         let playerView = AetherPlayerView(frame: .zero)
         // A stable container keeps subtitle overlays above every native/software video-layer swap.
         let container = VortXAetherBridgeView(frame: .zero)
@@ -290,7 +292,8 @@ public final class VortXAetherPlayer {
 
     /// `autoplay` false holds the new session paused at mount; `play()` starts it later.
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true,
-                     audioDelaySeconds: Double = 0, admission: (() -> Bool)? = nil) async throws {
+                     audioDelaySeconds: Double = 0, preferredAudioLanguages: [String] = [],
+                     admission: (() -> Bool)? = nil) async throws {
         observationGeneration &+= 1
         #if os(iOS) || os(tvOS)
         retirePictureInPicture()
@@ -327,10 +330,23 @@ public final class VortXAetherPlayer {
         options.httpHeaders = headers ?? [:]
         options.autoplay = autoplay
         options.isLive = live
+        // Preserve script, region and preference order. Original is a disposition, not a language.
+        options.preferredAudioLanguages = preferredAudioLanguages.filter {
+            !["", "original", "und", "unk", "mul", "mis", "zxx"].contains($0.lowercased())
+        }
         if audioDelaySeconds.isFinite { options.audioDelaySeconds = min(2, max(-2, audioDelaySeconds)) }
         // Auto can suspend for the current route. Recheck the original grant at engine entry.
         guard !Task.isCancelled, admission?() != false else { throw CancellationError() }
         _ = try await engine.load(url: url, startPosition: startPosition, options: options)
+    }
+
+    var needsForegroundVideoRestore: Bool { engine.needsForegroundVideoRestore }
+
+    func restoreForegroundVideo() async throws {
+        guard engine.needsForegroundVideoRestore else { return }
+        // A torn-down session would otherwise reuse the first mount's autoplay. Let the
+        // SDK recover its parked clock and tracks, then honor only a current Play request.
+        try await engine.reloadAtCurrentPosition { $0.autoplay = false }
     }
 
     func scrubImage(at seconds: Double) async -> CGImage? {

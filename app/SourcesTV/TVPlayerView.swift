@@ -2317,6 +2317,7 @@ struct TVPlayerView: View {
         if let resumeOrigin = initialAVResumeOrigin {
             let mpvSurfacePlayback = self.mpvSurfacePlayback
             AetherEngineView(coordinator: coordinator)
+                .initialAudio { playbackTrackPreferences.initialAudioLanguages }
                 .play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,
                       audioSidecar: mpvSurfacePlayback.audioSidecar, isDolbyVision: mpvSurfacePlayback.isDolbyVision)
                 .live(mpvSurfacePlayback.live)
@@ -7373,6 +7374,7 @@ struct TVPlayerView: View {
         coordinator.prepareNativeLoad(url, lease: nativeSource.lease(mounted: activeNativeLease), on: player)
         #if VORTX_AETHER_ENGINE
         (player as? AetherEngineController)?.prepareAudioDelayRecovery(from: audioRecoveryOwner)
+        (player as? AetherEngineController)?.nextAudioLanguages = playbackTrackPreferences.initialAudioLanguages
         #endif
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused

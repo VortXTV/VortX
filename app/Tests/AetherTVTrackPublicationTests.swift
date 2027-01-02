@@ -73,6 +73,7 @@ internal import AetherEngine
     static func main() async throws {
         let test = try AetherTVTrackPublicationTests()
         let engine = test.engine
+        test.player.nextAudioLanguages = ["zh-hant", "pt-br", "en"]
         let first = await test.issue()
         var failures = 0
         func check(_ passed: Bool, _ message: String) {
@@ -80,6 +81,8 @@ internal import AetherEngine
             print("\(passed ? "PASS" : "FAIL") \(message)")
         }
         check(!engine.lastOptions.autoplay && engine.currentTime == 12, "paused handoff opens at the captured playhead")
+        check(engine.activatedAtLoad && engine.lastOptions.preferredAudioLanguages == ["zh-hant", "pt-br", "en"],
+              "bare-layer activation and ordered regional audio are set before load")
         engine.audioTracks = []
         await test.drain()
         check(!test.appliedAutoTracks && test.automaticPasses == 0 && test.pendingAudioReapply != nil,
@@ -118,6 +121,7 @@ internal import AetherEngine
         engine.activeSubtitleTrackIndex = 3
         test.pendingSubtitleReapply = true
         let next = await test.issue()
+        check(engine.lastOptions.preferredAudioLanguages.isEmpty, "one-off audio is consumed by one opening")
         engine.subtitleTracks = []
         await test.drain()
         check(first != next && test.delivered == [next] && test.explicitOffs == 1 && !test.appliedAutoTracks,
@@ -126,6 +130,64 @@ internal import AetherEngine
         test.player.stop()
         await test.drain()
         check(test.delivered == [next], "stop discards queued inventory and all teardown publications")
+        let wake = try AetherTVTrackPublicationTests()
+        wake.player.nextAudioLanguages = ["original"]
+        let parked = wake.player.loadFile(URL(string: "https://example.invalid/park.mp4")!,
+            headers: nil, live: false, audioSidecar: nil, reusing: nil)
+        await wake.drain()
+        check(wake.engine.lastOptions.autoplay && wake.engine.lastOptions.preferredAudioLanguages.isEmpty,
+              "originally autoplaying load keeps Original as a host disposition")
+        wake.engine.state = .playing
+        wake.player.pause()
+        let bridge = wake.player.player!
+        bridge.restoreForegroundVideo? { _ in true }
+        await wake.drain()
+        check(wake.engine.restoredAutoplay.isEmpty, "an intact pipeline is never reloaded")
+        wake.engine.clock.currentTime = 158.75
+        wake.engine.activeAudioTrackIndex = 7
+        wake.engine.activeSubtitleTrackIndex = 4
+        wake.engine.needsForegroundVideoRestore = true
+        bridge.restoreForegroundVideo? { _ in true }
+        bridge.restoreForegroundVideo? { _ in true }
+        await wake.drain()
+        check(wake.engine.restoredAutoplay == [false] && wake.engine.state == .paused &&
+              wake.player.activeLoadToken == parked && wake.engine.currentTime == 158.75 &&
+              wake.engine.activeAudioTrackIndex == 7 && wake.engine.activeSubtitleTrackIndex == 4 &&
+              wake.engine.seekRequests.isEmpty, "one session-preserving reload without a fresh load, seek or Play")
+        wake.engine.needsForegroundVideoRestore = true
+        bridge.restoreForegroundVideo? { _ in true }
+        wake.player.play()
+        await wake.drain()
+        check(wake.engine.restoredAutoplay == [false, false] && wake.engine.state == .playing,
+              "parked Play waits for the paused rebuild")
+        wake.engine.needsForegroundVideoRestore = true
+        wake.engine.duringRestore = { [weak wake] in wake?.player.pause() }
+        bridge.restoreForegroundVideo? { _ in true }
+        wake.player.play()
+        await wake.drain()
+        check(wake.engine.state == .paused, "Pause during a rebuild supersedes the parked Play")
+        wake.engine.duringRestore = nil
+        wake.engine.needsForegroundVideoRestore = true
+        bridge.restoreForegroundVideo? { playing in !playing }
+        wake.player.play()
+        await wake.drain()
+        check(wake.engine.state == .paused, "revoked foreground play authority wins")
+        wake.engine.needsForegroundVideoRestore = true
+        bridge.restoreForegroundVideo? { _ in false }
+        await wake.drain()
+        check(wake.engine.needsForegroundVideoRestore, "revocation before restore keeps the source closed")
+        bridge.restoreForegroundVideo? { _ in true }
+        wake.player.play()
+        wake.player.loadFile(URL(string: "https://example.invalid/new.mp4")!,
+            headers: nil, live: false, audioSidecar: nil, reusing: parked)
+        await wake.drain()
+        check(wake.engine.restoredAutoplay.count == 4 && wake.engine.state == .loading &&
+              wake.terminals.isEmpty, "a replacement using the same token retires the old restoration")
+        wake.player.nextAudioLanguages = ["ko"]
+        wake.player.stop()
+        _ = await wake.issue()
+        check(wake.engine.lastOptions.preferredAudioLanguages.isEmpty, "a stopped viewer leaves no queued language")
+        wake.player.stop()
         let staged = try AetherTVTrackPublicationTests()
         _ = await staged.issue()
         staged.engine.audioTracks = []

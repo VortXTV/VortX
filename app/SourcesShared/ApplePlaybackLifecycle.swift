@@ -147,6 +147,13 @@ final class ApplePlaybackLifecycle: NSObject {
         input.authorized = permitted
         input.playing = running
         input.restoreAfterPark = player is MPVMetalViewController
+        #if VORTX_AETHER_ENGINE
+        if let adapter = player as? AetherEngineController, adapter.player?.restoreForegroundVideo != nil {
+            input.restoreVideo = { [weak adapter] current in
+                adapter?.player?.restoreForegroundVideo?(current: current)
+            }
+        }
+        #endif
         input.viewerPaused = viewerPaused
         input.audible = audible && player.replayMute == false
         input.pictureInPicture = pip
@@ -167,6 +174,11 @@ final class ApplePlaybackLifecycle: NSObject {
         input.play = { [weak player] in player?.play() }
         input.activate = { [weak player] in
             guard let player, player.activeLoadToken == load else { return }
+            #if VORTX_AETHER_ENGINE
+            // The bare-layer kit already activates at the play gate and on interruption recovery.
+            if let adapter = player as? AetherEngineController,
+               adapter.player?.ownsAudioSessionActivation == true { return }
+            #endif
             if let mpv = player as? MPVMetalViewController {
                 mpv.restorePlaybackAudio()
             } else {

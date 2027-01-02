@@ -11,6 +11,13 @@ struct AetherEngineView: PlatformViewRepresentable {
     @ObservedObject var coordinator: MPVMetalPlayerView.Coordinator
     private var resumeOriginSeconds = 0.0
     private var startsPaused = false
+    private var initialAudioLanguages: (@MainActor () -> [String])?
+
+    func initialAudio(_ read: @escaping @MainActor () -> [String]) -> Self {
+        var copy = self
+        copy.initialAudioLanguages = read
+        return copy
+    }
 
     init(coordinator: MPVMetalPlayerView.Coordinator) {
         self.coordinator = coordinator
@@ -54,6 +61,7 @@ struct AetherEngineView: PlatformViewRepresentable {
             coordinator.prepareNativeLoad(url, lease: coordinator.nativePlaybackLease, on: engine)
             engine.configureResumeOrigin(seconds: resumeOriginSeconds)
             engine.holdsNextLoadPaused = startsPaused
+            engine.nextAudioLanguages = initialAudioLanguages?()
             engine.loadFile(url, headers: coordinator.playHeaders, live: coordinator.playLive,
                             audioSidecar: coordinator.playAudioSidecar, reusing: nil)
         }

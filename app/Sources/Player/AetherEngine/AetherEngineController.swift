@@ -17,7 +17,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     #if os(iOS) || os(tvOS)
     let pictureInPicture = AetherPictureInPicture()
     var continuityGeneration: UInt64 { mount }
-    var permitsContinuity: Bool { ownsMount(mount) && player != nil }
+    var permitsContinuity: Bool { ownsMount(mount) && terminalMount != mount && player != nil }
     private(set) var continuityOrigin: URL?
     #endif
     #if os(tvOS)
@@ -35,6 +35,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             if activeLoadToken == nil {
                 issuedAudioDelay = nil
                 nextAudioRecoveryOwner = nil
+                nextAudioLanguages = nil
             }
         }
     }
@@ -75,6 +76,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private var lastSeekable: Bool?
     /// One-shot: the next load mounts paused (the surface was asked to start paused).
     var holdsNextLoadPaused = false
+    var nextAudioLanguages: [String]?
     /// The local copy of the selected add-on subtitle, and the request allowed to replace it.
     private var sidecarFile: URL?
     private var sidecarFiles: Set<URL> = []
@@ -269,6 +271,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
         let admission = nextNativeMediaAdmission
         nextNativeMediaAdmission = nil
+        let languages = nextAudioLanguages ?? []
+        nextAudioLanguages = nil
         let audioOwner = nextAudioRecoveryOwner
         nextAudioRecoveryOwner = nil
         guard admission?() != false else { return PlayerLoadToken() }
@@ -335,6 +339,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         wire(generation: generation, input: url)
         loadedResumeOriginSeconds = start?.doubleValue ?? 0
         player.keepsPlayingInBackground = Self.keepsPlayingInBackground
+        player.prepareAudioLanguagesForNextLoad?(languages)
         if let admission {
             guard let authorise = player.authoriseNextLoad else {
                 scheduleTerminal(error: String(localized: "This source needs a fresh player."))

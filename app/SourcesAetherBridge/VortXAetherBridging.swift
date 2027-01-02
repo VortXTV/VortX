@@ -140,6 +140,11 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     @objc optional func authoriseNextLoad(_ current: @escaping () -> Bool)
     /// One admitted retry can carry the viewer's requested offset into the opening options.
     @objc optional func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double)
+    /// One physical load only. Older kits retain their existing language selection.
+    @objc optional func prepareAudioLanguagesForNextLoad(_ languages: [String])
+    @objc optional var ownsAudioSessionActivation: Bool { get }
+    /// Only for an admitted return from background. Check authority again before resuming.
+    @objc optional func restoreForegroundVideo(current: @escaping (Bool) -> Bool)
     /// The delay in the session's options. Some output routes cannot apply it immediately.
     @objc optional var requestedAudioDelaySeconds: Double { get }
 
