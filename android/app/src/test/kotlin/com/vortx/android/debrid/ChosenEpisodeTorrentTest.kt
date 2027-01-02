@@ -49,7 +49,7 @@ class ChosenEpisodeTorrentTest {
         var companions = emptyList<String>()
         var instantFolder: String? = null
         var badTree = false
-        val direct = "https://media.invalid/selected"
+        var direct = "https://media.invalid/selected"
         var live = true
         var installed = true
         var listed = false
@@ -153,6 +153,59 @@ class ChosenEpisodeTorrentTest {
             return request.resolve {
                 if (choice == null) bound() else choice.resolve { runCatching { bound() } }.getOrThrow()
             }
+        }
+    }
+
+    @Test fun aSavedOrdinalMustReopenTheExactCompletedProviderFileWithoutAWrite() = runBlocking {
+        for (service in DebridService.entries) {
+            fun ready(name: String = "143.mkv") = Fixture(service, name).apply { listed = true }
+            fun proof(f: Fixture, transfer: Int? = 35.takeIf { service == DebridService.TOR_BOX },
+                      file: Int? = 7.takeIf { service == DebridService.TOR_BOX }) =
+                CountedTorrentResume(f.row, service, f.episode, transfer, file)
+            suspend fun reopen(f: Fixture, grant: CountedTorrentResume = proof(f)) =
+                kotlinx.coroutines.withContext(grant) { f.open(null) }
+            suspend fun reject(f: Fixture, grant: CountedTorrentResume = proof(f)) {
+                assertTrue(service.name, runCatching { reopen(f, grant) }.isFailure)
+                assertEquals(0, f.submissions)
+                assertTrue(f.calls.none { it in setOf("unlock", "link", "requestdl", "selectFiles") })
+            }
+            val f = ready()
+            assertTrue(runCatching { f.open(null) }.isFailure)
+            assertTrue(f.calls.isEmpty())
+            if (service == DebridService.PREMIUMIZE) {
+                reject(f)
+                continue
+            }
+            val file = reopen(f)
+            assertTrue(file.identifies(f.row, f.episode, "viewer", f.direct))
+            assertFalse(file.identifies(f.row, DebridResolver.Episode(2, 8), "viewer", f.direct))
+            assertFalse(file.identifies(f.row, f.episode, "other", f.direct))
+            assertFalse(file.identifies(f.row.copy(filename = "144.mkv"), f.episode, "viewer", f.direct))
+            assertEquals(0, f.submissions)
+            assertTrue(f.keys.setKey(service, "replacement"))
+            assertFalse(file.identifies(f.row, f.episode, "viewer", f.direct))
+            val named = ready().apply { direct = "https://media.invalid/d/143.mkv" }
+            assertTrue(reopen(named).identifies(named.row, named.episode, "viewer", named.direct))
+            for (route in listOf("d/144.mkv", "S02E08/143.mkv", "d/143.mkv?episode=8")) {
+                val conflict = ready().apply { direct = "https://media.invalid/$route" }
+                assertTrue(runCatching { reopen(conflict) }.isFailure)
+                assertEquals(0, conflict.submissions)
+            }
+            reject(ready(), proof(f))
+            reject(ready().apply { actual = "144.mkv" })
+            reject(ready().apply { duplicate = true })
+            reject(ready().apply { ambiguous = true })
+            reject(ready().apply { busy = true })
+            reject(ready().apply { live = false })
+            reject(ready().apply { installed = false })
+            reject(ready().apply { onCall = { live = false } })
+            reject(ready("Show.S02E08.mkv"))
+            val changed = ready()
+            reject(changed, proof(changed, file = 99))
+            if (service == DebridService.TOR_BOX) reject(changed, proof(changed, transfer = 99))
+            val chosen = ready()
+            assertTrue(runCatching { kotlinx.coroutines.withContext(proof(chosen)) { chosen.open() } }.isFailure)
+            assertEquals(0, chosen.submissions)
         }
     }
 

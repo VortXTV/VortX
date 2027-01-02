@@ -3450,6 +3450,51 @@ class ColdEpisodeAdvanceTest {
         assertEquals(running, choose(plain, running, prefix = earlier))
         assertNull(choose(plain, running, prefix = earlier.dropLast(1)))
         assertNull(choose(plain, running, prefix = earlier.drop(1)))
+
+        // Keep the catalogue coordinate in the resolver path and use the
+        // adjacent number on the actual file. Refuse a replay of the same index.
+        fun fromResolver(absolute: Int, episode: Int, index: Int, account: String = "viewer"): StreamSource {
+            val name = "Naruto.Shippuden.$absolute.1080p.WEB.AV1-Team.mkv"
+            return row(name).copy(url = "https://comet.invalid/$account/playback/$hash/0/$index/7/$episode/$name",
+                description = "📄 $name\n💾 678.5 MB")
+        }
+        val started = fromResolver(143, 1, 33)
+        val right = fromResolver(144, 2, 17)
+        val stale = fromResolver(144, 2, 33)
+        for (mode in listOf("auto", "next", "panel")) {
+            assertEquals(mode, right, choose(started, fromResolver(145, 2, 19), right, mode = mode))
+            for (invalid in listOf(stale, fromResolver(144, 3, 17), fromResolver(144, 2, 17, "other"),
+                right.copy(description = "📄 Naruto.Shippuden.S07E03.1080p.WEB.AV1-Team.mkv"),
+                right.copy(sourceInstallation = SourceInstallation()), right.copy(videoSize = 7000L))) {
+                assertNull("$mode ${invalid.url}", choose(started, invalid, mode = mode))
+            }
+        }
+        fun torrentio(label: String, index: Int, suffix: String = "1080p.AV1.Opus"): StreamSource {
+            val name = "Naruto.Shippuden.$label.$suffix.mkv"
+            return row(name).copy(title = "[TB+] Torrentio\n1080p", description =
+                "Naruto Shippuden Complete 1080p WEB-DL\n$name\n👤 89 💾 678.5 MB ⚙️ Index",
+                url = "https://torrentio.strem.fun/resolve/torbox/viewer/$hash/null/$index/$name",
+                bingeGroup = "torrentio|$hash")
+        }
+        val base = torrentio("143", 33)
+        val chosen = torrentio("144", 17)
+        val canonical = torrentio("S07E01", 8, "1080p.WEB-DL.H264-Team")
+        val following = torrentio("S07E02", 9, "1080p.WEB-DL.H264-Team")
+        for (mode in listOf("auto", "next", "panel")) {
+            assertEquals(mode, following, choose(canonical, following, mode = mode))
+            assertEquals(mode, chosen, choose(base, torrentio("144", 18, "1080p.WEB-DL.H264-Other"),
+                base, torrentio("145", 19), chosen, mode = mode))
+            assertNull(mode, choose(base, torrentio("144", 33), mode = mode))
+        }
+        // If the original group has disappeared, check the file itself
+        // before falling back to a different copy of the catalogue episode.
+        val disc = torrentio("S07E02", 14, "1080p.BluRay.x264-Other")
+        val alternate = disc.copy(bingeGroup = "torrentio|1080p|bluray", url =
+            "https://torrentio.strem.fun/resolve/torbox/viewer/${"b".repeat(40)}/null/14/${disc.filename}")
+        val runningCopy = canonical.copy(bingeGroup = "torrentio|1080p|web|en")
+        assertEquals(alternate, choose(runningCopy, alternate))
+        assertNull(choose(runningCopy, alternate.copy(nativePlaybackToken = runningCopy.nativePlaybackToken)))
+        assertNull(choose(runningCopy, alternate.copy(sourceInstallation = SourceInstallation())))
     }
 
     @Test fun aParenthesizedAnimeResolutionDoesNotChangeTheAbsoluteEpisode() {

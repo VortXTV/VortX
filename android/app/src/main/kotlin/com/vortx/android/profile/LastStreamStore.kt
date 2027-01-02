@@ -215,25 +215,42 @@ internal class LastStreamStore(
 
         // Store neither the filename nor the URL. Advance the number at save
         // time and bind it to the actual installation, folder, team and format.
-        internal fun countKey(row: StreamSource, next: Episode? = null): String? {
+        internal fun countKey(row: StreamSource, next: Episode? = null, resume: Boolean = false): String? {
             val ref = mediaRef?.takeIf { it.isSeries && mediaType == MediaType.SERIES } ?: return null
             val season = ref.season ?: return null
             val episode = ref.episode ?: return null
             if (season < 1 || episode <= 0 || installation == null || videoKey == null || source.addon != row.addon ||
                 source.bingeGroup != row.bingeGroup || debridService != null || source.isTorrent) return null
-            val count = WatchedRelease.installedCount(row, ref.title ?: return null) ?: return null
+            val count = WatchedRelease.installedCount(row, ref.title ?: return null,
+                next?.season ?: season, next?.episode ?: episode) ?: return null
             val compact = count.compactFor(next?.season ?: season, next?.episode ?: episode)
-            if (next == null && !compact && (season == 1 || (count.season == null || count.season == 1 ||
+            val presented = resume && count.number == episode && (count.season ?: 1) == season &&
+                count.title.isNotEmpty() && !WatchedRelease.aliasService(row).isNullOrEmpty()
+            if (next == null && !compact && !presented && (season == 1 || (count.season == null || count.season == 1 ||
                 count.season == season) && count.number < episode + 10)) return null
             val url = row.url?.toHttpUrlOrNull() ?: return null
             val tags = StreamRanking.episodeFile(row)
             val number = if (compact) "compact" else (count.number + if (next == null) 1 else 0).toString()
-            // Older receipts used the literal folder. Keep it only for the exact resume.
-            val route = if (next == null && nextCount != null && countMember == null) null else WatchedRelease.countRoute(row)
+            val service = WatchedRelease.aliasService(row) ?: return null
+            val route = WatchedRelease.countRoute(row)
+            val legacy = next == null && nextCount != null && countMember == null && (route != null || service.isEmpty())
+            // A named delivery can move between servers for the same service. Keep
+            // opaque paths and older pack receipts bound to their original folder.
+            val named = route == null && url.pathSegments.last() == row.filename
+            val host = when {
+                legacy -> url.host
+                named && service.isNotEmpty() -> "named"
+                else -> route?.host ?: url.host
+            }
+            val folder = when {
+                legacy -> url.encodedPath.substringBeforeLast('/')
+                named -> ""
+                route?.host == "torrentio.strem.fun" -> row.bingeGroup
+                else -> route?.folder ?: url.encodedPath.substringBeforeLast('/')
+            }
             return digest("episode-count-v1", installation, videoKey, row.addon, row.bingeGroup, count.title,
-                count.credit, count.season?.toString(), number, route?.host ?: url.host,
-                route?.folder ?: url.encodedPath.substringBeforeLast('/'),
-                tags.height?.toString(), tags.grade?.toString(), tags.team, WatchedRelease.aliasService(row) ?: return null)
+                count.credit, count.season?.toString(), number, host, folder,
+                tags.height?.toString(), tags.grade?.toString(), tags.team, service)
         }
 
         internal fun matchesCountTeam(row: StreamSource) = countTeam != null &&
@@ -255,8 +272,17 @@ internal class LastStreamStore(
             val before = StreamRanking.episodeSizeBytes(source)
             val after = StreamRanking.episodeSizeBytes(row)
             if (before != null && after != null && kotlin.math.abs(before - after) > before / 50) return false
-            if (nextCount != null && (countKey(row) != nextCount || countMember != null &&
-                countMember != countMemberFor(row))) return false
+            if (nextCount != null) {
+                val count = countKey(row) ?: return false
+                // Older named receipts included an expiring folder. The independent
+                // episode digest below must still reproduce the exact file.
+                if (count != nextCount && (episodeMember == null || WatchedRelease.aliasService(row).isNullOrEmpty() ||
+                        countMember != null && WatchedRelease.countRoute(row)?.host != "torrentio.strem.fun" ||
+                        row.url?.toHttpUrlOrNull()?.pathSegments?.last() != row.filename))
+                    return false
+                if (countMember != null && countMember != countMemberFor(row) &&
+                    WatchedRelease.countRoute(row)?.host != "download.real-debrid.com") return false
+            }
             val key = episodeKeyFor(row, video, ref.season ?: return false, ref.episode ?: return false, duplicateBadge) ?: return false
             if (episodeMember != null) return key == episodeMember
             // Older installs saved the full row digest. Replay it with the stored
@@ -994,7 +1020,16 @@ internal class LastStreamStore(
             return digest(*evidence.toTypedArray())
         }
 
-        private fun countMemberFor(row: StreamSource) = WatchedRelease.countRoute(row)?.let { digest(it.member) }
+        private fun countMemberFor(row: StreamSource): String? {
+            WatchedRelease.countRoute(row)?.let { return digest(it.member) }
+            val path = row.url?.toHttpUrlOrNull()?.pathSegments ?: return null
+            if (path.last() != row.filename) return null
+            // A resolver index within a torrent is a file selector, not a ticket.
+            if (path.size == 7 && path[0] == "resolve" && path[4] == "null")
+                return digest(path[3], path[5].trimStart('0'))
+            val slot = WatchedRelease.resolverSlot(path) ?: return digest(row.filename)
+            return digest(*slot.toTypedArray())
+        }
         private fun countVideoFor(row: StreamSource) = row.videoHash?.takeIf { it.isNotBlank() }?.let { digest(it.lowercase()) }
 
         private fun digest(vararg fields: String?): String {
@@ -1349,7 +1384,7 @@ internal class LastStreamStore(
                 row.fileIdx != null || row.fileMustInclude != null || row.usenetServers.isNotEmpty() ||
                 !row.isUsenet && row.usenetUrls.isNotEmpty() || (row.videoSize ?: 1) <= 0) return null
             val memberService = WatchedRelease.resumeName(row, season, number)?.service
-                ?: if (countKey(row) != null) WatchedRelease.aliasService(row) ?: return null else return null
+                ?: if (countKey(row, resume = true) != null) WatchedRelease.aliasService(row) ?: return null else return null
             val file = row.filename ?: return null
             val stem = if (file.movieExtension() == null) file else file.substringBeforeLast('.')
             val kind = episodeContainerFor(row)

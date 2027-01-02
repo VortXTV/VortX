@@ -1330,6 +1330,23 @@ internal object EngineState {
             description = "Unavailable · $reason", archive = StreamSource.Archive(ordinal, member, lengths.orEmpty()))
     }
 
+    // Some add-ons append a raw release name to the media path. Quote only those characters
+    // that stop URI parsing. Preserve the original escapes, signature and add-on handle.
+    private fun playbackAddress(raw: String): String {
+        if (' ' !in raw && '[' !in raw && ']' !in raw) return raw
+        val start = when {
+            raw.startsWith("https://", ignoreCase = true) -> 8
+            raw.startsWith("http://", ignoreCase = true) -> 7
+            else -> return raw
+        }
+        val end = raw.indexOfAny(charArrayOf('?', '#'), start).takeIf { it >= 0 } ?: raw.length
+        val path = raw.indexOf('/', start)
+        if (path !in start until end) return raw
+        val quoted = raw.substring(path, end).replace(" ", "%20").replace("[", "%5B").replace("]", "%5D")
+        val result = raw.substring(0, path) + quoted + raw.substring(end)
+        return result.takeIf { runCatching { !java.net.URI(it).host.isNullOrBlank() }.getOrDefault(false) } ?: raw
+    }
+
     private fun parseStream(obj: JSONObject, addon: String, transport: String?, ordinal: Int): StreamSource {
         // Even null or malformed declarations veto all competing routes before transport decoding.
         archiveKeys.keys.firstOrNull(obj::has)?.let { return archiveSource(obj, addon, ordinal, it) }
@@ -1367,7 +1384,7 @@ internal object EngineState {
             description = description,
             quality = null,
             isTorrent = isTorrent,
-            url = url,
+            url = url?.let(::playbackAddress),
             ytId = ytId,
             infoHash = infoHash,
             fileIdx = fileIdx,

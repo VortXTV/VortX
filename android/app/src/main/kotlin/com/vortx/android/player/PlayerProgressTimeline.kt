@@ -167,6 +167,11 @@ internal fun Playable.openingResumeProtection(): ManualEpisodeResume? =
     startPositionMs.takeIf { it > 5_000L && !isTrailer && !isLive && privateSession == null }
         ?.let { ManualEpisodeResume.engineStart(it) }
 
+// Reading the last packets can extend the reported duration during a viewer jump.
+// Its original target must still belong to the closing window on both clocks.
+private fun endSeekLengthGrew(target: Long, previous: Long, current: Long) =
+    current > previous && target.isEndSeekTarget(previous) && target.isEndSeekTarget(current)
+
 /** Scoped to one mounted engine. An explicit jump can navigate at a real EOF without
  * turning the requested destination, or the last frame before it, into watched time. */
 internal class ViewerEndSeek {
@@ -179,7 +184,8 @@ internal class ViewerEndSeek {
 
         fun matches(state: PlayerState) =
             state.seekLoad == load && state.seekRevision == revision &&
-                (state.durationMs == duration || estimated && state.durationMs > 0L) &&
+                (state.durationMs == duration || estimated && state.durationMs > 0L ||
+                    endSeekLengthGrew(target, duration, state.durationMs)) &&
                 !state.hasError && state.engineFallbackReason == null &&
                 (if (state.seekPending) state.seekTargetMs == destination(state)
                 else state.seekLandingMs != null && (state.seekTargetMs == null || state.seekTargetMs == destination(state)))
@@ -200,8 +206,9 @@ internal class ViewerEndSeek {
         val target = after.seekTargetMs ?: after.seekLandingMs
         request = if (fromViewer && before.durationMs > 0L &&
             before.seekLoad == after.seekLoad && after.seekRevision > before.seekRevision &&
-            (after.durationMs == before.durationMs || before.durationEstimated) && (after.seekPending || after.seekLandingMs != null) &&
-            target != null && target in 0L..after.durationMs &&
+            (after.seekPending || after.seekLandingMs != null) && target != null && target in 0L..after.durationMs &&
+            (after.durationMs == before.durationMs || before.durationEstimated ||
+                endSeekLengthGrew(target, before.durationMs, after.durationMs)) &&
             !after.hasError && after.engineFallbackReason == null)
             Request(after.seekLoad, after.seekRevision, after.durationMs, target, intent.viewerIntentRevision,
                 chain?.playedMs ?: before.positionMs, after.durationEstimated)

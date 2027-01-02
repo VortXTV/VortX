@@ -484,8 +484,9 @@ class PlayerTrackerTimingTest {
             assertFalse(command.reached(end, end, terminal.copy(userWantsPlay = false)))
             assertFalse(command.reached(end, end, terminal.copy(viewerIntentRevision = 10L)))
             assertFalse(command.reached(end, end, terminal.copy(blockers = setOf(PlaybackBlocker.BACKGROUND))))
+            assertFalse(command.reached(end, end.copy(durationMs = end.durationMs + 1), terminal))
             for (stale in listOf(end.copy(hasError = true), end.copy(hasEnded = false), end.copy(seekLoad = 6),
-                end.copy(durationMs = end.durationMs + 1), end.copy(seekRevision = 6), end.copy(seekTargetMs = 900_000L),
+                end.copy(durationMs = end.durationMs + 3_001), end.copy(seekRevision = 6), end.copy(seekTargetMs = 900_000L),
                 end.copy(seekPending = false, seekTargetMs = null))) {
                 assertFalse(command.reached(end, stale, terminal))
                 assertFalse(command.reached(stale, stale, terminal))
@@ -510,6 +511,46 @@ class PlayerTrackerTimingTest {
             command.issued(before.copy(startupEvidence = PlaybackStartupEvidence.AWAITING), pending, intent)
             assertFalse(command.reached(end, end, terminal))
         }
+    }
+
+    @Test fun anEndJumpSurvivesOnlyGrowthThatLeavesItsRequestedFrameInsideTheRealEndWindow() {
+        val intent = PlaybackIntentState(viewerIntentRevision = 8L)
+        val terminal = intent.copy(sourceTerminal = true)
+        for (engine in listOf(PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK,
+            PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME)) for (onIssue in listOf(false, true))
+            for (landed in listOf(false, true)) for (growth in listOf(1L, 30L, 90L, 3_000L, 3_001L, -1L)) {
+                val before = resume.copy(positionMs = 12_000L, startupEvidence = engine, seekLoad = 4L, seekRevision = 4L)
+                val target = before.durationMs
+                val actual = before.durationMs + growth
+                val pending = before.copy(seekPending = true, seekTargetMs = target, seekRevision = 5L,
+                    durationMs = if (onIssue) actual else before.durationMs)
+                val command = ViewerEndSeek()
+                command.issued(before, pending, intent)
+                val end = pending.copy(durationMs = actual, hasEnded = true, seekPending = !landed,
+                    seekTargetMs = target.takeUnless { landed }, seekLandingMs = target.takeIf { landed },
+                    positionMs = if (landed) target else before.positionMs)
+                val accepted = growth in 1L..3_000L
+                assertEquals(accepted, command.reached(end, end, terminal))
+                assertFalse(command.reached(end, end.copy(durationMs = actual + 1L), terminal))
+                assertFalse(command.reached(end, end.copy(seekLoad = 5L), terminal))
+                assertFalse(command.reached(end, end.copy(seekRevision = 6L), terminal))
+                assertFalse(command.reached(end, end, terminal.copy(userWantsPlay = false)))
+                if (accepted) {
+                    val writes = mutableListOf<PlayerProgressSnapshot>()
+                    val timeline = PlayerProgressTimeline("mount", PlaybackOwnerToken(), { true }, { _, _ -> true },
+                        { writes += it }, mountedState = { end }).also { it.viewerEndSeek = command }
+                    assertTrue(timeline.admitsEnd(end))
+                    timeline.finish(end.positionMs, end.durationMs)
+                    timeline.exit(end, movie)
+                    assertTrue(writes.isEmpty())
+                }
+            }
+        val before = resume.copy(positionMs = 12_000L, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        val jump = before.copy(seekPending = true, seekTargetMs = before.durationMs - 2_999L, seekRevision = 1L)
+        val command = ViewerEndSeek()
+        command.issued(before, jump, intent)
+        val end = jump.copy(durationMs = before.durationMs + 2L, hasEnded = true)
+        assertFalse(command.reached(end, end, terminal))
     }
 
     @Test fun aRealEndInTheLastThreeSecondsMayAdvanceWithoutCreditingPendingOrSettledViewerJumps() {

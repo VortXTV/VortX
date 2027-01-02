@@ -19,6 +19,62 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MpvRuntimeSafetyTest {
+    @Test fun aLoadedMatroskaCacheFrontierIsNotAFileLengthEvenWhenDurationArrivedFirst() {
+        val source = Playable("https://fixture.invalid/show", "Show", expectedDurationMs = 700_000L)
+        for (format in listOf("matroska,webm", "mkv", "webm")) for (early in listOf(false, true)) {
+            val facts = mapOf("file-format" to format, "demuxer-cache-state" to """{"eof":false}""")
+            val identity = MpvMetadataLoadIdentity().apply { begin(7L); commandReturned(7L, 41L); started(41L) }
+            val prior = MpvDurationEvidence()
+            assertTrue(identity.acceptsClock(7L))
+            if (early) prior.observe(29_953L, 0L)
+            identity.loaded()
+            val input = MpvPlayer.readAheadDuration(29.953, 29.950, facts::get) ?: prior
+            if (!early) input.observe(29_953L, 0L)
+            val atCut = PlayerState(positionMs = 29_900L, durationMs = 29_953L,
+                startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+            val sample = input.publishDuration(atCut, 29_953L, source.expectedDurationMs, 0L)
+            assertTrue(sample.durationEstimated)
+            assertEquals(700_000L, sample.durationMs)
+            assertEquals(29_953L, input.provisionalMs)
+            assertFalse(sample.canPublishMpvEnd(source))
+            fun confirm(offset: Long, seconds: Double, position: Long): Long? {
+                val packet = facts + mapOf("file-size" to "900000", "stream-pos" to offset.toString(),
+                    "duration" to seconds.toString(), "time-pos" to (position / 1000.0).toString(),
+                    "demuxer-cache-time" to seconds.toString(), "demuxer-cache-state" to """{"eof":true}""")
+                identity.observeFileEnd(7L, { 41L }, packet::get)
+                return input.confirmEnd(position, identity.readToEnd(7L, requireFinalPacket = true))
+            }
+            assertNull(confirm(40_000L, 29.953, atCut.positionMs))
+            input.observe(699_988L, 699_800L)
+            assertEquals(699_988L, confirm(899_995L, 699.988, 699_800L))
+            val complete = input.publishDuration(sample.copy(positionMs = 699_800L), 699_988L, source.expectedDurationMs, 0L)
+            assertFalse(complete.durationEstimated)
+            assertTrue(complete.reachedMpvEnd(source))
+        }
+    }
+
+    @Test fun aCacheEofAloneCannotPromoteAPartialReadOrAMissingHeader() {
+        fun read(sample: Double? = 29.953, cache: Double? = 29.95, format: String = "mkv",
+                 eof: String? = """{"eof":true}""", size: String? = "900000", offset: String? = "900000") =
+            MpvPlayer.readAheadDuration(sample, cache, mapOf("file-format" to format,
+                "demuxer-cache-state" to eof, "file-size" to size, "stream-pos" to offset)::get)
+        assertNull(read())
+        assertNull(read(offset = "899995"))
+        assertNull(read(cache = 7.0))
+        assertNull(read(cache = null))
+        assertNull(read(cache = Double.NaN))
+        assertNull(read(sample = 0.5, cache = -0.1))
+        for (format in listOf("mp4", "hls", "mpegts")) assertNull(read(format = format, eof = null))
+        for (input in listOf(read(sample = null), read(eof = null), read(eof = """{"eof-cached":true,"eof":false}"""),
+            read(offset = "420000"), read(offset = "900001"), read(offset = null), read(size = null),
+            read(size = "0"), read(size = "unknown"), read(cache = 28.953, eof = null))) {
+            val evidence = requireNotNull(input)
+            val partial = evidence.publishDuration(PlayerState(positionMs = 29_900L), 29_953L, 700_000L, 0L)
+            assertTrue(partial.durationEstimated)
+            assertNull(evidence.confirmEnd(29_900L, readToEnd = false))
+        }
+    }
+
     @Test
     fun decoderClearingTheDurationDoesNotDiscardTheLoadedOrMeasuredLength() {
         val evidence = MpvDurationEvidence()
