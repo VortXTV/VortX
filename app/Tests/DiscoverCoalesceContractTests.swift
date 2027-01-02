@@ -196,16 +196,20 @@ private final class DiscoverCoalesceContractTests {
         expect(bridge.contains("private var searchLoaded = false"), "search starts inactive")
         expect(containsInOrder(range, [#""action": "LoadRange""#, #""start": 0"#,
             #""end": Self.searchLoadRangeEnd"#, #"field: "search""#]), "the shared range covers the planned search indexes")
+        let unload = member(bridge, "private func unloadSearchIfNeeded() {")
         expect(containsInOrder(search, [
-            "guard trimmed.count >= 2 else {", "searchLoaded = false", #""action": "Unload""#, "return",
+            "guard trimmed.count >= 2 else {", "searchLoaded = false", "unloadSearchIfNeeded()", "return",
             "guard let reader = SearchReader(self)", "startTitleSearch(trimmed, token: token, reader: reader)"
-        ]), "clearing unloads the query and submitting requires a viewer")
+        ]) && containsInOrder(unload, [
+            "guard !searchUnloadIssued,", #"dispatch(action: ["action": "Unload"], field: "search") else { return }"#,
+            "searchUnloadIssued = true"
+        ]), "clearing unloads the query once and submitting requires a viewer")
         let start = member(bridge, "private func startTitleSearch(")
         let retry = member(bridge, "private func markInterruptedSearch(")
         expect(containsInOrder(start, [
             "searchPublication.accepts(token)", "reader.isCurrent(in: self)",
             #"searchLoaded = dispatch(action: ["action": "Load","#, #"field: "search")"#,
-            "if searchLoaded { loadSearchRange() }", "else { markInterruptedSearch(token) }"
+            "if searchLoaded {", "searchUnloadIssued = false", "loadSearchRange()", "else { markInterruptedSearch(token) }"
         ]) && range.contains("markInterruptedSearch(token)") && containsInOrder(retry, [
             "searchPublication.accepts(token)", "searchLoaded = false", "titleSearchRetry = searchPublication.activeQuery != nil", "searchIsLoading = false"
         ]), "a rejected load or range settles with retry and only accepted loads request a range")
