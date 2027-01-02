@@ -2915,6 +2915,94 @@ test("resolver coordinates follow the catalogue while a measured file keeps its 
   }
 });
 
+function runningSeason() {
+  const all = [32,21,18,17,24,31,8].flatMap((size, i) => Array.from({length:size}, (_, n) => chapter(n + 1, i + 1)));
+  noteEpisodeNumbers("tt7",all,all);
+  return { from:all[144], next:all[145] };
+}
+
+test("the next measured file still has ordinary proof when the running counter misses the name", () => {
+  const options = runningSeason();
+  const make = filename => ({ name:"[TB+] 1080p", description:filename, url:"https://media.invalid/" + encodeURIComponent(filename),
+    behaviorHints:{ filename, bingeGroup:"x|1080p|web", videoSize:711482194 } });
+  const watched = make("[SubsPlease] Harbour - 145 (1080p) [ABCD1234].mkv");
+  for (const file of ["[SubsPlease] Harbour - 146v2 (1080p) [ABCD1234].mkv",
+    "[Judas] Harbour - 146 - 100 Days.mkv", "[Kametsu] Harbour - 146 (BD 1080p HEVC FLAC) [ABCD1234].mkv",
+    "[Judas] Harbour S7 - 03 (1080p).mkv"]) {
+    const next = make(file);
+    const wrong = make(file.replace("146","147").replace(" - 03"," - 04"));
+    assert.deepEqual(advanceChoice(watched,[wrong,next],options),[next],file);
+    assert.deepEqual(advanceChoice(watched,[wrong],options),[],file);
+  }
+});
+
+test("Comet and MediaFusion keep catalogue selectors for a differently numbered season", () => {
+  const options = runningSeason();
+  for (const kind of ["comet","indexed","fusion"]) {
+    const make = (n, slot) => {
+      const filename = "Harbour." + n + ".1080p.WEB-DL.H.264-Crew.mkv";
+      const path = kind === "fusion" ? "fusion.invalid/streaming_provider/cfg/playback/realdebrid/" + packHash :
+        "comet.invalid/cfg/playback/" + packHash + "/" + n;
+      return { name:kind === "fusion" ? "MediaFusion RD ⚡ 1080p" : "[RD⚡] Comet 1080p", description:filename,
+        url:"https://" + path + "/7/" + slot + (kind === "indexed" ? "/" + filename : ""),
+        behaviorHints:{ filename, bingeGroup:kind === "fusion" ? "MediaFusion-1080p-" + packHash : "comet|realdebrid|" + packHash,
+          videoSize:711482194 + n } };
+    };
+    const next = make(146,3);
+    assert.deepEqual(advanceChoice(make(145,2),[next],options),[next],kind);
+    assert.deepEqual(advanceChoice(make(145,2),[make(146,4)],options),[],kind);
+    assert.deepEqual(advanceChoice(make(145,3),[next],options),[],kind);
+  }
+});
+
+test("a changed download host keeps a measured team within its service or installed add-on", () => {
+  const { from, next } = runningSeason();
+  const make = (n, badge, path) => {
+    const filename = "[SubsPlease] Harbour - " + n + " (1080p) [ABCD1234].mkv";
+    return { name:badge + " 1080p", description:filename, url:"https://" + path.replace("$file",encodeURIComponent(filename)),
+      behaviorHints:{ filename, bingeGroup:"x|1080p|web", videoSize:711482194 + n } };
+  };
+  for (const [badge, route] of [["[AD+]","abNc.debrid.it/dl/SyntheticN87/$file"],
+    ["[PM+]","cdnN.energycdn.com/dl/SyntheticN87/999/0/code.01/$file"],
+    ["[TB+]","store-00N.wnam.tb-cdn.io/dld/SyntheticN87?token=syntheticN"]]) {
+    const item = (n,s) => make(n,badge,route.replaceAll("N",s));
+    const right = item(146,"2");
+    assert.deepEqual(advanceChoice(item(145,"1"),[item(147,"3"),right],{ from,next }),[right],badge);
+    assert.deepEqual(advanceChoice(item(145,"1"),[item(147,"3")],{ from,next }),[],badge);
+  }
+  const first = make(145,"⚡","a.example.com/api/v1/debrid/playback/tok145en/c0de145/145/$file");
+  const right = make(146,"⚡","b.example.com/api/v1/debrid/playback/tok146en/c0de146/146/$file");
+  const base = "https://owner.invalid/manifest.json";
+  function pick(start, row, owner = base, target = base) {
+    const source = episodeSource([fixtureGroup([start],owner)],start,"en",from,next,
+      { width:1920, height:1080, language:"en" },null,"next","Harbour","tt7",true);
+    return source ? episodeSiblings([group(target,row)],source,next,0,[],EMPTY_RELEASES,"",[fixtureGroup([row],target)]) : [];
+  }
+  assert.deepEqual(pick(first,right),[right]);
+  assert.deepEqual(pick(first,right,base,"https://other.invalid/manifest.json"),[]);
+  assert.deepEqual(pick(first,right,"a","a"),[]);
+  const headers = item => ({ ...item, behaviorHints:{ ...item.behaviorHints, proxyHeaders:{ request:{ Referer:"https://owner.invalid/" } } } });
+  assert.deepEqual(pick(headers(first),headers(right)),[]);
+});
+
+test("two Torrentio cache services can list one pack member without masking a replay", () => {
+  const all = [24,24].flatMap((size,i) => Array.from({length:size},(_,n) => chapter(n + 1,i + 1)));
+  noteEpisodeNumbers("tt7",all,all);
+  const make = (n, slot, service) => {
+    const filename = "Harbour." + n + ".1080p.WEB-DL.H.264-Crew.mkv";
+    return { name:(service === "torbox" ? "[TB+]" : "[RD+]") + " Torrentio\n1080p", title:filename + "\n👤 90 💾 711 MB ⚙️ NyaaSi",
+      url:"https://torrentio.strem.fun/resolve/" + service + "/X/" + packHash + "/null/" + slot + "/" + filename,
+      behaviorHints:{ filename, bingeGroup:"torrentio|" + packHash, videoSize:711482194 } };
+  };
+  const pair = (n, slot) => ["realdebrid","torbox"].map(service => make(n,slot,service));
+  const first = pair(27,27), rows = pair(28,28);
+  const options = { from:all[26], next:all[27], previous:[fixtureGroup(first)] };
+  assert.equal(advanceChoice(first[0],rows,options)[0],rows[0]);
+  assert.deepEqual(advanceChoice(first[0],pair(28,27),options),[]);
+  const conflict = { ...rows[0], url:rows[0].url.replace("/X/","/Y/") };
+  assert.deepEqual(advanceChoice(first[0],[rows[0],conflict],options),[]);
+});
+
 test("the watched file identifies a running count for the adjacent episode", () => {
   const g = "a|1080p|web|en", other = "a|1080p|bluray|en", show = "Naruto Shippuden";
   const make = (filename, bingeGroup = g) => ({ name:"[TB+] 1080p", url:"https://cdn.invalid/play/" +

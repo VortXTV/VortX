@@ -129,7 +129,7 @@ import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { trailerYouTubeID } from "../lib/trailerPlayback";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, expiredEpisodeLink, measuredFileLabel, noteEpisodeNumbers, openingEpisodeCopies, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, dashedEpisodeNumber, episodeBonus, episodeSiblings, episodeSource, expiredEpisodeLink, measuredFileLabel, noteEpisodeNumbers, openingEpisodeCopies, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
@@ -1140,6 +1140,16 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
   }
   if (resume === "home" && owner) eligible = eligible.map(group => ({ ...group,
     streams: group.streams.filter(row => resumeSource(row, owner.openEpisode, snapshot, owner.meta?.name)) }));
+  const episode = resume && owner?.openEpisode;
+  if (episode && eligible.some(group => group.streams.some(row => dashedEpisodeNumber(row) === episode.episode))) {
+    // A list that names the local episode can also contain its neighbours.
+    // Keep out-of-season running numbers and the exact saved file above.
+    const season = new Set(owner.meta?.videos?.filter(video => video.season === episode.season).map(video => video.episode));
+    eligible = eligible.map(group => ({ ...group, streams: group.streams.filter(row => {
+      const number = dashedEpisodeNumber(row);
+      return number === undefined || number === episode.episode || !season.has(number);
+    }) }));
+  }
   if (evidence || owner?.type === "movie" || (owner?.openEpisode && owner.meta?.releaseInfo)) eligible = eligible.map(group => ({ ...group,
     streams: group.streams.filter(row => {
       // For Up Next the next file will have a different name. An absent
