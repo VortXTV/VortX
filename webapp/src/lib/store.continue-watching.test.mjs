@@ -15,12 +15,14 @@ registerHooks({
 });
 
 const values = new Map();
-globalThis.localStorage = {
+const storage = (values) => ({
   getItem: (key) => (values.has(key) ? values.get(key) : null),
   setItem: (key, value) => values.set(key, String(value)),
   removeItem: (key) => values.delete(key),
   clear: () => values.clear(),
-};
+});
+globalThis.localStorage = storage(values);
+globalThis.sessionStorage = storage(new Map());
 globalThis.document = {
   documentElement: {
     dataset: {},
@@ -50,6 +52,7 @@ values.set("vortx.web.activeProfile.v1", "owner");
 const { setActiveProfile } = await import("./profiles.ts");
 const {
   clearProgress,
+  registerCwSyncPusher,
   completedEpisodeIds,
   cwPosition,
   cwProgressForEpisodes,
@@ -81,6 +84,50 @@ const clearCW = () => {
   }
   values.set("vortx.web.activeProfile.v1", "owner");
 };
+
+for (const native of [true, false]) for (const type of ["movie", "series"]) {
+  for (const result of ["newer", "older", "absent", "removed", "sibling"]) {
+    if (result === "sibling" && type !== "series") continue;
+    test(`late viewer confirmation keeps the pause time · ${type} ${native ? "app" : "web"} ${result}`, () => {
+      clearCW();
+      const paused = 1_700_000_000_000;
+      const clock = Date.now;
+      const row = entry({ type, id: "tt77", resumeId: type === "movie" ? "tt77" : "tt77:2:2" });
+      const remote = { ...row, position: 200, duration: 600, updatedAt: paused + (result === "older" ? -5000 : 5000),
+        resumeId: result === "sibling" ? "tt77:2:3" : row.resumeId };
+      const present = result !== "absent" && result !== "removed";
+      const pushes = [];
+      try {
+        Date.now = () => paused + 5000;
+        if (native) {
+          setNativeAccountProjection({
+            scope: "account.synthetic", profiles: [{ id: "owner", main: true, binding: "pause" }],
+            watchRemovalsByProfile: { owner: result === "removed" ? [{ ...row, aliases: [], removedAt: paused + 5000 }] : [] },
+            continueByProfile: { owner: present ? [{ ...remote, t: 200_000, d: 600_000, updatedAt: remote.updatedAt / 1000 }] : [] },
+          }, () => ({ addons: [], progress: {} }));
+        } else if (present) mergeContinueWatching([remote]);
+        else if (result === "removed") {
+          mergeContinueWatching([remote]);
+          clearProgress(row.id, type);
+        }
+        Date.now = () => paused + 10000;
+        registerCwSyncPusher(change => pushes.push(change));
+        recordProgress(row, 109, 600, undefined, undefined, undefined, false, true, paused);
+        const suppressed = result === "newer" || result === "removed";
+        assert.equal(cwPosition(row.resumeId), suppressed ? result === "newer" ? 200 : 0 : 109);
+        assert.deepEqual(pushes.map(h => h.entry.updatedAt), suppressed ? [] : [paused]);
+        if (result === "sibling") assert.equal(cwPosition(remote.resumeId), 200);
+        recordProgress(row, 121, 600);
+        assert.equal(cwPosition(row.resumeId), 121, "playing again records normal progress");
+      } finally {
+        Date.now = clock;
+        registerCwSyncPusher(null);
+        setNativeAccountProjection(null, () => ({ addons: [], progress: {} }));
+        clearCW();
+      }
+    });
+  }
+}
 
 test("local Up next stays with its viewer and requires the matching finish marker", async () => {
   clearCW();

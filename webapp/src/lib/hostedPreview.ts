@@ -93,6 +93,7 @@ export function previewTarget(item: MetaItem, ep: Video | undefined, row: Stream
   } else return;
   return {
     path,
+    movie: type === "movie",
     edition: `video:${videoHash.toLowerCase()}:${videoSize}`,
     current: () => item.type === type && item.id === id && row.url === url &&
       (!ep || (ep.season === season && ep.episode === episode && ep.id === `${id}:${season}:${episode}`)) &&
@@ -113,14 +114,14 @@ function milliseconds(time: string) {
 }
 
 /** Compare against the original sheet, never the last player that reused it. No cue or seek time is rescaled. */
-export function matchesPreviewDuration(original: number, mounted: number): boolean {
+export function matchesPreviewDuration(original: number, mounted: number, movie: boolean): boolean {
   return original >= 1 && original <= 86400 && mounted >= 1 && mounted <= 86400 &&
-    Math.abs(Math.round(original) - Math.round(mounted)) <= 2;
+    Math.abs(original - mounted) <= (movie ? 300 : 150);
 }
 
 // Accept the exact web/Apple two-file format. Coordinates are data only. Even
 // a perfectly valid VTT pointing to a different JPEG cannot start another read.
-function parseIndex(bytes: Uint8Array, name: string, edition: string, duration: number) {
+function parseIndex(bytes: Uint8Array, name: string, edition: string, duration: number, movie: boolean) {
   const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes).replace(/\r\n/g, "\n");
   const blocks = raw.trimEnd().split("\n\n", 403);
   if (blocks.length < 4 || blocks.length > 402 || blocks[0] !== "WEBVTT") return;
@@ -145,7 +146,7 @@ function parseIndex(bytes: Uint8Array, name: string, edition: string, duration: 
     last = end;
   }
   const pixelsWide = cols * width, pixelsHigh = Math.ceil(cues.length / cols) * height;
-  if (!matchesPreviewDuration(last / 1000, duration) || pixelsWide > 8192 || pixelsHigh > 8192 ||
+  if (!matchesPreviewDuration(last / 1000, duration, movie) || pixelsWide > 8192 || pixelsHigh > 8192 ||
       pixelsWide * pixelsHigh > 400 * 320 * 180 ||
       cues.some(({ x, y }, i) => x !== (i % cols) * width || y !== Math.floor(i / cols) * height)) return;
   return { cues, width, height, pixelsWide, pixelsHigh, sha: note[2], duration: last / 1000 };
@@ -229,7 +230,7 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   const allowed = permission();
   if (!allowed || !target.current() || !Number.isFinite(duration) || duration < 1 ||
       duration > 86400 || !globalThis.crypto?.subtle) return;
-  const saved = key && allowed.sheet?.key === key && matchesPreviewDuration(allowed.sheet.index.duration, duration)
+  const saved = key && allowed.sheet?.key === key && matchesPreviewDuration(allowed.sheet.index.duration, duration, target.movie)
     ? allowed.sheet : undefined;
   const link = connection();
   const online = () => navigator.onLine !== false && link?.type !== "none";
@@ -237,7 +238,7 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   const controller = new AbortController(), signal = controller.signal;
   let image: Awaited<ReturnType<typeof decode>> | undefined;
   let index: ReturnType<typeof parseIndex>;
-  const valid = () => !signal.aborted && (!index || matchesPreviewDuration(index.duration, mountedDuration())) &&
+  const valid = () => !signal.aborted && (!index || matchesPreviewDuration(index.duration, mountedDuration(), target.movie)) &&
     allowed === permission() && current() && target.current();
   function changed() { if (!online()) dispose(); }
   function stopWatchingNetwork() {
@@ -259,8 +260,11 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
   const base = allowed.origin + target.path;
   function cueAt(time: number) {
     if (!index || !Number.isFinite(time) || time < 0 || time >= mountedDuration()) return;
-    const cue = index.cues.find(tile => time * 1000 >= tile.start && time * 1000 < tile.end);
-    if (cue && allowedTile(cue.start / 1000, cue.end / 1000)) return cue;
+    // Cues are contiguous from zero. Beyond the last one keep its image,
+    // but check the whole interval to the pointer for hidden scenes.
+    const cue = index.cues.find(tile => time * 1000 < tile.end) ?? index.cues[index.cues.length - 1];
+    const end = time * 1000 < cue.end ? cue.end / 1000 : time + 0.001;
+    if (allowedTile(cue.start / 1000, end)) return cue;
   }
   // Every asynchronous stage belongs to the current hover or drag, not its first timestamp.
   function needed() {
@@ -273,9 +277,10 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
     link?.addEventListener?.("change", changed);
     const edition = await digest(new TextEncoder().encode(target.edition));
     if (!online() || !needed()) return;
+    // This server has one index per title or episode, with no duration in the path.
     const text = await read(base + ".vtt", "text/vtt", 256 * 1024, signal);
     if (!text || !online() || !needed()) return;
-    index = parseIndex(text, target.path.split("/").pop()!, edition, duration);
+    index = parseIndex(text, target.path.split("/").pop()!, edition, duration, target.movie);
     if (!index || !needed()) return;
     const bytes = await read(base + ".jpg", "image/jpeg", 3 * 1024 * 1024, signal);
     stopWatchingNetwork();
@@ -305,7 +310,8 @@ export function hostedFrames(target: PreviewTarget, duration: number, current: (
       if (!index || !image) return;
       if (!valid()) { dispose(); return; }
       const cue = cueAt(time);
-      if (cue) return { image: image.image, x: cue.x, y: cue.y, width: index.width, height: index.height };
+      if (cue) return { image: image.image, x: cue.x, y: cue.y, width: index.width, height: index.height,
+        start: cue.start / 1000, end: cue.end / 1000 };
     },
     dispose,
   };

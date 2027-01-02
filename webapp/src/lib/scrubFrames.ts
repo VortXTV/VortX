@@ -51,6 +51,8 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   captureLocal = true, { density = "standard", delay = 0, viewer, allow = () => true }: PreviewOptions = {}) {
   if (density === "off") return;
   const { cells, seconds, width, height } = grids[density];
+  const movie = source.preview?.movie ?? source.identity[0] === "movie";
+  const matches = (duration: number) => matchesPreviewDuration(duration, video.duration, movie);
   let times = new Map<number, number>();
   let originalDuration: number | undefined;
   let restored = false;
@@ -114,7 +116,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     originalDuration = video.duration;
     if (!saved || !captureLocal || !key || key !== saved.key) return;
     if (!saved.current() || saved.density !== density || saved.width !== video.videoWidth || saved.height !== video.videoHeight ||
-        !matchesPreviewDuration(saved.duration, video.duration)) return forget();
+        !matches(saved.duration)) return forget();
     ({ sheet, times, duration: originalDuration } = saved);
     saved = undefined;
   }
@@ -123,7 +125,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   function finish() {
     try {
       if (sheet && times.size && key && viewer?.current() && local(true) &&
-          originalDuration && matchesPreviewDuration(originalDuration, video.duration)) {
+          originalDuration && matches(originalDuration)) {
         forget();
         saved = { key, duration: originalDuration, density, width: video.videoWidth, height: video.videoHeight,
           sheet, times, current: viewer.current };
@@ -135,15 +137,18 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     clear();
   }
   const sameDuration = () => originalDuration !== undefined &&
-    (originalDuration === video.duration || matchesPreviewDuration(originalDuration, video.duration));
+    (originalDuration === video.duration || matches(originalDuration));
   const allowedSample = (sample: number, target: number) => sample < video.duration &&
     allow(Math.min(sample, target), Math.max(sample, target) + 0.001, false);
   // The grid limits capture, not lookup. A scrub can fall just across a cell
   // boundary or just before the first picture we saw after an earlier seek.
-  function nearest(time: number) {
+  const near = (sample: number, time: number) => Math.abs(time - sample) <= NEAREST_SECONDS ||
+    (originalDuration !== undefined && time >= originalDuration && sample < originalDuration &&
+      originalDuration - sample <= NEAREST_SECONDS);
+  function nearest(time: number, cue?: { start: number; end: number }) {
     let prior: number | undefined, next: number | undefined;
     for (const [cell, sample] of times) {
-      if (Math.abs(sample - time) > NEAREST_SECONDS) continue;
+      if (!near(sample, time) || cue && (sample < cue.start || time < cue.end && sample >= cue.end)) continue;
       if (sample <= time) {
         if (prior === undefined || sample > times.get(prior)!) prior = cell;
       } else if (next === undefined || sample < times.get(next)!) next = cell;
@@ -210,7 +215,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       spent += cost;
       if (!Number.isFinite(spent) || cost < 0 || cost >= SLOW_CAPTURE_MS) spent = MAX_CAPTURE_MS;
       times.set(cell, time);
-      if (active !== undefined && timer === undefined && !showingHosted && Math.abs(active - time) <= NEAREST_SECONDS) {
+      if (active !== undefined && timer === undefined && near(time, active)) {
         paint(active);
       }
     } catch { retire(); }
@@ -222,7 +227,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     queueMicrotask(() => {
       if (token !== revision || (attempted && !reopen) || !source.preview) return;
       try {
-        const current = () => matchesPreviewDuration(duration, video.duration) && local() && source.current();
+        const current = () => matches(duration) && local() && source.current();
         if (!current() || !allow(time, time + 0.001, true)) return;
         reopen = false;
         hosted = hostedFrames(source.preview, duration, current,
@@ -240,11 +245,15 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       restore();
       if (originalDuration !== undefined && !sameDuration()) return clear();
       originalDuration ??= video.duration;
+      let cell: number | undefined;
       if (source.preview && allow(time, time + 0.001, true)) {
         try {
           if (!attempted || reopen) request(time);
           const tile = hosted?.tile(time);
-          if (tile) {
+          // A nearby local sample fills gaps. Within this cue the viewer's
+          // own picture wins, even if it arrived after the hosted sheet.
+          if (sheet && tile) cell = nearest(time, tile);
+          if (tile && cell === undefined) {
             if (showingHosted?.x === tile.x && showingHosted.y === tile.y) return;
             frame.width = WIDTH;
             frame.height = HEIGHT;
@@ -259,7 +268,7 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
         } catch { hosted?.dispose(); conceal(); }
       }
       if (!sheet) return conceal();
-      const cell = nearest(time);
+      cell ??= nearest(time);
       if (cell === undefined) return conceal();
       if (displayed === cell) return;
       frame.width = WIDTH;

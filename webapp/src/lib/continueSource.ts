@@ -727,7 +727,7 @@ export function directFileRecovery(input: {
     // Share the single renewal and its used addresses with running playback.
     // An inconclusive reply cannot change the original opening permission.
     async refreshOpening(url: string, floor: number, signal: AbortSignal, mounted: () => boolean): Promise<string | null> {
-      if (!input.refreshOpening || !episode || requested || !this.opening(url) || !key || this.measuredOnly ||
+      if (!input.refreshOpening || requested || !this.opening(url) || !key || this.measuredOnly ||
           !resolution || pictureClass(resolution) < pictureClass(floor) || playedFile(groups, selected, episode, started, true, title) !== key) return null;
       lastOpening = url;
       try {

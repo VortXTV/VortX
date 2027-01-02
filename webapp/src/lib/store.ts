@@ -1708,6 +1708,7 @@ export function recordProgress(
   nextAfterFinish?: () => string | undefined,
   confirmedSeek = false,
   leaving = false,
+  pauseTime?: number,
 ): void {
   // Opening clocks report zero before a resume settles. Only a confirmed
   // viewer seek can deliberately replace a saved position with zero.
@@ -1747,7 +1748,7 @@ export function recordProgress(
       start.resumeId === resumeId ? start : undefined;
     // A tentative clock can move the viewer forward but cannot date an
     // existing row later than another device's activity during the outage.
-    const title = { id, type, name, poster, updatedAt: prior?.updatedAt ?? Date.now() };
+    const title = { id, type, name, poster, updatedAt: prior?.updatedAt ?? pauseTime ?? Date.now() };
     if (!finished && (position > 0 || confirmedSeek)) {
       rows.unshift({ row: { ...title, resumeId, position, duration },
         sought: confirmedSeek || temporary.rows.some(old => old.sought && old.row.id === id &&
@@ -1783,7 +1784,10 @@ export function recordProgress(
     const other = readCWKey(key, removed).filter(row =>
       row.id !== id || row.type !== type || row.resumeId !== resumeId);
     if (!temporary.current() || !admitted()) return;
-    const updatedAt = Date.now();
+    const updatedAt = pauseTime ?? Date.now();
+    if (pauseTime !== undefined && (readCWKey(keys.key, removed).some(row =>
+        row.type === type && row.resumeId === resumeId && row.updatedAt > updatedAt) ||
+        isTombstoned({ id, type, resumeId, updatedAt }, readCWTombstones(removed)))) return;
     if (position >= duration * 0.95) {
       const marker = type === "series" ? episodeFinishKeys({ id, type }, resumeId) : continueWatchingIdentityKeys({ id, type });
       writeCWTombstone(removed, marker, updatedAt);
@@ -1846,6 +1850,14 @@ export function recordProgress(
     if (typeof window !== "undefined") window.dispatchEvent?.(new Event("vortx:progress-removed"));
     return;
   }
+  // Confirming the viewer can publish a pause, but the reply itself is not a new play.
+  if (pauseTime !== undefined) {
+    const sample = { ...item, resumeId, updatedAt: pauseTime };
+    if (current.some(row => playedKey(row) === played && row.updatedAt > pauseTime) ||
+        isTombstoned(sample, readCWTombstones(key(CW_TOMBSTONE_KEY))) ||
+        (target.profile && (isTombstoned(sample, syncedRemovals(nativeProjection!, target.id)) ||
+          isTombstoned(sample, nativePending().progress[scope]?.tombstones ?? [], true)))) return;
+  }
   const others = current.filter((entry) => !entry.nativeAccepted && canonicalPlaybackIdentity(entry.resumeId, entry.type) !== resumeKey);
   const entry: CWEntry = {
     id: item.id,
@@ -1855,7 +1867,7 @@ export function recordProgress(
     resumeId,
     position,
     duration,
-    updatedAt: Date.now(),
+    updatedAt: pauseTime ?? Date.now(),
   };
   persistCW(key(CW_KEY), [entry, ...others].slice(0, 40), target.profile || target.kids ? undefined : entry, source);
   if (entry.type === "series") nextCards(target, current, { id: entry.id });

@@ -163,6 +163,27 @@ function titleMatches(items: MetaItem[], prefix: string) {
   return { exact, starts, other };
 }
 
+// A franchise can fill the first screen with films named after a longer-running series.
+// Move just that series, keeping exact matches and every other poster in their original order.
+function promoteSeries(items: MetaItem[], prefix: string): number {
+  if (!prefix) return -1;
+  const films = new Set<string>(), shows: { name: string; index: number }[] = [];
+  for (const [index, item] of items.entries()) {
+    if ((item.type !== "movie" && item.type !== "series") || isSchedule(item)) continue;
+    const name = foldTitle(item.name);
+    if (name === prefix) return -1;
+    if (item.type === "movie") films.add(name);
+    else if (shows.length < 3) shows.push({ name, index });
+  }
+  const first = films.values().next().value;
+  if (!first) return -1;
+  const lead = / (anime|series)$/.test(prefix) ? shows[0] :
+    shows.find(({ name }) => name.includes(prefix) && first.startsWith(name + " ") && !films.has(name));
+  if (!lead || !lead.index) return -1;
+  items.unshift(...items.splice(lead.index, 1));
+  return lead.index;
+}
+
 // Draw available titles before the network debounce. Never reuse a different viewer, a
 // dedicated query or a catalogue that no longer accepts the current text.
 function instantTitles(form: SearchForm, addons: Addon[], query: string) {
@@ -190,7 +211,9 @@ function instantTitles(form: SearchForm, addons: Addon[], query: string) {
   // matching save. Only a fresh provider result can replace that card.
   const saved = new Set(starts.filter(item => !sources.has(item)).map(titleKey));
   const eligible = exact.filter(item => !sources.has(item) || !saved.has(titleKey(item)));
-  const hits = distinctTitles(eligible.concat(starts), new Set()).slice(0, 12);
+  const hits = distinctTitles(eligible.concat(starts), new Set());
+  if (!selection.custom) promoteSeries(hits, prefix);
+  hits.length = Math.min(hits.length, 12);
   const current = () => form.mounted() && selection.current() && !!viewer.current();
   return hits.length && current() ? { hits, sources, current } : undefined;
 }
@@ -556,8 +579,11 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   let exactCount = titleMatches(hits, prefix).exact.length, prefixCount = hits.length;
   // Insert only new nodes. A late series can beat broad movie hits without replacing
   // posters a viewer may already be navigating, or overriding a custom catalogue order.
-  function insert(items: MetaItem[], before?: Element) {
+  let visible = [...hits];
+  function insert(items: MetaItem[], at = visible.length) {
     if (!items.length) return;
+    const before = p.grid.children[at];
+    visible = visible.slice(0, at).concat(items, visible.slice(at));
     const html = items.map(item => posterCard(item)).join("");
     if (!before) return p.grid.insertAdjacentHTML("beforeend", html);
     const row = document.createElement("div");
@@ -595,6 +621,7 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
       }
       const { removed, lostFocus } = reconcile(p, fresh, completed);
       for (const hit of removed) {
+        visible.splice(visible.indexOf(hit), 1);
         if (prefix && foldTitle(hit.name) === prefix) exactCount--;
         prefixCount--;
       }
@@ -605,12 +632,20 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
           grid.innerHTML = "";
         }
         const { exact, starts, other } = titleMatches(fresh, prefix);
-        insert(exact, grid.children[exactCount]);
+        insert(exact, exactCount);
         exactCount += exact.length;
         prefixCount += exact.length;
-        insert(starts, grid.children[prefixCount]);
+        insert(starts, prefixCount);
         prefixCount += starts.length;
         insert(other);
+      }
+      const lead = !exactCount && (fresh.length || removed.length) ? promoteSeries(visible, prefix) : -1;
+      if (lead > 0) {
+        const card = grid.children[lead] as HTMLElement;
+        const focused = card === document.activeElement;
+        grid.insertBefore(card, grid.children[0]);
+        if (lead >= prefixCount) prefixCount++;
+        if (focused) card.focus({ preventScroll: true });
       }
       if (lostFocus) (grid.querySelector<HTMLElement>("a.poster") ??
         document.querySelector<HTMLElement>("#search-form button"))?.focus();
@@ -679,7 +714,7 @@ function cancelSuggestions(): void {
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
 async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, signal: AbortSignal,
   limit = 6): Promise<MetaItem[] | null> {
-  const { refs, current: owner, allows } = searchOrder(addons, query);
+  const { refs, current: owner, allows, custom } = searchOrder(addons, query);
   const current = () => mounted() && owner();
   if (!refs.length) return [];
   const seen = new Set<string>();
@@ -697,10 +732,12 @@ async function fetchSuggestions(addons: Addon[], query: string, mounted: () => b
       if (seen.has(m.id) || (allows && !allows(ref.addon, m.type))) continue;
       seen.add(m.id);
       out.push(m);
-      if (out.length >= limit) return out;
+      if (out.length >= (custom ? limit : Math.max(80, limit))) break;
     }
+    if (out.length >= limit) break;
   }
-  return out;
+  if (!custom) promoteSeries(out, foldTitle(query));
+  return out.slice(0, limit);
 }
 
 function recentRow(q: string): string {
@@ -758,9 +795,11 @@ export async function updateSearchSuggestions(addons: Addon[], query: string, pr
       const items = await reply;
       if (!items || !mounted()) return;
       pages[index] = items.slice(0, 80);
-      const { exact, starts, other } = titleMatches(pages.flat(), preview.custom ? "" : foldTitle(q));
-      const top = distinctTitles(exact.concat(starts, other), new Set()).slice(0, 6);
-      paintSuggest(recentHtml + top.map(titleRow).join(""));
+      const prefix = preview.custom ? "" : foldTitle(q);
+      const { exact, starts, other } = titleMatches(pages.flat(), prefix);
+      const top = distinctTitles(exact.concat(starts, other), new Set());
+      promoteSeries(top, prefix);
+      paintSuggest(recentHtml + top.slice(0, 6).map(titleRow).join(""));
     }));
     return;
   }

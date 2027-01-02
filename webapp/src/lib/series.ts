@@ -16,10 +16,16 @@ type ScheduleFlags = {
   isLive?: unknown; live?: unknown; scheduled?: unknown; isScheduled?: unknown; hasScheduledVideos?: unknown;
   is_live?: unknown; is_scheduled?: unknown; has_scheduled_videos?: unknown;
 };
-export function isSchedule(item: ScheduleFlags & { type?: unknown; behaviorHints?: ScheduleFlags }): boolean {
-  const flagged = (row?: ScheduleFlags) => !!(row?.isLive || row?.live || row?.scheduled || row?.isScheduled ||
-    row?.hasScheduledVideos || row?.is_live || row?.is_scheduled || row?.has_scheduled_videos);
-  return (typeof item.type === "string" && isLiveType(item.type)) || flagged(item) || flagged(item.behaviorHints);
+export function isSchedule(item: ScheduleFlags & {
+  id?: unknown; type?: unknown; behaviorHints?: ScheduleFlags & { defaultVideoId?: unknown; featuredVideoId?: unknown };
+}): boolean {
+  const hints = item.behaviorHints;
+  // Some catalogues flag the episode calendar on every IMDb series, even finished ones.
+  const calendar = hints?.hasScheduledVideos === true && item.type === "series" && typeof item.id === "string" &&
+    /^tt[0-9]{6,10}$/.test(item.id) && hints.defaultVideoId == null && hints.featuredVideoId == null;
+  const flagged = (row?: ScheduleFlags, ignoreCalendar = false) => !!(row?.isLive || row?.live || row?.scheduled || row?.isScheduled ||
+    (!ignoreCalendar && row?.hasScheduledVideos) || row?.is_live || row?.is_scheduled || row?.has_scheduled_videos);
+  return (typeof item.type === "string" && isLiveType(item.type)) || flagged(item) || flagged(hints, calendar);
 }
 
 /** A movie's add-on request may use an IMDb video ID while the catalog and progress keep their own ID. */

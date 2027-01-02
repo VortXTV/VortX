@@ -552,12 +552,12 @@ test("a printed edition can be remembered without granting the other country or 
 test("only a plain catalogue row can recover the watched spelling from the same installation", async () => {
   const { resumeRelease, rememberProvider, resumeTier } = await import("./continueSource.ts");
   for (const [title, year, watched, plain, wrong, video] of [
-    ["Dune: Part One", "2021", "Dune.2021", "Dune.Part.One.2021", "Dune.Part.Two.2021", null],
-    ["The Office", "2005", "The.Office.US", "The.Office", "The.Office.UK", episode],
-    ["Marvel's Daredevil", "2015", "Daredevil", "Marvels.Daredevil", "Daredevil.Born.Again", episode],
+    ["Dune: Part One", "2021", "Dune 2021", "Dune Part One 2021", "Dune Part Two 2021", null],
+    ["The Office", "2005", "The Office US", "The Office", "The Office UK", episode],
+    ["Marvel's Daredevil", "2015", "Daredevil", "Marvels Daredevil", "Daredevil Born Again", episode],
   ]) {
     function row(name, team = "New", language = "English") {
-      const filename = name + (video ? ".S01E02" : "") + ".1080p.WEB-DL.x264-" + team + ".mp4";
+      const filename = name.replaceAll(" ", ".") + (video ? ".S01E02" : "") + ".1080p.WEB-DL.x264-" + team + ".mp4";
       return { name:"1080p", description:"Audio: " + language, url:"https://media.invalid/" + filename,
         behaviorHints:{ filename, videoSize:876543210 } };
     }
