@@ -213,6 +213,8 @@ private extension Notification.Name {
     var mount: UInt64 = 1, terminalMount: UInt64?
     var lastPaused: Bool? = false
     var displayOnDemand = true, displayPlayDeferred = false, pendingDisplayPause: Bool?
+    func refillIntent(paused: Bool) {}
+    func retireRefill(clear: Bool) -> Bool { false }
     func ownsMount(_ generation: UInt64) -> Bool { mount == generation }
     func receiveBridgePause(_ paused: Bool) {
         if !interceptDisplayTransport(paused: paused, generation: mount) { emitPause(paused) }

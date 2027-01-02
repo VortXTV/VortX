@@ -4259,6 +4259,12 @@ struct PlayerScreen: View {
         let mpvSurfacePlayback = self.mpvSurfacePlayback
         AetherEngineView(coordinator: coordinator)
             .initialAudio { playbackTrackPreferences.initialAudioLanguages }
+            .refillWhenActive(watchPartyScenePhase == .active) {
+                !playbackExited && !effectivelyLive && !castOwnsPlayback && !loadFailed && !scrubbing
+                    && !switchingEpisode && pendingAdvance == nil && engineSurfaceTransfer == nil
+                    && !playbackDeadlineClock.isPaused && !showWatchParty && !watchPartySleepHold
+                    && !partyLobby.connected && watchPartyPanelModel == nil
+            }
             .initialCache {
                 AetherEngineView.cacheHint(url: mpvSurfacePlayback.url, stream: curSourceStream ?? initialSourceStream,
                     seconds: assetSanityExpectedRuntimeSeconds(for: curMeta), live: mpvSurfacePlayback.live,

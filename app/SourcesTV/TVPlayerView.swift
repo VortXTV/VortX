@@ -2334,6 +2334,12 @@ struct TVPlayerView: View {
             let mpvSurfacePlayback = self.mpvSurfacePlayback
             AetherEngineView(coordinator: coordinator)
                 .initialAudio { playbackTrackPreferences.initialAudioLanguages }
+                .refillWhenActive(watchPartyScenePhase == .active) {
+                    !leftPlayback && !isCurrentLiveStream && !loadFailed && !scrubbing
+                        && !switchingEpisode && pendingAdvance == nil && engineSurfaceTransfer == nil
+                        && !playbackDeadlineClock.isPaused && !showWatchParty && !watchPartySleepHold
+                        && !partyLobby.connected && watchPartyModel == nil && !watchPartyOwner.applyingRemote
+                }
                 .initialCache {
                     AetherEngineView.cacheHint(url: mpvSurfacePlayback.url, stream: curSourceStream ?? initialSourceStream,
                         seconds: assetSanityExpectedRuntimeSeconds(for: curMeta ?? meta), live: mpvSurfacePlayback.live,

@@ -224,7 +224,113 @@ enum SubtitleFileFetcher {
             timeout: 2) { completion.record($0) }
         return completion
     }
+    @MainActor private final class RefillBridge: FakeAetherBridge {
+        var mounted = true
+        var permitted = true
+        var pauses = 0
+        var notifying = false
+        var reentered = false
+        let admission = OSAllocatedUnfairLock(initialState: true)
+        @objc func authoriseNextLoad(_ current: @escaping () -> Bool) { precondition(current()) }
+
+        func sample(_ position: Double, ahead: Double) {
+            currentTime = position
+            playbackReadings = ["bufferStart": position - 1, "bufferEnd": position + ahead, "contiguousBuffer": ahead]
+        }
+        func buffering(_ value: Bool) {
+            notifying = true
+            onBuffering?(value)
+            notifying = false
+        }
+        override func pause() {
+            if notifying { reentered = true }
+            pauses += 1
+            super.pause()
+            notifying = true
+            onState?(.paused, nil)
+            onTime?(currentTime + 1)
+            notifying = false
+        }
+        override func play() {
+            if notifying { reentered = true }
+            super.play()
+            notifying = true
+            onState?(.playing, nil)
+            notifying = false
+        }
+    }
+
+    private static func refillSource(hint: Bool = true) -> (AetherEngineController, RefillBridge, Delegate) {
+        let bridge = RefillBridge(), delegate = Delegate()
+        AetherEngineLoader.next = bridge
+        let controller = AetherEngineController(), admission = bridge.admission
+        controller.ownsRefillSurface = { [weak bridge] in bridge?.mounted == true }
+        controller.permitsRefill = { [weak bridge] in bridge?.permitted == true }
+        controller.playDelegate = delegate
+        controller.nextNativeMediaAdmission = { admission.withLock { $0 } }
+        if hint { controller.nextCacheHint = .init(bytes: nil, seconds: 600, disc: true, dolbyVision: false, dualDisk: true) }
+        controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+        bridge.sample(100, ahead: 2)
+        bridge.onState?(.playing, nil); bridge.onFirstFrame?(); bridge.onTime?(100)
+        return (controller, bridge, delegate)
+    }
+
+    private static func testRefill() async {
+        let (cold, a, display) = refillSource()
+        let owner = cold.activeLoadToken
+        cold.seek(to: 240)
+        a.sample(240, ahead: 2)
+        let (warm, b, _) = refillSource()
+        warm.seek(to: 101); b.sample(101, ahead: 1)
+        let (stall, c, stallDisplay) = refillSource()
+        c.buffering(true)
+        try? await Task.sleep(for: .milliseconds(70))
+        check(a.pauses == 1 && a.isPaused && display.buffers == [true] && display.properties.filter { $0 == MPVProperty.pause }.count == 1,
+              "a cold landing waits as loading, with no synthetic viewer pause")
+        check(cold.admittedProgressPosition(999, owner: owner) == 240 && display.positions.last?.seconds == 240,
+              "the settled seek lands once and a reentrant pause clock cannot replace progress")
+        check(b.pauses == 0 && c.pauses == 0, "a warm seek and an active real stall leave transport alone")
+        c.buffering(false)
+        check(c.pauses == 0, "the SDK buffering callback never re-enters transport")
+        a.sample(240, ahead: 6)
+        try? await Task.sleep(for: .milliseconds(170))
+        check(a.plays == 1 && !a.isPaused && display.buffers == [true, false] && !a.reentered,
+              "six contiguous seconds release the cold seek once")
+        check(c.pauses == 1 && stallDisplay.buffers == [true] && !c.reentered,
+              "an actual stop extends one continuous loading indication after recovery")
+        stall.pause(); c.sample(100, ahead: 10)
+        c.onState?(.paused, nil)
+        try? await Task.sleep(for: .milliseconds(130))
+        check(c.plays == 0 && c.isPaused && stallDisplay.buffers == [true, false]
+              && stallDisplay.properties.filter { $0 == MPVProperty.pause }.count == 2,
+              "an explicit pause takes ownership of an already held player")
+
+        let sessions = (0..<11).map { refillSource(hint: $0 != 0) }
+        sessions[1].1.permitted = false
+        sessions[2].1.playbackReadings = [:]
+        sessions[3].1.sample(594, ahead: 1)
+        for (_, player, _) in sessions { player.buffering(true); player.buffering(false) }
+        try? await Task.sleep(for: .milliseconds(80))
+        check(sessions.prefix(4).allSatisfy { $0.1.pauses == 0 } && sessions.dropFirst(4).allSatisfy { $0.1.pauses == 1 },
+              "no wait without the direct VOD hint, solo admission, known store range or time to refill")
+        sessions[4].1.onState?(.ended, nil)
+        sessions[5].1.onState?(.failed, "synthetic")
+        sessions[6].1.admission.withLock { $0 = false }
+        let retry = sessions[7].0
+        retry.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: retry.activeLoadToken)
+        sessions[8].0.stop()
+        sessions[9].1.permitted = false
+        sessions[10].1.mounted = false
+        for (_, player, _) in sessions { player.sample(100, ahead: 8) }
+        try? await Task.sleep(for: .milliseconds(180))
+        check(sessions[4...8].allSatisfy { $0.1.plays == 0 } && sessions[10].1.plays == 0,
+              "EOF, error, revocation, same-token replacement and stop retire a hold without a late play")
+        check(sessions[9].1.plays == 1 && !sessions[9].1.isPaused,
+              "a newly shared session receives the playing intent without waiting for more packets")
+        withExtendedLifetime(warm) {}
+    }
     static func main() async {
+        await testRefill()
         do {
             let (controller, fake) = fresh(), delegate = Delegate()
             controller.playDelegate = delegate

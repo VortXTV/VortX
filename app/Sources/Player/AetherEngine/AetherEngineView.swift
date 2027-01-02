@@ -13,6 +13,13 @@ struct AetherEngineView: PlatformViewRepresentable {
     private var startsPaused = false
     private var initialAudioLanguages: (@MainActor () -> [String])?
     private var initialVOD: (@MainActor () -> VortXAetherCacheHint?)?
+    private var refillGate: (@MainActor () -> Bool)?
+
+    func refillWhenActive(_ active: Bool, permitted: @escaping @MainActor () -> Bool) -> Self {
+        var copy = self
+        copy.refillGate = active ? permitted : nil
+        return copy
+    }
 
     func initialCache(_ read: @escaping @MainActor () -> VortXAetherCacheHint?) -> Self {
         var copy = self
@@ -77,6 +84,11 @@ struct AetherEngineView: PlatformViewRepresentable {
         let view = HostView()
         let engine = AetherEngineController()
         engine.playDelegate = coordinator
+        engine.ownsRefillSurface = { [weak coordinator, weak engine] in
+            guard let engine else { return false }
+            return coordinator?.player === engine
+        }
+        engine.permitsRefill = refillGate
         coordinator.player = engine            // weak; the host view retains the engine
         view.attach(engine)
         engine.contentIsDolbyVision = coordinator.contentIsDolbyVision
@@ -95,6 +107,7 @@ struct AetherEngineView: PlatformViewRepresentable {
     #if os(macOS)
     func makeNSView(context: Context) -> HostView { makeHostView() }
     func updateNSView(_ view: HostView, context: Context) {
+        view.engine?.permitsRefill = refillGate
         view.engine?.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
     }
     static func dismantleNSView(_ view: HostView, coordinator: MPVMetalPlayerView.Coordinator) {
@@ -128,6 +141,7 @@ struct AetherEngineView: PlatformViewRepresentable {
     #else
     func makeUIView(context: Context) -> HostView { makeHostView() }
     func updateUIView(_ view: HostView, context: Context) {
+        view.engine?.permitsRefill = refillGate
         view.engine?.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
     }
     static func dismantleUIView(_ view: HostView, coordinator: MPVMetalPlayerView.Coordinator) {
