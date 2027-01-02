@@ -391,17 +391,27 @@ class ColdEpisodeAdvanceTest {
                 url = null, nzbUrl = "https://news.invalid/article/$n.nzb", nativePlaybackToken = "token-$n",
                 videoSize = 1_400_000_000L, bingeGroup = "agg|1080p|WEB-DL|English")
         }
-        fun playing(ep: Episode, leaf: String, single: Boolean = true, profile: String = "p"): Playable {
+        fun playing(ep: Episode, leaf: String, single: Boolean = true, profile: String = "p",
+                    tapped: Boolean = false): Playable {
             val n = ep.episode
             val context = PlaybackContext(PlaybackContext.Owner("p", true), meta.id, ep.id, meta.type.id,
                 2, n, meta.name, null, PlaybackContext.Provenance(null, null, false, null, null), owner.revision)
             val receipt = com.vortx.android.debrid.ProviderRenewal(account, 3L, profile, true, "$n".repeat(32),
                 com.vortx.android.debrid.DebridResolver.Episode(2, n), null, null, n,
                 com.vortx.android.debrid.DebridResolver.DebridFile(2, "Folder/$leaf", leaf, 1_400_000_000L),
-                soleArticleVideo = single)
+                soleArticleVideo = single, tappedArticle = tapped)
             return video.copy(url = "https://cdn.debrid.example/dl/9f8e7d6c5b4a39281706", title = "x",
                 watchPartyVideoId = ep.id, episodeTitle = ep.title, playbackContext = context, providerRenewal = receipt)
         }
+        val card = com.vortx.android.ui.viewmodel.EpisodePickAdmission(
+            current = { true }, member = { WatchedRelease.permitsPickedMember(it, meta, target) },
+            watchedPeer = false, peerGrant = { null }, accountCurrent = { true }, plan = { null })
+        val alternate = "Serie.Original.S02E07.mkv"
+        val chosen = playing(target, alternate)
+        assertTrue(card.accepts(row(7), chosen))
+        assertTrue("exact article file on a card", card.accepts(row(7), chosen.copy(title = alternate, url = episodeUrl(alternate))))
+        assertFalse(card.accepts(row(7), chosen.copy(url = episodeUrl("Serie.Original.S02E08.mkv"))))
+        assertFalse(card.accepts(row(7), chosen.copy(title = "Different.S02E07.mkv")))
         val posted = requireNotNull(row(6).filename)
         val members = listOf(posted, posted.replace("-NTb", ""), "s02e06.mkv", "ntb-show.s02e06.1080p.mkv",
             "show.206.1080p.web.h264-ntb.mkv", "9f86d081884c7d659a2feaa0c55ad006.mkv",
@@ -422,7 +432,7 @@ class ColdEpisodeAdvanceTest {
         val origin = row(6)
         val after = row(7)
         val groups = listOf(group(row(8), after))
-        for (leaf in listOf("06.mkv", "E06.mkv", "206.mkv", "s02e06.mkv", "ntb-show.s02e06.1080p.mkv",
+        for (leaf in listOf("Serie.Original.S02E06.mkv", "06.mkv", "E06.mkv", "206.mkv", "s02e06.mkv", "ntb-show.s02e06.1080p.mkv",
             "show.206.1080p.web.h264-ntb.mkv",
             "Show (2020) - S02E06.mkv", "9f86d081884c7d659a2feaa0c55ad006.mkv")) {
             val mounted = playing(start, leaf)
@@ -442,8 +452,18 @@ class ColdEpisodeAdvanceTest {
             assertFalse(leaf, accepts(playing(target, nextLeaf, single = false)))
             assertFalse(leaf, accepts(playing(target, nextLeaf, profile = "other")))
         }
+        for (member in listOf("Alt.UK.S02E06.mkv", "Alt.2006.S02E06.mkv")) {
+            val tapped = playing(start, member, tapped = true).copy(userForcedSource = true)
+            val proof = requireNotNull(WatchedRelease.capture(origin, tapped, 1080, "en", 2L,
+                advancingTo = target.id)) { member }
+            assertEquals(member, start, proof.mountedEpisode(meta))
+            assertEquals(member, listOf(after), proof.freshEpisode(groups, groups, meta, target,
+                prefs, false, releases, open = open) { false }.flatMap { it.streams })
+            assertFalse(member, proof.matchesResolvedEpisode(playing(target, member.replace("06.mkv", "07.mkv"),
+                tapped = true), after, target, meta, owner, open))
+        }
         val known = requireNotNull(WatchedRelease.capture(origin, playing(start, posted), 1080, "en", 2L))
-        for (bad in listOf("08.mkv", "E08.mkv", "208.mkv", "Other.S02E07.mkv", "Other.Show.S02E07.mkv",
+        for (bad in listOf("08.mkv", "E08.mkv", "208.mkv",
             "Show.UK.S02E07.mkv", "Show.2006.S02E07.mkv", "Movie.2024.1080p.BluRay.x264-Team.mkv",
             "Interview.mkv", "Show.S02E07E08.mkv")) {
             assertFalse(bad, known.matchesResolvedEpisode(playing(target, bad), after, target, meta, owner, open))
@@ -458,7 +478,7 @@ class ColdEpisodeAdvanceTest {
         assertFalse(known.matchesResolvedEpisode(playing(target, "Show.2020.S02E07.mkv"),
             after, target, meta.copy(releaseInfo = null), owner, open))
         for (bad in listOf("s02e08.mkv", "ntb-show.s03e06.1080p.mkv", "show.208.1080p.web.h264-ntb.mkv",
-            "Show (2020) - S02E06.Sample.mkv", "Other.S02E06.mkv")) {
+            "Show (2020) - S02E06.Sample.mkv", "Other.S02E08.mkv")) {
             assertNull(bad, WatchedRelease.capture(origin, playing(start, bad), 1080, "en", 2L))
         }
     }

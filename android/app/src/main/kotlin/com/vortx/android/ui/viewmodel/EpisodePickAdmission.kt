@@ -106,6 +106,7 @@ internal class EpisodePickAdmission(
                 else url.host == "127.0.0.1" && resolved.url == "http://127.0.0.1:${url.port}$path"
             return indexed && member(row.copy(title = resolved.title))
         }
+        if (row.isUsenet) WatchedRelease.articlePick(row, resolved)?.let { return member(it) }
         val link = if (route == Route.CLOUD || row.isUsenet && row.url == null)
             resolved.url.toHttpUrlOrNull()?.episodeDeliveryLabels()?.toString() ?: resolved.url
         else resolved.url

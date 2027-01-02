@@ -6188,7 +6188,7 @@ class DetailViewModel(
                                 val detail = (_meta.value as? UiState.Success)?.data
                                     ?.takeIf { it.episodeForResolve(episode.id) == episode }
                                 val listing = com.vortx.android.debrid.EpisodeArticleListing(source, episode,
-                                    SourceTitleMatch.year(detail?.releaseInfo))
+                                    SourceTitleMatch.year(detail?.releaseInfo), tapped = explicitPick)
                                 kotlinx.coroutines.withContext(listing) { resolve() }
                             } else resolve()
                         }

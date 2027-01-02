@@ -521,20 +521,7 @@ internal class WatchedRelease private constructor(
                     (from.owner != receipt.owner || from.revision != receipt.revision ||
                         from.hash.equals(receipt.hash, true) != (from.transfer == receipt.transfer) ||
                         from.transfer == receipt.transfer && from.file.id == receipt.file.id))) return false
-            val delivery = episodeDelivery(video.url)?.let {
-                articleDeliveryLabels(it, DebridResolver.Episode(next.season, next.episode),
-                    receipt?.takeIf { r -> r.usenet && r.soleArticleVideo }?.file?.shortName)
-            }
-            // A sole article may move the listed credit to the front of its inner name.
-            // Strip that credit only when checking the exact member already verified above.
-            val credited = receipt?.takeIf { it.usenet && it.soleArticleVideo }?.file?.shortName?.takeIf { name ->
-                row.filename?.releaseTags()?.team?.let { name.startsWith("$it-", true) } == true
-            }
-            val title = if (video.title.equals(credited, true)) video.title.substringAfter('-') else video.title
-            val labels = if (delivery != null && credited != null && delivery.pathSegments.last().equals(credited, true))
-                delivery.newBuilder().setPathSegment(delivery.pathSegments.lastIndex, credited.substringAfter('-')).build()
-                else delivery
-            return permitsPickedMember(row.copy(title = title, url = labels?.toString()), detail, next, source, target)
+            return permitsPickedMember(verifiedMemberLabels(row, video), detail, next, source, target)
         }
         if (stableDirectGroup && row.url?.toHttpUrlOrNull()?.seriesFile(row) == true) {
             val previous = playedUrl.toHttpUrlOrNull() ?: return false
@@ -796,7 +783,8 @@ internal class WatchedRelease private constructor(
         // A mounted receipt can precede its catalogue. Confirm any archive year before advancing.
         if (renewal?.usenet == true && renewal.soleArticleVideo &&
             !matchesArticleVideo(source.filename ?: return null, renewal.file, renewal.episode ?: return null, true,
-                SourceTitleMatch.year(detail.releaseInfo), detail.episodeForPick(target)?.title, source.videoSize)) return null
+                SourceTitleMatch.year(detail.releaseInfo), detail.episodeForPick(target)?.title, source.videoSize,
+                tapped = renewal.tappedArticle)) return null
         return detail.episodeForPick(target)?.takeIf {
             context.videoId == target && context.contentId == detail.id && context.type == detail.type.id &&
                 context.hasExplicitSeason && context.hasExplicitEpisode &&
@@ -3596,9 +3584,30 @@ internal class WatchedRelease private constructor(
                 (!fileGroup.matches(group) || fileGroupKey() != null && group.substringAfterLast('|').equals(hash, true))
         }
 
+        // Recheck a sole Usenet receipt before treating a displayed filename as the selected video.
+        internal fun articlePick(row: StreamSource, video: Playable): StreamSource? {
+            val receipt = video.providerRenewal ?: return null
+            val episode = receipt.episode ?: return null
+            if (!row.isUsenet || row.url != null || !receipt.usenet || !receipt.soleArticleVideo ||
+                !video.providerMember(row, episode.season, episode.episode, video.playbackContext?.owner?.profileId ?: receipt.profile))
+                return null
+            return verifiedMemberLabels(row, video)
+        }
+
+        private fun verifiedMemberLabels(row: StreamSource, video: Playable): StreamSource {
+            val delivery = episodeDelivery(video.url)?.episodeDeliveryLabels()
+            val selected = video.providerRenewal?.takeIf { it.usenet && it.soleArticleVideo }?.file?.shortName
+            // Project only the verified leaf. Preserve the real URL, directories, queries and unrelated titles.
+            val labels = if (delivery != null && selected != null && delivery.pathSegments.last().equals(selected, true))
+                delivery.newBuilder().setPathSegment(delivery.pathSegments.lastIndex, "delivery").build()
+                else delivery
+            return row.copy(title = if (video.title.equals(selected, true)) row.title else video.title, url = labels?.toString())
+        }
+
         private fun Playable.providerMember(row: StreamSource, season: Int, number: Int, profile: String,
                                             priorEpisode: Boolean = false, premiere: Int? = mediaRef?.year,
-                                            caption: String? = episodeTitle, deferYear: Boolean = false): Boolean {
+                                            caption: String? = episodeTitle, deferYear: Boolean = false,
+                                            tapped: Boolean = false): Boolean {
             if (isTorrent || viaStreamingServer || communityJsTransport || privateSession != null ||
                 audioUrl != null || transportUrl != null || headers.isNotEmpty() || userForcedSource && !priorEpisode) return false
             val expected = DebridResolver.Episode(season, number)
@@ -3612,7 +3621,7 @@ internal class WatchedRelease private constructor(
                     receipt.index != row.fileIdx || receipt.pattern != row.fileMustInclude ||
                     row.usenetKnownHash?.equals(receipt.hash, true) == false ||
                     receipt.transfer <= 0 || !matchesArticleVideo(file, receipt.file, expected, receipt.soleArticleVideo,
-                        premiere, caption, row.videoSize, deferYear))) return false
+                        premiere, caption, row.videoSize, deferYear, tapped))) return false
             val delivery = episodeDelivery(url)
             if (delivery != null) {
                 val leaf = delivery.pathSegments.last()
@@ -4441,7 +4450,6 @@ internal class WatchedRelease private constructor(
         private val videoNumbers = setOf(264, 265, 480, 576, 720)
         private val bareMember = Regex("""(?i)(?:ep?(?:isode)?[ ._-]*)?0*([0-9]{1,4})""")
         private val compactMember = Regex("""(?<![a-zA-Z0-9])([1-9][0-9]{2,3})(?![a-zA-Z0-9])""")
-        private val scenePrefix = Regex("""(?i)^[a-z0-9]{2,10}-(?=[a-z])""")
 
         // A confirmed 207.mkv identifies S02E07. Only project the exact leaf for label checks.
         internal fun articleDeliveryLabels(link: HttpUrl, expected: DebridResolver.Episode, selected: String?): HttpUrl {
@@ -4455,7 +4463,7 @@ internal class WatchedRelease private constructor(
         internal fun matchesArticleVideo(listed: String, file: DebridResolver.DebridFile,
                                          expected: DebridResolver.Episode, soleVideo: Boolean,
                                          premiere: Int? = null, caption: String? = null, postedSize: Long? = null,
-                                         deferYear: Boolean = false): Boolean {
+                                         deferYear: Boolean = false, tapped: Boolean = false): Boolean {
             val selected = file.shortName
             val memberClaim = episodeFileClaim(selected, expected)
             if (!file.isVideo || file.size <= 0 || !selected.isVideoMember() ||
@@ -4470,11 +4478,9 @@ internal class WatchedRelease private constructor(
             val member = selected.withoutMemberCredit() ?: return false
             val stem = member.substringBeforeLast('.')
             val name = listed.withoutMemberCredit()?.let(::seriesPrefix) ?: return false
-            // A short posting such as "Show S02E07 1080p" is not enough for an
-            // anonymous file. The video must independently confirm that exact
-            // series, episode and height, including for a space-separated label.
+            // Only a tap on the source itself can choose an anonymous file from a short posting.
             val postedTags = listed.releaseTags()
-            if (postedTags.height == null || postedTags.team == null) {
+            if (!tapped && (postedTags.height == null || postedTags.team == null)) {
                 if (memberClaim != true || seriesPrefix(member) != name || postedTags.height == null ||
                     member.releaseTags().height != postedTags.height) return false
             }
@@ -4483,18 +4489,26 @@ internal class WatchedRelease private constructor(
                 listOf(supplementLabel, competingLabel, shortLabel).any {
                     if (memberClaim == null) it.containsMatchIn(words) else member.isEpisodeSupplement(it, caption.orEmpty())
                 }) return false
+            // The posting identifies the show. An archive can abbreviate or translate its name.
             fun agrees(series: String): Boolean {
                 if (series == name) return true
-                val year = EpisodeHeadings.years(series)
-                val posted = EpisodeHeadings.years(name)
-                if (year != null && (year.first != year.last || posted != null && year != posted ||
-                        year.first != premiere && !(premiere == null && (deferYear || year == posted)))) return false
-                val actual = EpisodeHeadings.edition(series)
-                val show = EpisodeHeadings.edition(name)
-                if (actual == show) return true
-                // A one-word series is not a release prefix. Only the real initials can abbreviate the name.
-                return ' ' in show && EpisodeHeadings.base(show) == show &&
-                    actual == show.split(' ').joinToString("") { it.take(1) }
+                val year = EpisodeHeadings.years(series)?.first
+                val posted = EpisodeHeadings.years(name)?.first
+                if (year != null && (posted != null && year != posted ||
+                        !tapped && year != premiere && !(premiere == null && (deferYear || year == posted)))) return false
+                fun region(value: String): String {
+                    val edition = EpisodeHeadings.edition(value)
+                    return edition.removePrefix(EpisodeHeadings.base(edition))
+                }
+                val actual = region(series)
+                val listedRegion = region(name)
+                if (actual.isEmpty() || actual == listedRegion || tapped && listedRegion.isEmpty()) return true
+                // A group can shorten a title to initials that happen to be a country code.
+                // Require both the posted group and the exact initials, never a different edition.
+                val team = postedTags.team ?: return false
+                if (listedRegion.isNotEmpty() || !member.startsWith("$team-", ignoreCase = true)) return false
+                val initials = name.split(' ').joinToString("") { it.take(1) }
+                return initials.length >= 2 && series == SourceTitleMatch.normalized("$team-$initials")
             }
             if (memberClaim == null) {
                 fun wanted(number: Int) = number == expected.episode || number == expected.season * 100 + expected.episode
@@ -4507,11 +4521,7 @@ internal class WatchedRelease private constructor(
                 // A complete release with no episode is not an anonymous video.
                 return member.releaseTags().let { it.height == null || it.team == null }
             }
-            val series = seriesPrefix(member) ?: return true
-            if (agrees(series)) return true
-            if (!scenePrefix.containsMatchIn(member)) return false
-            val uncredited = scenePrefix.replaceFirst(member, "")
-            return seriesPrefix(uncredited)?.let(::agrees) ?: (episodeMarker.find(uncredited)?.range?.first == 0)
+            return seriesPrefix(member)?.let(::agrees) ?: true
         }
 
         private fun DebridResolver.DebridFile.matchesEpisodeListing(listed: String, expected: DebridResolver.Episode): Boolean {
@@ -4785,7 +4795,7 @@ internal class WatchedRelease private constructor(
                 source.filename?.let(::seriesPrefix) != null && file.height != null &&
                 playable.providerMember(source, origin.season!!, origin.episode!!, origin.owner.profileId,
                     priorEpisode = !advancingTo.isNullOrBlank() && advancingTo != target,
-                    deferYear = playable.mediaRef?.year == null)) {
+                    deferYear = playable.mediaRef?.year == null, tapped = playable.providerRenewal?.tappedArticle == true)) {
                 val heard = source.episodeAudio(true, requested, playable.episodeTitle, true) ?: return null
                 val held = source.isTorrent && file.team != null && file.grade != null &&
                     playable.heldTorrent(source, target) && source.indexedEpisode(heard, playable.episodeTitle)
