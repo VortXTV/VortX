@@ -57,7 +57,7 @@ const extraction = modelMarkers.map(marker => declaration(read('app/SourcesShare
 extraction.push(...episodeMarkers.map(marker => declaration(read('app/SourcesShared/AppleCWSeasonRolloverPolicy.swift'), marker)));
 // The resource host uses the runtime error type, not owner-history or storage ABI calls.
 const runtimeSource = 'app/SourcesShared/VortxNativeRuntime.swift';
-if (mode === 'current') extraction.push(declaration(read(runtimeSource), 'enum VortxNativeError:'));
+if (mode === 'current') extraction.push(declaration(read(runtimeSource), 'enum VortxNativeError:'), 'extension CoreResourcePath: Equatable {}');
 fs.writeFileSync(path.join(output, 'Models.swift'), 'import Foundation\n' + extraction.join('\n\n') + '\n');
 const inputNames = [...(mode === 'baseline' ? [runtimeSource] : []), 'app/SourcesShared/VortxResourceBridge.swift',
   'app/SourcesShared/VortxResourceProjection.swift', 'app/SourcesShared/TrailerRequest.swift',
