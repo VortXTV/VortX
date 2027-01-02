@@ -168,6 +168,7 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         var rejected: [RefusedFile] = []
         var failedOpenings: Int { rejected.filter { $0.cause != .audio }.count }
         var issuedFreshResolution: CoreStream?
+        var issuedLabel: (season: Int, episode: Int)?
         var issuedResolutionURL: URL?
         var issuedInstallation: String?
         // The player can mount the incoming file before the identity commits.
@@ -178,6 +179,8 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         // A known hit vetoes raw fallback. Only a verified live reference can authorize it.
         var peerCachedHashes: Set<String> = []
         var selectedByViewer = false
+        var followsFileCount = false
+        var crossesGap = false
     }
     // One selection belongs to a single pending reply. Changing the episode,
     // exclusions, issued file, or accepted groups invalidates its duplicate checks.
@@ -226,7 +229,8 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     }
 
     var preparedAlternate: PreparedNext?
-    var offeredNext: (choice: SeriesSourceSticky.Snapshot, row: CoreStream, kids: Bool, held: PreparedNext?)?
+    var offeredNext: (choice: SeriesSourceSticky.Snapshot, row: CoreStream, label: (season: Int, episode: Int),
+                      kids: Bool, held: PreparedNext?)?
     var directNext: DirectNext? {
         didSet {
             checkedMembers = nil

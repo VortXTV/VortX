@@ -198,10 +198,103 @@ import Foundation
         SourcePinStore.pin = nil
     }
 
+    /// The catalogue owns progress. The file may count across seasons or split the show differently.
+    private static func countedEpisodes(_ check: (Bool, String) -> Void) async {
+        let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
+        let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        let provider = EpisodeSourceProvider(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
+                                             metadataID: nil, matchesWatchedInstallation: true)
+        func file(_ key: String, _ name: String) -> CoreStream {
+            try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
+                "url": "https://cdn.example.org/stream/\(key)/play.mkv", "name": "⚡ 1080p",
+                "behaviorHints": ["filename": name, "bingeGroup": "watched", "videoSize": 745537536]]))
+        }
+        func play(_ old: String, _ choices: [String], _ expected: String?, panel: Bool,
+                  from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2)) async {
+            let playing = file("before", old), title = "Example Chronicles"
+            let source = PlaybackMeta(libraryId: "series", videoId: "first", type: "series", name: title,
+                                      poster: nil, season: from.0, episode: from.1)
+            let meta = PlaybackMeta(libraryId: source.libraryId, videoId: "next", type: "series", name: title,
+                                    poster: nil, season: to.0, episode: to.1)
+            let video = CoreVideo(id: meta.videoId, title: nil, released: nil, overview: nil, thumbnail: nil,
+                                  season: to.0, episode: to.1)
+            let rows: [AppleManualEpisodeNavigationCandidate] = [
+                .init(id: source.videoId, season: from.0, episode: from.1), .init(id: video.id, season: to.0, episode: to.1)]
+            let details = StreamRanking.episodeFile(playing)
+            let choice = SeriesSourceSticky.Snapshot(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: "watched", audioLanguage: "en", resolution: 1080, watchedClass: .instant,
+                installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 1080,
+                displayedHeight: 1080, sourceGrade: details.grade?.rawValue, releaseTeamKey: details.teamKey)
+            let ticket = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            ticket.previousMeta = source
+            if panel {
+                ticket.expectSelectedEpisode(from: source, rows: rows, current: playing, url: playing.playableURL,
+                                             exhausted: [], choice: choice)
+            } else {
+                ticket.expectDirectNext(from: source, route: .init(after: 0, rows: rows), rows: rows,
+                                        current: playing, url: playing.playableURL, exhausted: [], audio: "en")
+            }
+            let group = CoreStreamSourceGroup(id: base, addon: addon, streams: choices.enumerated().map { file("file\($0.offset)", $0.element) })
+            ticket.acceptWatched(group, seriesID: meta.libraryId, provider: provider, deadline: .infinity)
+            func rank(_ list: [CoreStreamSourceGroup]) -> [CoreStream] {
+                StreamRanking.rankedCandidates(list, continuity: nil, binge: choice.bingeGroup, pin: nil,
+                    sticky: choice.source, stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage,
+                    qualityFloor: choice.resolution, keepInstantSource: true, strictEpisode: true)
+            }
+            if !panel, old.contains("S08E20"), choices.contains(where: { $0.contains("S07E02") }) {
+                let speculative = owner.automaticGroups([group], choice: choice, season: to.0, episode: to.1,
+                    watching: playing, preparingFrom: source, checkingAudioFor: title)
+                check(speculative.isEmpty, "preparation cannot take the decoy before comparing the watched label")
+            }
+            var candidates = rank(owner.automaticGroups([group], choice: choice, season: to.0, episode: to.1,
+                directOnly: false, cold: ticket, checkingAudioFor: title))
+            if candidates.isEmpty {
+                candidates = await ticket.recoverNext(video, from: source, choice: choice, rank: rank)?.candidates ?? []
+            }
+            let picked = candidates.first {
+                ticket.admitsMemberForPlayback($0, url: $0.playableURL!, base: base, meta: meta, choice: choice,
+                                               resolved: false, prepared: false)
+            }?.behaviorHints?.filename
+            check(picked == expected, "count \(panel ? "panel" : "auto") \(old) expected \(expected ?? "-") got \(picked ?? "-")")
+        }
+        for suffix in ["1080p.WEBRip.AV1.10bit.Opus.2.0-TeamOne.mkv", "1080p.BluRay.x265.10bit.AAC.2.0-TeamOne.mkv"] {
+            for shape in ["Example.Chronicles.#.", "Example.Chronicles.E#.", "Example.Chronicles.S07E#.",
+                          "Example.Chronicles.S01E#.", "Example Chronicles - # - ", "Example Chronicles Ep # ",
+                          "Example Chronicles Episode # ", "# - Example Chronicles ", "Example.Chronicles.S08E#.",
+                          "Example.Chronicles.#.The.Long.Night."] {
+                func name(_ n: Int) -> String { shape.replacingOccurrences(of: "#", with: "\(n)") + suffix }
+                for across in [false, true] {
+                    let n = shape.contains("S08") ? 20 : (across ? 142 : 143)
+                    let from = across ? (6, 31) : (7, 1), to = across ? (7, 1) : (7, 2)
+                    let old = name(n), next = name(n + 1), others = [name(n + 2), name(n - 1)]
+                    for panel in [false, true] {
+                        await play(old, others + [old, next], next, panel: panel, from: from, to: to)
+                        await play(old, others, nil, panel: panel, from: from, to: to)
+                    }
+                }
+            }
+            let alternate = "Example.Chronicles.S08E21." + suffix, official = "Example.Chronicles.S07E02." + suffix
+            for panel in [false, true] {
+                await play("Example.Chronicles.S08E20." + suffix, [official, alternate], alternate, panel: panel)
+                await play("Example.Chronicles.S07E01." + suffix, ["Example.Chronicles.S01E144." + suffix], nil, panel: panel)
+                await play("Example.Chronicles.S07E01." + suffix, [official], official, panel: panel)
+                let old = "Example.Chronicles.143." + suffix
+                await play(old, ["Other.Show.144." + suffix, "Other.Show.S07E02." + suffix], nil, panel: panel)
+                await play(old, ["Example.Chronicles.142." + suffix], nil, panel: panel)
+                await play(old, ["Example.Chronicles.The.End." + suffix], nil, panel: panel)
+            }
+            await play("Example.Chronicles.S08E20." + suffix, [alternate], nil, panel: true, to: (8, 3))
+            let previous = "Example.Chronicles.S08E18." + suffix
+            await play("Example.Chronicles.S08E20." + suffix, [alternate, previous], previous, panel: true,
+                       from: (7, 3), to: (7, 1))
+        }
+    }
+
     /// One opening after another until a file plays, as both players do it: receipt, search, selection and last check.
     /// Only the add-on is a stand-in. It gives `answers` in turn and then repeats the last one. Nil is no answer in time.
     static func ladder(_ check: (Bool, String) -> Void) async {
         await offeredNext(check)
+        await countedEpisodes(check)
         let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
         let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)

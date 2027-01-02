@@ -707,6 +707,26 @@ struct CWInstalledSource: Sendable {
         return count(next) != nil || next.range(of: "^(?:e|ep|episode)[0-9]{0,4}$", options: .regularExpression) != nil
     }
 
+    /// A plain number is useful only after proving the title, or the same spelling as the mounted file.
+    /// Leave the exact episode, folder and numbering checks to EpisodeCount.
+    static func numberedMember(_ name: String?, following previous: String?, show: String) -> Bool {
+        guard let name, let previous, !namesEpisode(name) else { return false }
+        let words = nameWords(name), title = nameWords(show)
+        guard !words.isEmpty, !title.isEmpty else { return false }
+        if let first = words.first, count(first) != nil {
+            if words.count == 1 {
+                let old = nameWords(previous)
+                return old.count == 1 && old.first.flatMap(count) != nil
+            }
+            if words.dropFirst().starts(with: title) { return true }
+        }
+        if words.starts(with: title), let next = words.dropFirst(title.count).first {
+            if let given = Int(next), (1900...2099).contains(given), let year = seriesYear(previous), year != given { return false }
+            if isNumbered(name, after: show) || runningNumber(name) != nil || plainNumber(name, of: show) != nil { return true }
+        }
+        return changedNumber(from: previous, to: name) != nil
+    }
+
     /// The words in front of the number in "[Group] Example - 02 (1080p).mkv".
     static func numberedLead(_ filename: String?) -> Set<String>? {
         guard let filename, runningNumber(filename) != nil, seasonMark(filename) == nil,
