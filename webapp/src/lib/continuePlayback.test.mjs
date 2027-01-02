@@ -5,6 +5,24 @@ import { deferred } from "./auth-adoption.fixtures.mjs";
 import { FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 import { tick, movie, series, media, setup, paired, better, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
+test("Continue Watching rejects an adjacent episode listed before the saved chapter", async t => {
+  const videos = Array.from({ length:6 }, (_, i) => ({ id:"tt72:1:" + (i + 1), season:1, episode:i + 1 }));
+  const meta = { ...series, name:"Harbour", videos };
+  const row = filename => ({ name:"⚡ 1080p", description:"1080p WEB-DL\nAudio: English",
+    url:"https://media.invalid/api/v1/debrid/playback/token/code/1/" + encodeURIComponent(filename),
+    behaviorHints:{ filename, bingeGroup:"agg|1080p|WEB-DL|English", videoSize:711482194 } });
+  for (const shape of ["Harbour - 0N.mp4", "[SubsPlease] Harbour - 0N (1080p).mp4",
+    "[Erai-raws] Harbour - 0Nv2 [1080p CR WEB-DL AVC AAC].mp4", "[Crew] Harbour S1 - 0N (1080p).mp4"]) {
+    const owner = await setup(t, meta, videos[2].id);
+    const right = row(shape.replace("0N", "03"));
+    owner.streams = [row(shape.replace("0N","04")), right];
+    await owner.click();
+    assert.equal(owner.plays[0]?.url, right.url, shape);
+    assert.equal(owner.plays[0].options.item.resumeId, videos[2].id);
+    assert.equal(owner.plays[0].options.startSeconds, 31.25);
+  }
+});
+
 for (const tag of ["S08E20","S07E143","S01E143","E143"]) {
   test("Home remembers the exact measured member with its own episode count " + tag, async t => {
     const meta = { ...series, name: "Naruto Shippuden", videos: [1,2,3].map(episode =>
