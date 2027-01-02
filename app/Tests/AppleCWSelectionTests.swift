@@ -101,6 +101,31 @@ enum AppleCWSelectionTests {
               "the registry holds the manifest while the player holds its stream base")
         check(rotatedProof(rotated, mounts: [(primary + "/manifest.json", "Other name"), (primary, "Same name")]) == nil,
               "two aliases of one install must not bypass registry ambiguity")
+        // A file with its own count started under that label, so its renewed link is the same file.
+        for file in ["Example.S07E143.1080p.WEB-DL.x265-Team.mkv", "Example.S01E143.1080p.WEB-DL.x265-Team.mkv",
+                     "Example.S08E20.1080p.WEB-DL.x265-Team.mkv", "Example.S07E01.1080p.WEB-DL.x265-Team.mkv",
+                     "Example.S07E02.1080p.WEB-DL.x265-Team.mkv"] {
+            func row(_ name: String, token: String) -> CoreStream {
+                stream(["name": "1080p", "url": "https://cdn.invalid/play/\(token)/\(name)",
+                        "behaviorHints": ["filename": name, "bingeGroup": "team", "videoSize": 711_482_194]])
+            }
+            let played = row(file, token: "first"), renewed = row(file, token: "second")
+            let numbered = AppleDirectSourceRefresh(type: "series", libraryID: "tt100", videoID: "tt100:7:1", season: 7, episode: 1,
+                profile: viewer, installation: token, stream: played, failedURL: URL(string: played.url!)!)
+            func answer(_ rows: [CoreStream]) -> CoreStream? {
+                numbered?.candidates(in: group(primary, rows), excluding: []).flatMap { numbered?.select(in: $0, pin: nil) }
+            }
+            if file.contains("S07E02") {
+                check(answer([renewed]) == nil, "an adjacent file cannot renew the current episode")
+                continue
+            }
+            let following = row(file.replacingOccurrences(of: "143", with: "144").replacingOccurrences(of: "E20", with: "E21")
+                .replacingOccurrences(of: "E01", with: "E02"), token: "third")
+            check(answer([following, renewed]) == renewed, "renew \(file)")
+            check(answer([following, played]) == nil, "the following episode never stands in for \(file)")
+            check(numbered?.episodeEvidence(for: renewed, url: URL(string: renewed.url!)!, base: primary,
+                                            installed: installedMounts)?.resumeInstallation == token, "keep the proof of \(file)")
+        }
         check(rotatedEvidence?.groups.isEmpty == true && rotatedEvidence?.titleID == "tt100" && rotatedEvidence?.videoID == "tt100:1:2",
               "keep a receipt for this episode only, outside the source picker")
         check(rotatedProof(fresh) == nil && rotatedProof(rotated, url: URL(string: fresh.url!)) == nil,
@@ -1135,6 +1160,13 @@ enum AppleCWSelectionTests {
         check(panel(episode: 3) == nil && panel(service: "Other") == nil && panel(owner: nil) == nil &&
               panel(address: prior.url) == nil && panel([group(primary, [prior])]) == nil,
               "a missing installation, changed URL, wrong episode or conflicting panel cannot create proof")
+        for (file, proven) in [("S07E143", true), ("S01E143", true), ("S08E20", true), ("S07E01", true), ("S07E02", false), ("S07E03", false)] {
+            let row = link("sig=own&exp=4102444800", file: "Example.\(file).1080p.English.mkv")
+            let proof = WatchedRelease.resumeEvidence(titleID: "fixture", videoID: "episode", scopedGroups: [],
+                stream: row, url: URL(string: row.url!), resolvedHash: nil, profile: viewer, installation: token,
+                installed: [(primary, "Same name")], suppliedBy: "Same name", season: 7, episode: 1)
+            check((proof?.resumeInstallation == token) == proven, "proof of a running \(file) for the first episode of season 7")
+        }
         let mountedGroup = [group(primary, [successor])]
         check(panel(mountedGroup, owner: nil)?.resumeInstallation == token &&
               panel(mountedGroup + [group(other, [successor])], owner: nil) == nil,

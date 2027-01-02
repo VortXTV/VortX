@@ -77,6 +77,9 @@ struct AppleDirectSourceRefresh: Sendable {
     let libraryID: String
     let videoID: String
     let episode: AppleCWSeriesEpisode?
+    /// The same episode under the running file's own label, as in "S07E143" for S07E01. It was proven when the file
+    /// started, and only that very file is looked for here.
+    private let fileEpisode: AppleCWSeriesEpisode?
     let profile: String
     let failedURL: URL
     let release: CWPlayedRelease
@@ -128,8 +131,11 @@ struct AppleDirectSourceRefresh: Sendable {
         self.videoID = videoID
         if let season, let episode {
             self.episode = AppleCWSeriesEpisode(id: videoID, season: season, episode: episode)
+            let own = WatchedRelease.ownNumbers(stream, season: season, episode: episode)
+            fileEpisode = AppleCWSeriesEpisode(id: videoID, season: own.season ?? season, episode: own.episode ?? episode)
         } else {
             self.episode = nil
+            fileEpisode = nil
         }
         self.profile = profile
         self.failedURL = failedURL
@@ -153,11 +159,11 @@ struct AppleDirectSourceRefresh: Sendable {
     func episodeEvidence(for stream: CoreStream, url: URL, base: String,
                          installed: [(base: String, name: String)]) -> WatchedRelease.Panel? {
         let token = release.installation.base64EncodedString()
-        guard let episode, stream.url == url.absoluteString,
+        guard let fileEpisode, stream.url == url.absoluteString,
               let source = installed.first(where: { PlaybackInstallation.token(for: $0.base, profile: profile) == token }),
               !source.name.isEmpty,
               let group = candidates(in: .init(id: base, addon: source.name, streams: [stream]), excluding: []),
-              WatchedRelease.matchesEpisode(stream, season: episode.season, episode: episode.episode)
+              WatchedRelease.matchesEpisode(stream, season: fileEpisode.season, episode: fileEpisode.episode)
         else { return nil }
         return WatchedRelease.resumeEvidence(titleID: libraryID, videoID: videoID, scopedGroups: [group],
             stream: stream, url: url, resolvedHash: nil, profile: profile,
@@ -185,7 +191,7 @@ struct AppleDirectSourceRefresh: Sendable {
 
     @MainActor
     func select(in group: CoreStreamSourceGroup, pin: ResolvedPin?) -> CoreStream? {
-        release.preferred(in: [group], profile: profile, pin: pin, episode: episode, cached: [])?.stream
+        release.preferred(in: [group], profile: profile, pin: pin, episode: fileEpisode, cached: [])?.stream
     }
 }
 

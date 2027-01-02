@@ -286,6 +286,15 @@ import Foundation
             check(picked == expected, "count \(panel ? "panel" : "auto") \(old) expected \(expected ?? "-") got \(picked ?? "-")")
         }
         for panel in [false, true] {
+            let usual = "Example.Chronicles.S02E05.1080p.WEB-TeamOne.mkv"
+            func name(_ label: String) -> String { "Example Chronicles \(label) 1080p WEB-TeamOne.mkv" }
+            for label in ["E07", "207", "- 07", "- 18", "OVA - 06", "2 - 06", "6 - 06", "S03 - 06", "Special - 06"] {
+                await play(usual, [name(label)], nil, panel: panel, from: (2, 5), to: (2, 6))
+            }
+            for label in ["E06", "- 06", "Episode 6", "S02 - 06", "06", "206"] {
+                let right = name(label)
+                await play(usual, [name("- 18"), right], right, panel: panel, from: (2, 5), to: (2, 6))
+            }
             let old = "Example.Chronicles.S02E03.1080p.WEB-TeamOne.mkv"
             let other = "Example.Chronicles.S02E04.1080p.WEB-TeamTwo.mkv"
             let daily = "Example.Chronicles.2024.12.06.1080p.WEB-TeamOne.mkv"

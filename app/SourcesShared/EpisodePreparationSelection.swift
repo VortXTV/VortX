@@ -560,11 +560,21 @@ struct WatchedRelease: Sendable {
         var resumeInstallation: String? = nil
     }
 
+    /// A file that counts in its own way, as in "S07E143" for S07E01, was accepted under that label when it started.
+    /// Its later proof has to use the same one.
+    static func ownNumbers(_ stream: CoreStream, season: Int?, episode: Int?) -> (season: Int?, episode: Int?) {
+        guard let season, let episode, let label = CWInstalledSource.label(stream.behaviorHints?.filename),
+              // "S07E03" for S07E01 is a neighbour from the same list, not a count of its own.
+              label.season != season || label.number - 5 > episode else { return (season, episode) }
+        return (label.season, label.number)
+    }
+
     static func resumeEvidence(titleID: String, videoID: String, scopedGroups: [CoreStreamSourceGroup],
                                stream: CoreStream?, url: URL?, resolvedHash: String?, profile: String?,
                                installation: String?, installed: [(base: String, name: String)],
                                suppliedBy addon: String? = nil, season: Int? = nil, episode: Int? = nil) -> Panel? {
         guard !titleID.isEmpty, !videoID.isEmpty, let stream, let profile else { return nil }
+        let (season, episode) = ownNumbers(stream, season: season, episode: episode)
         // The engine can unload Details or publish other providers before the mounted one.
         // Only its verified launch row may fill that gap. A reply from the same installation about
         // this address, including a contradictory or ambiguous one, always takes precedence.
@@ -736,6 +746,7 @@ struct WatchedRelease: Sendable {
                               selectedInstallation: String? = nil, season: Int? = nil,
                               episode: Int? = nil) -> (addon: String, installation: String)? {
         guard let stream else { return nil }
+        let (season, episode) = ownNumbers(stream, season: season, episode: episode)
         var match: (addon: String, installation: String)?
         var evidence = MountedFile()
         var checkingListings = false
@@ -2316,6 +2327,8 @@ extension WatchedRelease {
                   let label = chooser.reading(of: row), permitsOffer(row, url: url, target: target, fileEpisode: label.episode),
                   !StreamRanking.isEpisodeSupplement(row, watched: current.behaviorHints?.videoSize ?? 0, episodeTitle: episodeTitle),
                   let member = Self.memberLeaf(row),
+                  target.followsFileCount || CWInstalledSource.agreesWithCatalogue(row.behaviorHints?.filename, show: target.title,
+                                                                                     season: target.season, episode: target.episode),
                   (!target.crossesGap && Self.carriesNumber(row.behaviorHints?.filename, of: target.title, following: watchedName))
                     || Self.confirmsEpisode(row, season: target.season, episode: target.episode)
             else { return false }
@@ -2329,7 +2342,13 @@ extension WatchedRelease {
             return StreamRanking.perFileSeries(row, title: target.title, required: true, watchedYear: year)
                 || CWInstalledSource.numberedMember(row.behaviorHints?.filename, following: watchedName, show: target.title)
         }
-        return uniqueMembers(eligible, in: group.streams)
+        // The same file from a second service is another offer of it, so a name has to be unique within its service only.
+        var services: [StreamRanking.PerFileService?] = []
+        for service in eligible.map({ StreamRanking.perFileService($0, addon: "") }) where !services.contains(service) { services.append(service) }
+        return services.flatMap { service in
+            func own(_ rows: [CoreStream]) -> [CoreStream] { rows.filter { StreamRanking.perFileService($0, addon: "") == service } }
+            return uniqueMembers(own(eligible), in: own(group.streams))
+        }
     }
 
     /// Only a direct, immediate successor from the final owned reply may use a

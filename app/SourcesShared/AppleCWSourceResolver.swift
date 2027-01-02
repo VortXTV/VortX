@@ -734,6 +734,24 @@ struct CWInstalledSource: Sendable {
         return count(next) != nil || next.range(of: "^(?:e|ep|episode)[0-9]{0,4}$", options: .regularExpression) != nil
     }
 
+    /// The watched copy followed the catalogue. A file marked only "E07" or "- 07" cannot
+    /// stand in for episode six just because the title, encode and team all fit.
+    static func agreesWithCatalogue(_ name: String?, show: String, season: Int, episode: Int) -> Bool {
+        guard let name, !namesEpisode(name) else { return true } // The chooser checks explicit labels.
+        guard let number = runningNumber(name) ?? looseNumber(name)?.number ?? plainNumber(name, of: show)
+        else { return true } // Dates and named parts have their own checks.
+        if let mark = seasonMark(name), mark != season { return false }
+        guard number == episode || (number == season * 100 + episode && plainNumber(name, of: show) != nil) else { return false }
+        let words = nameWords(name), title = nameWords(show)
+        guard !title.isEmpty, words.starts(with: title), let next = words.dropFirst(title.count).first else { return true }
+        // "Example 2 - 06" and "Example OVA - 06" belong to different runs of Example.
+        if ["ova", "ona", "oad", "special", "specials", "movie"].contains(next), season != 0 { return false }
+        if let leading = count(next) {
+            return leading == number && words.dropFirst(title.count + 1).first.flatMap(count) == nil
+        }
+        return true
+    }
+
     /// A plain number is useful only after proving the title, or the same spelling as the mounted file.
     /// Leave the exact episode, folder and numbering checks to EpisodeCount.
     static func numberedMember(_ name: String?, following previous: String?, show: String) -> Bool {
