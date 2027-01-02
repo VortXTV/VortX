@@ -183,7 +183,10 @@ struct MusicRoom<Picker: View>: View {
                     .buttonStyle(ChipButtonStyle(selected: queue.tracks.indices.contains(queue.index) && queue.tracks[queue.index].id == track.id))
                     .accessibilityLabel(Text("Play \(track.label)"))
                     Button { queue.remove(track.id) } label: {
-                        Image(systemName: "minus.circle").frame(minWidth: 44, minHeight: 44)
+                        Image(systemName: "minus.circle")
+                            #if os(tvOS)
+                            .frame(minWidth: 44, minHeight: 44)
+                            #endif
                     }
                     .buttonStyle(ChipButtonStyle())
                     .accessibilityLabel(Text("Remove \(track.label)"))

@@ -120,7 +120,6 @@ struct CWDisplayBar: View {
                     }
                 } label: {
                     Label(display.options.mode.label, systemImage: "line.3.horizontal.decrease.circle")
-                        .frame(minHeight: 44)
                 }
                 .buttonStyle(ChipButtonStyle(selected: display.options.mode != .all, menu: true))
                 .accessibilityLabel(Text("Continue Watching · \(display.options.mode.label)"))
