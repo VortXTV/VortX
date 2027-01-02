@@ -532,6 +532,10 @@ private enum TrickplayLocalReadCancellationTests {
         _ = await read(cache, key: "barrier", time: 10)
         source.request?(frame(188).0)
         expect(value(host.visibleImage(at: 17)) == 210, "actual scrub returns immediately")
+        let rendererImage = host.visibleImage(at: 17)
+        host.receiveCoveringTile(frame(114).0)
+        expect(host.visibleImage(at: 17) === rendererImage,
+               "a late sheet must not discard the current renderer still or invalidate its pending JPEG")
         for _ in 0..<200 {
             if cache.exactMemoryImage(for: key, time: 17) != nil { break }
             try? await Task.sleep(for: .milliseconds(2))

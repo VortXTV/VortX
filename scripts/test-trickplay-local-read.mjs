@@ -140,6 +140,11 @@ extension SeekPreviewOptions {
     var savedFrameToken: Int?
     var communityEpisode: Int? = 1
     var coveringTile: ScrubImage?
+    func receiveCoveringTile(_ frame: ScrubImage) {
+        coveringTile = frame
+        refreshAfterSavedPreviewHit()
+    }
+${section('    private var rendererFrameToken:', '    private var activeScrubTime:')}
     var canReadSavedPreviews: Bool { coveringTile != nil }
     func savedPreviewCovers(_ time: Double, visit: SeekPreviewVisit) -> Bool { coveringTile != nil }
     func displaySavedPreview(at time: Double) -> Bool {

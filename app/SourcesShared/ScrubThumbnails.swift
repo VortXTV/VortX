@@ -444,16 +444,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             case .hit(let sheet):
                 savedFrames = sheet
                 VXProbe.log("tp", "saved preview hit frames=\(sheet.frameCount) offset=\(sheet.readBucket - readBucket)s")
-                if let time = activeScrubTime, hostedFrameToken != showToken {
-                    if scopedFrameKey != nil, let currentVisit = self.visit, savedPreviewCovers(time, visit: currentVisit) {
-                        // A covering sheet may arrive while a wider disk search is still running.
-                        // Re-evaluate this position and retire that search before it can paint.
-                        cancelPendingLocalRead()
-                        show(time: time)
-                    } else if image == nil, !displaySavedPreview(at: time) {
-                        _ = displayNearbySavedPreview(at: time)
-                    }
-                }
+                refreshAfterSavedPreviewHit()
             case .unavailable(let reason):
                 if case .missing = reason { missing = true }
                 VXProbe.log("tp", "saved preview miss reason=\(reason.diagnosticCode)")
@@ -495,6 +486,20 @@ final class ScrubThumbnailsStore: ObservableObject {
         image = frame
         previewState = .ready
         return true
+    }
+
+    // Keep a current-file still on screen while its local JPEG is encoded.
+    // A move or change of visit invalidates the token, even without a write.
+    private var rendererFrameToken: Int?
+    private func refreshAfterSavedPreviewHit() {
+        guard let time = activeScrubTime, hostedFrameToken != showToken, rendererFrameToken != showToken else { return }
+        if scopedFrameKey != nil, let visit, savedPreviewCovers(time, visit: visit) {
+            // Retire a wider disk search before it can paint over the covering tile.
+            cancelPendingLocalRead()
+            show(time: time)
+        } else if image == nil, !displaySavedPreview(at: time) {
+            _ = displayNearbySavedPreview(at: time)
+        }
     }
 
     private var activeScrubTime: Double?
@@ -738,6 +743,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             guard let self, needed(), Self.allowsAetherPreviews else { return }
             cancelPendingLocalRead()
             pendingLocalReadToken = nil
+            rendererFrameToken = token
             image = frame
             previewState = .ready
 
