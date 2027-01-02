@@ -19948,7 +19948,7 @@ struct TVPlayerView: View {
         let edition = curDebridRef == nil && downloadedPlayback == nil
             ? curSourceStream?.hostedPreviewEdition(playing: curURL ?? url, isEpisode: isEpisodePlaybackContext) : nil
         return SeekPreviewVisit(owner: visit, duration: automaticHistoryDuration(owner: visit.source.loadToken),
-                                timeline: skipTimeline, pending: skipTimingPending, personal: sceneCareInput, edition: edition,
+                                isEpisode: isEpisodePlaybackContext, timeline: skipTimeline, pending: skipTimingPending, personal: sceneCareInput, edition: edition,
                                 localFile: downloadedPlayback == nil && curMeta?.matchesPreviewTimeline == true
                                     ? CoreStream.localPreviewFile(stream: curSourceStream, playing: curURL ?? url,
                                         installation: mountedInstallation, debrid: curDebridRef) : nil)

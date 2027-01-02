@@ -480,7 +480,7 @@ struct TrickplayFrameDiskStore {
         )
     }
 
-    private func filePrefix(_ mediaKey: String) -> String {
+    func filePrefix(_ mediaKey: String) -> String {
         Data(mediaKey.utf8).base64EncodedString()
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "+", with: "-")

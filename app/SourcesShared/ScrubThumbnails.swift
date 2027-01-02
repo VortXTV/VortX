@@ -208,12 +208,13 @@ final class ScrubThumbnailsStore: ObservableObject {
         guard enabled, let localCacheKey, viewer == next.owner.viewer, options == next.options,
               next.window.permits(time), let measured = captureDurations.duration(for: next.owner.source)
         else { return false }
-        let sameFile = visit?.owner == next.owner && visit?.edition == next.edition && visit?.localFile == next.localFile
-        let sameDuration = SeekPreviewWindow.matchesDuration(measured, anchor: displayDurationAnchor, episode: communityEpisode != nil)
-            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: displayDurationAnchor, episode: communityEpisode != nil)
+        let sameFile = visit?.owner == next.owner && visit?.edition == next.edition
+            && visit?.localFile == next.localFile && visit?.isEpisode == next.isEpisode
+        let sameDuration = SeekPreviewWindow.matchesDuration(measured, anchor: displayDurationAnchor, episode: next.isEpisode)
+            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: displayDurationAnchor, episode: next.isEpisode)
         // A capture must still match the attributed native callback exactly.
         guard measured == next.window.duration || (display && (!sameFile || sameDuration)
-            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: measured, episode: communityEpisode != nil)) else { return false }
+            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: measured, episode: next.isEpisode)) else { return false }
         if !sameFile || !sameDuration {
             // A remux seek swaps AVPlayerItems under one logical load. Retire
             // all callbacks and upload evidence, but keep this file's local tiles.
@@ -224,7 +225,7 @@ final class ScrubThumbnailsStore: ObservableObject {
                 && prior?.owner.viewer == next.owner.viewer && prior?.owner.session == next.owner.session
                 && prior?.owner.episodeGeneration == next.owner.episodeGeneration
                 && prior?.owner.sourceGeneration == next.owner.sourceGeneration
-                && prior?.edition == next.edition && prior?.localFile == next.localFile
+                && prior?.isEpisode == next.isEpisode && prior?.edition == next.edition && prior?.localFile == next.localFile
                 && sameDuration
             clear()
             retireHostedPreview()
@@ -239,6 +240,7 @@ final class ScrubThumbnailsStore: ObservableObject {
                 else { return false }
                 scopedFrameKey = keys.primary
                 alternateFrameKeys = keys.alternatives
+                wideRead = keys.wideRead(episode: next.isEpisode)
                 displayDurationAnchor = measured
             }
         } else if visit?.window.sameSceneRules(as: next.window) != true {
@@ -248,6 +250,8 @@ final class ScrubThumbnailsStore: ObservableObject {
         visit = next
         return true
     }
+
+    private var wideRead: SeekPreviewFrameKeys.WideRead?
 
     func beginCapture(at time: Double, visit: SeekPreviewVisit, current: @escaping () -> Bool) -> Bool {
         guard accept(visit, time: time), visit.window.permitsCapture(at: time),
@@ -263,10 +267,10 @@ final class ScrubThumbnailsStore: ObservableObject {
                         current: @escaping @MainActor () -> SeekPreviewVisit?, show: @escaping @MainActor () -> Void) {
         guard let visit, accept(visit, time: time, display: true),
               let anchor = displayDurationAnchor else { clear(); return }
-        let episode = communityEpisode != nil
+        let episode = visit.isEpisode
         schedulePreview(time: time, in: visit.window, delay: options.delayMilliseconds, current: {
             guard let now = current(), now.owner == visit.owner, now.options == visit.options,
-                  now.edition == visit.edition, now.localFile == visit.localFile,
+                  now.edition == visit.edition, now.localFile == visit.localFile, now.isEpisode == episode,
                   now.window.sameSceneRules(as: visit.window), now.window.permits(time) else { return false }
             return SeekPreviewWindow.matchesDuration(now.window.duration, anchor: anchor, episode: episode)
         }, show: show)
@@ -275,9 +279,9 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// Keep the hosted file identity stable across small timing adjustments.
     /// Source, scene and permission checks still run at each transfer boundary.
     func hostedDuration(_ current: Double?, for source: TrickplayCaptureSource) -> Double? {
-        guard visit?.owner.source == source, let anchor = displayDurationAnchor,
-              SeekPreviewWindow.matchesDuration(current, anchor: anchor, episode: communityEpisode != nil),
-              SeekPreviewWindow.matchesDuration(captureDurations.duration(for: source), anchor: anchor, episode: communityEpisode != nil)
+        guard let visit, visit.owner.source == source, let anchor = displayDurationAnchor,
+              SeekPreviewWindow.matchesDuration(current, anchor: anchor, episode: visit.isEpisode),
+              SeekPreviewWindow.matchesDuration(captureDurations.duration(for: source), anchor: anchor, episode: visit.isEpisode)
         else { return nil }
         return anchor
     }
@@ -566,6 +570,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         displayDurationAnchor = nil
         scopedFrameKey = nil
         alternateFrameKeys = []
+        wideRead = nil
         retireHostedPreview()
         cancelPendingLocalRead()
         retireCommunityUploadIfNeeded()
@@ -690,7 +695,10 @@ final class ScrubThumbnailsStore: ObservableObject {
                 }
             }
         }
-        if !showHostedCrop(at: time) { show(time: time) }
+        // Instant skips the debounce's eager local path. Even a warm hosted sheet
+        // must let a resident frame win or allow a disk read to refine it.
+        show(time: time)
+        _ = showHostedCrop(at: time)
     }
 
     #if VORTX_AETHER_ENGINE
@@ -744,17 +752,17 @@ final class ScrubThumbnailsStore: ObservableObject {
 
     private func showHostedCrop(at time: Double) -> Bool {
         guard let window = previewWindow, window.permits(time), previewCurrent?() == true,
-              let sheet = hostedSheet, let last = sheet.index.cues.last,
+              let sheet = hostedSheet, let last = sheet.index.cues.last, let visit,
               time < last.end || (!window.hasHiddenScenes
-                  && SeekPreviewWindow.matchesDuration(last.end, anchor: window.duration, episode: communityEpisode != nil)
+                  && SeekPreviewWindow.matchesDuration(last.end, anchor: window.duration, episode: visit.isEpisode)
                   && window.permits(last.start, through: time.nextUp) && window.permitsCapture(at: time)),
               let crop = sheet.crop(at: min(time, last.end.nextDown), permitting: { start, end in
                   if end <= window.duration { return window.permits(start, through: end) }
                   // An admitted final cue may slightly overrun the player's
                   // measured end. Never relax a hidden scene boundary.
                   return !window.hasHiddenScenes && end == last.end
-                      && SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor, episode: communityEpisode != nil)
-                      && SeekPreviewWindow.matchesDuration(end, anchor: window.duration, episode: communityEpisode != nil)
+                      && SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor, episode: visit.isEpisode)
+                      && SeekPreviewWindow.matchesDuration(end, anchor: window.duration, episode: visit.isEpisode)
                       && window.permits(start, through: window.duration)
               }) else { return false }
         // Local frames, including an exact-file read still on disk, win at this position.
@@ -804,7 +812,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         pendingLocalReadLease = lease
         pendingLocalReadToken = token
         Self.localFrameCache.imageAsync(for: key, time: time, lease: lease, allowed: allowed,
-                                        alternatives: Array(keys.dropFirst())) { [weak self] resolved in
+                                        alternatives: Array(keys.dropFirst()), wideRead: wideRead) { [weak self] resolved in
             guard let self,
                   self.pendingLocalReadLease === lease,
                   TrickplayPreviewReadGate.accepts(
@@ -889,9 +897,9 @@ final class ScrubThumbnailsStore: ObservableObject {
     func visibleImage(at time: Double, for current: SeekPreviewVisit?) -> ScrubImage? {
         guard let current, let visit, let anchor = displayDurationAnchor,
               current.owner == visit.owner, current.options == visit.options,
-              current.edition == visit.edition, current.localFile == visit.localFile,
+              current.edition == visit.edition, current.localFile == visit.localFile, current.isEpisode == visit.isEpisode,
               current.window.sameSceneRules(as: visit.window), current.window.permits(time),
-              SeekPreviewWindow.matchesDuration(current.window.duration, anchor: anchor, episode: communityEpisode != nil)
+              SeekPreviewWindow.matchesDuration(current.window.duration, anchor: anchor, episode: visit.isEpisode)
         else { return nil }
         return admittedImage(at: time)
     }
@@ -990,7 +998,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     func observeNativeCaptureDuration(_ seconds: Double, source: TrickplayCaptureSource) {
         if let visit, visit.owner.source != source || visit.window.duration != seconds {
             captureCurrent = nil
-            if visit.owner.source != source || !SeekPreviewWindow.matchesDuration(seconds, anchor: displayDurationAnchor, episode: communityEpisode != nil) {
+            if visit.owner.source != source || !SeekPreviewWindow.matchesDuration(seconds, anchor: displayDurationAnchor, episode: visit.isEpisode) {
                 clear()
                 retireHostedPreview()
             }
@@ -1394,6 +1402,7 @@ private struct LocalTrickplayDiskWorker: Sendable {
         var directory: URL?
         var lastPrune = Date.distantPast
         var exportClaims = TrickplayDurableExportClaims()
+        var wide: (id: UUID, renderer: Bool, buckets: [Int: [String]])?
     }
 
     private let state: OSAllocatedUnfairLock<State>
@@ -1434,8 +1443,38 @@ private struct LocalTrickplayDiskWorker: Sendable {
         }
     }
 
+    /// At most once per verified mount and renderer permission. Match names on the utility
+    /// queue, never probe every duration at every position or open an unapproved JPEG.
+    private func indexedKeys(_ search: SeekPreviewFrameKeys.WideRead, renderer: Bool,
+                             disk: TrickplayFrameDiskStore, lease: TrickplayLocalReadLease) -> [Int: [String]] {
+        if let cache = state.withLock({ $0.wide }), cache.id == search.id, cache.renderer == renderer {
+            return cache.buckets
+        }
+        var present = [Substring: [Int]]()
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: disk.directory.path)) ?? [] {
+            if lease.isCancelled { return [:] }
+            guard name.hasSuffix(".jpg"), let split = name.lastIndex(of: "-"),
+                  let bucket = Int(name[name.index(after: split)...].dropLast(4)), bucket >= 0 else { continue }
+            present[name[..<split], default: []].append(bucket)
+        }
+        var buckets = [Int: [String]]()
+        if !present.isEmpty {
+            search.forEachKey(cancelled: { lease.isCancelled }) { candidate in
+                for key in renderer ? [candidate, "renderer:" + candidate] : [candidate] {
+                    for bucket in present[disk.filePrefix(key)[...]] ?? [] {
+                        buckets[bucket, default: []].append(key)
+                    }
+                }
+            }
+        }
+        guard !lease.isCancelled else { return [:] }
+        state.withLock { [buckets] in $0.wide = (search.id, renderer, buckets) }
+        return buckets
+    }
+
     func read(for key: String, target: Int, resident: LocalTrickplayResidentPlan,
-              allowed: Range<Int>?, alternatives: [String], lease: TrickplayLocalReadLease,
+              allowed: Range<Int>?, alternatives: [String], wideRead: SeekPreviewFrameKeys.WideRead? = nil,
+              lease: TrickplayLocalReadLease,
               completion: @escaping @Sendable (LocalTrickplayReadResult) -> Void) {
         ioQueue.async {
             guard !lease.isCancelled else { completion(.cancelled); return }
@@ -1445,8 +1484,12 @@ private struct LocalTrickplayDiskWorker: Sendable {
             // tiles. An older out-of-window frame cannot shadow a closer later one.
             if let allowed {
                 let keys = [key] + alternatives
-                for bucket in LocalTrickplayFramePolicy.nearby(target: target, allowed: allowed) {
-                    for candidate in keys {
+                let nearby = LocalTrickplayFramePolicy.nearby(target: target, allowed: allowed)
+                let indexed = nearby.isEmpty ? nil : wideRead.map {
+                    indexedKeys($0, renderer: alternatives.contains("renderer:" + key), disk: diskStore, lease: lease)
+                }
+                for bucket in nearby {
+                    for candidate in keys + (indexed?[bucket] ?? []) {
                         guard !lease.isCancelled else { completion(.cancelled); return }
                         if candidate == key, resident.buckets.contains(bucket) || resident.nearestBucket == bucket {
                             completion(.resident(bucket)); return
@@ -1621,7 +1664,7 @@ private final class LocalTrickplayFrameCache {
         case store(image: ScrubImage, data: Data, key: String, bucket: Int, time: Double,
                    capture: LocalTrickplayCaptureWrite?)
         case read(key: String, target: Int, lease: TrickplayLocalReadLease, allowed: Range<Int>?, alternatives: [String],
-                  completion: @MainActor (ScrubImage?) -> Void)
+                  wideRead: SeekPreviewFrameKeys.WideRead?, completion: @MainActor (ScrubImage?) -> Void)
         case export(key: String, context: TrickplayCaptureContext, lease: TrickplayLocalReadLease,
                     completion: @MainActor @Sendable (LocalTrickplayDurableExport?) -> Void)
     }
@@ -1772,10 +1815,11 @@ private final class LocalTrickplayFrameCache {
     /// Disk and JPEG work stays off-main; only bounded residency and the one original UI completion are
     /// actor-owned. The final hop occurs exactly once, not once for each primary or nearest-search bucket.
     func imageAsync(for key: String, time: Double, lease: TrickplayLocalReadLease, allowed: Range<Int>? = nil,
-                    alternatives: [String] = [], completion: @escaping @MainActor (ScrubImage?) -> Void) {
+                    alternatives: [String] = [], wideRead: SeekPreviewFrameKeys.WideRead? = nil,
+                    completion: @escaping @MainActor (ScrubImage?) -> Void) {
         guard let target = LocalTrickplayFramePolicy.bucketFor(time) else { completion(nil); return }
         operations.append(.read(key: key, target: target, lease: lease, allowed: allowed,
-                                alternatives: alternatives, completion: completion))
+                                alternatives: alternatives, wideRead: wideRead, completion: completion))
         startNextOperation()
     }
 
@@ -1817,14 +1861,14 @@ private final class LocalTrickplayFrameCache {
                     Task { @MainActor in self.finishOperation() }
                 }
                 return
-            case .read(let key, let target, let lease, let allowed, let alternatives, let completion):
+            case .read(let key, let target, let lease, let allowed, let alternatives, let wideRead, let completion):
                 guard !lease.isCancelled else { continue }
                 operationInFlight = true
                 let snapshot = residentSnapshot(for: key, target: target)
                 let receiver = ReadReceiver(cache: self, lease: lease,
                                             snapshot: snapshot, allowed: allowed, completion: completion)
                 diskWorker.read(for: key, target: target, resident: snapshot.plan,
-                                allowed: allowed, alternatives: alternatives, lease: lease) { result in
+                                allowed: allowed, alternatives: alternatives, wideRead: wideRead, lease: lease) { result in
                     Task { @MainActor in
                         receiver.complete(result)
                         self.finishOperation()

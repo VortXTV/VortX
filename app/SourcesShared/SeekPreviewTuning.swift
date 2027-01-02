@@ -66,6 +66,49 @@ struct SeekPreviewOptions: Codable, Equatable, Sendable {
 struct SeekPreviewFrameKeys: Equatable {
     let primary: String
     let alternatives: [String]
+    private let verifiedPrefix: Data?
+    private let second: Int
+
+    /// One verified mount. Expand only on the disk queue and never write through an alias.
+    struct WideRead: Sendable {
+        let id = UUID()
+        let prefix: Data
+        let second: Int
+        let limit: Int
+
+        func forEachKey(cancelled: () -> Bool, visit: (String) -> Void) {
+            let key = SeekPreviewFrameKeys.encoder(prefix)
+            for delta in 3...limit {
+                if cancelled() { return }
+                for value in [second - delta, second + delta] where (0...604_800).contains(value) {
+                    visit(key("s\(value)"))
+                }
+            }
+        }
+    }
+
+    func wideRead(episode: Bool) -> WideRead? {
+        verifiedPrefix.map {
+            WideRead(prefix: $0, second: second, limit: SeekPreviewWindow.readTolerance(episode: episode))
+        }
+    }
+
+    private static func encoder(_ prefix: Data) -> (String) -> String {
+        var seeded = SHA256()
+        seeded.update(data: prefix)
+        let digits = Array("0123456789abcdef".utf8)
+        return { measure in
+            var digest = seeded
+            digest.update(data: Data((String(measure.utf8.count) + ":" + measure).utf8))
+            var hex = [UInt8]()
+            hex.reserveCapacity(64)
+            for byte in digest.finalize() {
+                hex.append(digits[Int(byte >> 4)])
+                hex.append(digits[Int(byte & 15)])
+            }
+            return String(decoding: hex, as: UTF8.self)
+        }
+    }
 
     /// Additional evidence for on-device cache reuse only. Never turn a provider
     /// selector or a playable link into authority to fetch a hosted storyboard.
@@ -102,11 +145,11 @@ struct SeekPreviewFrameKeys: Equatable {
     init?(viewer: String, media: String, file: String?, duration: Double) {
         guard !viewer.isEmpty, !media.isEmpty, duration.isFinite, duration > 0, duration <= 604_800 else { return nil }
         let second = Int(duration.rounded())
+        self.second = second
         let identity = file ?? UUID().uuidString
-        func key(_ measure: String) -> String {
-            let name = [viewer, media, identity, measure].map { String($0.utf8.count) + ":" + $0 }.joined()
-            return SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
-        }
+        let prefix = Data([viewer, media, identity].map { String($0.utf8.count) + ":" + $0 }.joined().utf8)
+        verifiedPrefix = file == nil ? nil : prefix
+        let key = Self.encoder(prefix)
         primary = key("s\(second)")
         guard file != nil else { alternatives = []; return }
         // The previous build wrote an opaque digest containing the exact native

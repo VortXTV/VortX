@@ -793,6 +793,7 @@ enum CommunityTrickplay {
         /// nil means legacy metadata had no VTT; advertised VTT metadata is retained only after full validation.
         let cues: [TrickplayTimelineCue]?
         let readBucket: Int
+        let requestedBucket: Int
 
         /// A community cue can fill an ordinary scrub gap. It never identifies
         /// the mounted release and never enters the local capture or upload path.
@@ -826,7 +827,8 @@ enum CommunityTrickplay {
                 // bridge a protected range or extrapolate the end of a partial capture.
                 let tail = time >= cue.end && cue.end == cues.last?.end
                     && abs(cue.end - Double(readBucket)) <= SeekPreviewWindow.localRadius
-                    && time - cue.end <= Double(SeekPreviewWindow.readTolerance(episode: episode))
+                    // Compare admitted steps, not the cursor to the end of a rounded-down sheet.
+                    && abs(requestedBucket - readBucket) <= SeekPreviewWindow.readTolerance(episode: episode)
                 let end = min(window.duration, cue.end)
                 guard abs(cue.start - time) <= SeekPreviewWindow.localRadius || tail,
                       window.permitsSharedFrame(at: cue.start, start: cue.start, end: end),
@@ -1136,7 +1138,7 @@ enum CommunityTrickplay {
         let cues = parsed
         return .hit(Sheet(cgImage: cg, tileW: meta.tile_w, tileH: meta.tile_h,
                           intervalS: meta.interval_s, frameCount: meta.frame_count, cols: meta.cols,
-                          cues: cues, readBucket: readBucket))
+                          cues: cues, readBucket: readBucket, requestedBucket: bucket))
     }
 
     // MARK: - Upload-after-generate (sprite-sheet build + POST)

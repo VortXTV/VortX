@@ -120,6 +120,7 @@ struct SeekPreviewVisit: Equatable {
     var window: SeekPreviewWindow
     var edition: Edition?
     var localFile: String? = nil
+    var isEpisode = true
     let options = SeekPreviewOptions()
 }
 '''
@@ -266,7 +267,7 @@ actor FakeNet {
             }
             if tag == "404" { return (Data(), 404) }
             if tag == "limited" { return (Data(), 429) }
-            if tag == "near" {
+            if tag == "near" || tag == "nearTail" {
                 guard let wait = available[url.lastPathComponent] else { return (Data(), 404) }
                 if wait > 0 { try? await Task.sleep(for: .milliseconds(wait)) }
             }
@@ -309,6 +310,9 @@ actor FakeNet {
             if tag == "episode" {
                 let times = (0..<71).map { Double($0) * 41 + 12 }
                 text = TrickplayTimeline.makeVTT(captureTimes: times, nominalInterval: 10, cols: 10, tileW: 16, tileH: 8)!
+            }
+            if tag == "nearTail" {
+                text = TrickplayTimeline.makeVTT(captureTimes: [12, 3270], nominalInterval: 10, cols: 2, tileW: 16, tileH: 8)!
             }
             if tag == "malformed" { text = "not a vtt" }
             if tag == "gap" { text = text.replacingOccurrences(of: "00:00:22.000", with: "00:01:10.000") }
@@ -526,7 +530,8 @@ import Foundation
                 CommunityTrickplay.contentKey(imdbId: meta.libraryId, season: meta.season,
                     episode: meta.episode, duration: Double(length))!
             }
-            let item = timed(Double(center) + 0.29)
+            var item = timed(Double(center) + 0.29)
+            item.isEpisode = series
             for offset in [-radius, radius, -10, 10, radius + 10] {
                 await net.reset("near")
                 var choices = [key(center + offset): 5]
@@ -564,6 +569,22 @@ import Foundation
         var blockedTail = longer
         blockedTail.window = .init(duration: 180, pending: false, protected: [142..<160])
         check(!tail.nearby(blockedTail, at: 175), "a saved tail cannot bridge a protected scene")
+        await net.reset("nearTail")
+        await net.supply([CommunityTrickplay.contentKey(imdbId: m.libraryId, season: 1, episode: 1, duration: 3280)!: 0])
+        let edge = Store()
+        let live = timed(3438.464)
+        edge.prime(m, live); edge.run(m, live); await settle(edge)
+        check(edge.foundBucket == 3280, "the last shorter episode step is eligible")
+        edge.requestPreview(at: 3437, visit: live, current: { live }) {}
+        check(edge.visibleImage(at: 3437) != nil && !edge.shouldSkipCapture(3437, live),
+              "the extra seconds after the 3430 step use the last tile without claiming a capture")
+        var mask = live
+        mask.window = .init(duration: 3438.464, pending: false, protected: [3300..<3310])
+        check(!edge.nearby(mask, at: 3437), "the last step cannot bridge a protected interval")
+        mask.window = .init(duration: 3438.464, pending: false, protected: [], hasHiddenScenes: true)
+        check(!edge.nearby(mask, at: 3437), "hidden scenes exclude the last step")
+        mask.window = .init(duration: 3438.464, pending: true, protected: [])
+        check(!edge.nearby(mask, at: 3437), "pending scene evidence excludes the last step")
         for shift in [-2.49, -0.001, 0.001, 2.49, 5.0, 150.49] {
             await net.reset("held")
             let t = Store(); t.prime(m, v)

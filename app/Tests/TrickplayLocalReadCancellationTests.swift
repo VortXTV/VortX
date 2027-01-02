@@ -118,7 +118,7 @@ private enum TrickplayLocalReadCancellationTests {
         switched.clear()
         let outside = preview(keys(3692.5), time: 30)
         _ = await read(cache, key: "barrier", time: 30)
-        expect(outside.image == nil, "successive switches must not widen the two-second window")
+        expect(outside.image == nil, "the small warm set cannot admit a wider lookup without a verified visit")
         outside.clear()
 
         let name = ["viewer", "episode", "release", String(3689.518.bitPattern)]
@@ -131,7 +131,7 @@ private enum TrickplayLocalReadCancellationTests {
         reopened.clear()
     }
 
-    static func testHostedDrag(cache: LocalTrickplayFrameCache) async {
+    static func testHostedDrag(cache: LocalTrickplayFrameCache, disk: TrickplayFrameDiskStore) async throws {
         let edition = HostedScrubPreview.Edition(torrent: false, videoHash: "0123456789abcdef", videoSize: 123)!
         let preview = HostedScrubPreview(origin: URL(string: "https://preview.invalid")!, type: "series",
             id: "tt1234567", video: "tt1234567:1:2", season: 1, episode: 2, duration: 60, edition: edition)!
@@ -194,6 +194,18 @@ private enum TrickplayLocalReadCancellationTests {
         host.observeNativeCaptureDuration(165, source: claim.source)
         move(155)
         expect(value(host.visibleImage(at: 155)) == 210, "hosted tail reuses the last picture without stretching")
+        let (own, localData) = frame(40)
+        cache.store(image: own, data: localData, for: host.currentKey!, time: 100)
+        _ = await read(cache, key: "barrier", time: 10)
+        move(100)
+        expect(host.visibleImage(at: 100) === own, "Instant must prefer the local picture to a warm sheet")
+        try disk.write(localData, mediaKey: host.currentKey!, bucket: 75)
+        move(150)
+        expect(value(host.visibleImage(at: 150)) == 210, "warm hosted picture fills the disk wait")
+        await settles(host, to: 40)
+        expect(value(host.visibleImage(at: 150)) == 40, "local disk wins even after the hosted sheet loaded")
+        let after = await reader.calls
+        expect(after == calls, "moving on a warm sheet does not redownload it")
         move(3)
         host.observeNativeCaptureDuration(210.49, source: claim.source)
         expect(host.hostedDuration(210.49, for: claim.source) == 60 && host.visibleImage(at: 3) != nil,
@@ -259,6 +271,59 @@ private enum TrickplayLocalReadCancellationTests {
         }
     }
 
+    static func testWideReplay(cache: LocalTrickplayFrameCache, disk: TrickplayFrameDiskStore) async throws {
+        let edition = HostedScrubPreview.Edition(torrent: false, videoHash: "0123456789abcdef", videoSize: 123)!
+        let other = HostedScrubPreview.Edition(torrent: false, videoHash: "0123456789abcdef", videoSize: 124)!
+        func mounted(_ duration: Double, title: String, episode: Bool, engine: Int,
+                     viewer: String = "a", file: HostedScrubPreview.Edition?, blocked: Bool = false) -> PreviewHarness {
+            let player = PreviewHarness(cache: cache, key: title)
+            player.viewer.viewer.stamp = viewer
+            var state = SeekPreviewVisit(window: .init(duration: duration, pending: false,
+                protected: blocked ? [32..<34] : [], hasHiddenScenes: blocked), edition: file)
+            state.owner.source.engine = engine
+            state.owner.viewer = player.viewer
+            state.isEpisode = episode
+            let visit = state
+            let cursor = blocked ? 37.0 : 30.0
+            player.observeNativeCaptureDuration(duration, source: visit.owner.source)
+            player.requestPreview(at: cursor, visit: visit, current: { visit }) { player.show(time: cursor) }
+            return player
+        }
+        for series in [true, false] {
+            let media = series ? "v:tt1234567:tt1234567:1:3" : "v:tt1234567:tt1234567"
+            let limit = series ? 150.0 : 300.0
+            let initial = mounted(3438, title: media, episode: series, engine: 1, file: edition)
+            let primary = initial.currentKey!
+            let originalName = ["a", media, edition.localFingerprint, "s3438"]
+                .map { String($0.utf8.count) + ":" + $0 }.joined()
+            let stored = SHA256.hash(data: Data(originalName.utf8)).map { String(format: "%02x", $0) }.joined()
+            expect(primary == stored, "keep the exact on-disk format")
+            initial.clear()
+            try disk.write(frame(40).1, mediaKey: primary, bucket: 15)
+            for offset in [-limit, -3.0, 3.0, limit] {
+                let player = mounted(3438 + offset, title: media, episode: series, engine: 2, file: edition)
+                await settles(player, to: 40)
+                expect(value(player.visibleImage(at: 30)) == 40, "a different engine finds the verified frame")
+                expect(player.currentKey != primary && disk.data(mediaKey: player.currentKey!, bucket: 15) == nil &&
+                       cache.exactMemoryImage(for: player.currentKey!, time: 30) == nil, "read-only duration alias")
+                player.clear()
+            }
+            for rejected in [
+                mounted(3438 - limit - 1, title: media, episode: series, engine: 2, file: edition),
+                mounted(3438 + limit + 1, title: media, episode: series, engine: 2, file: edition),
+                mounted(3441, title: media, episode: series, engine: 2, viewer: "b", file: edition),
+                mounted(3441, title: media + ":other", episode: series, engine: 2, file: edition),
+                mounted(3441, title: media, episode: series, engine: 2, file: other),
+                mounted(3441, title: media, episode: series, engine: 2, file: nil),
+                mounted(3441, title: media, episode: series, engine: 2, file: edition, blocked: true)
+            ] {
+                _ = await read(cache, key: "barrier", time: 10)
+                expect(rejected.image == nil, "wide lookup must retain viewer, media, cut, radius and scene guards")
+                rejected.clear()
+            }
+        }
+    }
+
     static func testAetherReuse(directory: URL) async {
         let disk = TrickplayFrameDiskStore(directory: directory)
         let cache = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
@@ -291,9 +356,9 @@ private enum TrickplayLocalReadCancellationTests {
         let restored = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
         let other = PreviewHarness(cache: restored, key: "renderer-replay")
         var remount = visit
-        remount.owner.source = .init()
-        remount.window = .init(duration: 302, pending: false, protected: [])
-        other.observeNativeCaptureDuration(302, source: remount.owner.source)
+        remount.owner.source = .init(engine: 2)
+        remount.window = .init(duration: 450, pending: false, protected: [])
+        other.observeNativeCaptureDuration(450, source: remount.owner.source)
         other.requestPreview(at: 17, visit: remount, current: { remount }) { other.show(time: 17) }
         await settles(other, to: 210)
         expect(value(other.visibleImage(at: 17)) == 210, "a different player can restore the approved still from disk")
@@ -304,9 +369,9 @@ private enum TrickplayLocalReadCancellationTests {
             let guarded = PreviewHarness(cache: restored, key: "renderer-replay")
             var protected = remount
             if mode == "hide a different scene" {
-                protected.window = .init(duration: 302, pending: false, protected: [99..<105], hasHiddenScenes: true)
+                protected.window = .init(duration: 450, pending: false, protected: [99..<105], hasHiddenScenes: true)
             }
-            guarded.observeNativeCaptureDuration(302, source: protected.owner.source)
+            guarded.observeNativeCaptureDuration(450, source: protected.owner.source)
             guarded.requestPreview(at: 17, visit: protected, current: { protected }) { guarded.show(time: 17) }
             _ = await read(restored, key: "barrier", time: 10)
             expect(guarded.image == nil, "do not treat approximate renderer still as a precise capture after " + mode)
@@ -501,7 +566,8 @@ private enum TrickplayLocalReadCancellationTests {
         crossing.clear()
 
         try await testDurationReuse(cache: cache, disk: disk, data: oldData)
-        await testHostedDrag(cache: cache)
+        try await testWideReplay(cache: cache, disk: disk)
+        try await testHostedDrag(cache: cache, disk: disk)
 
         // Park the real serial worker: cancelled requests must not publish after clear or A→B→A.
         let parked = DispatchSemaphore(value: 0), resumed = DispatchSemaphore(value: 0)

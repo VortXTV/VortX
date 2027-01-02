@@ -708,8 +708,8 @@ private enum TrickplayEndToEndCorrectionTests {
                 && store.contains("self.showHostedCrop(at: latest)")
                 && store.contains("if end <= window.duration { return window.permits(start, through: end) }")
                 && store.contains("!window.hasHiddenScenes && end == last.end")
-                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor, episode: communityEpisode != nil)")
-                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: window.duration, episode: communityEpisode != nil)")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor, episode: visit.isEpisode)")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: window.duration, episode: visit.isEpisode)")
                 && store.contains("window.permits(start, through: window.duration)"),
                "hosted completion must recheck the claim, position, viewer and protected cue boundaries")
         expect(clear.contains("showToken &+= 1") && clear.contains("activeScrubTime = nil")
@@ -723,7 +723,8 @@ private enum TrickplayEndToEndCorrectionTests {
                "a missing thumbnail still gives an exact seek time without expanding an empty preview")
         expect(tv.contains("store.visibleImage(at: target, for: visit)") &&
                source("app/Sources/PlayerScreen.swift").contains("visibleImage(at: time, for: seekPreviewVisit)") &&
-               show.contains("current.owner == visit.owner") && show.contains("current.window.permits(time)") &&
+               show.contains("current.owner == visit.owner") && show.contains("current.isEpisode == visit.isEpisode") &&
+               show.contains("current.window.permits(time)") &&
                show.contains("current.window.sameSceneRules(as: visit.window)") &&
                show.contains("savedFrameToken == showToken && !canReadSavedPreviews"),
                "the live render validates the current player and scene instead of the previous press")

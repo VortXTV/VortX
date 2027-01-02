@@ -76,7 +76,7 @@ struct TrickplayCaptureSource: Equatable {
     var loadToken = UUID()
 }
 struct FixtureViewer: Equatable {
-    struct Stamp: Equatable { let stamp = "user" }
+    struct Stamp: Equatable { var stamp = "user" }
     var viewer = Stamp()
 }
 struct HostedScrubClaim: Equatable {
@@ -102,6 +102,7 @@ struct SeekPreviewVisit: Equatable {
     var edition: HostedScrubPreview.Edition?
     var localFile: String?
     var options = SeekPreviewOptions(delay: .instant)
+    var isEpisode = true
 }
 extension SeekPreviewOptions {
     var delayMilliseconds: Int { delay.milliseconds(tv: true) }

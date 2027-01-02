@@ -246,8 +246,10 @@ enum HostedScrubPreviewTests {
                      "hostedDuration(claim.preview.duration, for: claim.source) == claim.preview.duration",
                      "let latest = self.activeScrubTime", "self.previewWindow?.permits(latest) == true",
                      "self.showHostedCrop(at: latest)", "guard previewWindow != nil, let claim = current()",
-                     "if !showHostedCrop(at: time) { show(time: time) }"] {
-            precondition(store.contains(gate))
+                     "show(time: time)\n        _ = showHostedCrop(at: time)",
+                     "if image != nil && savedFrameToken != showToken && hostedFrameToken != showToken { return true }",
+                     "self.pendingLocalReadLease === lease"] {
+            precondition(store.contains(gate), "Missing scrub-preview gate \(gate)")
         }
     }
 
