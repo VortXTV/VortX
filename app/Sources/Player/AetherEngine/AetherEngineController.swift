@@ -33,6 +33,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private(set) var activeLoadToken: PlayerLoadToken? {
         didSet {
             if activeLoadToken == nil {
+                cancelStepSeek()
                 issuedAudioDelay = nil
                 nextAudioRecoveryOwner = nil
                 nextAudioLanguages = nil
@@ -47,6 +48,14 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private var mount: UInt64 = 0
     private var terminalMount: UInt64?
     private var seekRevision: UInt64 = 0
+    private var stepSeekTask: Task<Void, Never>?
+    private(set) var stepPreviewTarget: Double?
+
+    private func cancelStepSeek() {
+        stepSeekTask?.cancel()
+        stepSeekTask = nil
+        stepPreviewTarget = nil
+    }
     private var trace: AetherPlaybackTrace?
     private var pendingInput: AetherPlaybackTrace.Input?
 
@@ -126,6 +135,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         let generation = mount
         guard terminalMount != generation else { return }
         terminalMount = generation
+        cancelStepSeek()
         Task { @MainActor [weak self] in
             guard let self, ownsMount(generation) else { return }
             emit(error == nil ? MPVProperty.endFileEof : MPVProperty.endFileError, error)
@@ -249,6 +259,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
             }
         }
         if settled {
+            stepPreviewTarget = nil
             settledProgressPosition = seconds
             if lastPaused == false { trace?.advancing(seconds) }
             if seconds < Double(Int.max) {
@@ -482,18 +493,41 @@ final class AetherEngineController: NSObject, PlayerEngine {
     /// A skip past an intro or credits, or a chapter jump: lands on the boundary itself even on the AV1
     /// software route, where an ordinary seek lands on a nearby keyframe.
     func seekExactly(to seconds: Double) { seek(to: seconds, exact: true) }
-    private func seek(to seconds: Double, exact: Bool) {
+    /// Only the solo player's step controls opt in. The host already accumulated and clamped the target.
+    func seekStep(to seconds: Double) {
+        noteSeekInput("relative", since: DispatchTime.now().uptimeNanoseconds)
+        seek(to: seconds, exact: false, joiningSteps: true)
+    }
+
+    private func seek(to seconds: Double, exact: Bool, joiningSteps: Bool = false) {
         let input = pendingInput
         pendingInput = nil
-        let admission = nativeMediaAdmission
-        guard seconds.isFinite, let player, let token = activeLoadToken, admission?() != false else { return }
+        guard seconds.isFinite, player != nil, ownsMount(mount) else { return }
+        cancelStepSeek()
         // Fence immediately, before the bridge's queued seek enters the engine. A preceding
         // clock publication cannot consume a manual seek's pending progress receipt.
         loadedResumeOriginSeconds = nil
         seekRevision &+= 1
-        let revision = seekRevision
         awaitingSeekCompletion = true
         motionOrigin = nil
+        guard joiningSteps else {
+            sendSeek(to: seconds, exact: exact, input: input)
+            return
+        }
+        let generation = mount, revision = seekRevision
+        stepPreviewTarget = seconds
+        stepSeekTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            guard let self, seekRevision == revision, ownsMount(generation), terminalMount != generation else { return }
+            stepSeekTask = nil
+            sendSeek(to: seconds, exact: false, input: input)
+        }
+    }
+
+    private func sendSeek(to seconds: Double, exact: Bool, input: AetherPlaybackTrace.Input?) {
+        guard let player, let token = activeLoadToken else { return }
+        let admission = nativeMediaAdmission
+        let revision = seekRevision
         let complete: () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
                 // The wrapper settles its @Published mutation on the next actor turn.

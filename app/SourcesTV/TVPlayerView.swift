@@ -5100,12 +5100,23 @@ struct TVPlayerView: View {
         .frame(height: ActionGroups.large)
     }
 
+    /// The thumb can follow every tap while progress still belongs to the last rendered frame.
+    private var currentTimeForDisplay: Double {
+        #if VORTX_AETHER_ENGINE
+        if let step = pendingPlayerStep, let aether = coordinator.player as? AetherEngineController,
+           step.holdsProgress(for: aether.activeLoadToken), step.target == aether.stepPreviewTarget {
+            return step.target
+        }
+        #endif
+        return currentTime
+    }
+
     /// Seekable ember bar with a knob. When the scrubber row is focused it thickens; while scrubbing it
     /// shows the preview playhead (the not-yet-committed target). Left/right move the preview and the seek
     /// commits shortly after the last move (see scrubBy / commitScrub), so it works like a YouTube scrubber.
     private var scrubber: some View {
         let focused = (selected == .scrub)
-        let shown = scrubbing ? scrubTarget : currentTime
+        let shown = scrubbing ? scrubTarget : currentTimeForDisplay
         return GeometryReader { geo in
             let frac = duration > 0 ? min(1, max(0, shown / duration)) : 0
             let w = geo.size.width
@@ -19575,6 +19586,25 @@ struct TVPlayerView: View {
         if sharesUserSeek { shareWatchPartyControl("seek", at: target) }
     }
 
+    private func dispatchSeekStep(_ step: PlayerSeekStep<PlayerLoadToken>?, by delta: Double) {
+        #if VORTX_AETHER_ENGINE
+        if let step, abs(delta) == 10, let aether = coordinator.player as? AetherEngineController,
+           watchPartyModel == nil, !partyLobby.connected, !showWatchParty, !watchPartySleepHold,
+           !watchPartyOwner.applyingRemote {
+            inFlightSeekTarget = nil
+            aether.seekStep(to: step.target)
+            return
+        }
+        #endif
+        // Use an absolute source destination for an AV remount, a pending scrub or a repeated jump.
+        if let step, step.replacesPending || inFlightSeekTarget != nil || coordinator.player is AVPlayerEngineController {
+            inFlightSeekTarget = nil
+            coordinator.player?.seek(to: step.target)
+        } else {
+            coordinator.player?.seek(by: delta)
+        }
+    }
+
     private func seek(_ delta: Double) {
         if delta.isFinite && currentTime.isFinite { nextSourceJoin?.withdraw() }
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown, position: currentTime)
@@ -19601,13 +19631,7 @@ struct TVPlayerView: View {
             "playback",
             String(format: "seek reason=relative from=%.3f to=%.3f duration=%.3f", currentTime, partyTarget, duration)
         )
-        // Use an absolute source destination for an AV remount, a pending scrub or a repeated jump.
-        if let step, step.replacesPending || inFlightSeekTarget != nil || coordinator.player is AVPlayerEngineController {
-            inFlightSeekTarget = nil
-            coordinator.player?.seek(to: step.target)
-        } else {
-            coordinator.player?.seek(by: delta)
-        }
+        dispatchSeekStep(step, by: delta)
         rememberDispatchedStep(step)
         shareWatchPartyControl("seek", at: partyTarget)
         if controlsHidden, hiddenSeekDelta != nil {
@@ -20299,7 +20323,7 @@ struct TVPlayerView: View {
 
     /// Scrubber row that expands upward to show a trickplay bubble when the user is scrubbing.
     private var trickplayControls: some View {
-        let shown = scrubbing ? scrubTarget : currentTime
+        let shown = scrubbing ? scrubTarget : currentTimeForDisplay
         let frac = duration > 0 ? min(1, max(0, shown / duration)) : 0
         // Wide enough for the longest side label, "Ends 10:45 PM" in its focused pill. The earlier 130 fit
         // "1:23:45" but clipped the ends-at clock to its first digits (#71).
@@ -20780,7 +20804,7 @@ struct TVPlayerView: View {
                     id: "control.\(controlAccessibilityID(control))",
                     label: controlAccessibilityLabel(control),
                     value: control == .scrub ? PlayerTimeLabelCore.Words.device.position(
-                        timeString(scrubbing ? scrubTarget : currentTime), of: timeString(duration)) : nil,
+                        timeString(scrubbing ? scrubTarget : currentTimeForDisplay), of: timeString(duration)) : nil,
                     hint: hint,
                     traits: traits,
                     isAdjustable: control == .scrub
@@ -21067,7 +21091,7 @@ struct TVPlayerView: View {
 
     /// What VoiceOver reads for the time label: the label as spoken text, then the credits time when it shows.
     private var timeLabelAccessibility: String {
-        guard let label = PlayerTimeChrome.deviceLabel(mode: timeLabelMode, position: scrubbing ? scrubTarget : currentTime,
+        guard let label = PlayerTimeChrome.deviceLabel(mode: timeLabelMode, position: scrubbing ? scrubTarget : currentTimeForDisplay,
                                                        duration: duration, rate: playSpeed,
                                                        segments: timeLabelSegments, now: Date()) else {
             return PlayerTimeChrome.text("MODE_TOTAL")

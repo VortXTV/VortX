@@ -191,6 +191,18 @@ enum PreparedEpisodeRewarm {
 /// leaves below subscribe to these ticks, so engine time updates do not invalidate the full player hierarchy.
 private final class TimePosClock: ObservableObject {
     @Published var position: Double = 0
+
+    #if VORTX_AETHER_ENGINE
+    weak var stepPlayer: AetherEngineController?
+    #endif
+
+    /// Preview taps in the timeline only. Playback, history and chapter decisions read the actual clock.
+    @MainActor var positionForDisplay: Double {
+        #if VORTX_AETHER_ENGINE
+        if let step = stepPlayer?.stepPreviewTarget { return step }
+        #endif
+        return position
+    }
 }
 
 /// The buffered-ahead edge for the seek bar's grey band. mpv reports it about twice a second; like
@@ -217,11 +229,11 @@ private struct PlayerTimeLabel: View {
     var showWhenPositive = false
 
     var body: some View {
-        Text(formattedTime(clock.position))
+        Text(formattedTime(clock.positionForDisplay))
             .font(.caption.monospacedDigit())
             .foregroundStyle(.white.opacity(opacity))
             .vortxPlayerTimeLabelProtection()
-            .opacity(!showWhenPositive || clock.position > 0 ? 1 : 0)
+            .opacity(!showWhenPositive || clock.positionForDisplay > 0 ? 1 : 0)
     }
 
     private func formattedTime(_ time: Double) -> String {
@@ -244,7 +256,7 @@ private struct PlayerClockSlider: View {
     var body: some View {
         Slider(
             value: Binding(
-                get: { scrubbing ? scrubTarget : clock.position },
+                get: { scrubbing ? scrubTarget : clock.positionForDisplay },
                 set: { scrubTarget = $0; onScrubChanged($0) }
             ),
             in: 0...max(duration, 1),
@@ -295,7 +307,7 @@ private struct PlayerStyledSeekSlider: View {
     let onEditingChanged: (Bool) -> Void
 
     var selectedStyle: SeekBarStyle { SeekBarStyle(rawValue: styleRaw) ?? .classic }
-    var position: Double { scrubbing ? scrubTarget : clock.position }
+    var position: Double { scrubbing ? scrubTarget : clock.positionForDisplay }
     var progress: Double { PlayerSeekInteractionPolicy.fraction(position, duration: duration) }
     var artwork: SeekBarTrack {
         SeekBarTrack(style: selectedStyle, progress: progress, accent: accent,
@@ -374,7 +386,7 @@ private struct PlayerBufferedBand: View {
 
     var body: some View {
         if duration > 0 {
-            let head = min(1, max(0, clock.position / duration))
+            let head = min(1, max(0, clock.positionForDisplay / duration))
             let ahead = min(1, max(0, buffer.bufferedTime / duration))
             if ahead > head {
                 let sx = sliderInset + CGFloat(head) * trackWidth
@@ -1114,7 +1126,7 @@ private struct PlayerCyclingTimeLabel: View {
     }
 
     @ViewBuilder private func content(now: Date) -> some View {
-        if let label = PlayerTimeChrome.deviceLabel(mode: mode, position: scrubbing ? scrubTarget : clock.position,
+        if let label = PlayerTimeChrome.deviceLabel(mode: mode, position: scrubbing ? scrubTarget : clock.positionForDisplay,
                                                     duration: readout.duration, rate: readout.rate,
                                                     segments: readout.segments, now: now) {
             #if os(iOS)
@@ -6070,6 +6082,10 @@ struct PlayerScreen: View {
                             replayTools.seek(to: target, manual: replayInput)
                             if let visible = currentSkip, !visible.contains(target) { currentSkip = nil }
                             cancelPendingResumeForUserSeek()
+                            if let step, abs(delta) == 10, queueAetherStep(to: step.target) {
+                                rememberDispatchedStep(step)
+                                return
+                            }
                             if let step, step.replacesPending || coordinator.player is AVPlayerEngineController {
                                 coordinator.player?.seek(to: step.target)
                             } else {
@@ -15418,9 +15434,24 @@ struct PlayerScreen: View {
             requestedSource: av?.pendingRequestedSourcePositionSeconds)
     }
 
+    private func queueAetherStep(to target: Double) -> Bool {
+        #if VORTX_AETHER_ENGINE
+        guard let aether = coordinator.player as? AetherEngineController, !castOwnsPlayback,
+              watchPartyPanelModel == nil, !partyLobby.connected, !showWatchParty, !watchPartySleepHold else { return false }
+        aether.seekStep(to: target)
+        timePosClock.stepPlayer = aether
+        timePosClock.objectWillChange.send()
+        return true
+        #else
+        return false
+        #endif
+    }
+
     /// A9: single logged choke point for a seek so the exportable trail shows every jump (reason, from, to,
     /// duration). maybeResume / nudgeResume and the automatic-skip path log their own dedicated lines.
     private func issueSeek(to target: Double, reason: String) {
+        let tenSecondStep = reason == "relative-step"
+        let reason = tenSecondStep ? "relative" : reason
         scrubThumbnails.cancelCapture()
         scrubThumbnails.clear()
         if reason != "personal-scene" { sceneCare.seek(to: target) }
@@ -15474,6 +15505,7 @@ struct PlayerScreen: View {
                 String(format: "seek reason=%@ from=%.3f to=%.3f duration=%.3f", reason, currentTime, target, duration)
             )
             #if VORTX_AETHER_ENGINE
+            if tenSecondStep, queueAetherStep(to: target) { return }
             (coordinator.player as? AetherEngineController)?.noteSeekInput(reason, since: handlerStart)
             #endif
         }
@@ -15504,7 +15536,7 @@ struct PlayerScreen: View {
         }
         let step = playerStep(by: delta)
         let target = step?.target ?? min(max(currentTime + delta, 0), max(duration - 1, 0))
-        issueSeek(to: target, reason: "relative")
+        issueSeek(to: target, reason: step != nil && abs(delta) == 10 ? "relative-step" : "relative")
         rememberDispatchedStep(step)
         // Wait for the mounted player's clock before changing history, including for a rewind.
         if step == nil { currentTime = target }

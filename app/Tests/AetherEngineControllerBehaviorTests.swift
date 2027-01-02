@@ -653,6 +653,44 @@ enum SubtitleFileFetcher {
             check(fake.seekRequests.count == issued, "an exact seek without a finite target or a live load never reaches the engine")
         }
         do {
+            let (controller, fake) = fresh(), delegate = Delegate()
+            let owner = controller.activeLoadToken!
+            controller.playDelegate = delegate
+            fake.onFirstFrame?(); fake.onTime?(100)
+            fake.holdsSeek = true
+            controller.seekStep(to: 110)
+            controller.seekStep(to: 120)
+            controller.seekStep(to: 130)
+            controller.pause()
+            fake.onTime?(101)
+            check(fake.seekRequests.isEmpty && controller.stepPreviewTarget == 130,
+                  "successive steps move the preview before any bridge seek")
+            check(delegate.positions.last?.positionSettled == false && controller.admittedProgressPosition(130, owner: owner) == 100,
+                  "a pre-jump tick cannot confirm an unissued step")
+            try? await Task.sleep(for: .milliseconds(350))
+            check(fake.seekRequests.count == 1 && fake.seekRequests.last.map { $0.seconds == 130 && !$0.exact } == true,
+                  "a burst sends one fast seek to its final destination")
+            check(fake.isPaused && fake.plays == 0, "a pause during the burst survives the seek")
+            fake.currentTime = 129.75
+            fake.seekCompletions.removeFirst()()
+            for _ in 0..<5 { await Task.yield() }
+            check(controller.stepPreviewTarget == nil && controller.admittedProgressPosition(130, owner: owner) == 129.75,
+                  "only the actual settled landing replaces the step preview and progress")
+        }
+        do {
+            let (manual, a) = fresh(), (remote, b) = fresh(), (retry, c) = fresh(), (exited, d) = fresh()
+            manual.seekStep(to: 110); manual.seek(to: 17)
+            remote.seekStep(to: 110); remote.seekExactly(to: 33)
+            retry.seekStep(to: 110)
+            retry.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: retry.activeLoadToken)
+            exited.seekStep(to: 110); exited.stop()
+            check(a.seekRequests.first?.seconds == 17 && b.seekRequests.first?.seconds == 33 && b.seekRequests.first?.exact == true,
+                  "scrubs and exact commands supersede a queued step immediately")
+            try? await Task.sleep(for: .milliseconds(350))
+            check(a.seekRequests.count == 1 && b.seekRequests.count == 1 && c.seekRequests.isEmpty && d.seekRequests.isEmpty,
+                  "a queued step never overrides newer commands or crosses a same-token reload or stop")
+        }
+        do {
             // The exact seek keeps the same settlement fence: completion alone never commits its target.
             let (controller, fake) = fresh()
             let owner = controller.activeLoadToken!
