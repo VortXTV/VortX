@@ -129,6 +129,10 @@ public final class AetherPlayerView: NSView {}
     }
     public static var builtFeatures = Set<String>()
     public private(set) var lastOptions = LoadOptions()
+    public func simulateDualDisk(budget: Int?) {
+        lastOptions.forwardBufferSegments = 20
+        lastOptions.sessionCacheByteBudget = budget
+    }
     public var supportsCacheBackedStills = true
     public private(set) var scrubRequests: [Double] = []
     public func vodScrubThumbnail(atSeconds seconds: Double, maxWidth: Int) async -> CGImage? {

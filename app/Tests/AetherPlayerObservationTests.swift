@@ -266,6 +266,12 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         let ordinary = Policy.Plan(segments: 2700, bytes: 4_000_000_000,
                                    reserve: 1_000_000_000, diskPackets: true)
         check(plan() == ordinary, "711 MB 23 minute episode")
+        check(ordinary.writeFloor == 250_000_000 && ordinary.reserve == 1_000_000_000,
+              "write floor tolerates a transient staged segment while the plan reserves 1 GB")
+        check(plan(model: "AppleTV14,1") == ordinary, "recent Apple TV allows small disk packet reads")
+        for model in ["AppleTV6,2", "AppleTV11,1", "AppleTV14,0", "AppleTV14,1x", ""] {
+            check(plan(model: model)?.diskPackets == false, "older or unidentified Apple TV keeps automatic packets")
+        }
         check(plan(free: .max) == ordinary, "no overflow on a large volume")
         check(plan(free: 8_000_000_000)?.bytes == 2_000_000_000, "quarter")
         check(plan(free: 1_100_000_000)?.bytes == 100_000_000, "leave 1 GB")
@@ -898,6 +904,7 @@ private final class DualLayerChoice: UserDefaults {
         }
         do {
             let f = try await prepared(), e = f.engine, clock = e.currentTime
+            e.simulateDualDisk(budget: nil)
             f.player.setAudioDelay(-0.325)
             e.activeAudioTrackIndex = 6
             e.activeSubtitleTrackIndex = 9
@@ -908,12 +915,23 @@ private final class DualLayerChoice: UserDefaults {
             check(e.correctionAttempts == 1 && e.restoredAutoplay == [false] && e.playRequests == [.loading, .paused] &&
                   e.state == .playing && f.failures.isEmpty && f.ends == 0,
                   "one authorized Play after the replacement becomes ready")
+            check(e.lastOptions.forwardBufferSegments == 2700 && e.lastOptions.sessionCacheByteBudget == 4_000_000_000,
+                  "curves fallback bounds the expanded disk window")
             check(e.currentTime == clock && e.lastOptions.foldsDolbyVisionFEL && !e.lastOptions.preferDualLayerDolbyVision &&
                   e.activeAudioTrackIndex == 6 && e.activeSubtitleTrackIndex == 9 && e.audioDelaySeconds == -0.325,
                   "preserve settled time, both track picks and signed delay")
             fire(f)
             try await settle()
             check(e.correctionAttempts == 1 && f.failures == [fatal], "a second fatal cannot demote again")
+            f.player.stop()
+        }
+        do {
+            let f = try await prepared(), e = f.engine
+            e.simulateDualDisk(budget: 100_000_000)
+            fire(f)
+            try await settle()
+            check(e.lastOptions.forwardBufferSegments == 2700 && e.lastOptions.sessionCacheByteBudget == 100_000_000,
+                  "curves fallback preserves the low-space limit")
             f.player.stop()
         }
         for change in ["pause", "seek", "clock", "revoked", "stop", "replace", "new error", "old EOF"] {

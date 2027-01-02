@@ -431,7 +431,7 @@ public final class VortXAetherPlayer {
             if let plan {
                 options.forwardBufferSegments = plan.segments
                 options.sessionCacheByteBudget = plan.budgetOverride
-                options.sessionCacheFreeReserveBytes = plan.reserve
+                options.sessionCacheFreeReserveBytes = plan.writeFloor
                 options.softwarePacketCacheStorage = plan.diskPackets ? .disk : .automatic
                 VortXAetherLogRegistration.record("cache segments=\(plan.segments) disk=\(plan.diskPackets ? 1 : 0) limit=\(plan.bytes)")
             }
@@ -772,7 +772,14 @@ public final class VortXAetherPlayer {
         let result = try await engine.reloadAtCurrentPosition {
             $0.preferDualLayerDolbyVision = false
             $0.foldsDolbyVisionFEL = true
-            if $0.forwardBufferSegments == 20 { $0.forwardBufferSegments = 2700 }
+            if $0.forwardBufferSegments == 20 {
+                $0.forwardBufferSegments = 2700
+                // A larger window lifts the SDK's default cap. Keep any
+                // tighter low-space override when changing decoder.
+                if $0.sessionCacheByteBudget == nil {
+                    $0.sessionCacheByteBudget = VortXAetherCachePolicy.maxVODBytes
+                }
+            }
         }
         return result.rebuilt
     }
@@ -1276,11 +1283,17 @@ final class VortXAetherSubtitleCanvas: VortXAetherBridgeView {
 
 /// Aether 7.85, one VOD load. No I/O, retained state or preferences.
 enum VortXAetherCachePolicy {
+    static let maxVODBytes = 4_000_000_000
+
     struct Plan: Equatable, Sendable {
         let segments: Int
         let bytes: Int
         let reserve: Int
         let diskPackets: Bool
+
+        // Sizing leaves the full reserve. A staged segment and its
+        // predecessor can briefly coexist before the cache evicts either.
+        var writeFloor: Int { reserve / 4 }
 
         var budgetOverride: Int? {
             // Dual disk already uses min(2 GiB, free / 4). Only override for the
@@ -1295,10 +1308,9 @@ enum VortXAetherCachePolicy {
         var machine: String?
         #if os(tvOS)
         var system = utsname()
-        if uname(&system) == 0 {
-            machine = withUnsafeBytes(of: &system.machine) {
-                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
-            }
+        guard uname(&system) == 0 else { return nil }
+        machine = withUnsafeBytes(of: &system.machine) {
+            String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
         }
         #endif
         return plan(directVOD: true, unmetered: true, freeBytes: free.map(Int64.init),
@@ -1313,13 +1325,16 @@ enum VortXAetherCachePolicy {
                      dualLayer: Bool, dualDiskEnabled: Bool, machine: String?) -> Plan? {
         let reserve = 1_000_000_000
         guard directVOD, unmetered, let freeBytes, freeBytes > reserve else { return nil }
-        let dualDisk = dualLayer && dualDiskEnabled && supportsDualDisk(machine)
+        let fastTV = supportsDualDisk(machine)
+        let dualDisk = dualLayer && dualDiskEnabled && fastTV
         // Software has no per-write reserve in 7.85. Respect today's headroom at open.
-        let limit: Int64 = dualDisk ? 2 << 30 : 4_000_000_000
+        let limit: Int64 = dualDisk ? 2 << 30 : Int64(maxVODBytes)
         let budget = min(limit, freeBytes / 4, freeBytes - Int64(reserve))
         guard budget >= 32 << 20 else { return nil }
         var disk = dualDisk
-        if !dualLayer, !isUHDDisc, let rowBytes, rowBytes > 0,
+        // Older Apple TVs drop frames when packet reads compete with decoding.
+        // Only the tvOS caller supplies a machine identifier.
+        if !dualLayer, machine == nil || fastTV, !isUHDDisc, let rowBytes, rowBytes > 0,
            let rowSeconds, rowSeconds.isFinite, rowSeconds > 0 {
             disk = Double(rowBytes) / rowSeconds <= 5_000_000 // 40 Mbit/s
         }

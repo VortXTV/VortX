@@ -101,6 +101,7 @@ struct Recovery { var freshLinkInFlight = false }
     var speed = 1.25, playSpeed = 1.25
     var mountAutomatically = true
     let mountPolling = PollNotice()
+    var automaticAether = false
     var aetherLatch: Bool? { didSet {
         if aetherLatch == true && mountAutomatically {
             mounts += 1
