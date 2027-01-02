@@ -162,6 +162,59 @@ class ContinueWatchingLabelTest {
             .orderedForUpNext(saved, origin, selected, groups, owner, prefs, pin, labels.seasonYear, detail.name)
     }
 
+    @Test fun anInstalledResumeMayRepeatTheExactFileNumberButCannotLendItToAnotherRelease() {
+        val episode = Episode("tt0001:7:1", "Episode 1", 7, 1)
+        val detail = show("Example Chronicles").copy(videos = listOf(episode))
+        val name = "Example.Chronicles.S01E143.1080p.WEB-DL.x265-TeamOne.mkv"
+        for (icon in listOf("📄", "📂")) {
+            val source = row(name).copy(title = "[TB+] 1080p", description = "$icon $name\n💾 678.5 MB",
+                videoSize = 711_000_000, bingeGroup = "group|1080p")
+            val groups = listOf(group(source))
+            val video = Playable(source.url!!, source.title, watchPartyVideoId = episode.id,
+                mediaRef = MediaRef(true, detail.id, season = 7, episode = 1, title = detail.name))
+            store().saveReady(detail.id, detail.type, video, source, null, null, "mounted", groups)
+            LastStreamStore.resetOwnerForTest()
+            LastStreamStore.activateAccount("viewer")
+            val saved = requireNotNull(store().load(detail.id, detail.type))
+            assertNull(saved.source.filename)
+            assertTrue(saved.url.isEmpty())
+            val remembered = requireNotNull(currentRememberedSource(groups, saved, profile))
+            fun proof(row: StreamSource = remembered, record: LastStreamStore.Record = saved,
+                      raw: List<StreamGroup> = listOf(group(row)), viewer: String = profile) =
+                sameFileResumeLabels(detail, episode, record, row, raw, viewer)
+            val check = requireNotNull(proof())
+            assertTrue(continueWatchingSources(remembered, null, emptyList(), 1080, episode, requireRemembered = true).isEmpty())
+            assertEquals(listOf(remembered), continueWatchingSources(remembered, null, emptyList(), 1080, episode,
+                requireRemembered = true, episodeCheck = check))
+            val start = ContinueWatchingStart(episode, 123_000, check.forSource(remembered))
+            assertTrue(start.acceptsPlayback(video, detail.id, profile, 1080))
+            assertFalse(start.acceptsPlayback(video.copy(transportUrl = link("unknown.mkv")), detail.id, profile, 1080))
+            assertFalse(start.acceptsPlayback(video.copy(watchPartyVideoId = "tt0001:7:2"), detail.id, profile, 1080))
+            assertFalse(start.acceptsPlayback(video, detail.id, profile, 2160))
+            for (other in listOf(name.replace("143", "144"), name.replace("TeamOne", "TeamTwo"),
+                name.replace("Example.Chronicles", "Other.Show"), "unknown.mkv")) {
+                assertNull(other, proof(source.copy(filename = other)))
+                assertNull(other, proof(source.copy(description = "$icon $other")))
+                assertFalse(other, start.acceptsPlayback(video.copy(title = other), detail.id, profile, 1080))
+                assertFalse(other, start.acceptsPlayback(video.copy(url = link(other)), detail.id, profile, 1080))
+            }
+            assertNull(proof(source.copy(filename = null)))
+            assertNull(proof(source.copy(nativePlaybackToken = null)))
+            assertNull(proof(source.copy(sourceInstallation = null)))
+            assertNull(proof(record = saved.copy(videoKey = null)))
+            assertNull(proof(record = saved.copy(mediaId = "other")))
+            assertNull(proof(raw = groups + groups))
+            assertNull(proof(viewer = "other"))
+            assertNull(sameFileResumeLabels(detail, episode.copy(episode = 2), saved, source, groups, profile))
+            // An older release-only receipt must reproduce the URL's exact file claim too.
+            val release = saved.copy(fileKey = null, episodeMember = null)
+            assertNotNull(proof(record = release))
+            val changed = source.copy(filename = name.replace("143", "144"))
+            assertTrue(release.matches(changed))
+            assertNull(proof(changed, release))
+        }
+    }
+
     @Test fun installedCountsStayWithThePresentedFileAndTheImmediateSuccessor() {
         fun ep(s: Int, n: Int) = Episode("tt0001:$s:$n", "Episode $n", s, n)
         val next = ep(7, 2)

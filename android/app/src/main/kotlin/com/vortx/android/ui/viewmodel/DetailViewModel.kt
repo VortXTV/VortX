@@ -6439,7 +6439,9 @@ class DetailViewModel(
                 })) return null
             val floor = listOfNotNull(bingePreference()?.resolution, StreamRanking.knownResolution(saved.source),
                 StreamRanking.knownResolution(row)).maxOrNull()
-            return continueWatchingSources(row, null, emptyList(), floor, episode, requireRemembered = true).singleOrNull()
+            val check = sameFileResumeLabels(detail, episode, saved, row, raw, profile)
+            return continueWatchingSources(row, null, emptyList(), floor, episode, requireRemembered = true,
+                episodeCheck = check).singleOrNull()
         }
         // A slow, unrelated add-on cannot block a local Play forever. Only the issuing
         // installation can vouch for a complete direct link. Ranking, edition and
@@ -6562,6 +6564,8 @@ class DetailViewModel(
                 relisted != null -> resumeFileLabels(detail, episode, saved ?: return null, relisted, false) ?: return null
                 saved != null && remembered != null && (saved.episodeMember != null || !saved.sameFile(remembered)) ->
                     resumeLabels(detail, episode, saved, remembered, raw, profile) ?: return null
+                saved != null && remembered != null && !orderPrefs.isKids ->
+                    sameFileResumeLabels(detail, episode, saved, remembered, raw, profile)
                 else -> null
             }
         }

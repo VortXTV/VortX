@@ -22,6 +22,7 @@ import com.vortx.android.player.warm.episodeLabelAgrees
 import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
 import com.vortx.android.player.warm.episodeRouteLabel
+import com.vortx.android.player.warm.mediaExtensions
 import com.vortx.android.player.warm.namedFileFields
 import com.vortx.android.player.warm.withoutMemberCredit
 import com.vortx.android.profile.LastStreamStore
@@ -198,8 +199,12 @@ private fun Episode?.acceptsLink(url: String?, floor: Int?, check: EpisodeLabelC
 }
 
 internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: String, profile: String, floor: Int?): Boolean {
+    episodeCheck?.countedRow?.let { row ->
+        val leaf = playable.title.trim().substringAfterLast('/')
+        if (row.url != playable.url || playable.transportUrl?.let { it != row.url } == true ||
+            leaf.substringAfterLast('.', "").lowercase() in mediaExtensions && leaf != row.filename) return false
+    }
     if (playable.isTorrent || playable.isLive || playable.isTrailer || playable.privateSession != null ||
-        episodeCheck?.countedRow?.let { it.url != playable.url || playable.transportUrl?.let { url -> url != it.url } == true } == true ||
         !episode.acceptsLink(playable.url, floor, episodeCheck) || !episode.acceptsLink(playable.transportUrl, floor, episodeCheck) ||
         !episode.acceptsLabel(playable.title, floor, episodeCheck)) return false
     val video = episode?.id ?: id
@@ -298,6 +303,34 @@ internal fun relistedDirectSource(
     return chosen
 }
 
+/** A half-watched file may use a different episode count. The installed record must
+ * reproduce that file, and the player must still open this exact current delivery. */
+internal fun sameFileResumeLabels(
+    detail: MetaDetail, episode: Episode, saved: LastStreamStore.Record, row: StreamSource,
+    groups: List<StreamGroup>, profile: String,
+): EpisodeLabelCheck? {
+    val name = row.filename?.takeUnless { it.isBlank() || episodeLabelAgrees(it, episode.season, episode.episode) } ?: return null
+    val link = row.url?.toHttpUrlOrNull() ?: return null
+    val ref = saved.mediaRef ?: return null
+    if (!ref.isSeries || ref.season != episode.season || ref.episode != episode.episode ||
+        detail.type != MediaType.SERIES || saved.mediaType != detail.type || saved.mediaId != detail.id ||
+        saved.videoKey == null || !saved.sameVideo(episode.id) || detail.automaticEpisode(episode.id) != episode ||
+        saved.installation == null || saved.debridService != null || row.sourceInstallation == null ||
+        row.nativePlaybackToken.isNullOrBlank() || row.liveEvidence || row.isTorrent || row.isUsenet ||
+        row.infoHash != null || row.fileIdx != null || row.fileMustInclude != null || row.requestHeaders.isNotEmpty() ||
+        row.communityJsTransport || !row.currentContinueLink() || !saved.allowsAlias(row) ||
+        LastStreamStore.episodeContainerFor(row) == null || !saved.sameFile(row)) return null
+    val group = groups.singleOrNull { LastStreamStore.installationKey(it, profile) == saved.installation } ?: return null
+    if (row !in group.streams) return null
+    // Without a file digest the release digest covers the URL, not a separately supplied name.
+    if (saved.fileKey == null && (link.pathSegments.lastOrNull() != name || !saved.matches(row) ||
+        row.bingeGroup != saved.source.bingeGroup || row.title != saved.source.title ||
+        row.description != saved.source.description || row.quality != saved.source.quality))
+        return null
+    return EpisodeLabelCheck(detail, episode, witnessRows = setOf(row), priorSeason = episode.season,
+        presentedFile = name, countedRow = row)
+}
+
 /** A refreshed member is still the saved file. Its new labels and resolved link
  * must agree independently, and may use just that file's witnessed spelling. */
 internal fun resumeLabels(
@@ -390,11 +423,15 @@ internal fun continueWatchingSources(
         // A plain numbered file can supply a missing region on a matching
         // season heading, without granting the broader display-title exception.
         val numbered = member ?: check?.numberedMember(it)
+        val exact = if (requireRemembered) check?.countedRow?.filename else null
+        val description = if (exact == null) it.description else it.description?.lineSequence()?.joinToString("\n") { line ->
+            if (line == "📄 $exact" || line == "📂 $exact") exact else line
+        }
         it.isFeatureCandidate && (it.vortxProvider == null && !it.isMediaServer || it == best && it.isMediaServer) &&
             it.externalUrl == null && it.ytId == null && (debridMatch || !StreamRanking.isPeerToPeer(it)) &&
             episode.acceptsLabel(it.title, check = check, member = member, numbered = numbered) &&
             (check == null || episode.acceptsLabel(it.quality, check = check, member = member, numbered = numbered)) &&
-            episode.acceptsLabel(it.description, check = check, member = member, numbered = numbered) &&
+            episode.acceptsLabel(description, check = check, member = member, numbered = numbered) &&
             episode.acceptsLink(it.url, floor, check) &&
             (check == null || it.usenetUrls.all { link -> episode.acceptsLink(link, floor, check) }) &&
             StreamRanking.meetsQualityFloor(it, floor)
