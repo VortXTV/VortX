@@ -7109,7 +7109,7 @@ final class MPVMetalViewController: PlatformViewController {
     /// Late audio can become ready after the video. A decoded stream or null
     /// driver alone cannot certify that the preview has a real audio output.
     var trailerSoundEnabled: Bool {
-        guard startMuted, previewAudio, previewSound.requested else { return false }
+        guard startMuted, previewAudio, previewSound.mayUnmute else { return false }
         let state = TrailerPreviewAudio.output(muted: diagnosticFlag("mute"), volume: diagnosticDouble("volume"),
                                                driver: diagnosticString("current-ao"),
                                                rate: diagnosticInt("audio-out-params/samplerate"))
@@ -7134,7 +7134,7 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     private func activatePreviewSound() {
-        guard previewSound.requested, previewVolumeReady, !FullscreenPlaybackGate.shared.playerActive else { return }
+        guard previewSound.mayUnmute, previewVolumeReady, !FullscreenPlaybackGate.shared.playerActive else { return }
         guard previewSoundProfile?.current == true else { setMuted(true); return }
         #if canImport(UIKit)
         guard restorePreviewSession() else { deferPreviewSound(); return }
@@ -7168,11 +7168,19 @@ final class MPVMetalViewController: PlatformViewController {
     }
 
     /// A preview is muted the moment it runs dry, when the engine can be busy for seconds.
-    /// Home must not wait for it. The engine takes these requests in order, so a later unmute still wins.
+    /// Home must not wait for it. Sound waits for the engine's answer instead, see `TrailerPreviewAudio.mayUnmute`.
     private func mutePreviewSoon() {
-        guard let handle = mpv else { return }
+        guard let handle = mpv, let reply = previewSound.beginMute() else { return }
         var on: Int32 = 1 // MPV_FORMAT_FLAG is a 4-byte C int; the call copies it
-        mpv_set_property_async(handle, 0, "mute", MPV_FORMAT_FLAG, &on)
+        guard mpv_set_property_async(handle, reply, "mute", MPV_FORMAT_FLAG, &on) < 0 else { return }
+        previewSound.muteRefused()
+        setFlag("mute", true)
+    }
+
+    private func previewMuteAnswered(_ reply: UInt64, error: Int32, from context: MPVNativeHandle) {
+        guard nativeContext === context, !context.isRetired, previewSound.muteFinished(reply) else { return }
+        // The hero may have asked for sound since. This checks its permission again.
+        if previewSound.requested { activatePreviewSound() } else if error < 0 { setFlag("mute", true) }
     }
 
     /// Mute / unmute the live audio output (mpv `mute`) without disturbing the `volume` level.
@@ -8791,6 +8799,11 @@ final class MPVMetalViewController: PlatformViewController {
                     }
                 case MPV_EVENT_COMMAND_REPLY:
                     context.completeOwnedSubtitleReply(event!.pointee)
+                case MPV_EVENT_SET_PROPERTY_REPLY where self.startMuted:
+                    let reply = event!.pointee.reply_userdata, error = event!.pointee.error
+                    DispatchQueue.main.async { [weak self, context] in
+                        self?.previewMuteAnswered(reply, error: error, from: context)
+                    }
                 case MPV_EVENT_GET_PROPERTY_REPLY:
                     // wakeVideoOutputThread reads a property purely to hand work to the
                     // video-output thread. The reply carries nothing anyone wants; swallow it here
