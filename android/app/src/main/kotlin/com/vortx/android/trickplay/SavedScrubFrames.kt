@@ -77,17 +77,19 @@ private fun replayHasher(viewer: String, video: String, file: SubtitleRequestMet
     }
 }
 
-/** Never invent missing coverage. A cue may continue for a long interval after a sparse capture. */
+/** Show the nearest indexed picture only if the entire path from it to the cursor is safe. */
 internal fun coveredPreview(
     cues: List<TrickplayTimelineCue>, targetMs: Long, shield: PreviewShield,
 ): TrickplayTimelineCue? {
     if (!shield.permitsCommunity || targetMs !in 0 until shield.duration) return null
     val seconds = targetMs / 1_000.0
-    val cue = TrickplayTimeline.coveringCue(seconds, cues) ?: return null
-    if (seconds - cue.start > 30.0 || cue.end * 1_000.0 > shield.duration) return null
-    val first = maxOf(0L, (cue.start * 1_000.0).toLong() - 1_000L)
-    val last = maxOf(kotlin.math.ceil(cue.end * 1_000.0).toLong() - 1L, first + 2_000L)
-    return cue.takeIf { shield.allows(first, last, shield.duration) }
+    val cue = TrickplayTimeline.nearestIndexedCue(seconds, cues, shield.duration / 1_000.0) ?: return null
+    val start = maxOf(0L, (cue.start * 1_000.0).toLong() - 1_000L)
+    val first = minOf(targetMs, start)
+    val last = maxOf(targetMs, kotlin.math.ceil(cue.end * 1_000.0).toLong() - 1L, start + 2_000L)
+    // A longer sheet can straddle the end. Check the whole tile for hidden scenes before clipping.
+    if (last >= shield.duration && !shield.timeline.permitsPreview(first, last)) return null
+    return cue.takeIf { shield.allows(first, minOf(last, shield.duration - 1L), shield.duration) }
 }
 
 /** App-private, disposable local captures. Scrubs cannot import JPEGs into a new contribution. */
@@ -179,17 +181,24 @@ internal class SavedScrubFrames(
         fun forReplay(
             directory: File, viewer: String, video: String, durationMs: Long, file: SubtitleRequestMetadata,
         ): SavedScrubFrames? {
-            if (durationMs !in 500L..Long.MAX_VALUE - 3_000L) return null
+            // Verified IMDb and TMDB episode IDs both end in :season:episode.
+            val window = previewWindowSeconds(video.count { it == ':' } >= 2)
+            if (durationMs !in 500L..Long.MAX_VALUE - (window + 1) * 1_000L) return null
             val rounded = (durationMs + 500L) / 1_000L * 1_000L
             val keyAt = replayHasher(viewer, video, file) ?: return null
             val key = "s" + keyAt(rounded)
             val entries = directory.list()?.filter { it.endsWith(".frame") } ?: return SavedScrubFrames(directory, key)
             val keys = entries.mapTo(mutableSetOf()) { it.substringBefore('-') }
             val matches = mutableSetOf(key)
-            for (delta in listOf(-1_000L, 1_000L, -2_000L, 2_000L)) {
-                if (rounded + delta <= 0) continue
-                val neighbour = keyAt(rounded + delta)
-                if ("s$neighbour" in keys) matches += "s$neighbour"
+            val modern = keys.filterTo(mutableSetOf()) { it.length == 65 && it.startsWith('s') && it != key }
+            for (second in 1..window) {
+                if (modern.isEmpty()) break
+                val delta = second * 1_000L
+                for (other in longArrayOf(rounded - delta, rounded + delta)) {
+                    if (other <= 0L) continue
+                    val neighbour = "s" + keyAt(other)
+                    if (modern.remove(neighbour)) matches += neighbour
+                }
             }
             // Older files hashed the exact millisecond and have no duration header.
             // Compare only those five seconds against the in-memory index, never
@@ -207,7 +216,7 @@ internal class SavedScrubFrames(
 
         private fun index(entries: List<String>, matches: Set<String>): TreeMap<Long, Set<String>> {
             val bySlot = TreeMap<Long, Set<String>>()
-            // Prefer all five modern duration keys to a bounded number of old millisecond keys.
+            // Keep the closest modern durations first when bounding the keys per slot.
             val priority = matches.withIndex().associate { it.value to it.index }
             for (entry in entries) {
                 val candidate = entry.substringBefore('-')

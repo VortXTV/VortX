@@ -4,6 +4,7 @@ import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SegmentResolver
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipTimeline
+import com.vortx.android.model.MediaRef
 import com.vortx.android.model.Playable
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.sources.TrackViewer
@@ -84,13 +85,27 @@ class SeekPreviewPolicyTest {
             assertSame(first, same)
             assertEquals(3_601_000L, same.durationMs)
         }
-        val jitter = first.follow(source, engine, viewer, 17, 3_603_000)
-        // Same ten-second community bucket. Comparing to the previous tick would drift.
-        val changed = jitter.follow(source, engine, viewer, 17, 3_603_500)
-        assertNotSame(first, changed)
-        assertEquals(3_603_500L, changed.durationMs)
-        assertFalse(changed.ownsClock(17, 3_601_000))
-        assertFalse(first.ownsClock(17, 3_598_499))
+        for ((ref, window) in listOf(
+            MediaRef(isSeries = false, imdb = "tt1234567") to 300_000L,
+            MediaRef(isSeries = true, imdb = "tt1234567", season = 1, episode = 3) to 150_000L,
+        )) {
+            val original = source.copy(playable = source.playable.copy(mediaRef = ref))
+            val anchor = PreviewTimeline(original, engine, viewer, 17, 3_601_000)
+            for (delta in listOf(-window, window)) {
+                val edge = anchor.durationMs + delta
+                val same = anchor.follow(original, engine, viewer, 17, edge)
+                assertSame(anchor, same)
+                // Corrections must not slide the anchor and admit a different edit.
+                val outside = edge + (if (delta < 0L) -1L else 1L)
+                assertFalse(same.ownsClock(17, outside))
+                assertNotSame(anchor, same.follow(original, engine, viewer, 17, outside))
+            }
+            assertSame(anchor, anchor.follow(original, engine, viewer, 17, 0))
+            assertNotSame(anchor, anchor.follow(original, engine, Any(), 17, 0))
+            assertNotSame(anchor, anchor.follow(original, engine, viewer, 18, 0))
+            val waiting = PreviewTimeline(original, engine, viewer, 17, 0)
+            assertNotSame(waiting, waiting.follow(original, engine, viewer, 17, 90_000))
+        }
         assertFalse(first.ownsClock(17, 0))
         assertFalse(first.ownsClock(18, 3_601_000))
     }

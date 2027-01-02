@@ -60,13 +60,13 @@ internal fun rememberPlaybackPicture(
     val starts = remember(engine, state.seekLoad) { CommunityPreviewBudget.Load() }
     if (privateSession || viewer == null || playable.isLive || playable.isTrailer ||
         playable.playbackContext?.owner?.profileId?.let { it != viewer.profileId } == true ||
-        !state.startupEvidence.canPrepareQualityMenu || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY ||
-        state.durationMs <= 0 || isJunkPlayerDuration(state.durationMs, playable)) return null
+        !state.startupEvidence.canPrepareQualityMenu || state.startupEvidence == PlaybackStartupEvidence.AUDIO_ONLY) return null
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val phase by lifecycle.currentStateFlow.collectAsState()
     val load = state.seekLoad
-    val duration = state.durationMs
+    // Keep a mounted sheet through an unknown clock, but never start or serve one from it.
+    val duration = if (state.durationMs <= 0 || isJunkPlayerDuration(state.durationMs, playable)) 0L else state.durationMs
     val revision = state.seekRevision
     val prefs = remember(viewer, context) { PreviewSharing(context, viewer) }
     var settings by remember(prefs) { mutableStateOf(prefs.previews()) }
@@ -85,6 +85,7 @@ internal fun rememberPlaybackPicture(
     val anchor = previous.follow(key, engine, prefs, load, duration)
     // Only a committed composition may advance the timeline.
     if (previous !== anchor) SideEffect { previous = anchor }
+    if (anchor.durationMs <= 0L) return null
     val currentAnchor by rememberUpdatedState(anchor)
     fun currentClock() = currentAnchor === anchor &&
         engine.state.value.let { anchor.ownsClock(it.seekLoad, it.durationMs) }
@@ -94,7 +95,8 @@ internal fun rememberPlaybackPicture(
     val enabled by rememberUpdatedState(eligible)
     fun ownsLoad() = enabled && mounted?.invoke() == true && prefs.retained() && latestIssue() &&
         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && currentClock()
-    val ready = eligible && phase.isAtLeast(Lifecycle.State.RESUMED) && mounted?.invoke() == true && retained
+    val ready = eligible && duration > 0L && phase.isAtLeast(Lifecycle.State.RESUMED) &&
+        mounted?.invoke() == true && retained
     val budget = remember(key, engine, load) { PreviewBudget() }
     val breaker = remember(key, engine, load) { TrickplayCaptureCircuitBreaker() }
     // A deliberate scrub can look ahead. Catalogue spoiler masking still applies to episode cards.

@@ -231,10 +231,6 @@ class TrickplaySession internal constructor(
             savedFrames = local
             if (hintKey != null) publication.bind(request, hintKey)
         }
-        // Warm the bounded disk index once off the UI thread, before the first scrub or capture.
-        if (local != null) scope.launch {
-            if (permissions.local() && publication.withState { savedFrames === local }) local.value
-        }
     }
 
     /** Bind an opaque local publication. Readiness never resolves a title or requests a sheet. */
@@ -342,7 +338,7 @@ class TrickplaySession internal constructor(
         if (!admitted) return null
         scope.launch {
             try {
-                val sheet = CommunityTrickplay.fetch(expected.key, control)
+                val sheet = CommunityTrickplay.fetch(expected.key, expected.request, control)
                 publication.withState {
                     if (readControl !== control || !control.isActive()) return@withState
                     budget.settle(expected.key)
