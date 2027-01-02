@@ -3305,6 +3305,82 @@ class ColdEpisodeAdvanceTest {
         assertFalse(rejected(3840, 2160))
     }
 
+    @Test fun onlyTheMountedNeighbourCanTeachAnotherCountForTheRequestedEpisode() {
+        val viewer = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val live = EpisodePlaybackAccess(providerOwner = viewer, mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        val show = "Naruto Shippuden"
+        fun ep(s: Int, n: Int) = Episode("series:$s:$n", "Episode $n", s, n)
+        val first = ep(7, 1)
+        val second = ep(7, 2)
+        fun context(ep: Episode) = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, ep.id,
+            detail.type.id, ep.season, ep.episode, show, null, PlaybackContext.Provenance(null, null, false, null, null),
+            viewer.revision)
+        fun row(name: String) = watched.copy(id = name, nativePlaybackToken = name, filename = name,
+            url = "https://media.invalid/play/${name.hashCode().toUInt()}", title = "[TB+] 1080p", description = null,
+            bingeGroup = "a|1080p|web|en", videoSize = 711_482_194L)
+        fun choose(source: StreamSource, vararg rows: StreamSource, from: Episode = first, to: Episode = second,
+                   mode: String = "auto", open: EpisodePlaybackAccess? = live, prefix: List<Episode> = emptyList(),
+                   reading: SourcePrefsSnapshot = prefs, visible: List<StreamSource> = rows.toList()): StreamSource? {
+            val meta = detail.copy(name = show, videos = prefix + listOf(from, to))
+            val mounted = video.copy(url = source.url!!, playbackContext = context(from), watchPartyVideoId = from.id)
+            val proof = WatchedRelease.capture(source, mounted, 1080, "en", 2L, advancingTo = to.id) ?: return null
+            val manual = if (mode == "panel") ManualEpisodeTarget(to) { true } else null
+            val selected = proof.freshEpisode(listOf(group(*rows)), listOf(group(*visible.toTypedArray())), meta, to,
+                reading, false, releases, manual, open, deliberate = mode == "next") { false }
+                .flatMap { it.streams }.firstOrNull() ?: return null
+            val result = Playable(selected.url!!, "x", playbackContext = context(to))
+            return selected.takeIf { open != null && proof.matchesResolvedEpisode(result, it, to, meta, viewer, open) }
+        }
+        val formats = listOf("[Team] Naruto Shippuden - 143 (1080p AV1).mkv",
+            "Naruto.Shippuden.143.1080p.WEB-DL.AV1-Team.mkv", "Naruto Shippuden 143 1080p AV1 Opus.mkv",
+            "[Team]_Naruto_Shippuden_143_[1080p].mkv", "Naruto.Shippuden.E143.1080p.AV1-Team.mkv",
+            "Naruto Shippuden Ep 143 1080p AV1.mkv", "Naruto Shippuden Episode 143 [1080p].mkv",
+            "143 - Naruto Shippuden [1080p AV1].mkv", "143.mkv", "Naruto.Shippuden.S07E143.1080p.WEB.AV1-Team.mkv",
+            "Naruto.Shippuden.S01E143.1080p.WEB.AV1-Team.mkv")
+        for (format in formats) {
+            val seen = row(format)
+            val good = row(format.replace("143", "144"))
+            val wrong = row(format.replace("143", "145"))
+            for (mode in listOf("next", "panel", "auto")) {
+                assertEquals("$mode $format", good, choose(seen, wrong, seen, good, mode = mode))
+                assertNull(choose(seen, wrong, mode = mode))
+            }
+        }
+        val seen = row(formats.first())
+        val good = row(formats.first().replace("143", "144"))
+        val bad = row(formats.first().replace("143", "145"))
+        val differentSeason = row("Naruto.Shippuden.S08E20.1080p.WEB.AV1-Team.mkv")
+        val after = row(differentSeason.filename!!.replace("E20", "E21"))
+        assertEquals(after, choose(differentSeason, after, from = ep(6, 31), to = first))
+        fun named(item: StreamSource) = item.copy(url = "https://media.invalid/play/${item.filename}")
+        assertEquals(named(after), choose(named(differentSeason), named(after)))
+        assertNull(choose(seen, good, to = ep(7, 3), mode = "panel"))
+        assertNull(choose(seen, good, open = null))
+        assertNull(choose(seen, good, visible = emptyList()))
+        assertNull(choose(seen, good, open = EpisodePlaybackAccess(providerOwner = viewer.copy(revision = 9L))))
+        assertNull(choose(seen, good.copy(title = "French"), reading = prefs.copy(
+            audioLanguages = listOf("en"), preferredAudioOnly = true)))
+        for (invalid in listOf(good.copy(description = "Naruto Shippuden 145 1080p"),
+            good.copy(url = good.url + "?episode=145"), good.copy(sourceInstallation = SourceInstallation()),
+            good.copy(videoSize = 10_000_000L), good.copy(title = "Not cached"), good.copy(url = bad.url,
+                filename = "Naruto.Shippuden.S08E21.mkv"), good.copy(bingeGroup = "another"),
+            good.copy(url = null, infoHash = "a".repeat(40), fileIdx = 0, isTorrent = true)))
+            assertNull(choose(seen, invalid))
+        for (suffix in listOf("Trailer", "Movie", "Extras", "Part.2", "S07E03", "Episode.145"))
+            assertNull(choose(seen, row(good.filename!!.replace(".mkv", ".$suffix.mkv"))))
+        for (n in listOf(2021, 720, 1080, 2160)) assertNull(choose(row("Naruto.Shippuden.$n.1080p.mkv"),
+            row("Naruto.Shippuden.${n + 1}.1080p.mkv")))
+        val plain = row("Naruto.Shippuden.S07E01.1080p.WEB.AV1-Team.mkv")
+        val running = row(formats.last().replace("143", "144"))
+        assertEquals(good, choose(plain, good))
+        assertNull(choose(plain, good, bad))
+        assertNull(choose(plain, running))
+        val earlier = (1..6).flatMap { season -> (1..if (season == 6) 22 else 24).map { ep(season, it) } }
+        assertEquals(running, choose(plain, running, prefix = earlier))
+        assertNull(choose(plain, running, prefix = earlier.dropLast(1)))
+        assertNull(choose(plain, running, prefix = earlier.drop(1)))
+    }
+
     @Test fun aParenthesizedAnimeResolutionDoesNotChangeTheAbsoluteEpisode() {
         for (space in listOf(" ", "_")) for (end in listOf("(2160p)", "(2160p) [HEVC]")) {
             fun row(n: Int, tail: String = end, team: String = "Crew"): StreamSource {
