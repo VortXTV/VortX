@@ -163,7 +163,8 @@ struct AppleDirectSourceRefresh: Sendable {
               let source = installed.first(where: { PlaybackInstallation.token(for: $0.base, profile: profile) == token }),
               !source.name.isEmpty,
               let group = candidates(in: .init(id: base, addon: source.name, streams: [stream]), excluding: []),
-              WatchedRelease.matchesEpisode(stream, season: fileEpisode.season, episode: fileEpisode.episode)
+              WatchedRelease.matchesEpisode(stream, season: fileEpisode.season, episode: fileEpisode.episode,
+                                            catalogue: episode.map { ($0.season, $0.episode) })
         else { return nil }
         return WatchedRelease.resumeEvidence(titleID: libraryID, videoID: videoID, scopedGroups: [group],
             stream: stream, url: url, resolvedHash: nil, profile: profile,
@@ -191,7 +192,7 @@ struct AppleDirectSourceRefresh: Sendable {
 
     @MainActor
     func select(in group: CoreStreamSourceGroup, pin: ResolvedPin?) -> CoreStream? {
-        release.preferred(in: [group], profile: profile, pin: pin, episode: fileEpisode, cached: [])?.stream
+        release.preferred(in: [group], profile: profile, pin: pin, episode: fileEpisode, cached: [], catalogue: episode)?.stream
     }
 }
 

@@ -212,14 +212,18 @@ import Foundation
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
         let provider = EpisodeSourceProvider(source: .init(base: base, name: addon), videoID: "next", streamID: "next",
                                              metadataID: nil, matchesWatchedInstallation: true)
-        func file(_ key: String, _ name: String) -> CoreStream {
-            try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
-                "url": "https://cdn.example.org/stream/\(key)/play.mkv", "name": "⚡ 1080p",
+        func file(_ key: String, _ name: String, route: (Int, Int)? = nil) -> CoreStream {
+            let address = route.map {
+                "https://addon.example.org/streaming_provider/D-abc123/playback/torbox/" +
+                    String(repeating: key == "before" ? "a" : "b", count: 40) + "/\($0.0)/\($0.1)/" + name
+            } ?? "https://cdn.example.org/stream/\(key)/play.mkv"
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: [
+                "url": address, "name": "⚡ 1080p",
                 "behaviorHints": ["filename": name, "bingeGroup": "watched", "videoSize": 745537536]]))
         }
         func play(_ old: String, _ choices: [String], _ expected: String?, panel: Bool,
-                  from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2), requests: Int? = nil) async {
-            let playing = file("before", old), title = "Example Chronicles"
+                  from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2), requests: Int? = nil, route: (Int, Int)? = nil) async {
+            let playing = file("before", old, route: route == nil ? nil : from), title = "Example Chronicles"
             let source = PlaybackMeta(libraryId: "series", videoId: "first", type: "series", name: title,
                                       poster: nil, season: from.0, episode: from.1)
             let meta = PlaybackMeta(libraryId: source.libraryId, videoId: "next", type: "series", name: title,
@@ -242,7 +246,7 @@ import Foundation
                 ticket.expectDirectNext(from: source, route: .init(after: 0, rows: rows), rows: rows,
                                         current: playing, url: playing.playableURL, exhausted: [], audio: "en")
             }
-            let group = CoreStreamSourceGroup(id: base, addon: addon, streams: choices.enumerated().map { file("file\($0.offset)", $0.element) })
+            let group = CoreStreamSourceGroup(id: base, addon: addon, streams: choices.enumerated().map { file("file\($0.offset)", $0.element, route: route) })
             ticket.acceptWatched(group, seriesID: meta.libraryId, provider: provider, deadline: .infinity)
             func rank(_ list: [CoreStreamSourceGroup]) -> [CoreStream] {
                 StreamRanking.rankedCandidates(list, continuity: nil, binge: choice.bingeGroup, pin: nil,
@@ -286,6 +290,14 @@ import Foundation
             check(picked == expected, "count \(panel ? "panel" : "auto") \(old) expected \(expected ?? "-") got \(picked ?? "-")")
         }
         for panel in [false, true] {
+            for prefix in ["S07E", "S01E", "S08E", ""] {
+                func member(_ n: Int) -> String { "Example.Chronicles.\(prefix)\(n).1080p.WEB-TeamOne.mkv" }
+                let first = prefix == "S08E" ? 20 : 143
+                let old = member(first), right = member(first + 1), wrong = member(first + 2)
+                await play(old, [wrong, right], right, panel: panel, route: (7, 2))
+                await play(old, [wrong], nil, panel: panel, route: (7, 2))
+                await play(old, [right], nil, panel: panel, route: (7, 3))
+            }
             let usual = "Example.Chronicles.S02E05.1080p.WEB-TeamOne.mkv"
             func name(_ label: String) -> String { "Example Chronicles \(label) 1080p WEB-TeamOne.mkv" }
             for label in ["E07", "207", "- 07", "- 18", "OVA - 06", "2 - 06", "6 - 06", "S03 - 06", "Special - 06"] {

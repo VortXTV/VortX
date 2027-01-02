@@ -50,12 +50,13 @@ extension CWPlayedRelease {
     /// Rank a verified match alone so explicit filters and playability still apply.
     @MainActor
     func preferred(in groups: [CoreStreamSourceGroup], profile: String, pin: ResolvedPin?,
-                   episode: AppleCWSeriesEpisode?, cached: Set<String>) -> (stream: CoreStream, origin: SourceOrigin)? {
+                   episode: AppleCWSeriesEpisode?, cached: Set<String>,
+                   catalogue: AppleCWSeriesEpisode? = nil) -> (stream: CoreStream, origin: SourceOrigin)? {
         guard let origin = origin(in: groups, profile: profile) else { return nil }
         let token = installation.base64EncodedString()
         guard let row = uniqueMatch(in: origin.streams, identity: { row in
             guard let candidate = CWPlayedRelease(stream: row, installation: token), confirms(candidate),
-                  AppleCWCard.acceptsMedia(row, episode: episode),
+                  AppleCWCard.acceptsMedia(row, episode: episode, catalogue: catalogue),
                   pin.map({ SourcePinStore.matches(row, addon: origin.addon, groupID: origin.id, pin: $0) }) != false,
                   StreamRanking.passesUserFilters(row, debridCachedHashes: cached) else { return nil }
             return candidate
@@ -340,7 +341,7 @@ extension AppleCWCard {
         return (label == 4000 ? 2160 : label) >= floor
     }
 
-    static func acceptsMedia(_ stream: CoreStream, episode: AppleCWSeriesEpisode?) -> Bool {
+    static func acceptsMedia(_ stream: CoreStream, episode: AppleCWSeriesEpisode?, catalogue: AppleCWSeriesEpisode? = nil) -> Bool {
         guard !stream.isYouTubeTrailer, stream.archive == nil else { return false }
         let filename = stream.behaviorHints?.filename
         let url = stream.url.flatMap(URL.init(string:))
@@ -350,7 +351,8 @@ extension AppleCWCard {
         else { return false }
         if let url, stream.mediaServerPlaybackURL == nil, !permitsPlaybackURL(url) { return false }
         if let episode {
-            return WatchedRelease.matchesEpisode(stream, season: episode.season, episode: episode.episode)
+            return WatchedRelease.matchesEpisode(stream, season: episode.season, episode: episode.episode,
+                                                 catalogue: catalogue.map { ($0.season, $0.episode) })
         }
         return permitsMedia(stream.description, season: nil, episode: nil)
     }
@@ -959,7 +961,7 @@ struct CWInstalledSource: Sendable {
         /// The season and number under which the whole row, its address and its text fit. Every check after the choice
         /// has to use these, because the catalogue's own number would refuse the right file once more.
         func reading(of row: CoreStream) -> AppleCWSeriesEpisode? {
-            labels(of: row).first { AppleCWCard.acceptsMedia(row, episode: $0) }
+            labels(of: row).first { AppleCWCard.acceptsMedia(row, episode: $0, catalogue: episode) }
         }
 
         /// The row fits the film or the episode that is wanted.

@@ -407,16 +407,26 @@ struct WatchedRelease: Sendable {
     private static let routeCoordinates = try? NSRegularExpression(
         pattern: #"(?i)/(?:playback/[a-f0-9]{40}/[0-9]+/[0-9]+|play(?:back)?/[a-z0-9_-]+/(?:[^/]+/)?[a-f0-9]{40}|tt[0-9]{4,})/([0-9]+)/([0-9]+)(?:/[^/]+)?/?$"#)
 
-    private static func permitsRoute(_ url: URL, season: Int, episode: Int) -> Bool {
+    private static func permitsRoute(_ url: URL, season: Int, episode: Int,
+                                     catalogue: (Int?, Int?)? = nil, file: String? = nil) -> Bool {
         let path = url.path
         guard let pattern = routeCoordinates else { return false }
         guard let match = pattern.firstMatch(in: path, range: NSRange(path.startIndex..., in: path)) else { return true }
         guard let s = Range(match.range(at: 1), in: path), let e = Range(match.range(at: 2), in: path) else { return false }
+        // MediaFusion can address catalogue episode /7/2/ while the member is S07E144.
+        // Only the exact named file may carry that separate, already established count.
+        if case let (guideSeason?, guideEpisode?)? = catalogue, (guideSeason, guideEpisode) != (season, episode),
+           path.hasPrefix("/streaming_provider/"), let file, url.lastPathComponent == file,
+           let label = CWInstalledSource.label(file), label.season == season, label.number == episode {
+            return Int(path[s]) == guideSeason && Int(path[e]) == guideEpisode
+        }
         return Int(path[s]) == season && Int(path[e]) == episode
     }
 
-    private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil) -> Bool {
-        if let url = location ?? row.playableURL, !permitsRoute(url, season: season, episode: episode) { return false }
+    private static func permitsCoordinates(_ row: CoreStream, season: Int, episode: Int, location: URL? = nil,
+                                           catalogue: (Int?, Int?)? = nil) -> Bool {
+        if let url = location ?? row.playableURL,
+           !permitsRoute(url, season: season, episode: episode, catalogue: catalogue, file: row.behaviorHints?.filename) { return false }
         guard let pattern = extraCoordinates else { return false }
         let path = (location ?? row.playableURL).flatMap { url in
             URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
@@ -471,7 +481,7 @@ struct WatchedRelease: Sendable {
             DebridResolve.episodeMatches(member, episode: .init(season: season, episode: episode))
     }
 
-    static func matchesEpisode(_ stream: CoreStream, season: Int?, episode: Int?) -> Bool {
+    static func matchesEpisode(_ stream: CoreStream, season: Int?, episode: Int?, catalogue: (Int?, Int?)? = nil) -> Bool {
         guard permitsEpisodeAsset(stream),
               let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else { return false }
         func matches(_ name: String, corroboratedBy filename: String?, requireMember: Bool = false) -> Bool {
@@ -490,7 +500,8 @@ struct WatchedRelease: Sendable {
         }
         if let name = stream.name, !validLabel(name) { return false }
         if let raw = stream.url, let url = URL(string: raw) {
-            guard permitsRoute(url, season: numbers.season, episode: numbers.episode) else { return false }
+            guard permitsRoute(url, season: numbers.season, episode: numbers.episode,
+                               catalogue: catalogue, file: filename) else { return false }
             // Numeric URL handles need no corroboration. Only consult the separate
             // filename if the path or an explicit member uses dual numbering.
             guard AppleCWCard.permitsMediaLocation(url, season: season, episode: episode)
@@ -574,6 +585,7 @@ struct WatchedRelease: Sendable {
                                installation: String?, installed: [(base: String, name: String)],
                                suppliedBy addon: String? = nil, season: Int? = nil, episode: Int? = nil) -> Panel? {
         guard !titleID.isEmpty, !videoID.isEmpty, let stream, let profile else { return nil }
+        let catalogue = (season, episode)
         let (season, episode) = ownNumbers(stream, season: season, episode: episode)
         // The engine can unload Details or publish other providers before the mounted one.
         // Only its verified launch row may fill that gap. A reply from the same installation about
@@ -587,12 +599,12 @@ struct WatchedRelease: Sendable {
             let mounts = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == installation }
             guard mounts.count == 1, let mount = mounts.first, mount.name == addon,
                   titleID != videoID, !stream.indicatesLive, !stream.isYouTubeTrailer, stream.archive == nil,
-                  matchesEpisode(stream, season: season, episode: episode) else { return nil }
+                  matchesEpisode(stream, season: season, episode: episode, catalogue: catalogue) else { return nil }
             groups = [CoreStreamSourceGroup(id: mount.base, addon: addon, streams: [stream])]
         }
         guard let origin = mountedOrigin(stream: stream, url: url, resolvedHash: resolvedHash, groups: groups,
                                          profile: profile, selectedInstallation: installation,
-                                         season: season, episode: episode) else { return nil }
+                                         season: catalogue.0, episode: catalogue.1) else { return nil }
         let matches = installed.filter { PlaybackInstallation.token(for: $0.base, profile: profile) == origin.installation }
         guard matches.count == 1, let group = groups.first(where: {
             PlaybackInstallation.token(for: $0.id, profile: profile) == origin.installation
@@ -699,7 +711,7 @@ struct WatchedRelease: Sendable {
         var index: Int?
         var codes = Set<[Int]>()
 
-        mutating func accepts(_ row: CoreStream, season: Int?, episode: Int?) -> Bool {
+        mutating func accepts(_ row: CoreStream, season: Int?, episode: Int?, catalogue: (Int?, Int?)) -> Bool {
             func keep<T: Equatable>(_ value: T?, in field: inout T?) -> Bool {
                 guard let value else { return true }
                 if let field { return field == value }
@@ -717,8 +729,8 @@ struct WatchedRelease: Sendable {
                   keep(present(row.infoHash)?.lowercased(), in: &infoHash),
                   keep(row.fileIdx, in: &index) else { return false }
             if let season, let episode {
-                return permitsCoordinates(row, season: season, episode: episode) &&
-                    matchesEpisode(row, season: season, episode: episode)
+                return permitsCoordinates(row, season: season, episode: episode, catalogue: catalogue) &&
+                    matchesEpisode(row, season: season, episode: episode, catalogue: catalogue)
             }
             let named = episodeCodes(row)
             if !named.isEmpty {
@@ -746,6 +758,7 @@ struct WatchedRelease: Sendable {
                               selectedInstallation: String? = nil, season: Int? = nil,
                               episode: Int? = nil) -> (addon: String, installation: String)? {
         guard let stream else { return nil }
+        let catalogue = (season, episode)
         let (season, episode) = ownNumbers(stream, season: season, episode: episode)
         var match: (addon: String, installation: String)?
         var evidence = MountedFile()
@@ -761,10 +774,10 @@ struct WatchedRelease: Sendable {
                 if row != stream {
                     guard row.vortxProvider == stream.vortxProvider, row.indicatesLive == stream.indicatesLive else { return nil }
                     if !checkingListings {
-                        guard evidence.accepts(stream, season: season, episode: episode) else { return nil }
+                        guard evidence.accepts(stream, season: season, episode: episode, catalogue: catalogue) else { return nil }
                         checkingListings = true
                     }
-                    guard evidence.accepts(row, season: season, episode: episode) else { return nil }
+                    guard evidence.accepts(row, season: season, episode: episode, catalogue: catalogue) else { return nil }
                 }
                 match = (group.addon, token)
             }

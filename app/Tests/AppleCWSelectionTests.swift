@@ -126,6 +126,32 @@ enum AppleCWSelectionTests {
             check(numbered?.episodeEvidence(for: renewed, url: URL(string: renewed.url!)!, base: primary,
                                             installed: installedMounts)?.resumeInstallation == token, "keep the proof of \(file)")
         }
+        // The provider route identifies the episode in the guide. The member has its own count.
+        do {
+            let file = "Example.S07E143.1080p.WEB-DL.x265-Team.mkv"
+            func member(_ slot: String, _ path: String, filename: String? = nil) -> CoreStream {
+                let address = "https://cdn.invalid/streaming_provider/\(slot)/playback/torbox/" +
+                    String(repeating: "a", count: 40) + "/\(path)/" + (filename ?? file)
+                return stream(["name": "1080p", "url": address,
+                               "behaviorHints": ["filename": file, "bingeGroup": "team", "videoSize": 711_482_194]])
+            }
+            let first = member("old", "7/1"), renewed = member("new", "7/1")
+            let request = AppleDirectSourceRefresh(type: "series", libraryID: "tt100", videoID: "tt100:7:1", season: 7, episode: 1,
+                profile: viewer, installation: token, stream: first, failedURL: URL(string: first.url!)!)
+            func accepts(_ other: CoreStream) -> Bool {
+                guard let request, let group = request.candidates(in: group(primary, [other]), excluding: []),
+                      let url = URL(string: other.url!), request.select(in: group, pin: nil) == other else { return false }
+                return request.episodeEvidence(for: other, url: url, base: primary,
+                                               installed: installedMounts)?.resumeInstallation == token
+            }
+            check(accepts(renewed), "the same catalogue slot and numbered file renew together")
+            check(!accepts(member("new", "7/2")) && !accepts(member("new", "8/1")), "another catalogue slot cannot renew the file")
+            check(!accepts(member("new", "7/1", filename: "Other.S07E143.mkv")), "the path must name the same member")
+            let receipt = WatchedRelease.resumeEvidence(titleID: "tt100", videoID: "tt100:7:1", scopedGroups: [],
+                stream: first, url: URL(string: first.url!), resolvedHash: nil, profile: viewer,
+                installation: token, installed: installedMounts, suppliedBy: installedMounts[0].1, season: 7, episode: 1)
+            check(receipt?.resumeInstallation == token, "a mounted named route keeps evidence before its listing arrives")
+        }
         check(rotatedEvidence?.groups.isEmpty == true && rotatedEvidence?.titleID == "tt100" && rotatedEvidence?.videoID == "tt100:1:2",
               "keep a receipt for this episode only, outside the source picker")
         check(rotatedProof(fresh) == nil && rotatedProof(rotated, url: URL(string: fresh.url!)) == nil,
