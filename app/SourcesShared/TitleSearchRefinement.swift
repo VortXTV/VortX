@@ -8,8 +8,13 @@ enum SearchRowOrder {
     static func showLeads(_ shows: [String], over films: [String], for query: String) -> Bool {
         let term = words(query), films = films.map(words)
         guard let film = films.first, !term.isEmpty, film != term, !shows.isEmpty else { return false }
-        if term.count > 1, let kind = term.last, ["anime", "series"].contains(kind) { return true }
         let typed = term.joined(separator: " ")
+        if term.count > 1, let kind = term.last, ["anime", "series"].contains(kind) {
+            // "Divergent series" and "Your Name anime" ask for films that carry those words, unless a show has that very name.
+            func named(_ name: [String]) -> Bool { name.drop { $0 == "the" } == term.dropLast().drop { $0 == "the" } }
+            return !films.contains { $0.joined(separator: " ").contains(typed) }
+                && (!films.contains(where: named) || shows.map(words).contains(where: named))
+        }
         return shows.prefix(3).map(words).contains { show in
             !show.isEmpty && show.count < film.count && film.starts(with: show)
                 && show.joined(separator: " ").contains(typed) && !films.contains(show)

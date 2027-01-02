@@ -90,6 +90,16 @@ enum TVSearchCollectionsTests {
             search.query = query
             expect(search.sectionSnapshot().first?.0 == first, "\(query) opens with \(first)")
         }
+        // "Series" and "anime" ask for the show, unless a film is called that.
+        for (film, show, query, first) in [("The Divergent Series: Insurgent", "Divergent Minds", "divergent series", "Movies"),
+                                           ("The Divergent Series: Insurgent", "Divergent Minds", "the divergent series", "Movies"),
+                                           ("Your Name.", "Your Honor", "your name anime", "Movies"),
+                                           ("One Piece", "One Piece", "one piece anime", "Series"),
+                                           ("Dragon Ball Super: Broly", "Dragon Ball Super", "dragon ball super anime", "Series")] {
+            search.core.searchResults = try [meta(id: film, type: "movie"), meta(id: show, type: "series")]
+            search.query = query
+            expect(search.sectionSnapshot().first?.0 == first, "\(query) opens with \(first)")
+        }
         search.query = "spider"
         search.core.searchResults = try [meta(id: "Spider-Man: No Way Home", type: "movie"), meta(id: "Spider-Man", type: "movie"),
                                          meta(id: "Spider-Man", type: "series")]

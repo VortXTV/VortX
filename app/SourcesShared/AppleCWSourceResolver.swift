@@ -442,17 +442,18 @@ struct CWInstalledSource: Sendable {
             guard picture(row.behaviorHints?.filename) == picture(watched) else { return false }
             guard (release != nil && row.behaviorHints?.bingeGroup == release)
                     || (grade != nil && file.grade?.rawValue == grade) else { return false }
-            let isSameTeam = watched.flatMap(CWInstalledSource.endingTeam).map { team in
-                row.behaviorHints?.filename.flatMap(CWInstalledSource.endingTeam) == team
-            } ?? false
-            if let team { return file.teamKey == team || file.teamKey == nil && isSameTeam }
+            func isSameTeam() -> Bool {
+                guard let team = watched.flatMap(CWInstalledSource.endingTeam) else { return false }
+                return row.behaviorHints?.filename.flatMap(CWInstalledSource.endingTeam) == team
+            }
+            if let team { return file.teamKey == team || file.teamKey == nil && isSameTeam() }
             func ending(_ name: String) -> String {
                 // Without "S01E02" nothing marks where the title ends, so the first technical word does.
                 CWInstalledSource.namesEpisode(name) ? StreamRanking.perFileTags(name.lowercased(), audioOnly: true)
                     : CWInstalledSource.technicalEnding(name) ?? name.lowercased()
             }
             guard let watched, let name = row.behaviorHints?.filename else { return false }
-            return isSameTeam || ending(name) == ending(watched)
+            return isSameTeam() || ending(name) == ending(watched)
         }
 
         /// The watched release in the heard language or without a label. Everything else is a later choice.
@@ -620,6 +621,11 @@ struct CWInstalledSource: Sendable {
     /// The season and the episode number right after it, as in "Example S2 - 02", "Example.S02.02" or "Example S02 [02]".
     /// Sound ("5.1"), a range ("01-12"), half an episode ("03.5"), a year and a picture size are no episode number.
     static func seasonNumber(_ filename: String?) -> (season: Int, number: Int)? {
+        guard let filename else { return nil }
+        let both = numbersOfSeason.value(for: filename) { readSeasonNumber(filename).map { [$0.season, $0.number] } ?? [] }
+        return both.count == 2 ? (both[0], both[1]) : nil
+    }
+    private static func readSeasonNumber(_ filename: String?) -> (season: Int, number: Int)? {
         let mark = #"[^\p{L}\p{N}\n&+,~/\[(]"#
         let join = #"(?!\.[0-9](?![0-9.]))(?:(?!\p{Pd}[0-9])"# + mark + #"{1,6}|\p{Pd}(?=.*\.[a-z0-9]{2,4}$)|"#
             + mark + #"{0,6}[\[(](?=[0-9]{1,3}(?:v[0-9])?[\])]))"#
@@ -630,8 +636,18 @@ struct CWInstalledSource: Sendable {
         return numbers.count == 2 ? (numbers[0], numbers[1]) : nil
     }
 
+    // The choice asks the same few questions about every file name many times. In a list of hundreds of rows that held up
+    // the screen, so each reading is remembered.
+    private static let episodeNames = RankingMemo<String, Bool>(capacity: 8_192)
+    private static let numbersOfSeason = RankingMemo<String, [Int]>(capacity: 8_192)
+    private static let runningNumbers = RankingMemo<String, Int?>(capacity: 8_192)
+    private static let labels = RankingMemo<String, [Int]>(capacity: 8_192)
+    private static let plainNumbers = RankingMemo<[String?], Int?>(capacity: 8_192)
+    private static let endingTeams = RankingMemo<String, String?>(capacity: 8_192)
+
     /// "S02E03", "Season 2 Episode 3" and "2x03" say it all. Other numbers in that name mean nothing.
-    private static func namesEpisode(_ filename: String) -> Bool {
+    private static func namesEpisode(_ filename: String) -> Bool { episodeNames.value(for: filename) { readsEpisode(filename) } }
+    private static func readsEpisode(_ filename: String) -> Bool {
         filename.range(of: #"(?i)(?<![a-z0-9])(?:(?:s|season[ ._]{0,3})[0-9]{1,4}[ ._-]{0,3}(?:episode|ep?)[ ._-]{0,2}[0-9]{1,4}|[0-9]{1,2}x[0-9]{2,3})(?![a-z0-9])"#,
                        options: .regularExpression) != nil
     }
@@ -639,6 +655,9 @@ struct CWInstalledSource: Sendable {
     /// The number in "[Group] Example - 02 (1080p).mkv", for a file that has no season and episode label. A number right
     /// after the season comes first, and the episode name can follow the number, as in "Example - 02 - Title".
     static func runningNumber(_ filename: String?) -> Int? {
+        filename.flatMap { name in runningNumbers.value(for: name) { readRunningNumber(name) } }
+    }
+    private static func readRunningNumber(_ filename: String?) -> Int? {
         guard let filename, !namesEpisode(filename) else { return nil }
         if let field = seasonNumber(filename) { return field.number }
         for form in [#"[ _]\p{Pd}[ _]+[0-9]{1,4}(?=v[0-9]|$|\.(?![0-9])|[ _]*[\[(]|[ _]+(?:[0-9]{3,4}[pi]|4k))"#,
@@ -653,6 +672,11 @@ struct CWInstalledSource: Sendable {
     /// The one season and episode in "Example.S07E143.mkv" or "Example 7x143.mkv". A range says nothing here.
     static func label(_ filename: String?) -> (season: Int, number: Int)? {
         guard let filename else { return nil }
+        let both = labels.value(for: filename) { readLabel(filename).map { [$0.season, $0.number] } ?? [] }
+        return both.count == 2 ? (both[0], both[1]) : nil
+    }
+    private static func readLabel(_ filename: String?) -> (season: Int, number: Int)? {
+        guard let filename else { return nil }
         let form = #"(?i)(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]{0,3}e[0-9]{1,4}|[0-9]{1,2}x(?!26[45])[0-9]{2,4})(?:v[0-9])?(?![a-z0-9])(?![ ._]*[\p{Pd}&+~][ ._]*e?[0-9]{1,4}(?![a-z0-9]))"#
         guard let field = filename.range(of: form, options: .regularExpression) else { return nil }
         let numbers = filename[field].split { !$0.isNumber }.compactMap { Int($0) }
@@ -662,6 +686,9 @@ struct CWInstalledSource: Sendable {
     /// The number of a file that counts without a season and without a dash: "Example.143.1080p.mkv", "Example E143",
     /// "Example Episode 143", "143 - Example.mkv" or "143.mkv". A year, a picture size and two numbers in a row are none.
     static func plainNumber(_ filename: String?, of show: String?) -> Int? {
+        plainNumbers.value(for: [filename, show]) { readPlainNumber(filename, of: show) }
+    }
+    private static func readPlainNumber(_ filename: String?, of show: String?) -> Int? {
         guard let filename, filename.utf8.count <= 1024, !namesEpisode(filename), runningNumber(filename) == nil,
               looseNumber(filename) == nil else { return nil }
         let marked = #"(?i)(?<![a-z0-9])(?:e|ep|episode|episodio|épisode|folge)[ ._#]{0,3}[0-9]{1,4}(?:v[0-9])?(?![a-z0-9]|\.[0-9](?![0-9])|[ ._]*[\p{Pd}&+~][ ._]*e?[0-9])"#
@@ -729,7 +756,8 @@ struct CWInstalledSource: Sendable {
 
     /// The team behind depth and sound, as in "AV1.10bit.Opus.2.0-Team". It only ever proves the watched team. That another
     /// name has none, or a different one, refuses nothing.
-    static func endingTeam(_ name: String) -> String? {
+    static func endingTeam(_ name: String) -> String? { endingTeams.value(for: name) { readEndingTeam(name) } }
+    private static func readEndingTeam(_ name: String) -> String? {
         let sound = #"(?:aac|e?ac-?3|ddp?a?|dts(?:-?(?:hd|x))?|truehd|flac|opus|atmos|ma)(?:[ ._]?[1-9][ ._][0-2])?"#
         let form = #"(?i)(?<![a-z0-9])(?:[xh][ ._]?26[45]|hevc|avc|av1)(?:[ ._](?:(?:8|10|12)[ ._-]?bit|\#(sound)|[1-9][ ._][0-2])){0,5}-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)"#
         return name.range(of: form, options: .regularExpression).flatMap { name[$0].split(separator: "-").last?.lowercased() }
@@ -839,6 +867,8 @@ struct CWInstalledSource: Sendable {
         private let count: Int?
         private let watchedLoose: (lead: Substring, number: Int)?
         private let step: Int
+        /// The watched file wrote season 1, episode 12 as "112".
+        private let watchedShort: Bool
         private let sameSeason: Bool
         private let changesSeason: Bool
         /// The season of the folder in which the watched file stood.
@@ -856,7 +886,12 @@ struct CWInstalledSource: Sendable {
             let counts = differs ? label.flatMap { label in
                 (label.season == 1 || label.season == from.0) && label.number >= (from.1 ?? 0) + 10 ? label.number : nil
             } : nil
-            count = CWInstalledSource.runningNumber(watchedName) ?? CWInstalledSource.plainNumber(watchedName, of: show) ?? counts
+            // "Example.112" for season 1, episode 12 is that label in short. It counts nothing over all seasons.
+            let short = from.0.flatMap { season in from.1.map { season * 100 + $0 } }
+            let read = CWInstalledSource.plainNumber(watchedName, of: show)
+            watchedShort = read != nil && read == short
+            let plain = watchedShort ? nil : read
+            count = CWInstalledSource.runningNumber(watchedName) ?? plain ?? counts
             watchedLoose = CWInstalledSource.looseNumber(watchedName)
             sameSeason = saved?.season == episode?.season
             changesSeason = saved?.season.map { $0 != episode?.season } ?? false
@@ -899,7 +934,7 @@ struct CWInstalledSource: Sendable {
             labels(of: row).first.map { $0 != episode } ?? false
         }
 
-        /// The watched team numbers this show in its own way, and this row of it has the catalogue's number.
+        /// The watched file numbers this show in its own way, and this row has the catalogue's number.
         func breaksOwnLabel(_ row: CoreStream) -> Bool {
             ownLabel != nil && ownLabel != episode && CWInstalledSource.label(row.behaviorHints?.filename) != nil && !isOwnLabel(row)
         }
@@ -925,7 +960,7 @@ struct CWInstalledSource: Sendable {
                 if let number = CWInstalledSource.plainNumber(name, of: show) {
                     // "Example.102" is also how some files write season 1, episode 2.
                     if number == episode.episode || number == episode.season * 100 + episode.episode { return true }
-                    return count.map { number == $0 + step } ?? (episode.season != 1)
+                    return count.map { number == $0 + step } ?? (episode.season != 1 && !(watchedShort && number >= 100))
                 }
                 guard count == nil, let changed = CWInstalledSource.changedNumber(from: watchedName, to: name) else { return true }
                 return changed.to == changed.from + step || changed.to == episode.episode
@@ -970,6 +1005,13 @@ struct CWInstalledSource: Sendable {
         /// The watched file named its season, as in "Example S2 - 01", and this one does not.
         func dropsSeason(_ row: CoreStream) -> Bool {
             hasNoSeason(row) && CWInstalledSource.seasonMark(watchedName) != nil
+        }
+
+        /// "Example.13.mkv" after "Example.S02E01.mkv": nothing says which episode that number means.
+        func isLoosePlain(_ row: CoreStream) -> Bool {
+            guard count == nil, let episode, episode.season != 1,
+                  let number = CWInstalledSource.plainNumber(row.behaviorHints?.filename, of: show) else { return false }
+            return number != episode.season * 100 + episode.episode
         }
 
         /// Nothing says to which season the number belongs.
@@ -1045,7 +1087,7 @@ struct CWInstalledSource: Sendable {
                   SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description, row.name],
                                           target: title, threshold: threshold) else { return false }
             if target.seconds == nil {
-                guard saved?.playedRelease?.repeatsFile(release) != true, continuesCount(row), !count.breaksOwnLabel(row), keepsYear(row),
+                guard saved?.playedRelease?.repeatsFile(release) != true, continuesCount(row), keepsYear(row),
                       !named || Self.isNumbered(row.behaviorHints?.filename, after: title.title)
                           || StreamRanking.perFileSeries(row, title: title.title, required: false, watchedYear: watchedYear) else { return false }
             }
@@ -1170,7 +1212,11 @@ struct CWInstalledSource: Sendable {
                 }))
         }
         if target.seconds == nil, target.episode != nil, let continuing {
-            let settled = group.streams.filter { !count.isInOtherSeason($0) && !count.isUnclear($0) }
+            // The add-on was asked for this episode, so its catalogue number is no other episode. After a file with numbers
+            // of its own it only comes last, as every row does that is not sure.
+            let settled = group.streams.filter {
+                !count.isInOtherSeason($0) && !count.isUnclear($0) && !count.breaksOwnLabel($0) && !count.isLoosePlain($0)
+            }
             return nextEpisode(in: settled, after: continuing)
                 ?? (settled.count < group.streams.count ? nextEpisode(in: group.streams, after: continuing) : nil)
         }
@@ -1179,7 +1225,7 @@ struct CWInstalledSource: Sendable {
               target.seconds == nil || saved?.playedRelease == nil else { return nil }
         var groups = watched.groups([group], cachedHashes: cached, advancing: target.seconds == nil,
                                     audioCheck: target.seconds == nil ? title : nil, report: report,
-                                    matchesTarget: { eligible($0, remembered: false) })
+                                    matchesTarget: { !count.breaksOwnLabel($0) && eligible($0, remembered: false) })
         if groups.isEmpty, target.seconds == nil, let episode = target.episode, saved?.videoId == card.videoID,
            let identity = saved?.playedRelease, let previous = identity.nextEpisode,
            saved?.releaseInstallation == installation {
@@ -1189,7 +1235,7 @@ struct CWInstalledSource: Sendable {
                                                        language: watched.language, release: watched.release))
             }
             groups = fresh.map { group in
-                .init(id: group.id, addon: group.addon, streams: group.streams.filter { eligible($0, remembered: false) })
+                .init(id: group.id, addon: group.addon, streams: group.streams.filter { !count.breaksOwnLabel($0) && eligible($0, remembered: false) })
             }
         }
         if target.seconds == nil, let prepared, prepared.seriesID == card.id, prepared.originVideoID == card.videoID,
@@ -1466,7 +1512,9 @@ enum AppleCWSourceResolver {
             await cache.refreshForContinueWatching(from: [.init(id: group.id, addon: group.addon, streams: services)])
         }
         let watched = watchedFile(choice, saved: saved, titles: [title.name, videos.first { $0.id == target.id }?.title])
-        while refused.count < 4, current(), stillCurrent() {
+        // A slow service must not keep the viewer waiting four times over before the list opens.
+        let lastTry = ContinuousClock.now + .seconds(15)
+        while refused.count < 4, ContinuousClock.now < lastTry, current(), stillCurrent() {
             let row = await lookup.replacement(in: group, card: card, target: target, saved: saved, watched: watched, pin: pin,
                 cached: cache.cachedHashes, cachedUsenet: cache.cachedUsenetURLs, title: match,
                 threshold: SourcePreferences.shared.titleMatchThreshold, floor: floor, refused: refused, permitsPeers: permitsPeers)
