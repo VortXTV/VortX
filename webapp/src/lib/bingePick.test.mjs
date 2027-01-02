@@ -3880,6 +3880,91 @@ test("a number belongs to the complete catalogue title after the requested episo
   assert.deepEqual(pick(member(4,"05"),{ ...next,title:"05" }),[]);
 });
 
+test("a plain name moves between resolvers of one installation, without a team, a resolution or an SxxEyy mark", () => {
+  const routes = {
+    torrentio:(n,hash) => "resolve/realdebrid/fixture/"+hash+"/null/0",
+    torz:(n,hash) => "stremio/torz/fixture/_/strem/tt7:1:"+n+"/rd/"+hash+"/0",
+    store:n => "stremio/store/fixture/_/strem/st:store:rd:item"+n, link:() => "v0/store/link/fixture",
+    fusion:(n,hash) => "streaming_provider/fixture/playback/realdebrid/"+hash+"/1/"+n,
+    comet:(n,hash) => "fixture/playback/"+hash+"/0/0/1/"+n,
+  };
+  const row = (n,resolver,file) => ({ name:"[RD+] 1080p English",
+    url:"https://"+resolver+".invalid/"+routes[resolver](n,String(n).repeat(40))+"/"+encodeURIComponent(file),
+    behaviorHints:{ filename:file, bingeGroup:"edition", videoSize:711482194+n } });
+  for (const name of [n => "Harbour - S01E0"+n+" - Chapter.mkv", n => "[Crew] Harbour S1 - 0"+n+" (1080p).mkv"])
+    for (const before of Object.keys(routes)) for (const after of Object.keys(routes)) {
+      if (before === after) continue;
+      const first = row(1,before,name(1)), right = row(2,after,name(2)), message = before+" to "+after+" "+name(2);
+      assert.deepEqual(advanceChoice(first,[right]),[right],message);
+      assert.deepEqual(advanceChoice(first,[row(3,after,name(3)),right]),[right],message);
+      for (const bad of [row(3,after,name(3)),row(2,after,name(2).replace("Harbour","Outsider")),
+        { ...right,name:"[TB+] 1080p English" },{ ...right,behaviorHints:{ ...right.behaviorHints,bingeGroup:"other" } }])
+        assert.deepEqual(advanceChoice(first,[bad]),[],message);
+    }
+});
+
+test("a change of resolver still checks the service, file and query", () => {
+  const first = aggregatorCopy(1,"torz");
+  const replace = (row,part,text) => ({ ...row,url:row.url.replace(part,text) });
+  const store = (n,id) => replace(aggregatorCopy(n,"store"),"/_/strem/","/_/strem/"+id+"/");
+  const copy = store(2,"st:store:rd:item2");
+  const torz = aggregatorCopy(2,"torz");
+  const repair = aggregatorCopy(1,"store");
+  const same = row => ({ ...row,url:row.url.replace(/^https:\/\/[^/]+/,"https://one.invalid") });
+  const from = chapter(1);
+  const retry = row => advanceChoice(same(repair),[same(row)],{ from,next:from,action:"retry" });
+  assert.deepEqual(advanceChoice(first,[copy]),[copy]);
+  const opaque = store(2,"release.A4bDE_c-9");
+  const renewed = { ...opaque, url:opaque.url + "?token=synthetic" };
+  assert.deepEqual(advanceChoice(first,[renewed]),[renewed]);
+  assert.deepEqual(advanceChoice(store(1,"release.A4bDE_c-9"),[opaque]),[]);
+  assert.deepEqual(advanceChoice(store(1,"st:store:rd:item1"),[copy]),[copy]);
+  assert.deepEqual(retry(first),[same(first)]);
+  for (const id of ["st:store:tb:item2","st:store:bogus:item2","st:store:rd:"]) {
+    assert.deepEqual(advanceChoice(first,[store(2,id)]),[],id);
+    assert.deepEqual(advanceChoice(store(1,id),[torz]),[],id);
+  }
+  assert.deepEqual(advanceChoice(store(1,"st:store:rd:item2"),[copy]),[]);
+  for (const row of [torz,copy]) {
+    const start = row === torz ? repair : first;
+    assert.deepEqual(advanceChoice(start,[replace(row,".invalid/",".invalid:9443/")]),[]);
+    for (const text of ["?redirect=true","?file_id=987","?idx=0","?service=torbox"])
+      assert.deepEqual(advanceChoice(start,[{ ...row,url:row.url+text }]),[],text);
+  }
+  for (const row of [replace(first,"/rd/","/tb/"),replace(first,"/fixture/","/fixture/another/"),
+    JSON.parse(JSON.stringify(first).replaceAll("WEB-DL.",""))])
+    assert.deepEqual(retry(row),[],row.url);
+  const original = same(repair);
+  const labelled = sourceAnchor([fixtureGroup([original])],original,"en",chapter(1),"Harbour");
+  assert.ok(labelled?.matchesDelivery);
+  assert.equal(!!labelled.matchesDelivery(same(replace(torz,"/rd/","/tb/")),chapter(2)),false);
+});
+
+test("a dead link keeps its team when the same host offers it through another resolver", () => {
+  const from = chapter(1), host = row => ({ ...row,url:row.url.replace(/^https:\/\/[^/]+/,"https://one.invalid") });
+  const again = (n,resolver) => host(aggregatorCopy(n,resolver));
+  const retry = (first,rows) => advanceChoice(first,rows,{ from,next:from,action:"retry" });
+  for (const [before,after] of [["torz","store"],["store","torz"]]) {
+    const first = again(1,before), copy = again(1,after);
+    const other = JSON.parse(JSON.stringify(again(1,before)).replaceAll("Crew","Another"));
+    assert.equal(retry(first,[other,copy])[0],copy,before+" to "+after);
+    assert.deepEqual(retry(first,[again(2,after)]),[]);
+  }
+});
+
+test("release words and a lone long number end a numbered title", () => {
+  const from = chapter(3,2), member = (n,title) => chapterFile(n,"Harbour.S02E0"+n+" - "+title+".mkv");
+  const pick = (title,tail=title) => { const row = member(4,tail);
+    return advanceChoice(member(3,"Previous"),[row],{ from,next:{ ...chapter(4,2),title } }).length; };
+  for (const tail of ["24 Hours WEBDL-1080p","24 Hours WEBRip-1080p","24 Hours HDTV-1080p","24 Hours Bluray-1080p","24 Hours DVD"])
+    assert.equal(pick("24 Hours",tail),1,tail);
+  for (const title of ["1984","911"]) assert.equal(pick(title),1,title);
+  for (const [title,tail] of [["05","05"],["5","5"],["24 Hours","24 Hours - 05"],
+    ["24 Hours","24 Hours.BD - 05"],["24 Hours","24 Hours DVD 05"],["24 Hours","24 Hours.Remux S02E05"],
+    ["24 Hours","24 Hours Later"],["Dawn","1984"],["1984","1985"]])
+    assert.equal(pick(title,tail),0,tail);
+});
+
 test("an established resolver keeps the verified team when its badge is missing or changes", () => {
   for (const route of ["realdebrid","store","key"]) for (const action of ["next","drawer"]) {
     const first = resolverCopy(1,route,"RD");

@@ -840,9 +840,10 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     const named = namedEpisode(file, episode);
     const namedFile = leaf === file && (!!named?.series || bareEpisode(leaf)) && mediaSuffix.test(leaf);
     const namedHint = named?.series && mediaSuffix.test(file) ? hint : undefined;
-    const checked = !!advance && !!namedHint && namedFile && !!named?.explicit && publicMediaHost(url) &&
+    const complete = !!namedHint && namedFile && publicMediaHost(url) &&
       !proxy && !headers && !url.port && !/[?#]/.test(path) && !/%(?:25|23|3f|5c)/i.test(url.pathname) &&
       !/(?:^|\/)\.\.?(?:\/|$)/.test(decodeURIComponent(address.split("?")[0]));
+    const checked = complete && !!advance && !!named?.explicit;
     const directory = path.slice(0,-leaf.length);
     const numberedFile = checked && named?.seasonal && named.series === advance;
     // A cached resolver repeats the filename. In a conventional TV
@@ -1044,14 +1045,16 @@ function episodeAddress(row: Stream, episode: Video, incoming: boolean, advance?
     if (proxy && !namedFile) return;
     // Expand route matching only for an already measured, completely
     // named HTTPS file. A resolver or proxy is never a preload address.
-    const linked = checked && !endpoint && (!url.search || matchesFileQuery(url,episode,"signed")) &&
+    const namedLink = complete && !endpoint && matchesFileQuery(url,episode,"signed");
+    const linked = checked && namedLink &&
       (!actionPath.test(directory) || /^(?:\/api\/v1\/debrid\/playback\/|\/(?:dl|dld)\/[\w-]+\/|\/resolve\/[\w-]+\/)/i.test(directory) ||
         /\/(?:strem|download|play)\/[^/]+\/|\/dl\/[\w-]{16,}\/$|\/playback\/(?:[\w-]+\/)?[a-f0-9]{40}\//i.test(directory));
     const publicHttpFile = url.protocol === "http:" && publicMediaName(url) && namedFile && !actionPath.test(path);
     if (headers && (!publicMediaHost(url) || !named?.series || proxy || endpoint)) return;
     const indexedTorbox = !!(namedTorbox && torbox && /^\d+$/.test(torbox[6]));
     const resolver = namedTorbox ? undefined : resolverRoute(url, directory, namedFile && fullHint === file && !!named?.seasonal);
-    return { file, path, namedFile, namedTorbox, indexedTorbox, returned, resolver, linked, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
+    const storeItem = /^\/stremio\/store\/[\w.=-]+\/_\/strem\/([^/]+)\/$/i.exec(directory)?.[1];
+    return { file, path, namedFile, namedTorbox, indexedTorbox, returned, resolver, namedLink, storeItem, linked, ...delivery, publicHost: publicMediaHost(url), publicHttpFile, proxy, endpoint, headers, origin: url.origin,
       playlist, rendition:!!rendition, hashIndex:hashRoute || url.searchParams.has("idx"), route: url.origin + path + (selector && !namedFile ? "?" + selector : "") };
   } catch { return; }
 }
@@ -1697,6 +1700,11 @@ function episodeMember(row: Stream, episode: Video, incoming: boolean, context?:
       /(?:⚡\uFE0F?\s*TorBox\b|\bTB\s*⚡)/iu.test(row.name ?? "")) facts.service = "tb";
   if (!facts || (address.hashIndex && facts.tier !== "cached") ||
       (address.namedTorbox && !address.linked && (facts.service !== "tb" || facts.tier !== "cached"))) return;
+  // Opaque Store IDs carry no service claim. An explicit prefix must agree with the badge.
+  if (address.storeItem && /^st:store:/i.test(address.storeItem)) {
+    const service = /^st:store:([^:]+):.+$/i.exec(address.storeItem)?.[1].toLowerCase();
+    if (!service || (facts.service && (resolverServices.get(service) ?? service) !== facts.service)) return;
+  }
   const claims = episodeClaims(row, episode, file, parts, context, edition.edition.catalogue,
     !!selection && address.namedFile && facts.tier === "cached" && episodeSizeBytes(row) > 0);
   // A coded store can omit the source grade only for two members of
@@ -2203,6 +2211,7 @@ const upstream = (m: EpisodeMember) => m.returned === "comet" ? "comet" :
 
 // Torrentio and Torz can expose the same file through different links.
 function selectedSlot(m: EpisodeMember) {
+  if (m.storeItem) return "store:" + m.storeItem;
   if (!m.resolver && !m.path.startsWith("/stremio/torz/")) return;
   const file = /\/([a-f0-9]{40})\/(?:(?:null|\d+)\/)?(\d+)\/[^/]+$/i.exec(m.path);
   return file && file[1].toLowerCase() + "/" + Number(file[2]);
@@ -2210,9 +2219,11 @@ function selectedSlot(m: EpisodeMember) {
 
 function checkedUpstream(m: EpisodeMember) {
   if (m.returned === "comet" || m.resolver?.scope) return true;
-  if (!m.linked || !m.service) return false;
+  if (!m.namedLink || !m.service) return false;
   const directory = m.path.slice(0, -m.file.length);
   const torz = /^\/stremio\/torz\/[\w.=-]+\/_\/strem\/tt\d+:\d+:\d+\/(rd|tb|ad|pm|dl)\/[a-f0-9]{40}\/\d+\/$/i.exec(directory);
+  if (m.storeItem) return true;
+  if (/^\/(?:stremio\/store\/[\w.=-]+\/_\/strem|v0\/store\/link\/[\w.=-]+)\/$/i.test(directory)) return true;
   const fusion = /^\/streaming_provider\/[\w.=-]+\/playback\/([\w-]+)\/[a-f0-9]{40}\/\d+\/\d+\/$/i.exec(directory);
   return torz?.[1].toLowerCase() === m.service || (!!fusion && resolverServices.get(fusion[1].toLowerCase()) === m.service);
 }
@@ -2274,10 +2285,10 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
   const selected = selectedSlot(a);
   if (selected && a.named?.episode.id !== b.named?.episode.id && selected === selectedSlot(b)) return false;
   if (upstream(a) && upstream(b) && upstream(a) !== upstream(b)) {
-    // Do not fall through to sameRoute when both deliveries are absent.
+    // Even a repair of the current episode on its own host must verify both routes.
     return handoff && fixed && checkedUpstream(a) && checkedUpstream(b) && a.publicHost && b.publicHost &&
       a.namedFile && b.namedFile && !!a.service && a.service === b.service && a.tier === "cached" && b.tier === "cached" &&
-      !a.mislabelled && !b.mislabelled && !!a.team && a.team === b.team && !!a.label && a.label === b.label && grade === nextGrade &&
+      !a.mislabelled && !b.mislabelled && a.team === b.team && a.label === b.label && grade === nextGrade &&
       !!a.named && !!b.named && a.named.explicit === b.named.explicit && a.named.series === b.named.series &&
       !a.proxy && !a.endpoint && !a.headers && !a.playlist && !b.playlist && !a.download && !b.download && !a.marked && !b.marked;
   }
@@ -2397,10 +2408,12 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // A season label or a pack title alone cannot identify the next file.
     if (use === "advance" && counted && sameRelease && checked === next && !chapterClaims(candidate.file).match) return;
     const moved = candidate.origin !== current.origin;
-    const handoff = (!!upstream(current) && !!upstream(candidate) && upstream(current) !== upstream(candidate)) ||
+    const differentResolver = !!upstream(current) && !!upstream(candidate) && upstream(current) !== upstream(candidate);
+    const handoff = differentResolver ||
       (!!current.resolver?.scope && !!candidate.resolver?.scope && current.resolver.scope !== candidate.resolver.scope &&
         current.resolver.provider !== candidate.resolver.provider);
-    if (handoff && (!measured || use !== "advance" || !proven || !sameRelease ||
+    const repair = action === "retry" && !moved && differentResolver;
+    if (handoff && ((!repair && (!measured || use !== "advance" || !proven)) || !sameRelease ||
         !(verifiedSource ??= uniqueReply(groups, minimum)(stream)))) return;
     // A different team within one pack is a last resort. The complete
     // series must prove both dash numbers, or the new file must state
