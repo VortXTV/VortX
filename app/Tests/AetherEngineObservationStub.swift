@@ -182,7 +182,9 @@ public final class AetherPlayerView: NSView {}
     public var needsForegroundVideoRestore = false
     public private(set) var restoredAutoplay: [Bool] = []
     public var duringRestore: (() -> Void)?
-    public func reloadAtCurrentPosition(applying change: (inout LoadOptions) -> Void) async throws {
+    public struct Correction { public let rebuilt: Bool }
+    @discardableResult
+    public func reloadAtCurrentPosition(applying change: (inout LoadOptions) -> Void) async throws -> Correction {
         change(&lastOptions)
         restoredAutoplay.append(lastOptions.autoplay)
         needsForegroundVideoRestore = false
@@ -191,6 +193,7 @@ public final class AetherPlayerView: NSView {}
         await Task.yield()
         try Task.checkCancellation()
         state = lastOptions.autoplay ? .playing : .paused
+        return Correction(rebuilt: true)
     }
     private let seekSubject = PassthroughSubject<SeekEvent,Never>()
     public var seekEvents: AnyPublisher<SeekEvent,Never> { seekSubject.eraseToAnyPublisher() }

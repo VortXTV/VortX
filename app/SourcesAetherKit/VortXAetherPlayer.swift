@@ -102,6 +102,103 @@ public enum VortXAetherState: Sendable, Equatable {
     case failed(String)
 }
 
+/// The SDK's composition totals have no player id. Accept only successful GPU work
+/// with one possible dual owner, synchronously on the SDK's emitting thread.
+@MainActor private final class VortXAetherDualWatch {
+    private struct Proof: Sendable {
+        var total: Int?
+        var rising = false
+    }
+
+    nonisolated private static let owners = OSAllocatedUnfairLock(initialState: [UUID: Proof]())
+    private let id = UUID()
+    let admitted: (() -> Bool)?
+    var action: Task<Void, Never>?
+    var committed = false
+    private var mounted = false
+    var stops = VortXAetherDualStops()
+
+    init(admitted: (() -> Bool)?) {
+        self.admitted = admitted
+        Self.owners.withLock {
+            for key in $0.keys { $0[key]?.rising = false }
+            $0[id] = Proof()
+        }
+    }
+
+    deinit { Self.owners.withLock { $0[id] = nil } }
+
+    func arm() {
+        guard !mounted else { return }
+        mounted = true
+        Self.owners.withLock { $0[id]?.total = 0 }
+    }
+
+    nonisolated static func observe(_ line: String) {
+        let prefix = "[DualLayerVideoDecoder] totals: composed="
+        guard line.hasPrefix(prefix) else { return }
+        let rest = line.dropFirst(prefix.count)
+        let digits = rest.prefix(20).prefix(while: \.isNumber)
+        guard let frames = Int(digits), frames >= 0,
+              rest.dropFirst(digits.count).hasPrefix(", bypassDeadline=") else { return }
+        owners.withLock { owners in
+            guard owners.count == 1, let id = owners.keys.first, let last = owners[id]?.total else { return }
+            owners[id] = Proof(total: frames, rising: frames > last)
+        }
+    }
+
+    var composed: Bool { Self.owners.withLock { $0.count == 1 && $0[id]?.rising == true } }
+
+    func interrupt(rebuilding: Bool = false) {
+        guard !committed else { return }
+        action?.cancel()
+        if rebuilding {
+            mounted = false
+            Self.owners.withLock { $0[id] = Proof() }
+            stops = VortXAetherDualStops()
+        } else {
+            stops.interrupt()
+        }
+    }
+}
+
+/// Count separate clock holds by onset. A pause, seek or flickering buffer
+/// indication cannot stand in for forward playback between two holds.
+struct VortXAetherDualStops {
+    private var previous: Double?
+    private var moving = false
+    private var first: TimeInterval?
+    private var began: TimeInterval?
+
+    mutating func observe(position: Double) {
+        guard position.isFinite, position >= 0, began == nil else { return }
+        if let previous, position > previous { moving = true }
+        previous = position
+    }
+
+    mutating func interrupt() {
+        previous = nil
+        moving = false
+        began = nil
+    }
+
+    mutating func start(at now: TimeInterval) -> Bool {
+        guard moving, began == nil else { return false }
+        interrupt()
+        began = now
+        if let first, !(0...60).contains(now - first) { self.first = nil }
+        return first != nil
+    }
+
+    mutating func finish(at now: TimeInterval) -> Bool {
+        guard let began else { return false }
+        self.began = nil
+        guard now - began > 1 else { return false }
+        defer { first = began }
+        return first != nil
+    }
+}
+
 @MainActor
 public final class VortXAetherPlayer {
     /// The view the engine presents into. Host it full screen; the engine swaps its layer per session.
@@ -132,6 +229,7 @@ public final class VortXAetherPlayer {
     /// Invalidates next-turn inventory notifications when their session retires.
     private var observationGeneration = 0
     private var pendingTrackGeneration: Int?
+    private var dualWatch: VortXAetherDualWatch?
     private var isStopping = false
     /// A snapshot paired with onTime, never inferred from a falling seek level.
     public private(set) var positionIsSettled = false
@@ -299,6 +397,7 @@ public final class VortXAetherPlayer {
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true,
                      audioDelaySeconds: Double = 0, preferredAudioLanguages: [String] = [],
                      cache: VortXAetherCacheHint? = nil, admission: (() -> Bool)? = nil) async throws {
+        retireDualWatch()
         observationGeneration &+= 1
         #if os(iOS) || os(tvOS)
         retirePictureInPicture()
@@ -362,7 +461,16 @@ public final class VortXAetherPlayer {
         if audioDelaySeconds.isFinite { options.audioDelaySeconds = min(2, max(-2, audioDelaySeconds)) }
         // Auto can suspend for the current route. Recheck the original grant at engine entry.
         guard !Task.isCancelled, admission?() != false else { throw CancellationError() }
-        _ = try await engine.load(url: url, startPosition: startPosition, options: options)
+        let generation = observationGeneration
+        if options.preferDualLayerDolbyVision, features.hasCurves {
+            dualWatch = VortXAetherDualWatch(admitted: admission)
+        }
+        do {
+            _ = try await engine.load(url: url, startPosition: startPosition, options: options)
+        } catch {
+            if generation == observationGeneration { retireDualWatch() }
+            throw error
+        }
     }
 
     var needsForegroundVideoRestore: Bool { engine.needsForegroundVideoRestore }
@@ -380,11 +488,12 @@ public final class VortXAetherPlayer {
     }
 
     public func play() { engine.play() }
-    public func pause() { engine.pause() }
+    public func pause() { dualWatch?.interrupt(); engine.pause() }
     public func stop() {
         scrubEnabled = false
         observationGeneration &+= 1
         isStopping = true
+        retireDualWatch()
         #if os(iOS) || os(tvOS)
         retirePictureInPicture()
         #endif
@@ -397,7 +506,10 @@ public final class VortXAetherPlayer {
     }
     /// AetherEngine's `seek(to:exact:)`: exact lands on the target on the AV1 software route too, at the cost
     /// of decoding from the keyframe before it. Every other route is exact either way.
-    public func seek(to seconds: Double, exact: Bool) async { await engine.seek(to: seconds, exact: exact) }
+    public func seek(to seconds: Double, exact: Bool) async {
+        dualWatch?.interrupt()
+        await engine.seek(to: seconds, exact: exact)
+    }
     public func setRate(_ rate: Double) { engine.setRate(Float(rate)) }
     public func setVideoSize(_ mode: String) {
         sizeMode = mode
@@ -436,7 +548,10 @@ public final class VortXAetherPlayer {
     public var activeAudioTrackID: Int? { engine.activeAudioTrackIndex }
     public var activeSubtitleTrackID: Int? { engine.activeSubtitleTrackIndex }
 
-    public func selectAudioTrack(id: Int) { engine.selectAudioTrack(index: id) }
+    public func selectAudioTrack(id: Int) {
+        dualWatch?.interrupt()
+        engine.selectAudioTrack(index: id)
+    }
     public func selectSubtitleTrack(id: Int) {
         if secondarySelectionID == id { clearSecondarySubtitle() }
         engine.selectSubtitleTrack(index: id)
@@ -616,6 +731,71 @@ public final class VortXAetherPlayer {
         return false
     }
 
+    nonisolated static func observeDualComposition(_ line: String) {
+        VortXAetherDualWatch.observe(line)
+    }
+
+    private func retireDualWatch() {
+        dualWatch?.action?.cancel()
+        dualWatch = nil
+    }
+
+    private func canCorrectDual(_ watch: VortXAetherDualWatch) -> Bool {
+        #if os(iOS) || os(tvOS)
+        guard UIApplication.shared.applicationState == .active, !engine.pictureInPictureActive else { return false }
+        #endif
+        return dualWatch === watch && !watch.committed && !isStopping && watch.admitted?() != false
+            && engine.state == .playing && engine.canSeek && !engine.isSeeking && !seekNeedsLanding
+            && positionIsSettled && engine.hasFirstFrameReadyForDisplay && !engine.needsForegroundVideoRestore
+            && engine.currentTime.isFinite && engine.currentTime > 1 // SDK skips the resume seek at the head.
+            && engine.sourceDVProfile == 7 && videoRoute == "software" && watch.composed
+    }
+
+    /// SoftwarePlaybackHost raises isBuffering when it actually parks the audio clock.
+    /// Use the emitted value here because the published property is still in willSet.
+    private func observeDualBuffering(_ waiting: Bool) {
+        guard let watch = dualWatch, !watch.committed else { return }
+        guard canCorrectDual(watch) else { watch.interrupt(); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if waiting {
+            guard watch.stops.start(at: now) else { return }
+        } else {
+            watch.action?.cancel()
+            guard watch.stops.finish(at: now) else { return }
+        }
+        watch.action = Task { @MainActor [weak self, weak watch] in
+            if waiting { try? await Task.sleep(for: .milliseconds(1001)) }
+            guard let self, let watch, !Task.isCancelled, canCorrectDual(watch) else { return }
+            if waiting {
+                guard engine.isBuffering, watch.stops.finish(at: ProcessInfo.processInfo.systemUptime) else { return }
+            }
+            // Claim before the SDK emits loading. Its session rebuild owns the clock,
+            // audio choice and delay, subtitles (including Off) and play/pause intent.
+            watch.committed = true
+            defer { if dualWatch === watch { dualWatch = nil } }
+            VortXAetherLogRegistration.record("dual two stops, requesting curves")
+            do {
+                let result = try await engine.reloadAtCurrentPosition {
+                    $0.preferDualLayerDolbyVision = false
+                    $0.foldsDolbyVisionFEL = true
+                    if $0.forwardBufferSegments == 20 { $0.forwardBufferSegments = 2700 }
+                }
+                guard !Task.isCancelled, dualWatch === watch, watch.admitted?() != false else { return }
+                VortXAetherLogRegistration.record(result.rebuilt ? "dual curves reload complete" : "dual curves unchanged")
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, dualWatch === watch, watch.admitted?() != false else { return }
+                VortXAetherLogRegistration.record("dual curves reload failed")
+                // SDK .error already reached onState. A preflight refusal leaves
+                // playback running. Report only a thrown, abandoned load.
+                if engine.state == .loading || engine.state == .idle {
+                    onState?(.failed("Could not resume playback with Dolby Vision curves."))
+                }
+            }
+        }
+    }
+
     // MARK: Observation
 
     private func observe() {
@@ -631,6 +811,7 @@ public final class VortXAetherPlayer {
         #endif
         engine.$state.removeDuplicates().sink { [weak self] state in
             guard let self else { return }
+            if state != .playing { dualWatch?.interrupt(rebuilding: state == .loading) }
             // A same-source audio/background rebuild also has a new readiness phase.
             if case .loading = state { resetPositionObservation() }
             #if os(iOS) || os(tvOS)
@@ -661,6 +842,7 @@ public final class VortXAetherPlayer {
             self?.onDuration?(seconds)
         }.store(in: &subscriptions)
         engine.$isBuffering.removeDuplicates().sink { [weak self] buffering in
+            self?.observeDualBuffering(buffering)
             self?.onBuffering?(buffering)
         }.store(in: &subscriptions)
         engine.$hasFirstFrameReadyForDisplay.removeDuplicates().sink { [weak self] ready in
@@ -710,6 +892,7 @@ public final class VortXAetherPlayer {
         switch event.outcome {
         case .began:
             phase = .began
+            dualWatch?.interrupt()
             deferredSupersessionRevision = nil
             latestSeekID = event.id
             seekNeedsLanding = true
@@ -772,6 +955,11 @@ public final class VortXAetherPlayer {
             }
             positionIsSettled = sessionCanPresent && engine.hasFirstFrameReadyForDisplay
                 && !engine.isSeeking && !seekNeedsLanding
+            if let watch = dualWatch, !watch.committed, positionIsSettled,
+               engine.state == .playing, !engine.isBuffering {
+                watch.arm()
+                watch.stops.observe(position: seconds)
+            }
             onTime?(seconds)
         }
     }
@@ -1086,6 +1274,10 @@ enum VortXAetherCachePolicy {
         let queue = DispatchQueue(label: "vortx.aether.log", qos: .utility)
         EngineLog.structuredHandler = { @Sendable raw, category, level in
             guard case .info = level, category == .engine || category == .swPlayback else { return }
+            if category == .swPlayback, raw.hasPrefix("[DualLayerVideoDecoder] totals: composed=") {
+                VortXAetherPlayer.observeDualComposition(raw)
+                return
+            }
             guard let event = VortXAetherLogFilter.event(raw, engine: category == .engine),
                   gate.withLockIfAvailable({ $0.admit(event, at: DispatchTime.now().uptimeNanoseconds) }) == true
             else { return }

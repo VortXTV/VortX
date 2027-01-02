@@ -395,6 +395,8 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
     static func main() async throws {
         cachePolicy()
         logFields()
+        try await DualLayerCase.run()
+        AetherEngine.builtFeatures = []
         try await exerciseOptionalComponents()
         try await exerciseAudioRoutes()
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
@@ -747,5 +749,193 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         player.stop()
         check(!player.positionIsSettled, "stop immediately retires stored settlement snapshot")
         print("\(checks) actual wrapper observation checks passed")
+    }
+}
+
+private final class DualLayerChoice: UserDefaults {
+    override func string(forKey key: String) -> String? { "DualLayerDolbyVision" }
+    override func object(forKey key: String) -> Any? { nil }
+}
+
+@MainActor private final class DualLayerPermit {
+    var current = true
+}
+
+@MainActor private final class DualLayerFixture {
+    let player: VortXAetherPlayer
+    let permit = DualLayerPermit()
+    let engine: AetherEngine
+    var failures = [String]()
+    init() throws {
+        player = try VortXAetherPlayer(preferences: DualLayerChoice())
+        player.detectAudioLayout = { nil }
+        engine = AetherEngine.latest
+        player.onState = { [weak self] in
+            if case .failed(let reason) = $0 { self?.failures.append(reason) }
+        }
+    }
+    func mount(dual: Bool = true, live: Bool = false) async throws {
+        AetherEngine.builtFeatures = dual ? ["DualLayerDolbyVision", "DolbyVisionFelCurves"] : ["DolbyVisionFelCurves"]
+        let grant = permit
+        try await player.load(url: URL(fileURLWithPath: "/synthetic-never-opened.mkv"),
+                              headers: ["X-Test": "sample"], live: live, startPosition: 131.125,
+                              audioDelaySeconds: 0.175, preferredAudioLanguages: ["en", "de"],
+                              admission: { grant.current })
+        engine.isBuffering = false
+        engine.sourceDVProfile = 7
+        engine.videoRoute = "software"
+        engine.hasFirstFrameReadyForDisplay = true
+        player.play()
+        await roll()
+    }
+    func roll() async {
+        for _ in 0..<2 {
+            engine.clock.currentTime += 0.125
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+    }
+    func begin() { engine.isBuffering = true }
+    func end() { engine.isBuffering = false }
+    func held() async {
+        begin()
+        try? await Task.sleep(for: .milliseconds(1060))
+        end()
+        await roll()
+    }
+    func prove(_ count: String = "24") {
+        EngineLog.structuredHandler?("[DualLayerVideoDecoder] totals: composed=\(count), bypassDeadline=1, bypassHeldWall=0, bypassBackstop=3", .swPlayback, .info)
+    }
+}
+
+@MainActor private enum DualLayerCase {
+    static func check(_ ok: Bool, _ name: String) {
+        AetherPlayerObservationTests.check(ok, name)
+    }
+    static func pure() {
+        func move(_ s: inout VortXAetherDualStops) { s.observe(position: 10); s.observe(position: 10.1) }
+        var s = VortXAetherDualStops()
+        check(!s.start(at: 0) && !s.finish(at: 5), "startup does not count")
+        s.observe(position: .nan); s.observe(position: .infinity); s.observe(position: -1)
+        s.observe(position: 25); s.observe(position: 25)
+        check(!s.start(at: 6) && !s.finish(at: 9), "invalid and stationary clocks cannot arm")
+        move(&s)
+        check(!s.start(at: 10) && !s.finish(at: 11), "strictly over one second")
+        move(&s)
+        check(!s.start(at: 12) && !s.finish(at: 13.0001), "one real hold alone never corrects")
+        check(!s.start(at: 14) && !s.finish(at: 18), "chatter without forward motion ignored")
+        move(&s)
+        check(s.start(at: 19) && !s.finish(at: 19.9999999), "a short second hold never corrects")
+        move(&s)
+        check(s.start(at: 29), "begins a second hold after progress")
+        s.interrupt()
+        check(!s.finish(at: 32), "pause and seek cancel the partial hold")
+        move(&s)
+        check(s.start(at: 72) && s.finish(at: 73.02), "two genuine holds with onsets exactly 60 s apart")
+        check(!s.finish(at: 80), "falling edge and timer cannot both claim")
+        move(&s)
+        check(!s.start(at: 132.001) && !s.finish(at: 134), "a hold outside 60s becomes the first of a new pair")
+        move(&s)
+        check(s.start(at: 150) && s.finish(at: 152), "rolling 60s window")
+    }
+
+    static func run() async throws {
+        let lines = OSAllocatedUnfairLock(initialState: [String]())
+        VortXAetherLogRegistration.install { value in lines.withLock { $0.append(value) } }
+        func receipt() -> [String] { lines.withLock { $0 } }
+        pure()
+        let item = try DualLayerFixture()
+        let engine = item.engine
+        try await item.mount()
+        check(engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL,
+              "eligible dual request actually mounted")
+        item.prove("3"); item.prove("3"); item.prove("0"); item.prove("-1"); item.prove("3.5"); item.prove(String(repeating: "9", count: 220))
+        VortXAetherPlayer.observeDualComposition("[DualLayerVideoDecoder] summary: composed=234, bypassDeadline=0")
+        await item.held()
+        item.prove()
+        await item.held()
+        check(engine.restoredAutoplay.isEmpty, "neither a setting nor malformed or bypass-only totals prove composition")
+        item.begin()
+        try await Task.sleep(for: .milliseconds(30))
+        item.player.pause()
+        try await Task.sleep(for: .milliseconds(1030))
+        item.end()
+        check(engine.restoredAutoplay.isEmpty, "manual pause cancels an armed timer")
+        item.player.play()
+        await item.roll()
+        item.begin()
+        await item.player.seek(to: 133.25, exact: true)
+        try await Task.sleep(for: .milliseconds(1040))
+        item.end()
+        check(engine.restoredAutoplay.isEmpty, "manual seek cancels an armed timer")
+        await item.roll()
+        item.player.setAudioDelay(-0.35)
+        engine.activeAudioTrackIndex = 4
+        engine.activeSubtitleTrackIndex = nil
+        let settled = engine.currentTime
+        item.begin()
+        try await Task.sleep(for: .milliseconds(1200))
+        check(engine.restoredAutoplay == [true] && engine.state == .playing, "second sustained stop corrects before the falling edge")
+        check(!engine.lastOptions.preferDualLayerDolbyVision && engine.lastOptions.foldsDolbyVisionFEL, "correction selects only curves")
+        check(engine.lastOptions.forwardBufferSegments == nil, "correction leaves the automatic cache window alone")
+        check(engine.currentTime == settled && engine.activeAudioTrackIndex == 4 && engine.activeSubtitleTrackIndex == nil &&
+              engine.audioDelaySeconds == -0.35 && engine.lastOptions.preferredAudioLanguages == ["en", "de"] &&
+              engine.lastOptions.httpHeaders == ["X-Test":"sample"], "Kit keeps the mounted engine, exact clock, audio, delay, Off and options")
+        check(receipt() == ["dual two stops, requesting curves","dual curves reload complete"],
+              "one safe start and finish receipt")
+        item.end()
+        item.prove()
+        await item.roll()
+        await item.held()
+        await item.held()
+        check(engine.restoredAutoplay.count == 1, "one correction per mount including repeated stops on the rebuilt session")
+        item.player.stop()
+
+        let first = try DualLayerFixture()
+        try await first.mount()
+        let other = try DualLayerFixture()
+        try await other.mount()
+        first.prove()
+        other.player.stop()
+        await first.held()
+        first.prove()
+        await first.held()
+        check(first.engine.restoredAutoplay.isEmpty, "an overlapping owner's total was never attributed")
+        first.begin()
+        first.permit.current = false
+        try await Task.sleep(for: .milliseconds(1200))
+        check(first.engine.restoredAutoplay.isEmpty, "revoked admission cannot reload")
+        first.end()
+        first.player.stop()
+
+        let replacement = try DualLayerFixture()
+        try await replacement.mount()
+        replacement.prove()
+        await replacement.held()
+        replacement.begin()
+        replacement.player.stop()
+        try await replacement.mount()
+        replacement.prove()
+        await replacement.held()
+        check(replacement.engine.restoredAutoplay.isEmpty, "a replacement load inherits no pending timer or previous count")
+        replacement.engine.duringRestore = { replacement.player.stop() }
+        let logBefore = receipt().count
+        replacement.begin()
+        try await Task.sleep(for: .milliseconds(1070))
+        check(replacement.engine.restoredAutoplay.count == 1 && replacement.engine.state == .idle &&
+              replacement.failures.isEmpty && receipt().count == logBefore + 1,
+              "stop during reload cannot resume or report completion on a retired player")
+        replacement.engine.duringRestore = nil
+
+        let fallback = try DualLayerFixture()
+        try await fallback.mount()
+        fallback.prove()
+        await fallback.held()
+        fallback.engine.duringRestore = { fallback.engine.state = .error("synthetic failure") }
+        fallback.begin()
+        try await Task.sleep(for: .milliseconds(1200))
+        check(fallback.failures == ["synthetic failure"] && fallback.engine.restoredAutoplay.count == 1,
+              "a published fatal error plus a thrown reload is reported once")
+        fallback.engine.duringRestore = nil
+        fallback.player.stop()
     }
 }
