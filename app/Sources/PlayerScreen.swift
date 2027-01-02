@@ -14026,7 +14026,7 @@ struct PlayerScreen: View {
                         reconnecting = false
                         buffering = false
                         failedEpisodeResolutionID = videoId
-                        loadErrorMsg = "Your sources changed. Choose a source for the next episode."
+                        loadErrorMsg = "Choose a source for this episode."
                         presentTerminalLoadFailure()
                         showExhaustedEpisodeSources()
                         return
