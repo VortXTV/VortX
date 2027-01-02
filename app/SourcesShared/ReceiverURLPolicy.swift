@@ -83,8 +83,10 @@ enum ReceiverURLPolicy {
                   components.allSatisfy({ UInt8($0) != nil }) else { return .forbidden }
             return ipv4Scope(components.compactMap { UInt8($0) })
         }
-        // Reject legacy inet_aton spellings (127.1, integer and octal/hex forms).
-        if host.allSatisfy({ $0.isNumber || $0 == "." }) || host.hasPrefix("0x") { return .forbidden }
+        // Reject legacy inet_aton spellings (127.1, 127.0x1, integer and octal/hex forms). No name ends in a number.
+        let last = components.last ?? ""
+        if host.hasPrefix("0x") || last.allSatisfy(\.isNumber)
+            || (last.hasPrefix("0x") && last.dropFirst(2).allSatisfy(\.isHexDigit)) { return .forbidden }
         if !host.contains(".") || host.hasSuffix(".local") || host.hasSuffix(".internal") { return .lan }
         return .publicHost
     }

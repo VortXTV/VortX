@@ -68,20 +68,7 @@ struct CoreCWItem: Decodable, Identifiable, Sendable {
         /// Film and anime catalogues raise the schedule hint on every series, finished ones too.
         /// Alone on a series it is an episode calendar, never a channel.
         func marksLive(type: String, id: String) -> Bool {
-            marked && !(onlySchedule && type == "series" && Self.canHaveEpisodeCalendar(id))
-        }
-
-        /// Only the number of a known series catalogue. Any other id may belong to a channel, so a lock keeps covering it.
-        static func canHaveEpisodeCalendar(_ id: String) -> Bool {
-            if isIMDb(id) { return true }
-            let parts = id.split(omittingEmptySubsequences: false, whereSeparator: { ":_-".contains($0) })
-            guard parts.count == 2 || (parts.count == 3 && ["tv", "series", "show", "anime"].contains(parts[1])),
-                  ["kitsu", "mal", "anilist", "anidb", "tmdb", "tvdb", "tvmaze", "trakt", "simkl"].contains(parts[0]) else { return false }
-            return (1...10).contains(parts[parts.count - 1].utf8.count) && parts[parts.count - 1].utf8.allSatisfy { (48...57).contains($0) }
-        }
-
-        static func isIMDb(_ id: some StringProtocol) -> Bool {
-            id.hasPrefix("tt") && (8...12).contains(id.utf8.count) && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) }
+            marked && !(onlySchedule && type == "series" && LiveTypes.canHaveEpisodeCalendar(id))
         }
     }
 
@@ -769,7 +756,7 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     /// a series it is an episode calendar. The title page still checks each listed episode.
     private var isEpisodeCalendar: Bool {
         type == "series" && behaviorHints?.defaultVideoId == nil && behaviorHints?.featuredVideoId == nil &&
-            CoreCWItem.LiveFlag.canHaveEpisodeCalendar(id)
+            LiveTypes.canHaveEpisodeCalendar(id)
     }
     var indicatesLive: Bool {
         hasScheduledVideos?.value == true || (behaviorHints?.hasScheduledVideos == true && !isEpisodeCalendar) ||
@@ -1388,6 +1375,19 @@ enum LiveTypes {
     ]
     static func contains(_ type: String) -> Bool {
         all.contains(type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// Only the number of a known series catalogue. Any other id may belong to a channel, so a lock keeps covering it.
+    static func canHaveEpisodeCalendar(_ id: String) -> Bool {
+        if isIMDb(id) { return true }
+        let parts = id.split(omittingEmptySubsequences: false, whereSeparator: { ":_-".contains($0) })
+        guard parts.count == 2 || (parts.count == 3 && ["tv", "series", "show", "anime"].contains(parts[1])),
+              ["kitsu", "mal", "anilist", "anidb", "tmdb", "tvdb", "tvmaze", "trakt", "simkl"].contains(parts[0]) else { return false }
+        return (1...10).contains(parts[parts.count - 1].utf8.count) && parts[parts.count - 1].utf8.allSatisfy { (48...57).contains($0) }
+    }
+
+    static func isIMDb(_ id: some StringProtocol) -> Bool {
+        id.hasPrefix("tt") && (8...12).contains(id.utf8.count) && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) }
     }
 }
 
@@ -2361,15 +2361,17 @@ struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     func marksLiveTitle(type: String, id: String, videos: [CoreVideo]?) -> Bool {
         guard hasScheduledVideos == true, !explicitLive else { return explicitLive }
         guard type == "series", featuredVideoId == nil, defaultVideoId == nil,
-              CoreCWItem.LiveFlag.canHaveEpisodeCalendar(id), let videos, !videos.isEmpty else { return true }
+              LiveTypes.canHaveEpisodeCalendar(id), let videos, !videos.isEmpty else { return true }
         // An anime catalogue counts without seasons, and others list every episode under the show's one IMDb number.
-        let isIMDb = CoreCWItem.LiveFlag.isIMDb(id)
-        let alias = isIMDb ? nil : videos.first?.id.split(separator: ":").first.flatMap { CoreCWItem.LiveFlag.isIMDb($0) ? $0 : nil }
+        let isIMDb = LiveTypes.isIMDb(id)
+        let alias = isIMDb ? nil : videos.first?.id.split(separator: ":").first.flatMap { LiveTypes.isIMDb($0) ? $0 : nil }
         return !videos.allSatisfy { video in
             guard let season = video.season, season >= 0, let episode = video.episode, episode > 0,
                   video.advisoryScope.allows(id) || video.releaseScope.allows(id) else { return false }
-            return video.id == "\(id):\(season):\(episode)" || (!isIMDb && video.id == "\(id):\(episode)")
-                || alias.map { video.id == "\($0):\(season):\(episode)" } == true
+            let number = "\(season):\(episode)"
+            if video.id == "\(id):\(number)" { return true }
+            if let alias, video.id == "\(alias):\(number)" { return true }
+            return !isIMDb && video.id == "\(id):\(episode)"
         }
     }
 

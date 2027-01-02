@@ -14,7 +14,7 @@ s=app/SourcesShared
     sed -n '/^struct LocalizedMeta:/,/^}/p' "$s/LocalizedMetadata.swift"
     sed -n '/^enum CatalogueAdmission {/,/^}$/p' "$s/PickTogether.swift"
     sed -n '/^indirect enum VortxJSON:/,/^}$/p' "$s/VortxResourceBridge.swift"
-    sed -n '/^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreBoardRow:/,/^}$/p' "$s/CoreModels.swift"
+    sed -n '/^enum LiveTypes {/,/^}$/p; /^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreBoardRow:/,/^}$/p' "$s/CoreModels.swift"
     echo 'enum CoreMetaItem {'
     sed -n '/^    struct Credit: Equatable, Sendable {$/,/^    }$/p' "$s/CoreModels.swift"
     sed -n '/^    private struct CreditRows:/,/^    }$/p' "$s/CoreModels.swift"

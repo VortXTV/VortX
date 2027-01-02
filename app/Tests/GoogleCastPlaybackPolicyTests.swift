@@ -73,7 +73,7 @@ import Foundation
               isTorrent: true, isUsenet: false, requestHeaders: ["Referer":"https://private.example"], selectedServerURL: server))
         check("Usenet restriction survives", !SourcePlayerChoicePolicy.canHandOffExternally(url: torrent,
               isTorrent: false, isUsenet: true, requestHeaders: nil, selectedServerURL: server))
-        for host in ["127.0.0.1", "127.2.3.4", "127.1", "2130706433", "0x7f000001", "0177.0.0.1", "0.0.0.0",
+        for host in ["127.0.0.1", "127.2.3.4", "127.1", "127.0x1", "127.0.0.0x1", "169.254.0xa9.0xfe", "2130706433", "0x7f000001", "0177.0.0.1", "0.0.0.0",
                      "localhost", "foo.localhost", "169.254.169.254", "[::1]", "[::]", "[fe80::1]", "[::ffff:127.0.0.1]",
                      "metadata.google.internal", "[fd00:ec2::254]", "168.63.129.16", "100.100.100.200"] {
             let url = URL(string: "http://\(host)/\(hash)/0")!
