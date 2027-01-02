@@ -444,8 +444,15 @@ final class ScrubThumbnailsStore: ObservableObject {
             case .hit(let sheet):
                 savedFrames = sheet
                 VXProbe.log("tp", "saved preview hit frames=\(sheet.frameCount) offset=\(sheet.readBucket - readBucket)s")
-                if image == nil, let time = activeScrubTime, !displaySavedPreview(at: time) {
-                    _ = displayNearbySavedPreview(at: time)
+                if let time = activeScrubTime, hostedFrameToken != showToken {
+                    if scopedFrameKey != nil, let currentVisit = self.visit, savedPreviewCovers(time, visit: currentVisit) {
+                        // A covering sheet may arrive while a wider disk search is still running.
+                        // Re-evaluate this position and retire that search before it can paint.
+                        cancelPendingLocalRead()
+                        show(time: time)
+                    } else if image == nil, !displaySavedPreview(at: time) {
+                        _ = displayNearbySavedPreview(at: time)
+                    }
                 }
             case .unavailable(let reason):
                 if case .missing = reason { missing = true }
@@ -869,18 +876,20 @@ final class ScrubThumbnailsStore: ObservableObject {
         guard let key = scopedFrameKey else {
             previewState = previewStateForRemoteState(); return
         }
-        // Only an exact resident bucket can rule out a better frame from an earlier watch on disk.
-        let allowed = previewWindow.map { $0.localBuckets(at: time, seconds: LocalTrickplayFramePolicy.bucketSeconds) }
+        var allowed = previewWindow.map { $0.localBuckets(at: time, seconds: LocalTrickplayFramePolicy.bucketSeconds) }
         let keys = readableFrameKeys(key)
-        let title = permitsApproximation ? accountFrames : nil
-        let titleKeys = title.map { readableFrameKeys($0.keys.primary, alternatives: $0.keys.alternatives, account: true) } ?? []
         if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }
-        // Show a warm approximate frame immediately, but continue the off-main lookup. A pair of new
-        // captures must not conceal the prior session's fuller disk cache across the whole seek bar.
-        if let placeholder = Self.localFrameCache.placeholder(for: keys, time: time, allowed: allowed)
+        let covered = displaySavedPreview(at: time)
+        let title = !covered && permitsApproximation ? accountFrames : nil
+        let titleKeys = title.map { readableFrameKeys($0.keys.primary, alternatives: $0.keys.alternatives, account: true) } ?? []
+        if covered {
+            // Only this file’s exact two-second bucket can improve on a covering tile.
+            guard let bucket = LocalTrickplayFramePolicy.bucketFor(time), allowed?.contains(bucket) != false else { return }
+            allowed = bucket..<(bucket + 1)
+        } else if let placeholder = Self.localFrameCache.placeholder(for: keys, time: time, allowed: allowed)
             ?? Self.localFrameCache.placeholder(for: titleKeys, time: time, allowed: allowed) {
             image = placeholder; previewState = .ready
-        } else if !displaySavedPreview(at: time), !displayNearbySavedPreview(at: time) {
+        } else if !displayNearbySavedPreview(at: time) {
             previewState = .loading
         }
         // Cache miss: read + decode off the main thread, then assign on the MainActor if still current.

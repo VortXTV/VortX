@@ -161,6 +161,7 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     func show(time: Double) {
         if !displaySavedPreview(at: time) { _ = displayNearbySavedPreview(at: time) }
     }
+    var hostedFrameToken: Int?
     var hostedTask: Task<Void, Never>?
     var previewWindow: SeekPreviewWindow?
     var previewCurrent: (@MainActor () -> Bool)?
@@ -399,10 +400,11 @@ import Foundation
         _ = s.move(v, to: 86)
         await awaitMetadata()
         _ = s.move(v, to: 16)
+        s.image = ScrubImage(size: CGSize(width: 2, height: 2))
         await net.release()
         await settle(s)
         check(await net.count() == 3 && s.hasFrames, "one initial metadata request plus bounded sprite and VTT for 101 callers")
-        check(s.visibleImage(at: 16)?.size.width == 16 && s.previewState == .ready && s.visibleImage(at: 86) == nil, "late hit updates current target")
+        check(s.visibleImage(at: 16)?.size.width == 16 && s.previewState == .ready && s.visibleImage(at: 86) == nil, "a late covering tile replaces the approximate picture for the current target")
         check(s.move(v, to: 12) && !s.move(v, to: 11.999) && !s.move(v, to: 22) && !s.move(v, to: 73) && s.move(v, to: 86), "published half-open cue only")
         check(s.shouldSkipCapture(16, v) && !s.shouldSkipCapture(75, v), "skip duplicate capture only at covered cue")
         var credits = v; credits.window = .init(duration: 100, pending: false, protected: [15..<19])

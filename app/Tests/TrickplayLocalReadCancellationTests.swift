@@ -355,10 +355,11 @@ private enum TrickplayLocalReadCancellationTests {
 
             func reopen(_ seconds: Double, namespace: String? = "test-account", title: String? = nil,
                         eligible: Bool = true, hidden: Bool = false, pending: Bool = false,
-                        exact: Bool = false, expected: Int? = nil) async {
+                        exact: Bool = false, covered: Bool = false, expected: Int? = nil) async {
                 let id = title ?? media
                 let cold = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
                 let target = PreviewHarness(cache: cold, key: id)
+                if covered { target.coveringTile = frame(40).0 }
                 let link = exact ? "my-file" : "refreshed-link"
                 var item = SeekPreviewVisit(window: .init(duration: seconds, pending: pending, protected: [], hasHiddenScenes: hidden),
                     localFile: link, accountMedia: eligible ? id : nil, isEpisode: series)
@@ -379,12 +380,18 @@ private enum TrickplayLocalReadCancellationTests {
                 }
                 expect(target.pendingLocalReadToken == nil && value(target.visibleImage(at: 1200, for: fresh)) == expected,
                        "restart at \(seconds) for \(id) expected \(String(describing: expected)), got \(String(describing: value(target.image)))")
+                if covered {
+                    expect((target.image === target.coveringTile) == !exact,
+                           "an exact resident frame wins, but a different playback link must yield to the covering tile")
+                }
                 target.clear()
             }
             let limit = series ? 150.0 : 300.0
             await reopen(3600 - limit, expected: 210)
             await reopen(3600 + limit, expected: 210)
             await reopen(3602, expected: 210)
+            await reopen(3600, covered: true, expected: 40)
+            await reopen(3600, exact: true, covered: true, expected: 40)
             await reopen(3601 + limit)
             await reopen(3600, namespace: "other-account")
             await reopen(3600, namespace: nil)
@@ -653,6 +660,30 @@ private enum TrickplayLocalReadCancellationTests {
         expect(value(preview.image) == 210, "warm fallback must remain immediate while disk is read")
         await settles(preview, to: 40)
         expect(value(preview.image) == 40, "exact prior-watch disk frame must replace future memory placeholder")
+
+        // A nearby capture can be from a completely different scene than the tile at the thumb.
+        for source in ["warm", "cold", "exact"] {
+            let key = "covered-" + source
+            let view = PreviewHarness(cache: cache, key: key)
+            view.coveringTile = frame(114).0
+            if source == "warm" {
+                cache.store(image: recent, data: recentData, for: key, time: 46)
+            } else {
+                try disk.write(oldData, mediaKey: key, bucket: source == "exact" ? 10 : 20)
+            }
+            view.schedulePreview(time: 20, in: openTimeline, delay: 0, current: { true }) {
+                view.show(time: 20)
+            }
+            expect(view.image === view.coveringTile, "show the covering tile before an approximate resident frame")
+            for _ in 0..<200 where view.pendingLocalReadToken != nil {
+                try? await Task.sleep(for: .milliseconds(3))
+            }
+            let settled = view.visibleImage(at: 20)
+            expect(view.pendingLocalReadToken == nil && (source == "exact" ? value(settled) == 40 && settled !== view.coveringTile
+                                                                        : settled === view.coveringTile),
+                   "only this file’s matching bucket may replace the covering tile")
+            view.clear()
+        }
 
         let window = SeekPreviewWindow(duration: 900, pending: false, protected: [21..<40])
         let bounded = PreviewHarness(cache: cache, key: "episode-a")

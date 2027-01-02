@@ -139,9 +139,16 @@ extension SeekPreviewOptions {
     var savedPreviewTask: Task<Void, Never>?
     var savedFrameToken: Int?
     var communityEpisode: Int? = 1
-    var canReadSavedPreviews: Bool { false }
-    func savedPreviewCovers(_ time: Double, visit: SeekPreviewVisit) -> Bool { false }
-    func displaySavedPreview(at time: Double) -> Bool { false }
+    var coveringTile: ScrubImage?
+    var canReadSavedPreviews: Bool { coveringTile != nil }
+    func savedPreviewCovers(_ time: Double, visit: SeekPreviewVisit) -> Bool { coveringTile != nil }
+    func displaySavedPreview(at time: Double) -> Bool {
+        guard let coveringTile else { return false }
+        image = coveringTile
+        savedFrameToken = showToken
+        previewState = .ready
+        return true
+    }
     func displayNearbySavedPreview(at time: Double) -> Bool { false }
     var activeScrubTime: Double?
     var showToken = 0
