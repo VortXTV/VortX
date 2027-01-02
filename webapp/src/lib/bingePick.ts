@@ -392,10 +392,19 @@ function audioCut(cut: string, languages: ReadonlySet<string>, mixed = false) {
 function physicalKeys(row: Stream, mediaRoute?: string): string[] {
   const keys = [];
   if (mediaRoute) keys.push(mediaRoute);
-  else if (row.url) {
+  if (row.url) {
     try {
       const url = new URL(row.url);
-      keys.push(url.origin + decodeURIComponent(url.pathname));
+      if (!mediaRoute) keys.push(url.origin + decodeURIComponent(url.pathname));
+      // A changed filename, CDN host or signature can still point at the
+      // same download. Compare actual file selectors, never the pack alone.
+      if (url.hostname === "torrentio.strem.fun") {
+        const file = /^\/resolve\/[\w-]+\/[^/]+\/([a-f0-9]{40})\/(?:null|\d{1,10})\/(\d{1,10})\/[^/]+$/i.exec(url.pathname);
+        if (file) keys.push("pack-file:" + file[1].toLowerCase() + "/" + Number(file[2]));
+      } else if (/^[a-z0-9-]+\.download\.real-debrid\.com$/.test(url.hostname)) {
+        const file = /^\/d\/([A-Za-z0-9_-]{8,128})\/[^/]+$/.exec(url.pathname);
+        if (file) keys.push("rd-file:" + file[1]);
+      }
     } catch { /* A malformed URL cannot supply a match. */ }
   }
   const video = row.behaviorHints?.videoHash;
@@ -2220,8 +2229,8 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
   const repeated = advance || carried ? episodeCopies(groups, from).get(stream.url ?? "") : undefined;
   if (repeated === null) return null;
   const counted = advance && context ? countedEpisodes(stream, from, next, context, seriesId) : undefined;
-  const current = episodeMember(stream, from, false, context, context, advance) ??
-    (counted && counted.from !== from ? episodeMember(stream, counted.from, false, context, context, advance) : undefined);
+  const plain = episodeMember(stream, from, false, context, context, advance);
+  const current = plain ?? (counted && counted.from !== from ? episodeMember(stream, counted.from, false, context, context, advance) : undefined);
   if (!current || (frame && current.playlist !== !!frame.hls) ||
       (current.named?.absolute && seriesId && current.named.absolute !== seriesId)) return null;
   const priorAudio = repeated ?? current;
@@ -2262,14 +2271,21 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     if (typeof tag !== "string") return;
     const group = use === "advance" && (named || proxy) && !tag.trim() ? "" : tag;
     const sameRelease = !!minimum.release && group === minimum.release;
-    const checked = use === "advance" && sameRelease && counted ? counted.to(row, !!listing?.only) : next;
+    const step = use === "advance" && sameRelease && counted ? counted.to(row, !!listing?.only) : next;
+    // Prefer ordinary proof for packs and rotating delivery hosts. Keep the
+    // release's own step for ranking against competing catalogue labels.
+    const offer = plain && step && step !== next ? episodeMember(row, next, true, series, current.edition, proven) : undefined;
+    const ordinary = offer?.named && sameNumbering(current.named, offer.named) ? offer : undefined;
+    const checked = ordinary ? next : step;
     if (!checked) return;
-    const candidate = episodeMember(row, checked, true, series, current.edition, proven && use === "advance");
+    const candidate = ordinary ?? episodeMember(row, checked, true, series, current.edition, proven && use === "advance");
     if (!candidate) return;
     if (checked !== next && (!candidate.publicHost || candidate.origin !== current.origin ||
         candidate.tier !== current.tier || candidate.service !== current.service || candidate.delivery !== current.delivery ||
         candidate.marked || candidate.download || candidate.headers || candidate.endpoint || candidate.proxy ||
-        candidate.team !== current.team || sameMedia(row))) return;
+        candidate.team !== current.team || minimum.sameMedia(row) ||
+        // A pack shares one hash. Keep rejecting repeats of a specific file.
+        physicalKeys(row, candidate.route).some(key => !key.startsWith("torrentio|") && previousFiles.has(key)))) return;
     const rotating = (!!namespace && fileNamespace(group) === namespace) ||
       (!!namedGroup && use === "advance" && verifiedUpload && namedGroup === namedUploadId(group, candidate.file) &&
         sameNamedUpload(current,candidate));
@@ -2397,8 +2413,8 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const inferred = next.season! > 1 && candidate.named?.ordinal !== undefined && !candidate.named.seasonal;
     // A watched release using its own count can also contain the
     // catalogue's label for a different chapter. Prefer the proved step.
-    const continued = checked !== next && counted?.from !== from &&
-      (!inferred || catalogue.get(next)?.running !== checked.episode);
+    const continued = !!step && step !== next && counted?.from !== from && candidate.team === current.team &&
+      (!inferred || catalogue.get(next)?.running !== step.episode);
     const service = current.service || current.resolver?.provider;
     const priority = Number(continued) * 64 + Number(preferred) * 64 - Number(inferred) * 32 + Number(!!(sameRelease || changedLanguage)) * 32 +
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +

@@ -6018,3 +6018,36 @@ for (const mode of ["Next","drawer","EOF","My audio"]) {
     assert.equal(f.played[1]?.url,right.url);
   });
 }
+
+for (const shape of ["pack link", "rotating host", "one host"]) for (const mode of ["Next", "EOF", "panel", "same file", "same fingerprint"]) {
+  test("a running count follows the watched release (" + shape + ", " + mode + ")", async t => {
+    t.after(() => closeDetail());
+    const from = episodeAt(7, 1), to = episodeAt(7, 2);
+    const hash = "a".repeat(40);
+    const file = (n, id = n) => {
+      const filename = "[SubsPlease] Harbour - " + n + " (1080p) [ABCD12" + (n % 90) + "].mkv";
+      const url = shape === "pack link" ? "https://torrentio.strem.fun/resolve/realdebrid/KEY/" + hash + "/null/" + id + "/" + encodeURIComponent(filename)
+        : "https://" + (shape === "one host" ? "a" : n) + "-4.download.real-debrid.com/d/ABCDEFGH" + id + "/" + encodeURIComponent(filename);
+      return { name:"[RD+] 1080p", url, behaviorHints:{ filename, bingeGroup: shape === "pack link" ? "torrentio|" + hash : "x|1080p|web", videoSize:1_500_000_000 } };
+    };
+    const watched = file(143);
+    const right = file(144, mode === "same file" ? 143 : 144);
+    if (mode === "same fingerprint") watched.behaviorHints.videoHash = right.behaviorHints.videoHash = "0123456789abcdef";
+    const f = fixture(id => id === from.id ? [addon("a",watched)] : [addon("a",file(145),right,file(143))]);
+    f.meta = async () => ({ ...series, videos:[from,to] });
+    await openDetail(newHost(), [],"series",series.id);
+    await action("open-episode",{videoId:from.id}); await flush();
+    await action("play-best");
+    const start = f.played[0].options;
+    start.onSourceOutcome(f.played[0].url, { kind: "played", width: 1920, height: 1080 }, { language: "", current: () => true });
+    if (mode === "panel") start.browse.play(start.browse.episodes().find(v => v.id === to.id));
+    else start.onNextEpisode(mode === "Next" ? undefined : "eof");
+    await flush();
+    if (mode.startsWith("same ")) {
+      assert.equal(f.played.length, 1, "a changed label cannot replay the same file");
+      return;
+    }
+    assert.equal(f.played[1]?.url, right.url);
+    assert.equal(f.played[1].options.item.resumeId, to.id);
+  });
+}

@@ -998,9 +998,7 @@ async function mountAndLoad(
     // manual Next is in flight. Offer the new episode’s sources in that case.
     // At a real end, even an empty list must expose the next episode and
     // its retry action once the bounded retries have run out.
-    // A sole source that spent its full deadline has no choices to show.
-    // Keep Next available for a manual retry instead of leaving the player.
-    if (vid.ended && !delay && !offline && issue !== "timeout") return false;
+    if (vid.ended && !delay && !offline) return false;
     if (!delay && !offline) endMisses = 0;
     episodeAdvance = vid.ended || (waiting && (offline || delay)) ? "stay" : previousAdvance;
     bingeAdvancePending = false;

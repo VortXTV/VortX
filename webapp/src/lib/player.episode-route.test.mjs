@@ -2459,6 +2459,22 @@ for (const from of ["Next","drawer","end"]) for (const reply of ["empty","503","
     } else if (from === "drawer") drawer(2);
     else await next();
     await flush();
+    if (from === "end" && reply === "timeout") {
+      assert.ok(!video(), "at EOF a timed-out listing must expose the next episode");
+      assert.match(detail.textContent, /Episode 2/);
+      assert.ok(detail.querySelector('[data-action="retry-provider"]'));
+      await waitForRepair(t, 60_000);
+      assert.equal(reads, 1, "no second countdown after a full provider timeout");
+      ready = true;
+      await handleDetailClick(detail.querySelector('[data-action="retry-provider"]'));
+      await flush();
+      assert.equal(reads, 2);
+      assert.deepEqual(route.opens, [listedCopy(1,1).url]);
+      await handleDetailClick(detail.querySelector('[data-action="play-best"]'));
+      await flush();
+      assert.equal(video()?.src, target.url);
+      return;
+    }
     if (from === "end" && unrelated) {
       assert.ok(!video());
       assert.match(detail.textContent,/Episode 2/);
@@ -2481,7 +2497,7 @@ for (const from of ["Next","drawer","end"]) for (const reply of ["empty","503","
       // mounted for a deliberate retry without another automatic 50 s wait.
       if (reply === "timeout") {
         await waitForRepair(t, 60_000);
-        assert.equal(video(), first, "even at EOF the next episode can be retried from this player");
+        assert.equal(video(), first, "while the file still plays a deliberate retry stays in the player");
       }
       const expected = reply === "timeout" ? 1 : noRows ? 2 : 3;
       assert.equal(reads, expected);
