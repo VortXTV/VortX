@@ -46,17 +46,17 @@ private enum BingeHandoffTraceTests {
                    "a loopback host is a loopback load: \(raw)")
         }
 
-        // loadfile issued: host plus a short hash, never the path, query or user info.
+        // loadfile issued: only the kind and a short token, with no location or credentials.
         let issued = PlayerLoadDiagnostics.issuedLine(token: "a1b2c3", entryID: 7, kind: .addon, url: remote, start: 12.5)
-        expect(issued.hasPrefix("loadfile issued token=a1b2c3 entry=7 kind=addon host=cdn.example.test url=<url:"),
-               "the issued line names the token, entry, kind and host: \(issued)")
+        expect(issued.hasPrefix("loadfile issued token=a1b2c3 entry=7 kind=addon url=<url:"),
+               "the issued line names the token, entry and kind: \(issued)")
         expect(issued.hasSuffix(" start=12.500"), "the issued line names the requested start: \(issued)")
-        expect(!issued.contains("secret") && !issued.contains("apikey") && !issued.contains("pass")
+        expect(!issued.contains("cdn.example.test") && !issued.contains("secret") && !issued.contains("apikey") && !issued.contains("pass")
                    && !issued.contains("/dl/") && !issued.contains("8443"),
                "the issued line carries no path, query, credential or port")
         let fromStart = PlayerLoadDiagnostics.issuedLine(token: "a1b2c3", entryID: 8, kind: .loopback,
                                                          url: URL(string: "http://127.0.0.1:11470/h/0")!, start: nil)
-        expect(fromStart.contains("kind=loopback host=127.0.0.1 ") && fromStart.hasSuffix(" start=-"),
+        expect(fromStart.contains("kind=loopback url=") && fromStart.hasSuffix(" start=-"),
                "a load from the top prints start=-: \(fromStart)")
 
         // start-file and open stats.

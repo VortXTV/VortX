@@ -201,6 +201,11 @@ enum VXProbeRedaction {
 
     private static let rules: [Rule] = {
         var out: [Rule] = []
+        // Player load messages, including their copies in retained heartbeats.
+        // Keep the transport and timing without exposing a provider's private domain.
+        if let r = compile(#"(?:\bhost=|\bsrc=|(?:^|\[(?:player|trailer)\] |(?:player|trailer): )loaded )((?!<host:|-($|\s))\S+)"#) {
+            out.append(Rule(tag: "host", regex: r, group: 1))
+        }
         // user:password@host in any URL.
         //
         // The scheme repetition is BOUNDED ({0,15}) rather than `*`, and that is not cosmetic. With `*` this

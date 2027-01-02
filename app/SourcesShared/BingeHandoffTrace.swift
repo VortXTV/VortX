@@ -21,14 +21,13 @@ enum PlayerLoadTransportKind: String, Sendable {
 }
 
 /// The release lines that time one load. A media URL can carry a token in its user info, path or query, so a
-/// line names the host and a short per-run hash of the whole URL, never the URL itself.
+/// line uses only the transport kind and a short per-run token for correlation.
 enum PlayerLoadDiagnostics {
     private static let maxFormatLength = 32
 
     static func issuedLine(token: String, entryID: Int64, kind: PlayerLoadTransportKind, url: URL, start: Double?) -> String {
-        let host = url.host?.lowercased() ?? "-"
         let startText = start.map { String(format: "%.3f", $0) } ?? "-"
-        return "loadfile issued token=\(token) entry=\(entryID) kind=\(kind.rawValue) host=\(host) "
+        return "loadfile issued token=\(token) entry=\(entryID) kind=\(kind.rawValue) "
             + "url=\(VXProbeRedaction.token("url", url.absoluteString)) start=\(startText)"
     }
 
