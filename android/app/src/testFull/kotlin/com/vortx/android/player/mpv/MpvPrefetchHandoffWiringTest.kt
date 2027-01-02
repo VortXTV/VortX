@@ -101,8 +101,12 @@ class MpvPrefetchHandoffWiringTest {
 
     @Test fun `the kept-open file's end is synthesized once from eof-reached`() {
         assertTrue(player.contains("mpv.observeProperty(PROP_EOF_REACHED, MPVLib.Format.FLAG)"))
-        assertTrue("the flag's value reaches the pure decision",
-            player.contains("PROP_EOF_REACHED -> synthesizeKeptOpenEof(eofReached = value)"))
+        val eof = player.substringAfter("PROP_EOF_REACHED -> {", "").substringBefore("\n                }")
+            .lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        assertEquals("measure a pending seek at the end, then forward both values of the flag", listOf(
+            "if (value) withPlaybackClock { measurePendingSeek(_state.value) }",
+            "synthesizeKeptOpenEof(eofReached = value)",
+        ), eof)
         val synth = player.substringAfter("private fun synthesizeKeptOpenEof(eofReached: Boolean) {").substringBefore("\n    }\n")
         assertTrue(synth.contains("eofDedupe.keptOpenEnd(eofReached, keptOpenOwner = prefetchHandoff.armed?.owner, owner = owner)"))
         assertTrue(synth.contains("terminalGate.onTerminal(MpvTerminalEvent(MpvTerminalReason.EOF))"))
