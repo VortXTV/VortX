@@ -62,14 +62,30 @@ struct TrailerRequest {
     }
 }
 
+/// The title's own public pages, without a request.
+@MainActor final class DirectTrailerSource {
+    struct Clip { let picture: URL }
+    static let shared = DirectTrailerSource()
+    var clip: Clip?
+    var asked: [String] = []
+    func clip(id: String, type: String, languages: [String], hasLocalized: Bool) async -> Clip? {
+        guard !Task.isCancelled else { return nil }
+        precondition(!AddonURLGuard.calls.isEmpty, "a provider confirms the title first")
+        asked.append("\(type) \(id)")
+        return clip
+    }
+}
+
 /// Main queue waits that end only when a test moves time on.
 @MainActor final class ManualTimer {
     private var now = Duration.zero
     private var waits: [(deadline: Duration, work: DispatchWorkItem)] = []
+    private(set) var started = 0
     var pendingSleeps: Int { waits.filter { !$0.work.isCancelled }.count }
 
     func start(after delay: Duration, _ action: @escaping @MainActor () -> Void) -> DispatchWorkItem {
         let work = DispatchWorkItem { MainActor.assumeIsolated(action) }
+        started += 1
         waits.append((now + delay, work))
         return work
     }
@@ -112,6 +128,7 @@ struct TrailerRequest {
         let presenter = PlayerPresenter(), model = HomeHeroTrailerModel(timer: clock.start)
         let hero = FocusedHero(id: "tt1234567", type: "movie")
         let generation = presenter.requestGeneration
+        model.updateTiming(TrailerTiming("3"))
         model.updatePresentation(presenter, generation: generation)
         model.updateFocus(.poster(.init(id: hero.id, type: hero.type)))
         model.focusChanged(to: hero)
@@ -165,7 +182,7 @@ struct TrailerRequest {
         let filtered = TrailerAutoplay(order: .latest, teasersOnly: true)
         TMDBClient.videos = [.init(key: "teaser12345", name: "Official Teaser", kind: "Trailer")]
         let preferred = await model.fetchTrailer(for: hero, generation: generation, selection: filtered)
-        precondition(preferred?.youTubeID == "teaser12345", "the requested filter wins over the add-on default")
+        precondition(preferred?.request?.youTubeID == "teaser12345", "the requested filter wins over the add-on default")
         let calls = TMDBClient.requests
         mock.live = true
         let denied = await model.fetchTrailer(for: hero, generation: generation, selection: filtered)
@@ -184,7 +201,7 @@ struct TrailerRequest {
         precondition(TopShelfPreviews.latestTicket == nil, "a YouTube offer never yields a local movie")
         mock.direct = true
         let direct = await model.fetchTrailer(for: hero, generation: generation)
-        precondition(direct?.directURL != nil && direct?.directURL == TopShelfPreviews.media &&
+        precondition(direct?.request?.directURL != nil && direct?.request?.directURL == TopShelfPreviews.media &&
                      TopShelfPreviews.latestTicket != nil, "the exact admitted movie reaches the shelf")
         mock.direct = false
         model.privacyChanged()
@@ -195,6 +212,128 @@ struct TrailerRequest {
         await settle()
         precondition(model.settledHero(for: generation) == hero, "a current focus can settle again after revocation")
         print("TV Home guarded providers, sparse metadata, disabled, live, focus and viewer replacement passed")
+    }
+
+    /// The whole trailer of a confirmed title comes first, and the next title is looked up before it is shown.
+    @MainActor static func checkWholeTrailers() async {
+        let presenter = PlayerPresenter(), model = HomeHeroTrailerModel(timer: ManualTimer().start)
+        let hero = FocusedHero(id: "tt1234567", type: "movie"), generation = presenter.requestGeneration
+        let mock = AddonURLGuard.self, pages = DirectTrailerSource.shared
+        defer { pages.clip = nil; mock.direct = false; mock.id = hero.id; TMDBClient.videos = [] }
+        CoreBridge.shared.addons = [CoreBridge.Descriptor(baseUrl: "https://first.invalid")]
+        mock.id = hero.id
+        mock.hasTrailer = true
+        model.updatePresentation(presenter, generation: generation)
+        model.updateFocus(.poster(.init(id: hero.id, type: hero.type)))
+        model.focusChanged(to: hero)
+        func found(_ selection: TrailerAutoplay = .init()) async -> PosterTrailer.Preview? {
+            pages.asked = []
+            return await model.fetchTrailer(for: hero, generation: generation, selection: selection)
+        }
+        let cut = await found()
+        precondition(cut?.clip == nil && cut?.request?.youTubeID == "abcdefghijk" && !pages.asked.isEmpty)
+        pages.clip = .init(picture: URL(string: "https://whole.invalid/trailer.m3u8")!)
+        let whole = await found()
+        precondition(whole?.clip != nil && whole?.request?.youTubeID == "abcdefghijk", "the cut clip stays behind it")
+        mock.hasTrailer = false
+        TMDBClient.videos = []
+        let only = await found()
+        precondition(only?.clip != nil && only?.request == nil, "no provider has to know a trailer")
+        mock.direct = true
+        let own = await found()
+        precondition(own?.clip == nil && own?.request?.directURL != nil, "an add-on's own file comes first")
+        mock.direct = false
+        TMDBClient.videos = [.init(key: "teaser12345", name: "Official Teaser", kind: "Trailer")]
+        let filtered = await found(TrailerAutoplay(order: .latest, teasersOnly: true))
+        precondition(filtered?.clip == nil && filtered?.request?.youTubeID == "teaser12345" && pages.asked.isEmpty)
+        for refuse in [{ mock.id = "tt7654321" }, { mock.id = hero.id; mock.live = true }] {
+            refuse()
+            let refused = await found()
+            precondition(refused == nil && pages.asked.isEmpty, "another title or a live one never reaches a public page")
+        }
+        mock.live = false
+
+        // Ahead of its turn, while another title has the page.
+        model.focusChanged(to: FocusedHero(id: "tt7654321", type: "movie"))
+        let offers = TopShelfPreviews.offers.count
+        let ready = await model.prepare(hero, selection: .init())
+        precondition(ready?.clip != nil && TopShelfPreviews.offers.count == offers, "nothing is offered for a title nobody sees")
+        model.focusChanged(to: hero)
+        var calls = mock.calls.count
+        let shown = await found()
+        precondition(shown?.clip != nil && mock.calls.count == calls, "its turn needs no second lookup")
+        _ = await found()
+        precondition(mock.calls.count > calls, "a prepared answer serves one turn")
+        for change in [{ model.privacyChanged() }, { CoreBridge.shared.viewer = UUID() },
+                       { CoreBridge.shared.addons = [CoreBridge.Descriptor(baseUrl: "https://second.invalid")] }] {
+            _ = await model.prepare(hero, selection: .init())
+            change()
+            calls = mock.calls.count
+            _ = await found()
+            precondition(mock.calls.count > calls, "a change of viewer, privacy or provider ends it")
+        }
+        model.updatePresentation(presenter, generation: nil)
+        calls = mock.calls.count
+        let hidden = await model.prepare(hero, selection: .init())
+        precondition(hidden == nil && mock.calls.count == calls, "a covered Home looks nothing up")
+        print("TV Home whole trailers, confirmed titles only, own files, filters and the next title passed")
+    }
+
+    /// Home moved on by itself: the card that still holds the remote names another title.
+    @MainActor static func checkReel() {
+        let clock = ManualTimer(), presenter = PlayerPresenter(), seat = TrailerFocus()
+        let model = HomeHeroTrailerModel(timer: clock.start)
+        var reel = false, rolling = false, dialog = false
+        model.showsReel = { reel }
+        model.isRolling = { rolling }
+        model.dialogIsOpen = { dialog }
+        seat.onChange = model.updateFocus
+        func previews(_ id: String) -> Bool { model.settledHero(for: presenter.requestGeneration)?.id == id }
+        func show(_ id: String) { model.focusChanged(to: .init(id: id, type: "movie")) }
+        let card = seat.enter(.init(id: "card", type: "movie"))
+        show("card")
+        model.updatePresentation(presenter, generation: presenter.requestGeneration)
+        clock.advance(by: .milliseconds(999))
+        precondition(!previews("card"))
+        clock.advance(by: .milliseconds(1))
+        precondition(previews("card"), "one second on a card is enough")
+        show("other")
+        clock.advance(by: .seconds(60))
+        precondition(!previews("other"), "another title needs the page to have moved on")
+        reel = true
+        show("next")
+        clock.advance(by: .seconds(1))
+        precondition(previews("next"))
+        seat.withhold(true)
+        seat.leave(card)
+        precondition(seat.seat == .withheld)
+        clock.advance(by: .seconds(1))
+        precondition(previews("next"), "a row with its own cards does not own the title above it")
+        rolling = true
+        show("chained")
+        precondition(!previews("chained"))
+        clock.advance(by: .zero)
+        precondition(previews("chained"), "between trailers nobody has to rest on a title first")
+        dialog = true
+        model.focusMoved()
+        precondition(!previews("chained"))
+        let asked = clock.started
+        for _ in 0..<100 { clock.advance(by: .milliseconds(10)) }
+        precondition(!previews("chained"), "a dialog ends it")
+        precondition(clock.started - asked <= 2, "an open dialog is looked at once a second, not on every turn of the main queue")
+        dialog = false
+        clock.advance(by: .seconds(1))
+        precondition(previews("chained"))
+        reel = false
+        model.focusMoved()
+        show("card")
+        clock.advance(by: .seconds(60))
+        precondition(!previews("card"), "the row reports itself again")
+        seat.withhold(false)
+        _ = seat.enter(.init(id: "card", type: "movie"))
+        clock.advance(by: .seconds(1))
+        precondition(previews("card"))
+        print("TV Home titles it moved on to, chained trailers and dialogs passed")
     }
 
     /// The tab bar and the Home actions hold no seat. Only the title Home picked itself may preview there.
@@ -224,6 +363,7 @@ struct TrailerRequest {
 
         // A cold launch: nothing has focus and Home shows its own pick.
         VXProbe.lines = []
+        model.updateTiming(TrailerTiming("3"))
         model.focusChanged(to: a)
         model.updatePresentation(presenter, generation: presenter.requestGeneration)
         wait(2)
@@ -350,6 +490,7 @@ struct TrailerRequest {
         var seeded = true
         model.showsSeed = { seeded }
         seat.onChange = model.updateFocus
+        model.updateTiming(TrailerTiming("3"))
         let a = FocusedHero(id: "a", type: "movie")
         let b = FocusedHero(id: "a", type: "series")
         model.focusChanged(to: a)
@@ -410,7 +551,9 @@ struct TrailerRequest {
         await settle()
         precondition(model.settledHero(for: presenter.requestGeneration) == nil)
         await checkProviders()
+        await checkWholeTrailers()
         checkResting()
+        checkReel()
         await checkBusyPool()
         print("TV Home live poster, type, focus departure, delay change, cover and route clocks passed")
     }

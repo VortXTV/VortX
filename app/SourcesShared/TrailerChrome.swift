@@ -83,6 +83,7 @@ private struct TrailerIdleScope: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var moving = false
+    @State private var continues = false
     @State private var audible = false
     @State private var expanded = false
     @State private var bufferingHold = false
@@ -93,13 +94,16 @@ private struct TrailerIdleScope: ViewModifier {
         // All previews start silently. Waiting for audible output here would prevent
         // the transition that opens the audio gate.
         let preview = moving
-        let active = TrailerIdleClock.canFade(moving: preview, activeScene: scenePhase == .active,
+        let active = TrailerIdleClock.canFade(moving: preview || (continues && receded), activeScene: scenePhase == .active,
                                               voiceOver: voiceOver, highContrast: contrast == .increased,
                                               reduceTransparency: reduceTransparency, reduceMotion: reduceMotion)
         content
             .environment(\.trailerIdle, active && receded)
             .environment(\.trailerChromeReceded, fadesPage && active && receded)
             .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in
+                binding.wrappedValue = $0
+            }
+            .onPreferenceChange(TrailerContinuesKey.self) { [binding = $continues] in
                 binding.wrappedValue = $0
             }
             .onPreferenceChange(TrailerBackdropPlayingKey.self) { [binding = $audible] in
@@ -117,6 +121,7 @@ private struct TrailerIdleScope: ViewModifier {
             .onDisappear {
                 onPlaying(false)
                 moving = false
+                continues = false
                 audible = false
                 expanded = false
                 bufferingHold = false

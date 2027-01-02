@@ -35,6 +35,7 @@ s=app/SourcesShared
         /^    private func markInterruptedSearch(/,/^    }$/p;
         /^    @MainActor private func refreshLocalMatches(/,/^    }$/p;
         /^    @MainActor private func retireTitleSearch(/,/^    }$/p;
+        /^    @MainActor private func unloadSearchIfNeeded(/,/^    }$/p;
         /^    private func localTitleMatches(/,/^    }$/p;
         /^    private func displayedTitleMatches(/,/^    }$/p;
         /^    @MainActor @discardableResult$/N;

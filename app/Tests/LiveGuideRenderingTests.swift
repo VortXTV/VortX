@@ -325,6 +325,28 @@ enum LiveGuideRenderingTests {
         let markedSuggestion = try! JSONDecoder().decode(CoreSearchSuggestion.self,
             from: Data(#"{"id":"2","type":"movie","name":"Private","live":true}"#.utf8))
         precondition((recommendations + [markedSuggestion]).excludingUnboundLive(.init(policy: nil)).isEmpty)
+        // Film catalogues raise the schedule hint on every series. A channel lock must not empty them.
+        func shown(_ id: String, _ type: String, _ marks: String) -> [Bool] {
+            let fields = #""type":"\#(type)","name":"Show",\#(marks)"#
+            let card = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"\#(id)",\#(fields)}"#.utf8))
+            let saved = try! JSONDecoder().decode(CoreCWItem.self, from: Data(#"{"_id":"\#(id)","state":{},\#(fields)}"#.utf8))
+            let hit = try! JSONDecoder().decode(CoreSearchSuggestion.self, from: Data(#"{"id":"\#(id)",\#(fields)}"#.utf8))
+            return [!card.indicatesLive && ![card].visibleSearch(.init(policy: nil)).isEmpty,
+                    !saved.indicatesLive && ![saved].excludingUnboundLive(.init(policy: nil)).isEmpty,
+                    !hit.indicatesLive && ![hit].excludingUnboundLive(.init(policy: nil)).isEmpty]
+        }
+        let calendar = #""behaviorHints":{"defaultVideoId":null,"hasScheduledVideos":true}"#
+        guard shown("tt9335498", "series", calendar) == [true, true, true] else {
+            print("FAIL a channel lock hides ordinary shows")
+            exit(1)
+        }
+        for (id, type, marks) in [("tt9335498", "movie", calendar), ("channel:1", "series", calendar), ("tt12", "series", calendar),
+                                  ("tt9335498", "series", #""hasScheduledVideos":true"#),
+                                  ("tt9335498", "series", #""behaviorHints":{"hasScheduledVideos":true,"isLive":true}"#),
+                                  ("tt9335498", "series", #""behaviorHints":{"hasScheduledVideos":true,"featuredVideoId":"now"}"#),
+                                  ("tt9335498", "series", #""live":true,\#(calendar)"#)] {
+            precondition(shown(id, type, marks) == [false, false, false], "a live listing leaked: \(type) \(marks)")
+        }
         print("PASS Home, Discover, Search, Library and Continue Watching exclude unbound Live results")
         var failedRail = source
         failedRail[2].pageFailed = true

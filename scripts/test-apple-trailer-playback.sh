@@ -25,7 +25,11 @@ for path in ["SourcesTV/TVInHeroTrailerView.swift", "SourcesiOS/InHeroTrailerVie
     assert "loop: window == nil && volume == nil" in preview
     ended = preview.split("case MPVProperty.endFileEof:", 1)[1].split("default:", 1)[0]
     assert "YouTubeDirectResolver.endedEarly(url, at: reached) { playbackFailed() }" in ended
-    assert ended.index("playbackFailed()") < ended.index("hidePreview(finished: true)")
+    finish = "end(whole: true)" if path.startswith("SourcesTV/") else "hidePreview(finished: true)"
+    assert ended.index("playbackFailed()") < ended.index(finish)
+    if path.startswith("SourcesTV/"):
+        last = preview.split("private func end(whole:", 1)[1].split("\n    }\n", 1)[0]
+        assert last.index("isCurrent()") < last.index("hidePreview(finished: true)") < last.index("onEnd?(whole)")
     assert "TrailerBackdropPlayingKey.self" in preview
     assert "trailerVideoProgress.observe(" in preview
     moving = preview.split("case .moving:", 1)[1].split("case .recover:", 1)[0]
@@ -134,7 +138,7 @@ assert menu.index("TrailerOpening.choose(") < menu.index("if opening != .abandon
     "a press that was replaced while the end was read must not clear the newer one"
 assert menu.index("guard opening.plays else { return }") < menu.index("presenter.request = PlaybackRequest(")
 asks = sorted(str(path.relative_to(root)) for path in root.glob("Sources*/**/*.swift") if "DirectTrailerSource.shared.clip(" in path.read_text())
-assert asks == ["SourcesShared/PosterTrailer.swift", "SourcesTV/DetailView.swift", "SourcesiOS/iOSDetailView.swift"], asks
+assert asks == ["SourcesShared/PosterTrailer.swift", "SourcesShared/TrailerAutoplayView.swift", "SourcesTV/DetailView.swift", "SourcesiOS/iOSDetailView.swift"], asks
 assert detail.count("DirectTrailerSource.shared.clip(") == 1
 assert "|| DirectTrailerSource.serves(playURL)" in controller, "a short clip takes the small read ahead"
 

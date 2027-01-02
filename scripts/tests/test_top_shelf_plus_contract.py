@@ -1374,8 +1374,8 @@ def preview_handoff_contract(home: str, writer: str, store: str, fetcher: str) -
                 raise ValueError(f"{anchor} no longer checks {part}")
             body = body.split(part, 1)[1]
 
-    requires(home, "func fetchTrailer(for hero:", "title.request(sources: sources, explicit: false", "current() else",
-             "TopShelfPreviews.offer(trailer, for: title, sources: sources, stillFocused: current)")
+    requires(home, "func fetchTrailer(for hero:", "title.preview(sources: sources", "guard let found, current() else",
+             "found.request.flatMap { TopShelfPreviews.offer($0, for: title, sources: sources, stillFocused: current) }")
     requires(home, "private func restartPreview()", "TopShelfPreviews.cancel(ticket)", "resolvedSources = nil")
     requires(writer, "static func previewItem(", "publishedSpotlight, isPrivateGroup, requestedLayout == .spotlight",
              "remoteSpotlightOn", "parts.continueWatchingIsLocal, ownsComposition(parts)", "$0.id == title.id",

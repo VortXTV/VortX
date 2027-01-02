@@ -51,7 +51,7 @@ xcrun swiftc -parse-as-library -warnings-as-errors app/SourcesShared/PosterImage
     cat app/Tests/TVBackdropContinuityTests.swift
 } > "$scratch/Continuity.swift"
 xcrun swiftc -parse-as-library -warnings-as-errors "$scratch/Continuity.swift" \
-    app/SourcesShared/{ArtworkFallbackPolicy,BrowseRendering}.swift app/Tests/BusyTaskPool.swift -o "$scratch/continuity"
+    app/SourcesShared/{ArtworkFallbackPolicy,BrowseRendering,HeroArtworkQualityPolicy}.swift app/Tests/BusyTaskPool.swift -o "$scratch/continuity"
 "$scratch/continuity" "$scratch"
 xcrun swiftc -frontend -parse "$detail" "$shared" app/SourcesTV/BrowseGridView.swift \
     app/SourcesTV/DiscoverView.swift app/SourcesTV/LibraryView.swift app/SourcesTV/HomeView.swift app/SourcesTV/LiveView.swift

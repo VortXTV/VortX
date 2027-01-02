@@ -10,6 +10,15 @@ struct TrailerBackdropMovingKey: PreferenceKey {
     }
 }
 
+/// Another trailer follows this one, so a page that has given its controls up does not flash them in between.
+struct TrailerContinuesKey: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        let child = nextValue()
+        value = value || child
+    }
+}
+
 /// A brief decoder wait can retain the title without claiming that audio is playing.
 struct TrailerBackdropBufferingHoldKey: PreferenceKey {
     static let defaultValue = false

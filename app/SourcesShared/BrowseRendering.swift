@@ -49,10 +49,10 @@ struct TrailerTiming: Hashable, Sendable {
     }
 
     /// Home on TV runs its own live-focus debounce. All other surfaces wait in the resolver task.
-    func beforeRequest(homeTV: Bool) -> Duration { .seconds(seconds ?? (homeTV ? 3 : 0)) }
+    func beforeRequest(homeTV: Bool) -> Duration { .seconds(seconds ?? (homeTV ? 1 : 0)) }
 
-    /// Auto preserves the existing post-decode reveal. A custom wait is paid only once.
-    func revealDelay(tv: Bool) -> TimeInterval { seconds == nil ? (tv ? 2.5 : 0.4) : 0 }
+    /// Auto lets a clip settle for a moment before it is shown. A custom wait is paid only once.
+    func revealDelay(tv: Bool) -> TimeInterval { seconds == nil ? (tv ? 0.8 : 0.4) : 0 }
 }
 
 /// Short waits for remote focus. A suspended task needs a shared task thread to resume, even on the main actor,

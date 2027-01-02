@@ -201,7 +201,8 @@ struct HomeView: View {
                                          enabled: isActive && homeContentVisible && scenePhase == .active
                                             && continueWatchingRequestID == nil
                                             && autoplayTrailers && !reduceMotion
-                                            && RemoteConfig.snapshot.isFeatureOn("trailers", default: true))
+                                            && RemoteConfig.snapshot.isFeatureOn("trailers", default: true),
+                                         reel: focusModels.reel)
                         .trailerAutoplayCovered(interestsPresentation != nil)
                 }
                 // Leaves the hierarchy when a detail page is pushed over Home (or the tab is hidden).
@@ -314,6 +315,9 @@ struct HomeView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .ignoresSafeArea()   // absolute top-left, clear of the hero title below
             }
+            .modifier(HomeReelHost(reel: focusModels.reel, enabled: reelEnabled, titles: reelTitles))
+            .modifier(HomeReelSelect(focus: focusModel) { detailTarget = CWDetailTarget(id: $0.id, type: $0.type, resumeSeconds: nil,
+                                                                                       videoID: nil, traktSessionID: nil) })
             .trailerExpandControl()
             .trailerIdleScope(fadesPage: true)
             .environment(\.homeTrailerFocus, focusModels.liveFocus)
@@ -727,6 +731,29 @@ struct HomeView: View {
         return pool
     }
 
+    private var reelEnabled: Bool {
+        isActive && homeContentVisible && scenePhase == .active && continueWatchingRequestID == nil
+            && interestsPresentation == nil && !reduceMotion
+    }
+
+    /// What Home moves on to by itself: what this viewer is watching, what is trending and what is new. Without such
+    /// a catalogue on Home, the recommendations and the other catalogues take their place.
+    private func reelTitles() -> [[FocusedHero]] {
+        let pool = homeSurpriseCandidates()
+        let watching = localHeroHistory.map(\.focusedHero).filter { $0.allowsUltraHD == true }
+        // The pool has passed every filter. A row only tells what kind of titles it holds.
+        let allowed = Set(pool.catalogs.map { $0.type + ":" + $0.id })
+        func titles(_ kind: HomeReel.Kind) -> [FocusedHero] {
+            visibleHomeRows.filter { row in
+                let catalog = row.id.split(separator: "|").last.map(String.init) ?? ""
+                return HomeReel.kind(title: row.title, catalog: catalog, localized: AddonTerms.localize) == kind
+            }.flatMap(\.items).map(HomeSurpriseItem.init).filter { allowed.contains($0.type + ":" + $0.id) }.compactMap(\.reelHero)
+        }
+        let trending = titles(.trending), new = titles(.new)
+        if !trending.isEmpty || !new.isEmpty { return [watching, trending, new] }
+        return [watching, pool.recommendations.compactMap(\.reelHero), pool.catalogs.compactMap(\.reelHero)]
+    }
+
     /// Render one reorderable Home section. Each case is the section's ORIGINAL view, unchanged, moved behind
     /// a stable `HomeRail` key so `HomeRailPreferences` can order + hide it. Continue Watching is pinned
     /// separately (above), so it has no case here. Every internal gate (empty checks, `showCollectionsHub`,
@@ -1026,6 +1053,7 @@ private struct TopShelfHandoff: ViewModifier {
     let focus = FocusedItemModel()
     let trailer = HomeHeroTrailerModel()
     let liveFocus = TrailerFocus()
+    let reel = HomeReel()
 
     init() {
         // Drive the focus-settled hero trailer (#44): every hero change re-arms the focus debounce and tears
@@ -1035,6 +1063,21 @@ private struct TopShelfHandoff: ViewModifier {
         trailer.showsSeed = { [weak focus] in focus?.showsSeed == true }
         // The expanded preview is itself a presented screen.
         trailer.dialogIsOpen = { [weak liveFocus] in liveFocus?.held != true && Self.dialogIsOpen() }
+        trailer.showsReel = { [weak focus] in focus?.showsReel == true }
+        trailer.isRolling = { [weak reel] in reel?.isRolling == true }
+        reel.shown = { [weak focus] in focus?.hero }
+        reel.show = { [weak focus] in focus?.present($0) }
+        reel.mayMove = { [weak trailer] in trailer?.dialogIsOpen() != true }
+        reel.prepare = { [weak focus, weak trailer] hero in
+            focus?.warm([hero])
+            guard !ConnectivityMonitor.shared.networkUse.pausesAutomaticTrailers,
+                  let preview = await trailer?.prepare(hero, selection: .chosen()) else { return .none }
+            if preview.clip != nil || preview.request?.directURL != nil { return .whole }
+            guard let clip = preview.request?.youTubeID else { return .none }
+            // Kept for the moment this title is shown.
+            _ = await YouTubeDirectResolver.resolve(videoID: clip, maxHeight: 1080)
+            return .short
+        }
     }
 
     /// A sheet, alert or menu over Home. A pushed page is not one, and already stops the preview by itself.
@@ -1080,6 +1123,7 @@ private struct HomeHeroTrailerLayer: View {
     @State private var audible = false
     let focus: TrailerFocus
     let enabled: Bool
+    @ObservedObject var reel: HomeReel
 
     private var presentation: UUID? {
         enabled && !ambientShowing && presenter.request == nil ? presenter.requestGeneration : nil
@@ -1092,7 +1136,7 @@ private struct HomeHeroTrailerLayer: View {
                     await model.fetchTrailer(for: hero, generation: presentation, selection: selection)
                 }, stillFocused: {
                     model.settledHero(for: presentation) == hero && model.sourceStillCurrent()
-                })
+                }, onEnd: { whole in reel.trailerEnded(whole ? .finished : .unavailable) })
                 .id(presentation)
                 .ignoresSafeArea()
             }
@@ -1113,6 +1157,8 @@ private struct HomeHeroTrailerLayer: View {
         .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in binding.wrappedValue = $0 }
         .onPreferenceChange(TrailerBackdropPlayingKey.self) { [binding = $audible] in binding.wrappedValue = $0 }
         .onChange(of: [moving, audible]) { model.noteReveal(moving: moving, audible: audible) }
+        .onChange(of: moving) { reel.trailerMoves(moving) }
+        .preference(key: TrailerContinuesKey.self, value: reel.isRolling)
         .onDisappear { model.updatePresentation(presenter, generation: nil) }
     }
 }
@@ -1128,6 +1174,11 @@ private struct HomeHeroTrailerLayer: View {
     /// Home fills these in. Without a focused card, only the title Home picked itself may preview.
     var showsSeed: () -> Bool = { false }
     var dialogIsOpen: () -> Bool = { false }
+    /// Home moved on to this title by itself, whatever card still holds the remote.
+    var showsReel: () -> Bool = { false }
+    /// One trailer follows another, so there is no focus to wait for.
+    var isRolling: () -> Bool = { false }
+    private var settling: Duration { showsReel() && isRolling() ? .zero : timing.beforeRequest(homeTV: true) }
     private var seat = TrailerFocus.Seat.resting
     /// The player takes the remote from a public poster and nothing hands it back, so that title may rest too.
     private var playedPoster: TrailerFocus.Title?
@@ -1160,7 +1211,7 @@ private struct HomeHeroTrailerLayer: View {
 
     /// A dialog takes the remote without telling a card, so a resting preview checks again when focus moves.
     func focusMoved() {
-        if seat == .resting, settled != nil, dialogIsOpen() { restartPreview() }
+        if settled != nil, seat == .resting || showsReel(), dialogIsOpen() { restartPreview() }
     }
 
     /// Names no title, and only a change.
@@ -1209,6 +1260,7 @@ private struct HomeHeroTrailerLayer: View {
     }
 
     func privacyChanged() {
+        prepared = []
         // Revoke the captured endpoints immediately. A still-focused poster must pass
         // a fresh debounce, profile check and provider lookup after a policy change.
         restartPreview()
@@ -1230,19 +1282,21 @@ private struct HomeHeroTrailerLayer: View {
         }
         guard let hero = focusedHero else { return note(blocked: .noTitle) }
         if block(hero, generation: generation) == nil {
-            note("home preview armed origin=\(origin) delay=\(timing.beforeRequest(homeTV: true).components.seconds)")
+            note("home preview armed origin=\(origin) delay=\(settling.components.seconds)")
         }
-        wait(for: hero, generation: generation)
+        wait(settling, for: hero, generation: generation)
     }
 
-    private func wait(for hero: FocusedHero, generation: UUID) {
+    private func wait(_ delay: Duration, for hero: FocusedHero, generation: UUID) {
         let started = ContinuousClock.now
-        pending = timer(timing.beforeRequest(homeTV: true)) { [weak self] in
+        pending = timer(delay) { [weak self] in
             guard let self else { return }
             if let block = self.block(hero, generation: generation) {
                 self.note(blocked: block)
-                // Closing a dialog reports nothing, so look again after another full delay.
-                if block == .covered { self.wait(for: hero, generation: generation) }
+                // Closing a dialog reports nothing, so look again after another full delay, and never without one.
+                if block == .covered {
+                    self.wait(max(self.timing.beforeRequest(homeTV: true), .seconds(1)), for: hero, generation: generation)
+                }
                 return
             }
             let waited = String(format: "%.2f", (ContinuousClock.now - started) / .seconds(1))
@@ -1251,13 +1305,14 @@ private struct HomeHeroTrailerLayer: View {
         }
     }
 
-    private var origin: String { seat == .resting ? "resting" : "poster" }
+    private var origin: String { showsReel() ? "reel" : seat == .resting ? "resting" : "poster" }
 
     private func block(_ hero: FocusedHero, generation: UUID) -> Block? {
         guard focusedHero?.id == hero.id, focusedHero?.type == hero.type else { return .noTitle }
         guard presentationGeneration == generation,
               presenter?.request == nil && presenter?.requestGeneration == generation else { return .presenter }
         let title = TrailerFocus.Title(id: hero.id, type: hero.type)
+        if showsReel() { return dialogIsOpen() ? .covered : nil }
         switch seat {
         case .poster(let focused): return focused == title ? nil : .mismatch
         case .withheld: return .hidden
@@ -1271,30 +1326,76 @@ private struct HomeHeroTrailerLayer: View {
         !Task.isCancelled && block(hero, generation: generation) == nil
     }
 
-    /// Use the same live registry and title admission as the explicit poster action. An IMDb id
-    /// alone grants no provider access. Preserve the Home cache policy and stop at the first match.
-    func fetchTrailer(for hero: FocusedHero, generation: UUID, selection: TrailerAutoplay = .init()) async -> TrailerRequest? {
+    /// The same live registry and title admission as the explicit poster action. An IMDb id alone grants no
+    /// provider access, and a change of viewer, privacy or provider ends it.
+    private func admission(of title: PosterTrailer, sources: [URL],
+                           wanted: @escaping @MainActor @Sendable () -> Bool) -> @MainActor @Sendable () -> Bool {
+        let owner = PlaybackMutationTarget.capture(core: .shared)
+        let revision = LiveStationPrivacy.shared.revision
+        return {
+            revision == LiveStationPrivacy.shared.revision && wanted()
+                && owner.stillOwnsCurrentContext(core: .shared) && PosterTrailerSession.permitted(.shared)
+                && PosterTrailerSession.sources(title) == sources
+        }
+    }
+
+    private struct Prepared {
+        let title: PosterTrailer
+        let selection: TrailerAutoplay
+        let preview: PosterTrailer.Preview
+        let isCurrent: @MainActor @Sendable () -> Bool
+    }
+    private var prepared: [Prepared] = []
+
+    /// Looks a title up while another one is on the page. Nothing is shown or offered from here.
+    func prepare(_ hero: FocusedHero, selection: TrailerAutoplay) async -> PosterTrailer.Preview? {
+        guard let generation = presentationGeneration,
+              let title = PosterTrailer(type: hero.type, id: hero.id, title: hero.title) else { return nil }
+        let sources = PosterTrailerSession.sources(title)
+        let isCurrent = admission(of: title, sources: sources) { true }
+        let current: @MainActor @Sendable () -> Bool = { [weak self] in
+            self?.presentationGeneration == generation && isCurrent()
+        }
+        guard let preview = await title.preview(sources: sources, selection: selection, current: current),
+              !Task.isCancelled, current() else { return nil }
+        prepared = prepared.filter { $0.title != title }.suffix(5)
+            + [Prepared(title: title, selection: selection, preview: preview, isCurrent: isCurrent)]
+        return preview
+    }
+
+    /// Preserve the Home cache policy and stop at the first match.
+    func fetchTrailer(for hero: FocusedHero, generation: UUID, selection: TrailerAutoplay = .init()) async -> PosterTrailer.Preview? {
         guard let title = PosterTrailer(type: hero.type, id: hero.id, title: hero.title),
               mayResolve(hero, generation: generation) else { return nil }
-        let owner = PlaybackMutationTarget.capture(core: .shared)
         let sources = PosterTrailerSession.sources(title)
         let revision = LiveStationPrivacy.shared.revision
-        let current: @MainActor @Sendable () -> Bool = { [weak self] in
-            guard let self, revision == LiveStationPrivacy.shared.revision,
-                  self.mayResolve(hero, generation: generation),
-                  owner.stillOwnsCurrentContext(core: .shared), PosterTrailerSession.permitted(.shared)
-            else { return false }
-            return PosterTrailerSession.sources(title) == sources
+        let current = admission(of: title, sources: sources) { [weak self] in
+            self?.mayResolve(hero, generation: generation) == true
         }
-        VXProbe.log("trailer", "home lookup providers=\(sources.count)")
-        guard let trailer = await title.request(sources: sources, explicit: false, selection: selection, current: current),
-              current() else {
+        let ready = prepared.first { $0.title == title && $0.selection == selection && $0.isCurrent() }
+        prepared.removeAll { $0.title == title }
+        VXProbe.log("trailer", "home lookup providers=\(sources.count) prepared=\(ready != nil)")
+        var found = ready?.preview
+        if found == nil { found = await title.preview(sources: sources, selection: selection, current: current) }
+        guard let found, current() else {
             if !Task.isCancelled { VXProbe.log("trailer", "home lookup result=\(current() ? "unavailable" : "retired")") }
             return nil
         }
-        let ticket = TopShelfPreviews.offer(trailer, for: title, sources: sources, stillFocused: current)
+        // The shelf holds a provider's own file, never one of the public pages.
+        let ticket = found.request.flatMap { TopShelfPreviews.offer($0, for: title, sources: sources, stillFocused: current) }
         resolvedSources = (title, sources, revision, ticket)
-        return trailer
+        return found
+    }
+}
+
+private extension HomeSurpriseItem {
+    /// Only with wide art, because a portrait poster does not fill the screen.
+    var reelHero: FocusedHero? {
+        guard PosterTrailer(type: type, id: id, title: name) != nil,
+              let art = background ?? TMDBClient.wideArtHint(for: id) ?? metahubBackground(for: id) else { return nil }
+        return FocusedHero(id: id, type: type, title: name, backdrop: art,
+                           metaLine: [releaseInfo ?? "", type.capitalized].filter { !$0.isEmpty }.joined(separator: "  ·  "),
+                           overview: nil, genreLine: nil, logo: logo, allowsUltraHD: true)
     }
 }
 
@@ -1870,7 +1971,7 @@ struct CoreContinueWatchingRow: View {
                     || TraktAuth.storedSessionID == traktSessionID else { return }
             guard ownsRememberedRequest() else { return }
             guard AppleCWCard.permitsPlaybackURL(resolvedURL), refreshed || !entry.canRenew,
-                  AppleCWCard.permitsMediaLocation(resolvedURL, season: entry.season, episode: entry.episode) else {
+                  entry.fits(resolvedURL) else {
                 resolveResume(item)
                 return
             }

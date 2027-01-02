@@ -51,6 +51,8 @@ struct TVInHeroTrailerView: View {
     var timing = TrailerTiming("auto")
     var isCurrent: @MainActor () -> Bool = { true }
     var playbackFailed: @MainActor () -> Void = {}
+    /// True at the end of the clip, false when it cannot play. What follows is the page's choice, so it never repeats.
+    var onEnd: (@MainActor (Bool) -> Void)?
     @Environment(\.homeTrailerFocus) private var trailerFocus
     @Environment(\.playerPreviewSound) private var previewSound
     @StateObject private var presentation = TrailerPresentation()
@@ -112,7 +114,7 @@ struct TVInHeroTrailerView: View {
                 MPVMetalPlayerView(coordinator: coordinator)
                     .play(url, audioSidecar: audioSidecar)
                     // Only a silent full-length backdrop loops. Audible trailers end on the still art.
-                    .muted(true, loop: window == nil && volume == nil, previewAudio: volume != nil)
+                    .muted(true, loop: window == nil && volume == nil && onEnd == nil, previewAudio: volume != nil)
                     .videoFill(true)   // fill the WHOLE hero band, never a small letterboxed box (owner ask)
                     // Ambient, decorative clip: log under [trailer], never [player]. Its buffering /
                     // playing / endfile lines interleaved with the real player's in an exported device
@@ -252,7 +254,7 @@ struct TVInHeroTrailerView: View {
                 engine.seek(to: event.seconds)
             case .stop:
                 if isCurrent() { playbackFailed() }
-                hidePreview(finished: true)
+                end(whole: false)
             }
         case MPVProperty.pause, MPVProperty.pausedForCache:
             guard let paused = data as? Bool else { return }
@@ -265,15 +267,21 @@ struct TVInHeroTrailerView: View {
         case MPVProperty.endFileError:
             if isCurrent() { playbackFailed() }
             DiagnosticsLog.log("trailer", "preview returned to artwork reason=engine_error")
-            hidePreview(finished: true)
+            end(whole: false)
         case MPVProperty.endFileEof:
             // An address that stops short of its clip must not be offered to the next preview.
             if isCurrent(), let reached = trailerVideoProgress.reachedPosition(owner: owner),
                YouTubeDirectResolver.endedEarly(url, at: reached) { playbackFailed() }
-            hidePreview(finished: true)
+            end(whole: true)
         default:
             break
         }
+    }
+
+    private func end(whole: Bool) {
+        let current = isCurrent()
+        hidePreview(finished: true)
+        if current { onEnd?(whole) }
     }
 
     private func mutePreview() {

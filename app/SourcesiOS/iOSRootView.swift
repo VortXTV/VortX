@@ -6511,7 +6511,7 @@ private func iOSDirectResume(for item: RailItem, core: CoreBridge,
     guard startsPreparedUpNext || (LastStreamStore.entry(for: item.id, videoID: item.cwVideoId, profileID: pid) == entry
         && item.resumeCard.acceptsRemembered(entry)) else { return nil }
     guard AppleCWCard.permitsPlaybackURL(resolvedURL), refreshed || !entry.canRenew,
-          AppleCWCard.permitsMediaLocation(resolvedURL, season: entry.season, episode: entry.episode) else { return await resolveFresh() }
+          entry.fits(resolvedURL) else { return await resolveFresh() }
     let playURL = resolvedURL
     if EpisodePlaybackIdentity.needsMovieFileSelection(torrent: entry.torrent, fileIdx: entry.fileIdx,
                                                        isEpisode: hasEpisodicPhysicalIdentity, refreshed: refreshed) {

@@ -92,12 +92,17 @@ struct AppleSearchResultProjection {
     let count: Int
     var isEmpty: Bool { count == 0 }
 
-    /// Exact series matches lead even when a movie contains the same words.
+    /// Exact series matches lead even when a movie contains the same words. Without an exact
+    /// match, a show leads the films made from it.
     func ordered(for query: String) -> [Section] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let match = sections.firstIndex(where: { section in
+        func names(_ group: Group) -> [String] { sections.first { $0.id == group }?.items.map(\.name) ?? [] }
+        let exact = sections.firstIndex { section in
             section.items.first?.name.compare(term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame
-        }), match > 0 else { return sections }
+        }
+        let show = exact == nil && SearchRowOrder.showLeads(names(.series), over: names(.movies), for: term)
+            ? sections.firstIndex { $0.id == .series } : nil
+        guard let match = exact ?? show, match > 0 else { return sections }
         var result = sections
         result.insert(result.remove(at: match), at: 0)
         return result

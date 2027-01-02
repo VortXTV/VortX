@@ -36,16 +36,25 @@ enum HeroArtworkQualityPolicy {
     /// w1280 backdrops are upgraded only when this policy is actually selecting a 4K decode. Add-on and
     /// Metahub URLs stay byte-for-byte unchanged because they have no shared, proven size contract here.
     static func preferredURL(_ raw: String?, maxPixel: Int) -> String? {
-        guard let raw, maxPixel >= ultraHDLongEdge,
-              var components = URLComponents(string: raw),
+        guard let raw, maxPixel >= ultraHDLongEdge else { return raw }
+        return sized(raw, from: ["w300", "w780", "w1280"], to: "original") ?? raw
+    }
+
+    /// The same picture in its small size, shown while the 4K original is on its way. nil when there is no such size.
+    static func draftURL(_ raw: String?, maxPixel: Int) -> String? {
+        guard let raw, maxPixel >= ultraHDLongEdge else { return nil }
+        return sized(raw, from: ["w300", "w780", "w1280", "original"], to: "w1280")
+    }
+
+    private static func sized(_ raw: String, from sizes: Set<String>, to size: String) -> String? {
+        guard var components = URLComponents(string: raw),
               components.scheme?.lowercased() == "https",
-              components.host?.lowercased() == "image.tmdb.org" else { return raw }
+              components.host?.lowercased() == "image.tmdb.org" else { return nil }
         var path = components.path.split(separator: "/", omittingEmptySubsequences: false)
-        guard path.count > 4, path[1] == "t", path[2] == "p",
-              ["w300", "w780", "w1280"].contains(String(path[3])) else { return raw }
-        path[3] = "original"
+        guard path.count > 4, path[1] == "t", path[2] == "p", sizes.contains(String(path[3])) else { return nil }
+        path[3] = Substring(size)
         components.path = path.joined(separator: "/")
-        return components.string ?? raw
+        return components.string
     }
 
     /// Variant identity keeps a smaller warm decode from satisfying a large hero request.

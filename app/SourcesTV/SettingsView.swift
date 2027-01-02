@@ -38,7 +38,6 @@ struct SettingsView: View {
     // Match Frame Rate: HDRDisplayMode owns both the key and the display-mode behavior it drives, so the key
     // string lives there rather than being duplicated as a literal across the Settings screens.
     @AppStorage(HDRDisplayMode.matchFrameRateKey) private var matchFrameRate = HDRDisplayMode.defaultMatchFrameRate
-    @State private var showRestartConfirm = false
     @State private var editingProfile: UserProfile?
     /// In-app UI language (tvOS had no picker before). "system" follows the Apple TV language.
     @State private var langSelection: String = AppLanguage.current ?? "system"
@@ -277,6 +276,9 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
+                RestartAppButton()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .focusSection()
                 searchSection
                 SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
                     .focusSection()
@@ -1097,20 +1099,7 @@ struct SettingsView: View {
                     #endif
                 }
                 // Offer an explicit app restart to reclaim process memory and restart the streaming server.
-                Button { showRestartConfirm = true } label: {
-                    Label("Restart App", systemImage: "arrow.clockwise.circle")
-                }
-                .buttonStyle(ChipButtonStyle())
-                .confirmationDialog("Restart VortX?", isPresented: $showRestartConfirm, titleVisibility: .visible) {
-                    Button("Quit Now", role: .destructive) {
-                        DiagnosticsLog.logSync("app", "user requested app restart from Settings")
-                        TerminationReceipt.markTerminating()
-                        exit(0)
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("The app quits immediately. Open it again from the Home Screen; the streaming server restarts with it.")
-                }
+                RestartAppButton()
                 NavigationLink {
                     ServerConfigView { Task { await refreshServerStatus() } }
                 } label: {
@@ -2180,5 +2169,27 @@ struct TVUpcomingScreen: View {
 
     var body: some View {
         UpcomingView(model: releaseCalendar)
+    }
+}
+
+/// At the top of Settings and beside the streaming server. Each asks before it quits.
+private struct RestartAppButton: View {
+    @State private var confirms = false
+
+    var body: some View {
+        Button { confirms = true } label: {
+            Label("Restart App", systemImage: "arrow.clockwise.circle")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .confirmationDialog("Restart VortX?", isPresented: $confirms, titleVisibility: .visible) {
+            Button("Quit Now", role: .destructive) {
+                DiagnosticsLog.logSync("app", "user requested app restart from Settings")
+                TerminationReceipt.markTerminating()
+                exit(0)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The app quits immediately. Open it again from the Home Screen; the streaming server restarts with it.")
+        }
     }
 }

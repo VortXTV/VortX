@@ -113,7 +113,7 @@ for label, text, required in (
         ("hero", phone_hero, ("@Environment(\\.ambientShowing)", "if !ambientShowing { heroClip }",
                               "if heroTrailerBlockReason == nil, let hero", "TrailerAutoplayView(metaID: hero.id")),
         ("preview", preview, ("guard appeared, onScreen, isEnabled, !covered", ".onDisappear { appeared = false }",
-                              ".id(request)", ".task { await resolve() }")),
+                              ".id(request)", ".task(id: attempt) {\n                await resolve()\n")),
         # What stands between the last wait and the picture: a late answer passes both guards first.
         ("preview answer", answer,
          ("guard isCurrent() else { return }",

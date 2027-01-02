@@ -29,6 +29,8 @@ enum AppleCWSelectionTests {
             checks += 1
             if !condition { failures += 1; print("FAIL  " + message) }
         }
+        // These tests turn the main run loop themselves. That only works before the first suspension of this function.
+        AppleCWSourceChoiceTests.run(check)
 
         let expired = link("exp=1"), fresh = link("sig=new&exp=4102444800"), rotated = link("sig=next&exp=4102444800")
         let better = link("quality=high", name: "2160p", file: "Example.S01E02.2160p.English.mkv")
@@ -252,6 +254,87 @@ enum AppleCWSelectionTests {
               "a rotating saved release starts without winning the all-provider rank")
         check(limited(group(lookup.transport, [better]), resume, sameEpisode, known) == nil,
               "a missing saved release cannot silently select a different edition")
+        // The file is gone in the middle of an episode. Its add-on goes on at the saved spot instead of opening a list.
+        do {
+            let family = "addon|1080p|WEB-DL|English"
+            func file(_ name: String, in release: String = "addon|1080p|WEB-DL|English", label: String = "[RD+] 1080p",
+                      size: Int64? = nil, path: String = "x") -> CoreStream {
+                var hints: [String: Any] = ["filename": name, "bingeGroup": release]
+                hints["videoSize"] = size
+                return stream(["url": "https://cdn.invalid/\(path)/\(name.hashValue).mkv", "name": label, "behaviorHints": hints])
+            }
+            func item(_ name: String, hash: Character) -> CoreStream {
+                stream(["infoHash": String(repeating: hash, count: 40), "fileIdx": 1, "name": "1080p",
+                        "behaviorHints": ["filename": name, "bingeGroup": family]])
+            }
+            func replaced(_ played: String, _ rows: [CoreStream], heard: String? = "en", floor: Int = 1080, size: Int64? = nil,
+                          cached: Set<String> = [], refused: Set<String> = [], at spot: AppleCWCard.Target? = nil,
+                          from base: String? = nil, film: Bool = false) async -> CoreStream? {
+                let old = file(played, size: size, path: "old")
+                var last = LastStreamStore.Entry(videoId: film ? "fixture" : episode.id, url: old.url!, title: "Example",
+                    season: film ? nil : 1, episode: film ? nil : 2, name: "Example", type: film ? "movie" : "series",
+                    bingeGroup: family, savedAt: Date(), playedRelease: CWPlayedRelease(stream: old, installation: token))
+                last.sourceRow = .init(old)
+                let target = spot ?? (film ? .init(id: "fixture", seconds: 30, episode: nil) : sameEpisode)
+                let card = film ? AppleCWCard(id: "fixture", type: "movie", videoID: "fixture", seconds: 30, upNext: false) : resume
+                let provider = EpisodeSourceProvider(source: .init(base: primary, name: "Same name"), videoID: target.id,
+                                                     streamID: target.id, metadataID: nil)
+                let mounted = CWInstalledSource(installation: token, profile: viewer, type: card.type, titleID: card.id,
+                    videoID: target.id, installed: [(primary, "Same name")], providers: [provider], disabled: [])!
+                let named = StreamRanking.episodeFile(old)
+                let wanted = SourceTitleMatch.Target(title: "Example", year: film ? 2020 : nil, season: film ? nil : 1, episode: film ? nil : 2)
+                let answer = group(base ?? mounted.transport, rows)
+                check(mounted.select(in: answer, card: card, target: target, saved: last, watched: nil, prepared: nil, pin: nil,
+                                     cached: cached, title: wanted, threshold: 0, floor: floor) == nil, "the played file is gone: " + played)
+                return await mounted.replacement(in: answer, card: card, target: target, saved: last,
+                    watched: .init(release: family, language: heard, team: named.teamKey, grade: named.grade?.rawValue,
+                                   titles: ["Example", "The Second One"]),
+                    pin: nil, cached: cached, title: wanted, threshold: 0, floor: floor, refused: refused)
+            }
+            let gone = "Example.S01E02.1080p.WEB-DL.AV1.10bit.Opus.2.0-TeamOne.mkv"
+            let second = file("Example.S01E02.1080p.WEB-DL.H.264-TeamTwo.mkv")
+            let own = file("Example.S01E02.1080p.WEB-DL.H.265-TeamOne.mkv")
+            let sharp = file("Example.S01E02.2160p.WEB-DL.H.265-TeamTwo.mkv", in: "addon|2160p|WEB-DL|English", label: "[RD+] 2160p")
+            let small = file("Example.S01E02.720p.WEB-DL.H.264-TeamOne.mkv", in: "addon|720p|WEB-DL|English", label: "[RD+] 720p")
+            let later = file("Example.S01E03.1080p.WEB-DL.H.264-TeamOne.mkv")
+            let silent = file("Example.S01E02.1080p.WEB-DL.H.264-TeamTwo.mkv", in: "addon|1080p|WEB-DL", path: "silent")
+            let italian = file("Example.S01E02.iTALiAN.1080p.WEB-DL.H.264-TeamTwo.mkv", in: "addon|1080p|WEB-DL|Italian")
+            let ownDub = file("Example.S01E02.iTALiAN.1080p.WEB-DL.H.265-TeamOne.mkv", in: "addon|1080p|WEB-DL|Italian")
+            check(await replaced(gone, [sharp, second, own]) == own, "the watched team goes on before another one")
+            check(await replaced(gone, [sharp, second]) == second, "another team of the watched group before another height")
+            check(await replaced(gone, [later, small, sharp]) == sharp, "a higher picture when the watched height has none left")
+            check(await replaced(gone, [later, small]) == nil, "never another episode or a smaller picture")
+            check(await replaced(gone, [italian, silent]) == silent, "a file without a label before another language")
+            check(await replaced("Example.S01E02.1080p.WEB-DL.AV1-TeamOne.mkv", [italian, ownDub]) == ownDub, "the watched team in another language is the last choice")
+            check(await replaced(gone, [italian]) == nil, "another team in another language stays refused")
+            check(await replaced(gone, [second], heard: nil) == second, "an unknown heard language refuses nothing")
+            let copies = [file(gone, size: 711_000_000, path: "a"), file(gone, size: 712_000_000, path: "b")]
+            check(copies.contains(await replaced(gone, [second] + copies, size: 900_000_000) ?? second), "a file of the same name goes first")
+            let peer = item(gone, hash: "a"), held = item("Example.S01E02.1080p.WEB-DL.H.264-TeamTwo.mkv", hash: "b")
+            check(await replaced(gone, [peer, held]) == nil, "never a torrent after a direct link")
+            check(await replaced(gone, [peer, held], cached: [String(repeating: "b", count: 40)]) == held, "a torrent that the service holds")
+            let fetches = file("Example.S01E02.1080p.WEB-DL.H.264-TeamTwo.mkv", label: "[RD download] 1080p")
+            check(await replaced(gone, [fetches]) == nil, "nothing is fetched into an account for the press")
+            check(await replaced(gone, [own, second], refused: [AppleCWSourceChoice.request(own)]) == second, "a file that did not open is not tried twice")
+            check(await replaced(gone, [own], at: noOffset) == nil, "only for a saved spot")
+            check(await replaced(gone, [own], from: other) == nil, "only from the add-on that played")
+            let counted = file("[TeamTwo] Example - 02 (1080p).mkv"), ahead = file("[TeamOne] Example - 03 (1080p).mkv")
+            check(await replaced("[TeamOne] Example - 02 (1080p) [AV1].mkv", [ahead, counted]) == counted, "a running number stays at the saved episode")
+            var onlyHeard = StubPrefs()
+            onlyHeard.preferredAudioOnly = true
+            onlyHeard.noFiltersActive = false
+            await SourcePreferences.$stub.withValue(onlyHeard) {
+                await TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+                    check(await replaced(gone, [ownDub]) == nil, "only the viewer's own audio language stays a limit")
+                    check(await replaced(gone, [ownDub, silent]) == silent, "and a file without a label still plays")
+                }
+            }
+            let movie = "Example.2020.1080p.WEB-DL.AV1.Opus-TeamOne.mkv"
+            let print = file("Example.2020.1080p.WEB-DL.H.264-TeamTwo.mkv"), other = file("Another.Story.2020.1080p.WEB-DL.H.264-TeamOne.mkv")
+            let trailer = file("Example.2020.Trailer.1080p.WEB-DL.H.264-TeamOne.mkv")
+            check(await replaced(movie, [other, trailer, print], film: true) == print, "a film goes on with the same film")
+            check(await replaced(movie, [other, trailer], film: true) == nil, "never another film or its trailer")
+        }
         let previous = AppleCWCard(id: "fixture", type: "series", videoID: "episode-one", seconds: 0, upNext: true)
         let proof = WatchedRelease(installed: [(primary, "Same name")], profile: viewer, installation: token,
                                    addon: "Same name", release: "fixture", language: "en", resolution: 1080,
@@ -1387,7 +1470,6 @@ enum AppleCWSelectionTests {
             check(known([ready, follows], floor: 2160) == nil && known([ready, better], floor: 2160) == better,
                   "never below the height that was watched")
         }
-        AppleCWSourceChoiceTests.run(check)
         guard failures == 0 else { exit(1) }
         print("PASS  \(checks) Continue Watching release selection checks")
     }
