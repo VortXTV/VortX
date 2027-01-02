@@ -161,7 +161,7 @@ private fun Episode?.acceptsLabel(name: String?, floor: Int? = null, check: Epis
                                   member: String? = null, numbered: String? = null): Boolean {
     if (name.isNullOrBlank()) return true
     if (archiveFile.containsMatchIn(name.trim())) return false
-    if (check != null) {
+    if (check != null && !check.repeats(name)) {
         if (member != null) return check.agreesDisplay(name, member)
         if (!check.agrees(name, numbered)) return false
         // A resolver can introduce a different release after the listing passed.
@@ -206,6 +206,7 @@ private fun StreamSource.keepsPresentedFile(playable: Playable): Boolean {
     val file = filename ?: return false
     fun matches(leaf: String) = leaf == file || file.substringAfterLast('.', "").lowercase() !in mediaExtensions &&
         leaf.substringAfterLast('.', "").lowercase() in mediaExtensions && leaf.substringBeforeLast('.') == file
+    if (playable.title.isBlank() && title.isNotBlank()) return false
     if (playable.title != title && playable.title.lineSequence().any { line ->
             val leaf = line.trim().substringAfterLast('/').substringAfterLast('\\')
             leaf.substringAfterLast('.', "").lowercase() in mediaExtensions && !matches(leaf)
@@ -347,13 +348,17 @@ internal fun sameFileResumeLabels(
         LastStreamStore.episodeContainerFor(row) == null || !saved.sameFile(row)) return null
     val group = groups.singleOrNull { LastStreamStore.installationKey(it, profile) == saved.installation } ?: return null
     if (row !in group.streams) return null
-    // Without a file digest the release digest covers the URL, not a separately supplied name.
-    if (saved.fileKey == null && (link.pathSegments.lastOrNull() != name || !saved.matches(row) ||
-        row.bingeGroup != saved.source.bingeGroup || row.title != saved.source.title ||
-        row.description != saved.source.description || row.quality != saved.source.quality))
-        return null
-    return EpisodeLabelCheck(detail, episode, witnessRows = setOf(row), priorSeason = episode.season,
-        presentedFile = name, countedRow = row.takeUnless { episodeLabelAgrees(name, episode.season, episode.episode) })
+    // The release digest binds the delivery, but only a file digest or a named
+    // delivery can also vouch for a separately supplied spelling of the file.
+    if (saved.fileKey == null && !saved.repeatsEpisodeText(row)) return null
+    val leaf = link.pathSegments.last()
+    val bound = saved.fileKey != null || leaf == name
+    if (!bound && leaf.substringAfterLast('.', "").lowercase() in mediaExtensions) return null
+    val agrees = episodeLabelAgrees(name, episode.season, episode.episode)
+    val own = agrees && (bound || saved.copyName != null)
+    return EpisodeLabelCheck(detail, episode, watched = if (own) WatchedRelease.presentedTitle(name) else null,
+        witnessRows = setOf(row), priorSeason = episode.season, presentedFile = name,
+        countedRow = row.takeIf { bound && !agrees }, watchedListing = row.takeIf { own })
 }
 
 /** A refreshed member is still the saved file. Its new labels and resolved link

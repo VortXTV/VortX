@@ -2747,6 +2747,8 @@ internal class WatchedRelease private constructor(
             return count
         }
 
+        internal fun presentedTitle(member: String) = member.withoutMemberCredit()?.let(::seriesPrefix)
+
         private fun seriesPrefix(member: String): String? {
             val name = member.substringAfterLast('/').substringAfterLast('\\').numberedLabel()
             val marker = episodeMarker.find(name) ?: return name.absoluteAnimeFile()
@@ -3764,6 +3766,8 @@ internal class WatchedRelease private constructor(
             internal val presentedDirectRow get() = if (presentedFile == null) null else
                 witnessRows?.singleOrNull()?.takeIf { it.filename == presentedFile && it.url != null &&
                     !it.isTorrent && !it.isUsenet && !it.isMediaServer && !it.communityJsTransport && it.vortxProvider == null }
+            internal fun repeats(label: String) = presentedFile != null && watchedListing != null &&
+                (label == watchedListing.title || label == watchedListing.description || label == watchedListing.quality)
             internal fun presentedFileFor(label: String) = presentedFile?.takeUnless {
                 SourceTitleMatch.normalized(label) == series
             }

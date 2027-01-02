@@ -1176,6 +1176,55 @@ class ContinueWatchingLabelTest {
         assertNull(choose(french, strict = true))
     }
 
+    @Test fun aSavedSpellingBelongsOnlyToItsOwnEpisodeAndDelivery() {
+        for ((name, heading, file) in listOf(
+            Triple("The Office", "The Office (US) S01 1080p BluRay x265-GRP", "S01E05.mkv"),
+            Triple("Attack on Titan", "Shingeki no Kyojin S01", "S01E05.mkv"),
+            Triple("Law & Order: Special Victims Unit", "Law and Order SVU S01", "S01E05.mkv"),
+            Triple("The Office", "The Office US S01", "The.Office.US.S01E05.mkv"),
+            Triple("Daredevil", "Marvels Daredevil S01", "Marvels.Daredevil.S01E05.mkv"),
+            Triple("Andor", "Star Wars Andor S01", "Star.Wars.Andor.S01E05.mkv"),
+            Triple("Demon Slayer", "Kimetsu no Yaiba S01", "[GRP] Kimetsu no Yaiba - 05 [1080p].mkv"),
+        )) {
+            val detail = show(name).copy(videos = (1..6).map { Episode("tt0001:1:$it", "Episode $it", 1, it) })
+            val slot = "https://media.invalid/d/" + "a".repeat(40) + "/1"
+            for (address in listOf(link(file).replace("https://media.invalid", "http://192.168.1.20:3000"),
+                link(file).replace("media.invalid", "media.invalid:8443"), slot)) {
+                fun listing(seeds: Int): StreamSource {
+                    val label = "$heading\n$file\n👤 $seeds 💾 680 MB"
+                    return row(file).copy(id = "$address#1080p$label", url = address, description = label,
+                        nativePlaybackToken = "issued-$seeds", videoSize = 712_048_432L)
+                }
+                val saved = remembered(detail, listing(12))
+                for (seeds in listOf(12, 15)) {
+                    val fresh = listing(seeds)
+                    val groups = listOf(group(fresh))
+                    val message = "$file / $heading / $address / $seeds"
+                    assertSame(message, fresh, currentRememberedSource(groups, saved, profile))
+                    if (saved.fileKey == null) {
+                        if (seeds != 12) assertEquals(message, address != slot, saved.copy(copyName = null).sameFile(fresh))
+                        for (wrong in listOf(null, "unknown.mkv", "Other.S01E05.mkv", "S01E05-NewTeam.mkv"))
+                            assertFalse(message, saved.sameFile(fresh.copy(filename = wrong)))
+                    }
+                    val check = if (saved.episodeMember != null)
+                        resumeLabels(detail, previous, saved, fresh, groups, profile)
+                    else sameFileResumeLabels(detail, previous, saved, fresh, groups, profile)
+                    assertNotNull(message, check)
+                    assertSame(message, fresh, continueWatchingSources(fresh, null, emptyList(), 1080, previous,
+                        requireRemembered = true, episodeCheck = check).singleOrNull())
+                    val start = ContinueWatchingStart(previous, 120_000, check!!.forSource(fresh))
+                    val actual = Playable(address, fresh.title, watchPartyVideoId = previous.id)
+                    fun accepts(play: Playable) = start.acceptsPlayback(play, detail.id, profile, 1080)
+                    assertTrue(message, accepts(actual))
+                    for (bad in listOf("", "Another Show S01E05", "Trailer S01E05", "S01E06", "unknown.mkv"))
+                        assertFalse("$message / $bad", accepts(actual.copy(title = bad)))
+                    assertFalse(message, accepts(actual.copy(url = link("unknown.mkv"))))
+                    assertFalse(message, accepts(actual.copy(transportUrl = link("Other.S01E05.mkv"))))
+                }
+            }
+        }
+    }
+
     @Test fun aSavedDirectEpisodeCannotChangeItsMemberAfterTheListingWasAccepted() {
         val detail = show("Fargo", "2014")
         for (numbered in listOf(true, false)) {

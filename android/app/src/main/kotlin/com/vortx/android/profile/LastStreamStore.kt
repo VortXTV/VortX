@@ -459,6 +459,25 @@ internal class LastStreamStore(
             movieMember != null && movieAddress != null && row.addon == source.addon && movieSizeAgrees(row) &&
                 movieMember == movieKeyFor(row.copy(bingeGroup = source.bingeGroup), duplicateBadge = true)
 
+        internal fun repeatsEpisodeText(row: StreamSource) =
+            row.title == source.title && row.quality == source.quality && row.bingeGroup == source.bingeGroup &&
+                row.description?.withSavedCount(source.description) == source.description
+
+        // Short pack members can lack a file key. EngineState appends the description
+        // to the row ID. Rebuild only that suffix and verify the original release digest.
+        private fun matchesSeederChange(row: StreamSource): Boolean {
+            val text = row.description ?: return false
+            val before = source.description ?: return false
+            if (mediaType != MediaType.SERIES || installation == null || videoKey == null || debridService != null ||
+                row.sourceInstallation == null || row.nativePlaybackToken.isNullOrBlank() || row.filename.isNullOrBlank() ||
+                row.liveEvidence || row.isUsenet || row.fileIdx != null || row.fileMustInclude != null ||
+                row.communityJsTransport || row.requestHeaders.isNotEmpty() || row.videoSize != source.videoSize ||
+                text == before || !row.id.endsWith(text) || !repeatsEpisodeText(row)) return false
+            val leaf = row.url?.toHttpUrlOrNull()?.pathSegments?.lastOrNull() ?: return false
+            if (leaf != row.filename && (copyName == null || leaf.movieExtension() != null)) return false
+            return matches(row.copy(id = row.id.removeSuffix(text) + before))
+        }
+
         fun sameFile(row: StreamSource): Boolean {
             // An uncached feature needs the current, explicit card admission even
             // when fileKey can independently reproduce every technical field.
@@ -476,7 +495,10 @@ internal class LastStreamStore(
             }
             // A missing badge can fall back only after checking the complete publication
             // for conflicting copies, including Usenet rows with no direct file key.
-            if (fileKey == null) return matches(row) && (episodeMember == null ||
+            if (fileKey == null && mediaType == MediaType.SERIES && episodeMember == null && copyName != null &&
+                (copyName != digest(row.filename) || source.videoSize != row.videoSize || source.bingeGroup != row.bingeGroup))
+                return false
+            if (fileKey == null) return (matches(row) || matchesSeederChange(row)) && (episodeMember == null ||
                 (!StreamRanking.hasCachedBadge(source) || StreamRanking.hasCachedBadge(row)) && samePresentedMember(row)) &&
                 (movieMember == null || sameMovieMember(row))
             val video = videoKey ?: return false
@@ -638,6 +660,10 @@ internal class LastStreamStore(
             ref == null && !playable.isTorrent && !playable.communityJsTransport && playable.headers.isEmpty() &&
             (playable.url == source.url || source.isUsenet)) saved.movieKeyFor(source) else null
         val nextCount = member?.let { saved.countKey(source) }
+        // An opaque delivery cannot attest to a separate filename. Retain only
+        // the same name digest used by presented members, never the address.
+        val directName = mediaType == MediaType.SERIES && installation != null && presented != null &&
+            saved.fileKey == null && !source.isTorrent && !source.liveEvidence && !source.filename.isNullOrBlank()
         write(saved.copy(episodeMember = member, movieMember = movie, torrentMember = torrent ?: indexed,
             nextCount = nextCount,
             countMember = nextCount?.let { countMemberFor(source) },
@@ -645,7 +671,7 @@ internal class LastStreamStore(
             countTeam = member?.let { WatchedRelease.endingTeam(source.filename) }?.let { digest(it) },
             copyFamily = if (movie != null || member != null) copyFamilyFor(source) else null,
             cardFormat = if (movie != null || member != null) cardFormatFor(source) else null,
-            copyName = if ((movie != null || member != null) && !source.isUsenet) digest(source.filename) else null,
+            copyName = if ((movie != null || member != null || directName) && !source.isUsenet) digest(source.filename) else null,
             episodeContainer = member?.let { episodeContainerFor(source) },
             movieAddress = movie?.let { movieAddressFor(source) },
             movieContainer = movie?.let { source.filename?.movieExtension()
