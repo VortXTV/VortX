@@ -1358,6 +1358,8 @@ struct TVPlayerView: View {
     @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
     @State private var episodeStart = EpisodeStartPosition()
     @State private var completedEpisodeLoad: PlayerLoadToken?
+    // Skip Credits can finish the history entry while the same file is still playing.
+    @State private var endedEpisodeLoad: PlayerLoadToken?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -3792,6 +3794,7 @@ struct TVPlayerView: View {
                     // Same floor as saveProgress: a remux replay that restarted at 0 (suppressed resume) must
                     // not regress the ENGINE library's resume point either, until playback passes it.
                     if engineOwnsDisplayedVideo, curSourceStream?.mediaServerResumeID == nil,
+                       admittedProgressPosition(d, owner: event.loadToken) != nil,
                        suppressedResumeFloor == nil || d >= (suppressedResumeFloor ?? 0) {
                         core.reportProgress(timeSeconds: d, durationSeconds: historyDuration,
                                             target: playbackMutationTarget)   // engine progress
@@ -4090,6 +4093,7 @@ struct TVPlayerView: View {
             }
             if let loadToken, !(data is SeekEOFRecoveryExhaustion), takeClosingEpisode(loadToken: loadToken) != nil {
                 completedEpisodeLoad = loadToken
+                endedEpisodeLoad = loadToken
                 if !autoAdvanceDecision() {
                     (coordinator.player as? MPVMetalViewController)?.disarmBingePrefetch(owner: loadToken, reason: "short-tail")
                     if !stillWatching && !loadFailed && !leftPlayback { presentUnavailableEpisodeInventory() }
@@ -4150,6 +4154,7 @@ struct TVPlayerView: View {
             if !completionOnly, handleLiveStreamEOF() { break }
             if isEpisodePlaybackContext, let loadToken, loadToken == committedLoadToken {
                 completedEpisodeLoad = loadToken
+                endedEpisodeLoad = loadToken
             }
             guard let historyDuration = automaticHistoryDuration(owner: loadToken) else {
                 if armsTerminalDeadline { armTerminalAdvanceDeadline(reason: "EOF while next target resolving") }
@@ -11751,6 +11756,7 @@ struct TVPlayerView: View {
            (coordinator.player as? MPVMetalViewController)?.hasOpenFile != false,
            intent.leavesEnd(duration: duration, position: currentTime) {
             completedEpisodeLoad = nil
+            endedEpisodeLoad = nil
         }
         if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
@@ -13294,6 +13300,7 @@ struct TVPlayerView: View {
         pendingAdvance?.url = replacementURL
         if replayingEpisode {
             completedEpisodeLoad = nil
+            endedEpisodeLoad = nil
             playbackSessionID = UUID().uuidString
             markedWatched = false
             suppressedResumeFloor = nil
@@ -17142,7 +17149,7 @@ struct TVPlayerView: View {
             resumeDeadLinkSearch()   // the pick had stopped it
         }
         episodeStart.restore(id, resume: true)
-        if completedEpisodeLoad == owner {
+        if completedEpisodeLoad == owner, endedEpisodeLoad == owner {
             retryLoad(replayingEpisode: true)
         }
         return true
@@ -19746,7 +19753,8 @@ struct TVPlayerView: View {
         holdIssuedSeek(at: scrubTarget)   // stale pre-seek ticks must not clobber this commit
         // A paused mpv scrub can report a single late landing. Leave the previous save
         // intact until the owned callback can commit that actual position, even on rewind.
-        if holdsSeekProgress(coordinator.player?.activeLoadToken) {
+        let owner = coordinator.player?.activeLoadToken
+        if holdsSeekProgress(owner) || (owner != nil && completedEpisodeLoad == owner && markedWatched) {
             flashControls()
             return
         }

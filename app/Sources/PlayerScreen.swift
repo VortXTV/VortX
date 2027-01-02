@@ -3377,6 +3377,8 @@ struct PlayerScreen: View {
     @State private var episodeViewerRetry: EpisodeSourceReceipt.ViewerRetry?
     @State private var episodeStart = EpisodeStartPosition()
     @State private var completedEpisodeLoad: PlayerLoadToken?
+    // Skip Credits can finish the history entry while the same file is still playing.
+    @State private var endedEpisodeLoad: PlayerLoadToken?
     @Environment(\.chooseEpisodeSources) private var chooseEpisodeSources
     @Environment(\.choosePlayerTitle) private var choosePlayerTitle
     @Environment(\.offerPostPlay) private var offerPostPlay
@@ -6581,6 +6583,7 @@ struct PlayerScreen: View {
             if let loadToken, !(data is SeekEOFRecoveryExhaustion),
                let nextID = takeClosingEpisode(loadToken: loadToken) {
                 completedEpisodeLoad = loadToken
+                endedEpisodeLoad = loadToken
                 keepsBingePrefetch = advanceToAiredEpisode(nextID)
                 return
             }
@@ -6630,6 +6633,7 @@ struct PlayerScreen: View {
             // EOF completes a file. A short online file with unconfirmed runtime cannot complete its title.
             if isEpisodePlaybackContext, let loadToken, loadToken == committedLoadToken {
                 completedEpisodeLoad = loadToken
+                endedEpisodeLoad = loadToken
             }
             guard let historyDuration = automaticHistoryDuration(owner: loadToken) else {
                 if !completionOnly {
@@ -8619,6 +8623,7 @@ struct PlayerScreen: View {
         pendingAdvance?.url = replacementURL
         if replayingEpisode {
             completedEpisodeLoad = nil
+            endedEpisodeLoad = nil
             playbackSessionID = UUID().uuidString
             markedWatched = false
             suppressedResumeFloor = nil
@@ -9671,6 +9676,7 @@ struct PlayerScreen: View {
            (coordinator.player as? MPVMetalViewController)?.hasOpenFile != false,
            intent.leavesEnd(duration: duration, position: currentTime) {
             completedEpisodeLoad = nil
+            endedEpisodeLoad = nil
         }
         if trackerResume != nil { trackerAttempt.cancel() }
         watchedDwell.reset()
@@ -13637,7 +13643,7 @@ struct PlayerScreen: View {
             resumeDeadLinkSearch()   // the pick had stopped it
         }
         episodeStart.restore(id, resume: true)
-        if completedEpisodeLoad == owner {
+        if completedEpisodeLoad == owner, endedEpisodeLoad == owner {
             retryLoad(replayingEpisode: true)
         }
         return true
@@ -20920,6 +20926,7 @@ struct PlayerScreen: View {
         #endif
         let owner = coordinator.player?.activeLoadToken
         if holdsSeekProgress(owner) { return }
+        if let owner, completedEpisodeLoad == owner, markedWatched { return }
         guard assetSanityAttempt.isAccepted(owner: owner),
               let historyDuration = automaticHistoryDuration(owner: owner) else { return }
         guard !hasUncommittedIssuedMedia, !persistenceBlockedForExit else { return }

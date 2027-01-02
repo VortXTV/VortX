@@ -153,6 +153,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     var hasUncommittedIssuedMedia = false, showOptions = false, panel: Int?
     var committedLoadToken: PlayerLoadToken? { coordinator.player?.activeLoadToken }
     var nextSourceJoin: Join?, failedEpisodeResolutionTarget: String?, failedEpisodeResolutionID: String?, incomingEpisodeChoice: Int?, episodeViewerRetry: Int?
+    var endedEpisodeLoad: PlayerLoadToken?
     var episodeStart = Starts(), completedEpisodeLoad: PlayerLoadToken?, episodeResolveGeneration: Int?, currentSkip: Range<Double>?, duration = 2400.0
     var assetSanityAttempt = Sanity(), assetSanityRequestedResume = 0.0, assetSanityDeferredStartToken: PlayerLoadToken?
     var canReplaceRejectedAsset: Bool { copies.contains { !exhaustedURLs.contains(URL(string: $0)!) && $0 != curURL?.absoluteString } }
@@ -241,6 +242,9 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
         return token
     }
     func timeout() { fatalError("overridden") }; func noteLeft(_ left: CoreStream?) { fatalError("overridden") }
+    func rearmAVStallWatchdogItemGenerationIfOwned(by token: PlayerLoadToken) {
+        precondition(coordinator.player is MPVMetalViewController && token == coordinator.player?.activeLoadToken)
+    }
     func firstFrame() {
         (coordinator.player as? MPVMetalViewController)?.parked = nil; bufferGraceUsed = 0
         hasStartedPlaying = true; directSourceRefresh.started(); deadLinkSearch = nil; pendingAudioReapply = nil; firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime
@@ -361,6 +365,16 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             veto.afterRanking = { veto.nextVideo.refused.insert(URL(string: b)!) }
             _ = veto.awaitCopy(); await settle(veto)
             check(veto.opened.isEmpty && veto.loadFailed, "a rejected copy never opens")
+        }
+        for ended in [false, true] {
+            let p = playing()
+            p.pendingAdvance = Pending()
+            p.switchingEpisode = true
+            p.completedEpisodeLoad = p.committedLoadToken
+            p.endedEpisodeLoad = ended ? p.committedLoadToken : nil
+            let before = p.openedAt.count
+            check(p.keepMountedEpisode("running") && p.pendingAdvance == nil, "choosing this episode cancels Next")
+            check(p.openedAt.count - before == (ended ? 1 : 0), "only a real EOF reloads the file, ended=\(ended)")
         }
         for paused in [true, false] {
             let p = playing()

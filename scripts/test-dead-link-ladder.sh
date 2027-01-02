@@ -77,10 +77,10 @@ for host in TV Touch; do
         echo '        if let mpv = coordinator.player as? MPVMetalViewController, mpv.parked != nil, mpv.parked == mpv.activeLoadToken { return }'
         sed -n '/^                \/\/ It was stopped for the search/,/^                noteWatchedFile()$/p' "$source"
         echo '        if !hasStartedPlaying {'
-        sed -n '/^                    hasStartedPlaying = true$/,/^                    if isReplacingDeadLink, pendingLibmpvResumeSeek != nil/p' "$source"
-        echo '            firstFrame()'
         echo '            guard let owner = coordinator.player?.activeLoadToken else { return }'
         echo '            let event = (loadToken: owner, seconds: currentTime)'
+        sed -n '/^                    hasStartedPlaying = true$/,/^                    if isReplacingDeadLink, pendingLibmpvResumeSeek != nil/p' "$source"
+        echo '            firstFrame()'
         echo '            let d = event.seconds'
         sed -n '/^                    if let t = pendingLibmpvResumeSeek {$/,/^                    }$/p' "$source"
         echo '        }'

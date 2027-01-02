@@ -195,9 +195,21 @@ private enum BingeHandoffWiringTests {
             expect(stay.contains("!hasUncommittedIssuedMedia, !loadFailed")
                    && stay.contains("owner == committedLoadToken")
                    && precedes(stay, "invalidateEpisodeResolution()", "pendingAdvance = nil")
-                   && stay.contains("if completedEpisodeLoad == owner")
+                   && stay.contains("if completedEpisodeLoad == owner, endedEpisodeLoad == owner")
                    && stay.contains("retryLoad(replayingEpisode: true)"),
                    "\(name) keeps a live pick, cancels an unissued change and reloads a finished episode")
+            if name == "tvOS" {
+                let tick = region(view, from: "// Attribution gate (binge-desync fix): this ~20s", to: "// ~60s in")
+                expect(precedes(tick, "admittedProgressPosition(d, owner: event.loadToken) != nil", "core.reportProgress("),
+                       "periodic saves cannot undo Skip Credits while Next is still loading")
+                let scrub = region(view, from: "private func commitScrub()", to: "private func commitScrubIfNeeded()")
+                expect(precedes(scrub, "completedEpisodeLoad == owner && markedWatched", "core.reportProgress("),
+                       "a scrub at the end cannot undo a completed episode")
+            } else {
+                let seek = region(view, from: "private func reportSeek(", to: "lastReported = target")
+                expect(precedes(seek, "completedEpisodeLoad == owner, markedWatched", "onSeek(target"),
+                       "a seek at the end cannot undo a completed episode")
+            }
             let reload = region(view, from: "private func retryLoad(", to: "startLoadTimeout()")
             expect(reload.contains("replayingEpisode ? 0 :")
                    && precedes(reload, "pendingAdvance?.url = replacementURL", "playbackSessionID = UUID().uuidString"),
