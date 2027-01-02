@@ -248,8 +248,8 @@ internal class SavedScrubFrames(
                 return
             }
             val entries = directory.listFiles() ?: return
-            var bytes = 0L
-            val files = entries.filter { it.extension == "frame" }.onEach { bytes += it.length() }
+            val files = entries.filter { it.extension == "frame" }
+            var bytes = files.sumOf { it.length() }
             var count = files.size
             if (count >= MAX_FILES || bytes >= MAX_BYTES) {
                 for ((file, _) in files.map { it to it.lastModified() }.sortedBy { it.second }) {

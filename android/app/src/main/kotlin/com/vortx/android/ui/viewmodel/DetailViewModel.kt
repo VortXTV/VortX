@@ -5122,9 +5122,11 @@ class DetailViewModel(
                 peerGrant = open::peerGrant, accountCurrent = playAdmission, plan = ::torrentRoutePlan,
             )
             fun permitsPick(row: StreamSource) = selection != null || pick.route(row) != null
-            fun refused(candidate: StreamSource) = if (recovered == null)
-                !permitsPick(candidate) || selection?.accepts(candidate) == false
-                else recovered?.none { it === candidate } != false || freshCandidates().none { it === candidate }
+            fun refused(candidate: StreamSource): Boolean {
+                val snapshot = recovered
+                return if (snapshot == null) !permitsPick(candidate) || selection?.accepts(candidate) == false
+                else snapshot.none { it === candidate } || freshCandidates().none { it === candidate }
+            }
             val liveDirect = open.takeIf {
                 (automatic || advance) && !prefs.isKids && selection?.proof?.stableDirectGroup == true &&
                     selection.proof.source.sourceInstallation != null && selection.canCheckComplete
