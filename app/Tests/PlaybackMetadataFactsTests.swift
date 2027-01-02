@@ -14,6 +14,21 @@ final class PlaybackMetadataFactsTests: XCTestCase {
         XCTAssertTrue(PlaybackMetadataFacts(dynamicRange: .unknown).pills.isEmpty)
         XCTAssertEqual(PlaybackMetadataFacts(dynamicRange: .pq).pills.first?.text, "HDR")
     }
+    func testSupplementalDolbyVisionNeedsBothMountAndDisplay() {
+        typealias Range = PlaybackMetadataFacts.DynamicRange
+        func label(_ observed: Range, _ mounted: Range, _ capable: Bool) -> String? {
+            let range = PlaybackMetadataFacts.avRange(observed: observed, mounted: mounted,
+                                                      supportsDolbyVision: capable)
+            return PlaybackMetadataFacts(dynamicRange: range).pills.first?.text
+        }
+        XCTAssertEqual(label(.pq, .dolbyVision, true), "Dolby Vision")
+        XCTAssertEqual(label(.hlg, .dolbyVision, true), "Dolby Vision")
+        XCTAssertEqual(label(.pq, .pq, true), "HDR") // HDR-only remux or fallback.
+        XCTAssertEqual(label(.pq, .unknown, true), "HDR")
+        XCTAssertEqual(label(.pq, .dolbyVision, false), "HDR")
+        XCTAssertEqual(label(.hlg, .dolbyVision, false), "HLG")
+        XCTAssertNil(label(.unknown, .dolbyVision, true))
+    }
     func testSelectedAudioLanguageCodecAndCountAreOneHonestPill() {
         let facts = PlaybackMetadataFacts(audioSelected: true, audioLanguage: "en",
             audioCodec: "ec-3", audioChannels: 6)

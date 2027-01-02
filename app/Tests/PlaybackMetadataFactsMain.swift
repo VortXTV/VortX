@@ -8,6 +8,7 @@ import Darwin
         let names = [
             "testWideCinemaUsesEncodedWidthAndNeverFilename",
             "testOnlyObservedTransferProducesHDRPill",
+            "testSupplementalDolbyVisionNeedsBothMountAndDisplay",
             "testSelectedAudioLanguageCodecAndCountAreOneHonestPill",
             "testUnknownAudioStaysNeutralWithoutInventedLanguageOrLayout",
             "testFreshPhysicalLoadHasNoPriorFacts",

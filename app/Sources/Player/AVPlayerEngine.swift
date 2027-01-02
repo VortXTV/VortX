@@ -5443,7 +5443,15 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     return PlaybackMetadataFacts.DynamicRange.unknown.rawValue
                 })
                 if ranges.count == 1, let observed = ranges.first {
-                    range = PlaybackMetadataFacts.DynamicRange(rawValue: observed) ?? .unknown
+                    let base = PlaybackMetadataFacts.DynamicRange(rawValue: observed) ?? .unknown
+                    #if os(tvOS) || os(iOS)
+                    // HDR eligibility alone does not distinguish DV from HDR10-only displays.
+                    let supportsDV = range == .dolbyVision && AVPlayer.availableHDRModes.contains(.dolbyVision)
+                    #else
+                    let supportsDV = range == .dolbyVision && DVDisplaySupport.isCapable
+                    #endif
+                    range = PlaybackMetadataFacts.avRange(observed: base, mounted: range,
+                                                         supportsDolbyVision: supportsDV)
                 } else if !formats.isEmpty {
                     range = .unknown // Mixed format descriptions are not proof of a currently selected range.
                 }
