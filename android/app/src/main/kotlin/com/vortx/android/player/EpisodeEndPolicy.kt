@@ -138,7 +138,7 @@ internal fun PlayerState.lastPlayingFrame(previous: PlayerState?, failed: Boolea
 /** A failed source can offer a deliberate Next near the end. Never use this to confirm progress or autoplay. */
 internal fun PlayerState.canOfferRecoveryNext(playable: Playable, stalled: Boolean, admittedPositionMs: Long): Boolean {
     if ((!hasEnded && !hasError && !stalled) || engineFallbackReason != null ||
-        playable.isLive || playable.isTrailer || playable.privateSession != null || durationMs <= 0 ||
+        playable.isLive || playable.isTrailer || playable.privateSession != null || durationEstimated || durationMs <= 0 ||
         isJunkPlayerDuration(durationMs, playable) ||
         (startupEvidence != PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME &&
             startupEvidence != PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)) return false

@@ -20,6 +20,46 @@ import org.junit.Test
 
 class MpvRuntimeSafetyTest {
     @Test
+    fun decoderClearingTheDurationDoesNotDiscardTheLoadedOrMeasuredLength() {
+        val evidence = MpvDurationEvidence()
+        val state = PlayerState(durationMs = 1_860_000L)
+        val held = evidence.publishDuration(state, 0L, 0L, 0L)
+        assertEquals(state.durationMs, held.durationMs)
+        assertFalse(held.durationEstimated)
+        assertEquals(1_866_000L, evidence.publishDuration(held, 0L, 0L, 1_866_000L).durationMs)
+    }
+
+    @Test
+    fun anEarlyReadAheadClockCannotBecomeAHeaderAfterAResumeToACutFile() {
+        val evidence = MpvDurationEvidence()
+        evidence.loadedDuration(29_953L)
+        evidence.observe(619_647L, 600_000L)
+        val sample = evidence.publishDuration(PlayerState(positionMs = 619_500L), 619_647L, 700_000L, 0L)
+        assertTrue(sample.durationEstimated)
+        assertEquals(700_000L, sample.durationMs)
+        assertNull(evidence.confirmEnd(619_500L, readToEnd = false))
+    }
+
+    @Test
+    fun overrunCanSampleTheLastPacketWithoutAdmittingAnEstimatedEnd() {
+        val evidence = MpvDurationEvidence().apply {
+            loadedDuration(29_953L)
+            observe(699_988L, 696_083L)
+        }
+        val state = PlayerState(positionMs = 696_083L, durationMs = 700_000L, durationEstimated = true,
+            startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        assertEquals(699_638L, evidence.tailSeekMs(state, 700_000L) { true })
+        assertNull(evidence.tailSeekMs(state, 700_000L) { false })
+        assertNull(evidence.tailSeekMs(state, 686_000L) { true })
+        assertNull(evidence.tailSeekMs(state.copy(durationEstimated = false), 700_000L) { true })
+        assertNull(evidence.tailSeekMs(state.copy(positionMs = 620_000L), 700_000L) { true })
+        assertNull(evidence.tailSeekMs(state.copy(positionMs = 699_850L), 700_000L) { true })
+        assertNull(evidence.confirmEnd(699_638L, readToEnd = false))
+        assertFalse(state.copy(seekPending = true, seekTargetMs = 700_000L)
+            .canPublishMpvEnd(Playable("https://fixture.invalid/episode.mkv", "Episode")))
+    }
+
+    @Test
     fun movingOrLateDurationCannotRetireRecoveryOrPublishADroppedEpisodeAsFinished() {
         val show = Playable("https://fixture.invalid/show.mkv", "Show")
         val cut = PlayerState(positionMs = 314_000L, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
@@ -46,14 +86,51 @@ class MpvRuntimeSafetyTest {
     }
 
     @Test
-    fun aGrowingLengthNeedsTheCompleteFileAndNinetyPercentOfAnyKnownRuntime() {
+    fun measuredInputCanFinishAnEpisodeShorterThanTheCatalogueButAGrowingLengthCannot() {
+        val source = Playable("https://fixture.invalid/episode.mkv", "Episode", expectedDurationMs = 3_600_000L)
         val evidence = MpvDurationEvidence()
+        evidence.noDeclaredLength()
+        val opening = evidence.publishDuration(PlayerState(), 0L, source.expectedDurationMs, 0L)
+        assertTrue(opening.durationEstimated)
+        assertEquals(source.expectedDurationMs, opening.durationMs)
         evidence.observe(20_000L, 10_000L)
-        evidence.observe(630_000L, 629_999L)
-        assertNull(evidence.confirmEnd(629_999L, readToEnd = true, expectedMs = 700_000L))
-        assertNull(evidence.confirmEnd(630_000L, readToEnd = true, expectedMs = 700_001L))
-        assertNull(evidence.confirmEnd(630_000L, readToEnd = false, expectedMs = 700_000L))
-        assertEquals(630_000L, evidence.confirmEnd(630_000L, readToEnd = true, expectedMs = 700_000L))
+        evidence.observe(2_580_000L, 2_579_800L)
+        val current = PlayerState(positionMs = 2_579_800L, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        val estimate = evidence.publishDuration(current, 2_580_000L, source.expectedDurationMs, 0L)
+        assertTrue(estimate.durationEstimated)
+        assertEquals(source.expectedDurationMs, estimate.durationMs)
+        assertFalse(estimate.canPublishMpvEnd(source))
+        assertFalse(estimate.copy(positionMs = estimate.durationMs, seekPending = true,
+            seekTargetMs = estimate.durationMs).canPublishMpvEnd(source))
+        assertNull(evidence.confirmEnd(current.positionMs, readToEnd = false))
+        assertNull(evidence.confirmEnd(1_290_000L, readToEnd = true))
+        val complete = requireNotNull(evidence.confirmEnd(current.positionMs, readToEnd = true))
+        val finished = evidence.publishDuration(estimate, complete, source.expectedDurationMs, 0L)
+        assertFalse(finished.durationEstimated)
+        assertEquals(2_580_000L, finished.durationMs)
+        assertTrue(finished.reachedMpvEnd(source))
+    }
+
+    @Test fun aSecondClockDoesNotProveTheFileWasCompleteWithoutItsBytes() {
+        val check = MpvEndCheck(700_000L, 0L).also { it.seekRevision = 6L }
+        val end = PlayerState(seekLoad = 5, seekRevision = 6, seekLandingMs = check.resumeMs,
+            positionMs = 700_000L, durationMs = 977_000L, durationEstimated = true)
+        val input = MpvDurationEvidence()
+        fun accepted() = check.confirms(end, 977_000L, input.missingTail, input.readAllBytes)
+        input.opened(null)
+        assertFalse(accepted())
+        assertTrue(check.confirms(end, 760_000L, input.missingTail, input.readAllBytes))
+        input.opened(100_000L)
+        input.readTo(45_000L)
+        assertFalse(accepted())
+        assertFalse(check.confirms(end, 700_000L, input.missingTail, input.readAllBytes))
+        input.readTo(99_995L)
+        assertFalse(accepted())
+        input.readTo(100_000L)
+        assertTrue(accepted())
+        assertFalse(check.confirms(end.copy(seekRevision = 7), 977_000L, false, true))
+        assertFalse(check.confirms(end.copy(seekLandingMs = end.positionMs), 977_000L, false, true))
+        assertFalse(check.confirms(end.copy(durationEstimated = false), 977_000L, false, true))
     }
 
     @Test

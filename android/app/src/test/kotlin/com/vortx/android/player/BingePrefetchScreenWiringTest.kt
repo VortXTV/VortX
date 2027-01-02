@@ -81,8 +81,8 @@ class BingePrefetchScreenWiringTest {
         assertTrue(exo.contains("durationMs = current.observedDurationMs(player.duration)"))
         assertTrue(exo.contains("_state.value = freshPlayerStateForLoad()"))
         val onDuration = mpv.substringAfter("PROP_DURATION ->").substringBefore("PROP_DEMUXER_CACHE_TIME ->")
-        assertTrue(onDuration.contains("it.observedDurationMs(sample)"))
-        assertTrue(onDuration.contains("durationMs = maxOf(length, endCheck?.statedMs ?: 0L)"))
+        assertTrue(onDuration.contains("durationEvidence.publishDuration(it, sample,"))
+        assertTrue(onDuration.contains("endCheck?.statedMs ?: 0L"))
         assertTrue(mpv.contains("if (newFile) freshPlayerStateForLoad()"))
     }
 
@@ -147,7 +147,7 @@ class BingePrefetchScreenWiringTest {
         val tick = compact.substringAfter("// Periodic progress writeback while playing").substringBefore("progressTimeline.local(")
         assertTrue("a pending or ended sample must not drive history or the next warm", tick.contains(
             "if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && " +
-                "!s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs))"))
+                "!s.hasEnded && s.canReportLocalProgress(currentPlayable))"))
         assertTrue("the current timeline must also suppress pending audio or picture scrobbles", compact.contains(
             "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer, " +
                 "awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)"))

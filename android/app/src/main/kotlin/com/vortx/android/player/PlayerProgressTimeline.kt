@@ -122,7 +122,7 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
         if (passive && viewerTarget == null) {
             if (!state.hasPlaybackReceipt() || state.durationMs <= 0L) return
             if (state.positionMs >= targetMs || opening == Opening.ENGINE &&
-                (targetMs >= state.durationMs - 10_000L || state.landedAt(targetMs))) retire()
+                (!state.durationEstimated && targetMs >= state.durationMs - 10_000L || state.landedAt(targetMs))) retire()
             else if (!followingOnly) abandonedRevision = state.seekRevision
             return
         }
@@ -148,7 +148,7 @@ internal class ManualEpisodeResume(private val targetMs: Long) {
         } else if (state.seekRevision != state.seekLoad) {
             if (state.positionMs >= targetMs || state.landedAt(targetMs)) retire()
             else abandonedRevision = state.seekRevision
-        } else if (targetMs >= state.durationMs - 10_000L || state.positionMs >= targetMs) {
+        } else if (!state.durationEstimated && targetMs >= state.durationMs - 10_000L || state.positionMs >= targetMs) {
             // The file is already over at this point, or normal playback has reached it.
             retire()
         } else if (!attempted) {
@@ -172,12 +172,17 @@ internal fun Playable.openingResumeProtection(): ManualEpisodeResume? =
 internal class ViewerEndSeek {
     private data class Request(
         val load: Long, val revision: Long, val duration: Long, val target: Long, val intent: Long, val playedMs: Long,
+        val estimated: Boolean,
     ) {
+        fun destination(state: PlayerState) = if (estimated && !state.durationEstimated)
+            target.coerceAtMost(state.durationMs) else target
+
         fun matches(state: PlayerState) =
-            state.seekLoad == load && state.seekRevision == revision && state.durationMs == duration &&
+            state.seekLoad == load && state.seekRevision == revision &&
+                (state.durationMs == duration || estimated && state.durationMs > 0L) &&
                 !state.hasError && state.engineFallbackReason == null &&
-                (if (state.seekPending) state.seekTargetMs == target
-                else state.seekLandingMs != null && (state.seekTargetMs == null || state.seekTargetMs == target))
+                (if (state.seekPending) state.seekTargetMs == destination(state)
+                else state.seekLandingMs != null && (state.seekTargetMs == null || state.seekTargetMs == destination(state)))
     }
     private var request: Request? = null
 
@@ -195,11 +200,11 @@ internal class ViewerEndSeek {
         val target = after.seekTargetMs ?: after.seekLandingMs
         request = if (fromViewer && before.durationMs > 0L &&
             before.seekLoad == after.seekLoad && after.seekRevision > before.seekRevision &&
-            after.durationMs == before.durationMs && (after.seekPending || after.seekLandingMs != null) &&
+            (after.durationMs == before.durationMs || before.durationEstimated) && (after.seekPending || after.seekLandingMs != null) &&
             target != null && target in 0L..after.durationMs &&
             !after.hasError && after.engineFallbackReason == null)
             Request(after.seekLoad, after.seekRevision, after.durationMs, target, intent.viewerIntentRevision,
-                chain?.playedMs ?: before.positionMs)
+                chain?.playedMs ?: before.positionMs, after.durationEstimated)
         else null
     }
 
@@ -214,7 +219,7 @@ internal class ViewerEndSeek {
 
     fun holdsProgress(state: PlayerState): Boolean {
         val issued = request ?: return false
-        return issued.target.isEndSeekTarget(issued.duration) && issued.matches(state)
+        return issued.destination(state).isEndSeekTarget(state.durationMs) && issued.matches(state)
     }
 
     // A run of forward presses has just one known viewing point, before the first press.
@@ -399,6 +404,7 @@ internal class PlayerProgressTimeline(
         if (mountedState != null) {
             val live = mountedState() ?: return
             if (!live.hasStartupReceipt() || live.seekPending || viewerEndSeek?.holdsProgress(live) == true ||
+                live.durationEstimated && !live.hasPlaybackReceipt() && !sameRebuffer(live) ||
                 live.positionMs != positionMs || live.durationMs != durationMs) return
         }
         // A cut can arrive after a legitimate tick has already crossed the watched threshold.
@@ -423,7 +429,7 @@ internal class PlayerProgressTimeline(
     }
 
     fun admitsEnd(state: PlayerState): Boolean {
-        if (!state.hasEnded) return false
+        if (!state.hasEnded || state.durationEstimated) return false
         val live = if (mountedState != null) mountedState() ?: return false else state
         if (!live.hasEnded || live.hasError || state.hasError || live.engineFallbackReason != null ||
             state.engineFallbackReason != null || live.durationMs != state.durationMs ||
@@ -443,7 +449,7 @@ internal class PlayerProgressTimeline(
         if (remoteProtected) return flushRemote()
         if (mountedState != null) {
             val live = mountedState() ?: return
-            if (live.seekPending || viewerEndSeek?.holdsProgress(live) == true) return
+            if (live.durationEstimated || live.seekPending || viewerEndSeek?.holdsProgress(live) == true) return
         }
         publish(PlayerProgressSnapshot(owner, positionMs, durationMs), confirmed = true)
     }
@@ -459,7 +465,7 @@ internal class PlayerProgressTimeline(
         if (confirmedLocal != null || state.isRejectedPlayerEnd(playable)) return
         val current = if (mountedState != null) mountedState() ?: return else state
         if (!current.hasStartupReceipt() || current.seekPending || current.isRejectedPlayerEnd(playable)) return
-        if (viewerExit && !wouldFinishStory(current.positionMs, current.durationMs) &&
+        if (viewerExit && !current.durationEstimated && !wouldFinishStory(current.positionMs, current.durationMs) &&
             (current.hasPlaybackReceipt() || sameRebuffer(current)))
             finish(current.positionMs, current.durationMs)
         else local(current.positionMs, current.durationMs)
@@ -482,7 +488,7 @@ internal class PlayerProgressTimeline(
     fun updateTracker() {
         if (closed || remoteProtected || remoteActive) return
         val state = mountedState?.invoke() ?: return
-        if (!state.hasPlaybackReceipt() || viewerEndSeek?.holdsProgress(state) == true) return
+        if (state.durationEstimated || !state.hasPlaybackReceipt() || viewerEndSeek?.holdsProgress(state) == true) return
         track(!state.isPaused, state.positionMs, state.durationMs)
     }
 

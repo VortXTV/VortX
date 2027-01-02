@@ -1619,10 +1619,11 @@ fun PlayerScreen(
     var runtimeMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
     var qualityMismatch by remember(playbackSessionKey) { mutableStateOf(false) }
     val knownAudioMismatch by admission.audioFailure
-    LaunchedEffect(playerState.durationMs, playbackSessionKey) {
+    LaunchedEffect(playerState.durationMs, playerState.durationEstimated, playbackSessionKey) {
         if (runtimeMismatch || currentPlayable.userForcedSource) return@LaunchedEffect
-        val fileMs = latestState.durationMs
-        if (fileMs <= 0L) return@LaunchedEffect
+        val sample = latestState
+        val fileMs = sample.durationMs
+        if (sample.durationEstimated || fileMs <= 0L) return@LaunchedEffect
         if (isJunkDuration(fileMs, currentPlayable)) runtimeMismatch = true
     }
     // Stop the condemned file immediately: pausing keeps it from playing (or EOF-ing) under the
@@ -1701,7 +1702,10 @@ fun PlayerScreen(
                 !currentPlayable.serverAccessEnded() && ServerSwitchHistory.admits(playbackSessionKey,
                     sourceSwitchState.sessionKey, engineHolder.get() === engine, engine.state.value.startupEvidence) },
             valid = { pos, dur -> !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
-                canReportPlayerProgress(currentPlayable, pos, dur) },
+                (canReportPlayerProgress(currentPlayable, pos, dur) || engine.state.value.let { live ->
+                    live.durationEstimated && live.positionMs == pos && live.durationMs == dur &&
+                        live.canReportLocalProgress(currentPlayable)
+                }) },
             emit = { currentOnProgress(it) },
             mountedState = {
                 if (playbackSessionKey.ownsPlaybackReceipt(sourceSwitchState.sessionKey, engineHolder.get() === engine))
@@ -3715,13 +3719,14 @@ fun PlayerScreen(
                 if (report) reportAt = SystemClock.elapsedRealtime() + PROGRESS_REPORT_MS
                 val s = engine.state.value
                 if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch &&
-                    !s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs)) {
+                    !s.hasEnded && s.canReportLocalProgress(currentPlayable)) {
                     if (currentPlayable.serverAccessEnded()) continue
                     if (s.seekPending) continue
                     if (report) progressTimeline.local(s.positionMs, s.durationMs, buffering = s.isBuffering)
                     // A resumed engine can report a position in the credits before its first frame.
                     // Don't spend both preparation attempts while this mount still lacks playback evidence.
                     if (!s.hasPlaybackReceipt()) continue
+                    if (s.durationEstimated) continue
                     // PLR-8: drive the host's next-episode preload with the live position/duration. The host
                     // decides (via its policy) when to warm; a movie / trailer / no-successor host no-ops.
                     // A LOCAL session never drives it: warming resolves through the host's detail ViewModel,
