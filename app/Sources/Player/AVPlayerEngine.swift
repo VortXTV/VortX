@@ -1205,9 +1205,13 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             terminalProof = .none
         }
         let playerSeconds = item?.currentTime().seconds ?? 0
-        let publishedAhead = playerSeconds.isFinite
-            ? max(0, mountedPlayerWindowBounds.producedEdge - playerSeconds)
-            : 0
+        let window = mountedPlayerWindowBounds
+        let publishedAhead = playerSeconds.isFinite ? max(0, window.producedEdge - playerSeconds) : 0
+        let finalizedWindowContainsPosition = terminalProof == .producerEnded
+            && remuxHLSServer?.isMountHealthy == true && !seekEndBoundary.isPending
+            && pendingPlaybackIntent == nil && recoveryPinnedSourceSeconds == nil
+            && VortXRemuxItemEndPolicy.canResumeFinalizedWindow(
+                position: playerSeconds, servedStart: window.servedStart, producedEdge: window.producedEdge)
         let inputOpenInFlight = progress?.inputOpenInFlight == true
         let hardStallObserved = surfaceStalled
             && !producerProgressed
@@ -1233,7 +1237,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             surfaceStalled: surfaceStalled,
             surfaceStallElapsedSeconds: surfaceStallElapsed,
             publishedAheadSeconds: publishedAhead,
-            terminalProof: terminalProof
+            terminalProof: terminalProof,
+            finalizedWindowContainsPosition: finalizedWindowContainsPosition
         )
         lastMidPlaybackRecoveryProgress = progress
         midPlaybackRecoveryProgressGeneration = itemGeneration
@@ -1281,15 +1286,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         }) ?? 0
         let empty = item.isPlaybackBufferEmpty
         var window: ClosedRange<Double>?
+        var finalized = false
         if forwardBufferMount == .localRemux, !midPlaybackRecoveryBudget.replacementUsed,
            let server = remuxHLSServer, let progress = remuxMountProgress,
-           !progress.inputOpenInFlight, !progress.failed, !progress.ended, progress.initPublished,
+           !progress.inputOpenInFlight, !progress.failed, progress.initPublished,
            server.isMountHealthy {
+            finalized = progress.ended
             window = server.publishedPlayerWindowSeconds
         }
         let action = bufferedWait.poll(
             generation: expectedItemGeneration, position: position, now: now, rate: Double(requestedRate),
-            loadedAhead: ahead, bufferEmpty: empty, healthyWindow: window)
+            loadedAhead: ahead, bufferEmpty: empty, healthyWindow: window, finalized: finalized)
         if action != .none {
             let seconds = String(format: "wait=%.1f position=%.2f loaded=%.2f published=%.2f",
                                  now - started, position, ahead, window.map { $0.upperBound - position } ?? -1)
@@ -1327,9 +1334,15 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             expectedItemGeneration: expectedItemGeneration,
             surfaceStalled: surfaceStalled)
         guard action == .replaceFreshItem else { return action }
+        let receipt: EventOwnedRecoveryReceipt?
+        if let item, let activeLoadToken {
+            receipt = makeEventOwnedRecoveryReceipt(for: item, loadToken: activeLoadToken, allowFinalized: true)
+        } else {
+            receipt = nil
+        }
         guard retryFreshItemOnHealthyMount(
             reason: "proven AVPlayer surface stall",
-            claimsPublishedTailRetry: false) else {
+            claimsPublishedTailRetry: false, finalizedReceipt: receipt) else {
             return .retain(.insufficientPublishedTail)
         }
         midPlaybackRecoveryBudget.recordReplacement(for: playbackMountIdentity)
@@ -2848,7 +2861,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// prove that this exact owner remains mounted before it can consume a fresh-item budget.
     private func makeEventOwnedRecoveryReceipt(
         for eventItem: AVPlayerItem,
-        loadToken: PlayerLoadToken
+        loadToken: PlayerLoadToken,
+        allowFinalized: Bool = false
     ) -> EventOwnedRecoveryReceipt? {
         guard activeLoadToken == loadToken,
               item === eventItem,
@@ -2856,7 +2870,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
               remuxHLSServer?.isMountHealthy == true,
               let progress = remuxMountProgress,
               progress.initPublished,
-              !progress.ended,
+              !progress.ended || allowFinalized,
               !progress.failed,
               let publishedURL = localRemuxPlaylistURL,
               let eventURL = (eventItem.asset as? AVURLAsset)?.url,

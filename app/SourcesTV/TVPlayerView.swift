@@ -3483,6 +3483,16 @@ struct TVPlayerView: View {
                 // Skip only the start-of-playback block; the normal tick handling below still runs, and its
                 // attribution reads (`curMeta`) still name the outgoing episode - exactly what is playing.
                 let outgoingResolveTick = pendingAdvance != nil && pendingAdvance?.issued != true
+                // A seek or audio switch may replace the AVPlayerItem without changing the
+                // logical load. Transfer the watchdog only after that item proves playback.
+                if hasStartedPlaying, pendingAdvance == nil, let avStartEvidence,
+                   let av = coordinator.player as? AVPlayerEngineController,
+                   avStallWatchdogItemGeneration != av.currentItemGeneration,
+                   callbackBelongsToCommittedMedia(event.loadToken),
+                   ApplePlaybackStartPolicy.hasStarted(positionSeconds: d,
+                       positionSettled: event.transportSettled, avPlayerEvidence: avStartEvidence) {
+                    rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
+                }
                 if ApplePlaybackStartPolicy.hasStarted(
                     positionSeconds: d,
                     positionSettled: event.transportSettled,
@@ -3513,11 +3523,11 @@ struct TVPlayerView: View {
                     assetSanityDeferredStartPosition = d
                     guard admitIncomingEpisodeAudio(loadToken: event.loadToken) else { return }
                     hasStartedPlaying = true
+                    rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     noteWatchedFile()
                     if isReplacingDeadLink, pendingLibmpvResumeSeek != nil { appliedResume = true }
                     trailerStarted()
                     directSourceRefresh.started(); deadLinkSearch = nil
-                    rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     cancelAVPostReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     applyIncomingTransportIntentIfOwned(by: event.loadToken)
                     // A real frame from the same-source fallback completes its recovery obligation. Clearing

@@ -5883,6 +5883,16 @@ struct PlayerScreen: View {
                 // It was stopped for the search, so what still arrives from it is no picture.
                 if deadLinkSearch?.isParked == true, isReplacingDeadLink { return }
                 noteWatchedFile()
+                // A seek or audio switch may replace the AVPlayerItem without changing the
+                // logical load. Transfer the watchdog only after that item proves playback.
+                if hasStartedPlaying, pendingAdvance == nil, let avStartEvidence,
+                   let av = coordinator.player as? AVPlayerEngineController,
+                   avStallWatchdogItemGeneration != av.currentItemGeneration,
+                   callbackBelongsToCommittedMedia(event.loadToken),
+                   ApplePlaybackStartPolicy.hasStarted(positionSeconds: d,
+                       positionSettled: event.transportSettled, avPlayerEvidence: avStartEvidence) {
+                    rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
+                }
                 if ApplePlaybackStartPolicy.hasStarted(
                     positionSeconds: d, positionSettled: event.transportSettled,
                     avPlayerEvidence: avStartEvidence),
@@ -5920,12 +5930,12 @@ struct PlayerScreen: View {
                     // then cleared here, not a real failure.
                     srcProbe("FIRST FRAME at pos=\(String(format: "%.1f", d))s (playback started, clearing overlays)")
                     hasStartedPlaying = true
+                    rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     noteWatchedFile()
                     if isReplacingDeadLink, pendingLibmpvResumeSeek != nil { appliedInitialResume = true }
                     trailerStarted()
                     directSourceRefresh.started(); deadLinkSearch = nil
                     airPlayAttempt = nil
-                    rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)
                     cancelAVReplacementFirstFrameDeadlineIfOwned(by: event.loadToken)
                     directAVNoFrameRecovery = nil
                     firstFrameRenderedAt = ProcessInfo.processInfo.systemUptime

@@ -155,7 +155,8 @@ struct AVPlayerBufferedWait {
     mutating func end() { timer.reset() }
 
     mutating func poll(generation: UInt64, position: Double, now: TimeInterval, rate: Double,
-                       loadedAhead: Double, bufferEmpty: Bool, healthyWindow: ClosedRange<Double>?) -> Action {
+                       loadedAhead: Double, bufferEmpty: Bool, healthyWindow: ClosedRange<Double>?,
+                       finalized: Bool = false) -> Action {
         guard timer.generation == generation, let started = timer.sinceUptime,
               position.isFinite, position >= 0, abs(position - baseline) < 0.1,
               rate.isFinite, rate > 0, now.isFinite, now >= started, now - started <= 24 else {
@@ -170,7 +171,9 @@ struct AVPlayerBufferedWait {
             attempted = (generation, position, now)
             return .resume
         }
-        guard elapsed >= AVPlayerMidPlaybackRecoveryPolicy.consumerWedgeRecoverySeconds,
+        let minimumWait = finalized ? AVPlayerMidPlaybackRecoveryPolicy.finalizedStallSeconds
+            : AVPlayerMidPlaybackRecoveryPolicy.consumerWedgeRecoverySeconds
+        guard elapsed >= minimumWait,
               prior.map({ now - $0.uptime >= PlayerMidPlaybackStallPolicy.pollIntervalSeconds }) ?? true,
               let healthyWindow, healthyWindow.lowerBound.isFinite, healthyWindow.upperBound.isFinite,
               healthyWindow.contains(position),
@@ -227,6 +230,7 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
         let surfaceStallElapsedSeconds: TimeInterval
         let publishedAheadSeconds: Double
         let terminalProof: TerminalProof
+        let finalizedWindowContainsPosition: Bool
 
         init(
             generation: UInt64,
@@ -240,7 +244,8 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
             surfaceStalled: Bool,
             surfaceStallElapsedSeconds: TimeInterval,
             publishedAheadSeconds: Double,
-            terminalProof: TerminalProof
+            terminalProof: TerminalProof,
+            finalizedWindowContainsPosition: Bool = false
         ) {
             self.generation = generation
             self.ownershipMatches = ownershipMatches
@@ -254,6 +259,7 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
             self.surfaceStallElapsedSeconds = surfaceStallElapsedSeconds
             self.publishedAheadSeconds = publishedAheadSeconds
             self.terminalProof = terminalProof
+            self.finalizedWindowContainsPosition = finalizedWindowContainsPosition
         }
     }
 
@@ -348,6 +354,7 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
     /// admitted. The same threshold deliberately applies to an already-rich published window: a byte-budget
     /// parked producer need not manufacture a new segment merely to prove that the current mount is useful.
     static let consumerWedgeRecoverySeconds: TimeInterval = 12
+    static let finalizedStallSeconds: TimeInterval = 8
 
     /// After this much uninterrupted frozen-surface evidence with no producer/input/playlist activity, keeping
     /// the item is no longer an ordinary rebuffer decision. The caller maps this terminal proof to its existing
@@ -363,6 +370,19 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
         // so a background end/failure cannot turn a deliberate pause into a replacement or autoplay.
         guard evidence.ownershipMatches else { return .retain(.staleOwnership) }
         guard evidence.playbackRequested else { return .retain(.userPaused) }
+        // The producer can finish while the viewer still has minutes of published video.
+        // Only rescue a proven frozen consumer inside its own healthy, retained playlist.
+        if evidence.terminalProof == .producerEnded, evidence.isLocalRemux,
+           evidence.finalizedWindowContainsPosition, !evidence.inputOpenInFlight,
+           PlayerMidPlaybackStallPolicy.prefersBufferedReloadBeforeRetirement(
+               bufferedAheadSeconds: evidence.publishedAheadSeconds) {
+            guard evidence.surfaceStalled else { return .retain(.noSurfaceStall) }
+            guard !replacementAlreadyUsed else { return .terminal(.producerEnded) }
+            guard evidence.surfaceStallElapsedSeconds.isFinite,
+                  evidence.surfaceStallElapsedSeconds >= finalizedStallSeconds
+            else { return .retain(.missingProgressEvidence) }
+            return .replaceFreshItem
+        }
         guard evidence.terminalProof == .none else { return .terminal(evidence.terminalProof) }
         guard !evidence.inputOpenInFlight else { return .retain(.inputInFlight) }
         guard evidence.surfaceStalled else { return .retain(.noSurfaceStall) }
