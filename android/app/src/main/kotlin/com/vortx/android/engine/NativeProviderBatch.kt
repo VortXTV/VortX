@@ -141,36 +141,44 @@ internal class NativeProviderAdmission {
 // Both reads go through normal admission. Only one result can enter the batch.
 private suspend fun readWatchedEpisode(
     read: suspend () -> Result<VortxResourceSnapshot>,
-): Result<VortxResourceSnapshot> = withTimeoutOrNull(NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS) {
-    val first = async(start = CoroutineStart.UNDISPATCHED) { read() }
-    val early = withTimeoutOrNull(NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS / 2) { first.await() }
-    if (early != null) {
-        // Keep the original 50 s deadline. Give a restarting provider time to recover
-        // without retaining a network slot or replaying a refusal or an empty list.
-        var reply: Result<VortxResourceSnapshot> = early
-        for (backoff in longArrayOf(1_000L, 3_000L, 6_000L)) {
-            val group = reply.getOrNull()?.groups?.singleOrNull()
-            val transient = group?.status == "error" && (group.errorCode == "network" ||
-                group.errorCode == "http" && group.httpStatus in 500..599) ||
-                group?.status == "timeout" || reply.exceptionOrNull() is java.io.IOException
-            if (!transient) break
-            delay(backoff)
-            reply = read()
+): Result<VortxResourceSnapshot> {
+    var empty: Result<VortxResourceSnapshot>? = null
+    val answer = withTimeoutOrNull(NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS) {
+        val first = async(start = CoroutineStart.UNDISPATCHED) { read() }
+        val early = withTimeoutOrNull(NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS / 2) { first.await() }
+        if (early != null) {
+            // Keep the original 50 s deadline. Give a restarting provider time to recover
+            // without retaining a network slot or replaying a refusal or an empty list.
+            var reply: Result<VortxResourceSnapshot> = early
+            for (backoff in longArrayOf(1_000L, 3_000L, 6_000L)) {
+                val group = reply.getOrNull()?.groups?.singleOrNull()
+                val transient = group?.status == "error" && (group.errorCode == "network" ||
+                    group.errorCode == "http" && group.httpStatus in 500..599) ||
+                    group?.status == "timeout" || reply.exceptionOrNull() is java.io.IOException
+                if (!transient) break
+                delay(backoff)
+                reply = read()
+            }
+            return@withTimeoutOrNull reply
         }
-        return@withTimeoutOrNull reply
+        val second = async { read() }
+        val answered = select {
+            first.onAwait { first }
+            second.onAwait { second }
+        }
+        val other = if (answered === first) second else first
+        val reply = answered.await()
+        val page = reply.getOrNull()
+        // An empty list can settle this installation, but must not cancel its other running read.
+        if (page?.singleEmptyStream == true) empty = reply
+        if (page?.groups?.singleOrNull()?.status == "ready" && !page.singleEmptyStream) {
+            other.cancel()
+            reply
+        } else other.await()
     }
-    val second = async { read() }
-    val answered = select {
-        first.onAwait { first }
-        second.onAwait { second }
-    }
-    val other = if (answered === first) second else first
-    val reply = answered.await()
-    if (reply.getOrNull()?.groups?.singleOrNull()?.status == "ready") {
-        other.cancel()
-        reply
-    } else other.await()
-} ?: Result.failure(IllegalStateException("Watched add-on did not respond"))
+    if (answer?.getOrNull()?.groups?.singleOrNull()?.status == "ready") return answer
+    return empty ?: answer ?: Result.failure(IllegalStateException("Watched add-on did not respond"))
+}
 
 /** Ten independent host calls at most: eight streams and two metadata, admitted in registry order by default.
  * Eight stream slots keep one or two slow add-ons from holding every later add-on's first answer behind them.

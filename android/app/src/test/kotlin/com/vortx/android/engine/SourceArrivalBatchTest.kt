@@ -1,11 +1,13 @@
 package com.vortx.android.engine
 
+import com.vortx.android.ui.viewmodel.EpisodeResolutionBudget
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -182,6 +184,34 @@ class SourceArrivalBatchTest {
         assertEquals(preferred, watched.servedRequest)
     }
 
+    @Test fun coldNextKeepsTheOriginalWatchedReadWhenItsPeerIsRefusedOrSilent() = runTest {
+        val watched = leg(1, VortxResourceRequest.Resource.STREAM).copy(watchedEpisode = true)
+        val good = page(watched)
+        for (silent in listOf(false, true)) {
+            val start = testScheduler.currentTime
+            val budget = EpisodeResolutionBudget(nowMs = { testScheduler.currentTime },
+                sourceMs = EpisodeResolutionBudget.WANTED_ADDON_SOURCE_MS)
+            var calls = 0
+            var refreshes = 0
+            val pages = budget.collectRanked(advance = true, watchedDirect = true, isCurrent = { true },
+                refresh = { refreshes++; true }) { remaining ->
+                val replies = mutableListOf<VortxResourceSnapshot>()
+                withTimeoutOrNull(remaining()) {
+                    collectNativeProviderBatch(listOf(watched), advanceStream = watched.addon, load = {
+                        val first = ++calls == 1
+                        delay(if (first) 32_000L else if (silent) 60_000L else 1_000L)
+                        if (first) good else good.copy(groups = listOf(VortxResourceGroup("p1", "error", null, "http", 429)))
+                    }) { update -> replies += update.pages.filter { it.groups.single().status == "ready" } }
+                }
+                replies
+            }
+            assertEquals(listOf(good), pages)
+            assertEquals(0, refreshes)
+            assertEquals(2, calls)
+            assertEquals(32_000L, testScheduler.currentTime - start)
+        }
+    }
+
     @Test fun aWatchedInstallationGetsOneSettlementAcrossTwoReadsAndAnUnrelatedFastReply() = runTest {
         val stream = VortxResourceRequest.Resource.STREAM
         val other = leg(0, stream)
@@ -216,6 +246,50 @@ class SourceArrivalBatchTest {
             assertEquals(listOf(true, false), updates.map { it.waitingForWatchedEpisode })
             assertEquals(if (expected < 50_000L) listOf("p0", "p1") else listOf("p0"),
                 updates.last().pages.map { it.requestId })
+        }
+    }
+
+    @Test fun aLateEmptyWatchedReplyStillSettlesIfTheOtherReadNeverDelivers() = runTest {
+        val watched = leg(1, VortxResourceRequest.Resource.STREAM).copy(watchedEpisode = true)
+        val empty = page(watched).copy(groups = listOf(VortxResourceGroup("p1", "ready", """{"streams":[]}""", null)),
+            singleEmptyStream = true)
+        for (silent in listOf(false, true)) {
+            val start = testScheduler.currentTime
+            var calls = 0
+            val replies = mutableListOf<NativeProviderUpdate>()
+            collectNativeProviderBatch(listOf(watched), advanceStream = watched.addon, load = {
+                if (++calls == 1) {
+                    delay(if (silent) 60_000L else 32_000L)
+                    error("Unavailable")
+                }
+                delay(2_000L)
+                empty
+            }) { replies += it }
+            assertEquals(empty, replies.single().pages.single())
+            assertEquals(if (silent) 50_000L else 32_000L, testScheduler.currentTime - start)
+        }
+    }
+
+    @Test fun onlyANonemptyWatchedReplyCanCancelTheOtherRead() = runTest {
+        val watched = leg(1, VortxResourceRequest.Resource.STREAM).copy(watchedEpisode = true)
+        val good = page(watched)
+        val empty = good.copy(groups = listOf(good.groups.single().copy(contentJson = """{"streams":[]}""")),
+            singleEmptyStream = true)
+        val refused = good.copy(groups = listOf(VortxResourceGroup("p1", "error", null, "http", 429)))
+        for (early in listOf(empty, refused)) for (firstIsEarly in listOf(true, false)) {
+            val start = testScheduler.currentTime
+            var calls = 0
+            val replies = mutableListOf<NativeProviderUpdate>()
+            collectNativeProviderBatch(listOf(watched), advanceStream = watched.addon, load = {
+                val first = ++calls == 1
+                val arrivesEarly = first == firstIsEarly
+                val at = if (arrivesEarly) 27_000L else 35_000L
+                delay(at - (testScheduler.currentTime - start))
+                if (arrivesEarly) early else good
+            }) { replies += it }
+            assertEquals(2, calls)
+            assertEquals(good, replies.single().pages.single())
+            assertEquals(35_000L, testScheduler.currentTime - start)
         }
     }
 
