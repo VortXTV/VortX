@@ -2816,6 +2816,31 @@ test("compact HDTV chapters and day-first dates keep catalogue coordinates", () 
   }
 });
 
+test("a running count keeps a season or featurette out of the way of a verified alternate", () => {
+  const next = chapter(4,2), from = chapter(3,2);
+  const make = (stem, team = "Crew", release = "edition") => {
+    const row = chapterFile(1,stem+".1080p.WEB-DL.AV1-"+team+".mp4");
+    row.behaviorHints.bingeGroup=release;
+    row.behaviorHints.videoSize=1200000000;
+    return row;
+  };
+  const right = make("Harbour.S02E04","Other","backup");
+  const failures = [];
+  for (const style of ["Harbour.S02E03","Harbour.S01E29","Harbour.S02E29","Harbour - 29","Harbour.29","Harbour.E29","Harbour.S03E08"]) {
+    const watched = make(style);
+    noteEpisodeNumbers("tt7",[from,next],[from,next]);
+    const pick = rows => advanceChoice(watched,rows,{from,next});
+    const alone = pick([right]);
+    if (alone[0] !== right) failures.push([style,"alternate alone",alone.length]);
+    for (const suffix of ["S02","S02.Featurette","S00.Special","S01","Season.2","S02.Complete","S02.Whole.Season","Featurette","S02E04.Featurette","S02E04.Bonus","Complete"]) {
+      const decoy = make("Harbour."+suffix);
+      const chosen = pick([decoy,right]);
+      if (chosen[0] !== right) failures.push([style,suffix,chosen[0]===decoy?"decoy":"none"]);
+    }
+  }
+  assert.deepEqual(failures, []);
+});
+
 test("the watched file identifies a running count for the adjacent episode", () => {
   const g = "a|1080p|web|en", other = "a|1080p|bluray|en", show = "Naruto Shippuden";
   const make = (filename, bingeGroup = g) => ({ name:"[TB+] 1080p", url:"https://cdn.invalid/play/" +

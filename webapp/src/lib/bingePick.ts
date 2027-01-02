@@ -2101,16 +2101,18 @@ function uniqueReply(groups: readonly StreamGroup[] | undefined, source: Watched
 function namedDelivery(row: Stream, member: EpisodeMember, existingProxy = false, alternate?: Video, counted = false) {
   // A known provider slot can carry the file name in its structured hint.
   // A different release still needs the exact episode and its own route.
-  const slot = counted && member.tier === "cached" && !!member.service &&
-    /^\/play\/\d{1,20}$/.test(member.path) && !member.delivery && !member.endpoint && !member.headers &&
+  const measured = counted && member.tier === "cached" && !!member.service &&
+    !member.delivery && !member.endpoint && !member.headers &&
     cachedForService(row, member.service) && episodeSizeBytes(row) > 0;
+  const slot = measured && /^\/play\/\d{1,20}$/.test(member.path);
+  const running = slot || (measured && member.namedFile);
   const identified = member.namedFile || slot || (alternate && ((member.opaqueLeaf && member.tier === "cached") ||
     printedMember(row, alternate, member.path, true)));
-  if (!identified || !member.named || (!slot && !member.named.explicit) || !member.publicHost || !member.team || !member.label ||
+  if (!identified || !member.named || (!running && !member.named.explicit) || !member.publicHost || !member.team || !member.label ||
       member.headers || member.proxy || member.endpoint || member.returned || member.playlist || member.hashIndex ||
       member.marked || member.download || member.hdts || !row.url || row.infoHash !== undefined || row.fileIdx !== undefined) return false;
   const coordinate = chapterClaims(member.file).explicit;
-  if (!slot && (!coordinate?.[1] || !(coordinate[2] || coordinate[3]))) return false;
+  if (!running && (!coordinate?.[1] || !(coordinate[2] || coordinate[3]))) return false;
   const url = new URL(row.url);
   if (url.port || url.href !== row.url || /%(?:25|5c|23|3f)/i.test(url.pathname) || (!member.linked && /%2f/i.test(url.pathname)) ||
       !matchesFileQuery(url, member.named.episode, "signed")) return false;
@@ -2280,6 +2282,8 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     if (!checked) return;
     const candidate = ordinary ?? episodeMember(row, checked, true, series, current.edition, proven && use === "advance");
     if (!candidate) return;
+    // A season label or a pack title alone cannot identify the next file.
+    if (use === "advance" && counted && sameRelease && checked === next && !chapterClaims(candidate.file).match) return;
     if (checked !== next && (!candidate.publicHost || candidate.origin !== current.origin ||
         candidate.tier !== current.tier || candidate.service !== current.service || candidate.delivery !== current.delivery ||
         candidate.marked || candidate.download || candidate.headers || candidate.endpoint || candidate.proxy ||
@@ -2420,7 +2424,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +
       Number((candidate.service || candidate.resolver?.provider) === service) * (sameTeam && service ? 16 : 2) + Number(candidate.tier === current.tier) -
       Number(candidate.unusual) * 16 - (yearOnly ? 20 : short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);
-    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named && checked === next, transfer: transfer || lastProxy || checked !== next, alternate, sameTeam, audio };
+    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named && checked === next, transfer: transfer || lastProxy || checked !== next, alternate, sameTeam: current.team && candidate.team ? sameTeam : undefined, audio };
   } };
 }
 
