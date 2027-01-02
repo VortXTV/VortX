@@ -2318,6 +2318,11 @@ struct TVPlayerView: View {
             let mpvSurfacePlayback = self.mpvSurfacePlayback
             AetherEngineView(coordinator: coordinator)
                 .initialAudio { playbackTrackPreferences.initialAudioLanguages }
+                .initialCache {
+                    AetherEngineView.cacheHint(url: mpvSurfacePlayback.url, stream: curSourceStream ?? initialSourceStream,
+                        seconds: assetSanityExpectedRuntimeSeconds(for: curMeta ?? meta), live: mpvSurfacePlayback.live,
+                        torrent: curURL == nil ? torrent : curIsTorrent, trailer: isTrailer, dv: mpvSurfacePlayback.isDolbyVision)
+                }
                 .play(mpvSurfacePlayback.url, headers: mpvSurfacePlayback.headers,
                       audioSidecar: mpvSurfacePlayback.audioSidecar, isDolbyVision: mpvSurfacePlayback.isDolbyVision)
                 .live(mpvSurfacePlayback.live)
@@ -7375,6 +7380,9 @@ struct TVPlayerView: View {
         #if VORTX_AETHER_ENGINE
         (player as? AetherEngineController)?.prepareAudioDelayRecovery(from: audioRecoveryOwner)
         (player as? AetherEngineController)?.nextAudioLanguages = playbackTrackPreferences.initialAudioLanguages
+        (player as? AetherEngineController)?.nextCacheHint = AetherEngineView.cacheHint(
+            url: url, stream: curSourceStream, seconds: assetSanityExpectedRuntimeSeconds(for: curMeta ?? meta),
+            live: live, torrent: curIsTorrent, trailer: isTrailer, dv: player.contentIsDolbyVision)
         #endif
         let capturedRecoveryPause = (player as? MPVMetalViewController)?.requestedPauseIntent
             ?? playbackDeadlineClock.isPaused

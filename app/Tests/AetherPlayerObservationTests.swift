@@ -13,6 +13,7 @@ private final class SplitBufferItem: AVPlayerItem, @unchecked Sendable {
     }
 }
 import Foundation
+import os
 import CoreAudio
 import AudioToolbox
 
@@ -251,7 +252,149 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         }
     }
 
+    static func cachePolicy() {
+        typealias Policy = VortXAetherCachePolicy
+        func plan(_ bytes: Int64? = 711_000_000, seconds: Double? = 1380,
+                  free: Int64? = 20_000_000_000, direct: Bool = true,
+                  unmetered: Bool = true,
+                  disc: Bool = false, dual: Bool = false, flag: Bool = false,
+                  model: String? = nil) -> Policy.Plan? {
+            return Policy.plan(directVOD: direct, unmetered: unmetered,
+                               freeBytes: free, rowBytes: bytes, rowSeconds: seconds,
+                               isUHDDisc: disc, dualLayer: dual, dualDiskEnabled: flag, machine: model)
+        }
+        let ordinary = Policy.Plan(segments: 2700, bytes: 4_000_000_000,
+                                   reserve: 1_000_000_000, diskPackets: true)
+        check(plan() == ordinary, "711 MB 23 minute episode")
+        check(plan(free: .max) == ordinary, "no overflow on a large volume")
+        check(plan(free: 8_000_000_000)?.bytes == 2_000_000_000, "quarter")
+        check(plan(free: 1_100_000_000)?.bytes == 100_000_000, "leave 1 GB")
+        for free: Int64? in [nil, -1, 0, 1000, 1_000_000_000, 1_000_000_001] {
+            check(plan(free: free) == nil, "insufficient or unknown capacity")
+        }
+        check(plan(direct: false) == nil, "skip non-feature loads")
+        check(plan(unmetered: false) == nil, "restricted network")
+        check(plan(unmetered: false, dual: true, flag: true, model: "AppleTV14,1") == nil,
+              "dual does not outrank network")
+        check(plan(6_900_000_000)?.diskPackets == true, "exact 40 Mbit/s")
+        check(plan(6_900_000_001)?.diskPackets == false, "one byte over threshold")
+        for bytes: Int64? in [nil, -1, 0, .max] {
+            check(plan(bytes)?.diskPackets == false, "unknown or high uses automatic")
+        }
+        for seconds: Double? in [nil, -1, 0, .nan, .infinity, -.infinity] {
+            check(plan(seconds: seconds)?.diskPackets == false, "bad row duration")
+        }
+        check(plan(disc: true)?.diskPackets == false, "UHD disc stays automatic")
+        check(plan(20_000_000_000, flag: true, model: "AppleTV14,1")?.diskPackets == false,
+              "TV capability and flag do not imply dual content")
+        let dual = Policy.Plan(segments: 20, bytes: 2 << 30, reserve: 1_000_000_000, diskPackets: true)
+        check(dual.budgetOverride == nil, "dual disk uses the SDK limit when the volume has room")
+        check(plan(free: 1_100_000_000, dual: true, flag: true, model: "AppleTV14,1")?.budgetOverride == 100_000_000,
+              "low space overrides the SDK limit for dual disk")
+        for model in ["AppleTV14,1", "AppleTV14,2", "AppleTV15,1", "AppleTV20,1"] {
+            check(plan(19_000_000_000, disc: true, dual: true, flag: true, model: model) == dual,
+                  "verified dual-layer exception on \(model)")
+            check(plan(dual: true, flag: false, model: model)?.diskPackets == false,
+                  "off means automatic even for small dual rows")
+        }
+        for model: String? in [nil, "", "AppleTV11,1", "AppleTV14,0", "AppleTV14,1b",
+                               "AppleTV14", "iPhone14,1", "AppleTV014,1", "AppleTV14,1,1"] {
+            check(plan(dual: true, flag: true, model: model)?.diskPackets == false,
+                  "unsupported or unknown hardware")
+        }
+        check(plan(free: 2_000_000_000, dual: true, flag: true, model: "AppleTV14,1")?.bytes == 500_000_000,
+              "dual still leaves headroom")
+        func sample(_ time: Double = 780, seek: Bool = false, loopback: Double? = nil,
+                    ranges: [ClosedRange<Double>] = [], bytes: Int64? = nil) -> Policy.Reading? {
+            Policy.reading(now: time, seeking: seek, loopbackEnd: loopback, ranges: ranges, cachedBytes: bytes)
+        }
+        let ranges = [960.0...1380, 700...820, 400...640]
+        check(sample(loopback: 1380, ranges: ranges)?.ahead == 600, "loopback engine frontier")
+        check(sample(loopback: 1380, ranges: ranges)?.cached == 700...820, "independent cache range")
+        check(sample(ranges: ranges)?.ahead == 40, "software range contains current time")
+        check(sample(840, ranges: ranges) == nil, "in a hole")
+        check(sample(820, ranges: ranges) == nil, "exact end is not forward coverage")
+        check(sample(960, ranges: ranges)?.ahead == 420, "at next start")
+        check(sample() == nil, "software without coverage or bytes")
+        check(sample(bytes: 1234) == .init(ahead: nil, cached: nil, residentBytes: 1234),
+              "unknown packet time still has bytes")
+        check(sample(840, ranges: ranges, bytes: 1234)?.ahead == nil, "bytes do not imply seconds")
+        check(sample(bytes: 0) == nil && sample(bytes: -1) == nil, "no telemetry")
+        check(sample(seek: true, loopback: 1380, ranges: ranges, bytes: 1234) == nil, "during seek")
+        check(sample(ranges: [0...Double.infinity, -5...999]) == nil, "reject invalid spans")
+        for t in [-1, Double.infinity, .nan] {
+            check(sample(t, loopback: 1380, ranges: ranges, bytes: 1234) == nil, "invalid clock")
+            check(sample(loopback: t) == nil, "invalid loopback frontier")
+        }
+    }
+
+    static func logFields() {
+        typealias Filter = VortXAetherLogFilter
+        let cpu = "[AetherEngine] cpuprobe t=30s cpu=122% main=9.8% threads=60 top=private.invalid:74 engine/12345:29"
+        let memory = "[AetherEngine] memprobe t=60s rss=412MB vmFoo=secret.invalid avioFetchedMB=900 cacheCount=0 cacheMB=0 pumpWinMB=35 pumpAheadMB=22 pumpParked=1 pumpFetchedMB=1024 swFrames=2034 swAhead=0.21s swDropped=12/2033 swDelay=0.09s audioTracks=1"
+        let gpu = "[DualLayerVideoDecoder] compose stalled: no GPU slot for 4 waits of 40 ms; sending frames as the base layer until the GPU frees one"
+        let seek = "[SWHost] packet cache seek generation=33255 result=hit target_s=71.000 resident_bytes=524288"
+        let exhausted = "[SWHost] audio lead exhausted (-0.02s); pausing clock for rebuffer"
+        let resume = "[SWHost] rebuffered to 0.80s audio lead; resuming clock"
+        let starvation = "[SWReadAhead] consumer starved: waits=77 blocked=32.04s reservoir=0.1s qos=private.invalid"
+        let flags = "[SWCacheCoverage] flags=128"
+        let clear = "[SWCacheCoverage] flags=0"
+        let expected: [(String, Bool, String)] = [
+            (memory, true, "memory elapsed_s=60 rss_mib=412 sw_dropped=12 sw_total=2033 decoded_s=0.21 delay_s=0.09 reader_ahead_mib=22 reader_parked=1"),
+            (cpu, true, "cpu elapsed_s=30 process_pct=122 main_pct=9.8"),
+            ("[AetherEngine] memprobe t=30s rss=37MB cacheMB=222 swDropped=2/33bad swAhead=nan ", true, "memory elapsed_s=30 rss_mib=37"),
+            (flags, false, "coverage flags=128 audio_empty=1 video_empty=0"),
+            (clear, false, "coverage flags=0 audio_empty=0 video_empty=0"),
+            ("[SWCacheCoverage] flags=8192", false, "coverage flags=8192 audio_empty=0 video_empty=1"),
+            ("[SWCacheCoverage] flags=8320", false, "coverage flags=8320 audio_empty=1 video_empty=1"),
+            (exhausted, false, "lead_exhausted lead_s=-0.02"),
+            (resume, false, "rebuffered lead_s=0.80"),
+            ("[SWHost] rebuffered: resuming clock (lead=0.90s ahead=1.50s)", false, "live_rebuffered lead_s=0.90 ahead_s=1.50"),
+            ("[SWHost] packet cache in memory: forward 96 MB, history 128 MB", false, "packet_memory forward_mib=96 history_mib=128"),
+            ("[SWHost] packet cache unavailable; retaining direct playback", false, "packet_unavailable"),
+            (seek, false, "packet_seek hit=1 resident_bytes=524288"),
+            (seek.replacingOccurrences(of: "hit", with: "miss"), false, "packet_seek hit=0 resident_bytes=524288"),
+            ("[SWHost] packet cache seek generation=22 result=error", false, "packet_seek_error"),
+            (gpu, false, "compose_stalled waits=4 slice_ms=40"),
+            ("[DualLayerVideoDecoder] compose stalled for good (5 stalls without 8 healthy compositions between); reporting a fatal decode error", false, "compose_fatal"),
+            ("[DualLayerVideoDecoder] compose stalled for good (91 frames sent as the base layer without a free GPU slot); reporting a fatal decode error", false, "compose_fatal"),
+            (starvation, false, "starved waits=77 blocked_s=32.04 reservoir_s=0.1"),
+            (starvation.replacingOccurrences(of: "0.1s", with: "n/as"), false, "starved waits=77 blocked_s=32.04")
+        ]
+        for (raw, engine, want) in expected {
+            check(Filter.event(raw, engine: engine) == want, "approved shape")
+            check(Filter.event(raw, engine: !engine) == nil, "wrong category")
+        }
+        let rejected = [
+            "", "untrusted " + flags, flags + "\n" + flags, flags + "\r", flags + " private.invalid",
+            "[SWCacheCoverage] flags=16384", "[SWCacheCoverage] flags=-3", "[SWCacheCoverage] flags=1e4",
+            "[SWCacheCoverage] flags=1\u{FE0F}", "[SWCacheCoverage] flags=１２８",
+            "[SWHost] demux read failed: private.invalid",
+            "[SWHost] packet cache seek generation=1 result=address target_s=1.000 resident_bytes=0",
+            exhausted.replacingOccurrences(of: "-0.02", with: "nan"),
+            "[DualLayerVideoDecoder] compose stalled for good (private.invalid); reporting a fatal decode error",
+            "[SWHost] packet cache in memory: forward 96 GB, history 128 MB",
+            seek + " owner=999", "[AetherEngine] cpuprobe t=30s cpu=NaN% main=5% threads=2 top=private.invalid",
+            "[AetherEngine] memprobe t=30s rss=12MB " + String(repeating: "x", count: 4096),
+            "[AetherEngine] memprobe t=30s rss=12MB private.invalid\n swDropped=1/2 ",
+            "[SWCache] seek audio restart target_s=123.456", gpu + " url=private.invalid"
+        ]
+        for raw in rejected {
+            check(Filter.event(raw, engine: true) == nil && Filter.event(raw, engine: false) == nil, "nonapproved payload")
+        }
+        var gate = Filter()
+        check(gate.admit("lead_exhausted lead_s=-0.01", at: 20), "first")
+        check(!gate.admit("lead_exhausted lead_s=0.00", at: 19), "clock skew")
+        check(!gate.admit("lead_exhausted lead_s=0.32", at: 1_000_000_019), "rate limit")
+        check(gate.admit("rebuffered lead_s=0.32", at: 22), "independent events")
+        check(gate.admit("lead_exhausted lead_s=0.32", at: 1_000_000_020), "one second")
+        check(gate.admit("coverage flags=128 audio_empty=1 video_empty=0", at: 5) &&
+              gate.admit("coverage flags=0 audio_empty=0 video_empty=0", at: 6), "empty then clear")
+    }
+
     static func main() async throws {
+        cachePolicy()
+        logFields()
         try await exerciseOptionalComponents()
         try await exerciseAudioRoutes()
         let player = try VortXAetherPlayer(); let engine = AetherEngine.latest!
@@ -304,7 +447,21 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             check(player.playbackReadings["presentationWidth"] as? Int == 1280
                 && player.playbackReadings["servesMaster"] == nil
                 && player.playbackReadings["perFrameHDR"] == nil, "a retiring AVPlayer item cannot replace the software display size")
+            engine.clock.currentTime = 8
+            engine.clock.bufferedPosition = 8.1
+            engine.residentRanges = [0...48, 50...500]
+            check(player.playbackReadings["contiguousBuffer"] as? Double == 40,
+                  "packet coverage outranks decoded frames without crossing a gap")
+            engine.residentRanges = [50...500]
+            engine.liveTelemetry?.cachedBytes = 152_000
+            check(player.playbackReadings["contiguousBuffer"] == nil && player.playbackReadings["cachedBytes"] as? Int64 == 152_000,
+                  "stored bytes do not claim playable time")
             engine.softwareDisplaySize = nil; engine.videoRoute = "loopback"
+            engine.clock.bufferedPosition = 308
+            engine.residentRanges = [0...308, 400...450]
+            check(player.playbackReadings["contiguousBuffer"] as? Double == 300,
+                  "remux reports its upstream store, not the AVPlayer client's two seconds")
+            engine.videoRoute = "remoteBypass"
             engine.liveTelemetry?.forwardBufferSeconds = 492
             check(player.playbackReadings["contiguousBuffer"] as? Double == 2
                 && player.playbackReadings["forwardBuffer"] == nil, "future islands cannot inflate the native buffer")
@@ -320,11 +477,13 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
             check(rates["inputBytes"] as? Int64 == 4_000 && rates["sourceBytes"] as? Int64 == 12_000 &&
                   rates["transferMbps"] as? Double == 12 && rates["sourceEpoch"] as? UInt64 == 3 &&
                   rates["frameDelay"] as? Double == 0.25, "consumer, source and rendering counters remain distinct")
+            engine.videoRoute = "loopback"
             engine.currentAVPlayer?.replaceCurrentItem(with: nil)
             check(player.playbackReadings["contiguousBuffer"] == nil && player.playbackReadings["presentationWidth"] == nil
                 && player.playbackReadings["servesMaster"] == nil
                 && player.playbackReadings["perFrameHDR"] == nil, "a stale native item publishes no buffer or picture telemetry")
             engine.currentAVPlayer = nil; engine.currentAVPlayerItem = nil
+            engine.residentRanges = []
             engine.videoRoute = "software"
             engine.softwareDisplaySize = CGSize(width: CGFloat.infinity, height: 720)
             check(player.playbackReadings["presentationWidth"] == nil && player.playbackReadings["presentationHeight"] == nil,

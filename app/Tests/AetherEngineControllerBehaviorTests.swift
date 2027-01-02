@@ -464,6 +464,20 @@ enum SubtitleFileFetcher {
             fake.videoFormat = "hlg"
             seconds = 3600; trace.samplePicture(fake)
             check(pictures().count == 4, "picture samples end after a fixed startup budget")
+            fake.currentTime = 120
+            fake.videoRoute = "software"
+            fake.playbackReadings = ["contiguousBuffer": 60.0, "cachedBytes": Int64(3200), "dropped": 8]
+            func buffers() -> [String] { VXProbe.records.filter { $0.contains("stage=buffer ") } }
+            trace.sampleCache(fake)
+            seconds += 59; trace.sampleCache(fake)
+            check(buffers().count == 1 && buffers()[0].contains("reason=first pos=120.00 ahead=60.00 bytes=3200 dropped=8"),
+                  "first packet snapshot precedes the next minute")
+            seconds += 1; trace.sampleCache(fake)
+            trace.sampleCache(fake, waiting: true); trace.sampleCache(fake, waiting: true)
+            seconds += 2; trace.sampleCache(fake, waiting: false); trace.sampleCache(fake, waiting: false)
+            check(buffers().count == 4 && buffers()[1].contains("reason=minute")
+                && buffers()[2].contains("reason=wait ") && buffers()[3].contains("waited_ms=2000"),
+                "one report per minute and one pair per stall")
             VXProbe.enabled = false; VXProbe.records.removeAll()
         }
         do {
@@ -807,8 +821,12 @@ enum SubtitleFileFetcher {
                 "dropped": 0, "bitrateMbps": 18.25, "forwardBuffer": 8.5]
             func rows() -> [String: String] { Dictionary(uniqueKeysWithValues: controller.playbackStats()) }
             check(rows().isEmpty, "info never reads an unpresented mount")
-            fake.bufferedPosition = 8.5
+            fake.bufferedPosition = 0.1
             fake.onFirstFrame?()
+            check(rows()["Buffer"] == nil, "decoded frames are not a forward buffer")
+            fake.playbackReadings["cachedBytes"] = Int64(8_000_000)
+            check(rows()["Cached"] != nil && rows()["Buffer"] == nil, "bytes survive missing packet timestamps")
+            fake.playbackReadings["contiguousBuffer"] = 8.5
             let live = rows()
             check(live["Container"] == "Matroska / WebM" && live["Video codec"] == "HEVC"
                 && live["Resolution"] == "3840×2160" && live["Frame rate"] == "23.976 fps",
@@ -835,6 +853,8 @@ enum SubtitleFileFetcher {
                   readings?.dropped == 0 && readings?.outputCount == 20 && readings?.activeTransferMbps == 14,
                   "packet telemetry never promotes the encoded bitrate to a transfer")
             fake.videoRoute = "remoteBypass"
+            fake.playbackReadings["contiguousBuffer"] = nil
+            fake.playbackReadings["cachedBytes"] = nil
             fake.bufferedPosition = 500; fake.currentTime = 8
             check(rows()["Video decoder"] == nil && rows()["Indicated bitrate"] == "18.25 Mbps"
                 && rows()["Stream bitrate"] == nil && rows()["Buffer"] == nil,

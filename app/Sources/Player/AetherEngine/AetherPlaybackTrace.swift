@@ -23,6 +23,9 @@ final class AetherPlaybackTrace {
     private let mount = UUID().uuidString
     private var startup: UInt64?
     private var pictureProbe: PlaybackPictureProbe?
+    private var lastSample: UInt64?
+    private var waitingSince: UInt64?
+
     private var seek: Seek?
     private let now: () -> UInt64
     private static let window: UInt64 = 20_000_000_000
@@ -76,6 +79,36 @@ final class AetherPlaybackTrace {
             + " renderer=\(range(player.videoFormat)) confidence=\(confidence ?? "unknown")"
             + " " + PlaybackPictureProbe.display(metadata: sample["perFrameHDR"] as? Bool, view: player.view)
         if probe.changed(fields) { report("picture", fields) }
+    }
+
+    /// Bound the SDK snapshot to the first frame, a change in buffering, or one minute.
+    /// This is independent of seeking. A clock tick is not evidence of a full buffer.
+    func sampleCache(_ player: any VortXAetherBridging, waiting: Bool? = nil) {
+        guard startup == nil else { return }
+        let stamp = now()
+        var why = lastSample == nil ? "first" : "minute"
+        if let waiting {
+            if waiting {
+                guard waitingSince == nil else { return }
+                waitingSince = stamp
+                why = "wait"
+            } else {
+                guard let start = waitingSince else { return }
+                waitingSince = nil
+                why = "resumed waited_ms=\(Self.milliseconds(stamp, start))"
+            }
+        } else if let lastSample, Self.milliseconds(stamp, lastSample) < 60_000 { return }
+        lastSample = stamp
+        let sample = player.playbackReadings ?? [:]
+        var fields = "route=\(Self.safeRoute(player.videoRoute)) reason=\(why)"
+        let pos = player.currentTime
+        if pos.isFinite && pos >= 0 { fields += String(format: " pos=%.2f", pos) }
+        if let ahead = sample["contiguousBuffer"] as? Double, ahead.isFinite && ahead >= 0 {
+            fields += String(format: " ahead=%.2f", ahead)
+        }
+        if let bytes = sample["cachedBytes"] as? Int64, bytes >= 0 { fields += " bytes=\(bytes)" }
+        if let dropped = sample["dropped"] as? Int, dropped >= 0 { fields += " dropped=\(dropped)" }
+        report("buffer", fields)
     }
 
     func retire(_ stage: String) {

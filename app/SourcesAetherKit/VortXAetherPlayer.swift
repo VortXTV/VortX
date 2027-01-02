@@ -6,6 +6,7 @@ import AVKit
 #endif
 import Combine
 import Foundation
+import os
 #if os(macOS)
 import AppKit
 #else
@@ -290,10 +291,14 @@ public final class VortXAetherPlayer {
 
     // MARK: Loading and transport
 
+    func installEngineLog(_ receive: @escaping @Sendable (String) -> Void) {
+        VortXAetherLogRegistration.install(receive)
+    }
+
     /// `autoplay` false holds the new session paused at mount; `play()` starts it later.
     public func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool = true,
                      audioDelaySeconds: Double = 0, preferredAudioLanguages: [String] = [],
-                     admission: (() -> Bool)? = nil) async throws {
+                     cache: VortXAetherCacheHint? = nil, admission: (() -> Bool)? = nil) async throws {
         observationGeneration &+= 1
         #if os(iOS) || os(tvOS)
         retirePictureInPicture()
@@ -308,6 +313,26 @@ public final class VortXAetherPlayer {
         // Aether enables the curve fold by default in builds that include it.
         options.foldsDolbyVisionFEL = !live && features.hasCurves && mode == VortXAetherFeatures.curves
         options.preferDualLayerDolbyVision = !live && features.hasDualLayer && mode == VortXAetherFeatures.dual
+        if options.preferDualLayerDolbyVision, cache?.dolbyVision != false {
+            Task(priority: .utility) { await AetherEngine.prewarmDualLayerDolbyVision() }
+        }
+        if let cache, !live {
+            let generation = observationGeneration
+            let dual = cache.dolbyVision && options.preferDualLayerDolbyVision
+            let plan = await Task.detached(priority: .userInitiated) {
+                VortXAetherCachePolicy.forCurrentDevice(cache, dualLayer: dual)
+            }.value
+            guard generation == observationGeneration, !Task.isCancelled, admission?() != false else {
+                throw CancellationError()
+            }
+            if let plan {
+                options.forwardBufferSegments = plan.segments
+                options.sessionCacheByteBudget = plan.budgetOverride
+                options.sessionCacheFreeReserveBytes = plan.reserve
+                options.softwarePacketCacheStorage = plan.diskPackets ? .disk : .automatic
+                VortXAetherLogRegistration.record("cache segments=\(plan.segments) disk=\(plan.diskPackets ? 1 : 0) limit=\(plan.bytes)")
+            }
+        }
         if !live, features.audioTitle != nil,
            let raw = (preferences.object(forKey: features.audioKey) ?? VortXAetherFeatures.automaticLayout) as? String {
             let layout: SpatialSpeakerLayout?
@@ -535,18 +560,42 @@ public final class VortXAetherPlayer {
                 presentationSize = item.presentationSize
                 result["perFrameHDR"] = item.appliesPerFrameHDRDisplayMetadata
             }
-            let now = item.currentTime().seconds
-            let current = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
-                let range = value.timeRangeValue
-                let start = range.start.seconds, end = range.end.seconds
-                guard start.isFinite, end.isFinite, start <= now, now <= end else { return nil }
-                return start...end
-            }.max { $0.upperBound < $1.upperBound }
-            if let current {
-                result["bufferStart"] = current.lowerBound
-                result["bufferEnd"] = current.upperBound
-                result["contiguousBuffer"] = current.upperBound - now
+            if route == "remoteBypass" || engine.isLive {
+                let now = item.currentTime().seconds
+                let current = item.loadedTimeRanges.compactMap { value -> ClosedRange<Double>? in
+                    let range = value.timeRangeValue
+                    let start = range.start.seconds, end = range.end.seconds
+                    guard start.isFinite, end.isFinite, start <= now, now <= end else { return nil }
+                    return start...end
+                }.max { $0.upperBound < $1.upperBound }
+                if let current {
+                    result["bufferStart"] = current.lowerBound
+                    result["bufferEnd"] = current.upperBound
+                    result["contiguousBuffer"] = current.upperBound - now
+                }
             }
+        }
+        let mountedRemux = route == "loopback" && result["servesMaster"] != nil
+        if !engine.isLive, !engine.isSeeking, route == "software" || mountedRemux {
+            // A software decoder may publish only a few decoded frames as its frontier.
+            // Probe its packet store instead. For remux the SDK owns the full HLS window.
+            let loopback = route == "loopback"
+            let bytes: Int64?
+            if loopback {
+                let status = engine.diagnostics.sessionCacheStatus
+                bytes = status.route == .loopbackFMP4 && status.capability == .active
+                    ? Int64(status.currentResidentBytes) : nil
+            } else {
+                bytes = engine.liveTelemetry?.cachedBytes
+            }
+            let sample = VortXAetherCachePolicy.reading(
+                now: engine.currentTime, seeking: engine.isSeeking,
+                loopbackEnd: loopback ? engine.bufferedPosition : nil,
+                ranges: engine.residentRanges, cachedBytes: bytes)
+            result["contiguousBuffer"] = sample?.ahead
+            result["bufferStart"] = sample?.cached?.lowerBound
+            result["bufferEnd"] = sample?.cached?.upperBound
+            result["cachedBytes"] = sample?.residentBytes
         }
         // Presentation dimensions account for aperture and aspect ratio. They are not the HDMI mode.
         if let size = presentationSize, (1...65536).contains(size.width), (1...65536).contains(size.height) {
@@ -938,5 +987,186 @@ final class VortXAetherSubtitleCanvas: VortXAetherBridgeView {
         }
         label.frame = CGRect(x: 24, y: 24, width: max(0, bounds.width - 48), height: 100)
         CATransaction.commit()
+    }
+}
+
+/// Aether 7.85, one VOD load. No I/O, retained state or preferences.
+enum VortXAetherCachePolicy {
+    struct Plan: Equatable, Sendable {
+        let segments: Int
+        let bytes: Int
+        let reserve: Int
+        let diskPackets: Bool
+
+        var budgetOverride: Int? {
+            // Dual disk already uses min(2 GiB, free / 4). Only override for the
+            // reserve when free - reserve is the smaller of the two limits.
+            segments == 20 && bytes >= reserve / 3 ? nil : bytes
+        }
+    }
+
+    static func forCurrentDevice(_ hint: VortXAetherCacheHint, dualLayer: Bool) -> Plan? {
+        let temporary = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        let free = try? temporary.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity
+        var machine: String?
+        #if os(tvOS)
+        var system = utsname()
+        if uname(&system) == 0 {
+            machine = withUnsafeBytes(of: &system.machine) {
+                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+            }
+        }
+        #endif
+        return plan(directVOD: true, unmetered: true, freeBytes: free.map(Int64.init),
+                    rowBytes: hint.bytes, rowSeconds: hint.seconds, isUHDDisc: hint.disc,
+                    dualLayer: dualLayer, dualDiskEnabled: hint.dualDisk, machine: machine)
+    }
+
+    /// directVOD means a film or episode, excluding live, trailers and torrents.
+    /// dualLayer requires both a known dual-layer row and the actual load option.
+    static func plan(directVOD: Bool, unmetered: Bool, freeBytes: Int64?,
+                     rowBytes: Int64?, rowSeconds: Double?, isUHDDisc: Bool,
+                     dualLayer: Bool, dualDiskEnabled: Bool, machine: String?) -> Plan? {
+        let reserve = 1_000_000_000
+        guard directVOD, unmetered, let freeBytes, freeBytes > reserve else { return nil }
+        let dualDisk = dualLayer && dualDiskEnabled && supportsDualDisk(machine)
+        // Software has no per-write reserve in 7.85. Respect today's headroom at open.
+        let limit: Int64 = dualDisk ? 2 << 30 : 4_000_000_000
+        let budget = min(limit, freeBytes / 4, freeBytes - Int64(reserve))
+        guard budget >= 32 << 20 else { return nil }
+        var disk = dualDisk
+        if !dualLayer, !isUHDDisc, let rowBytes, rowBytes > 0,
+           let rowSeconds, rowSeconds.isFinite, rowSeconds > 0 {
+            disk = Double(rowBytes) / rowSeconds <= 5_000_000 // 40 Mbit/s
+        }
+        return Plan(segments: dualDisk ? 20 : 2700, bytes: Int(budget),
+                    reserve: reserve, diskPackets: disk)
+    }
+
+    private static func supportsDualDisk(_ machine: String?) -> Bool {
+        guard let machine, machine.hasPrefix("AppleTV") else { return false }
+        let parts = machine.dropFirst(7).split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2, let major = UInt(parts[0]), let minor = UInt(parts[1]),
+              machine == "AppleTV\(major),\(minor)" else { return false }
+        return major > 14 || (major == 14 && minor >= 1)
+    }
+
+    struct Reading: Equatable, Sendable {
+        let ahead: Double?
+        let cached: ClosedRange<Double>?
+        let residentBytes: Int64?
+    }
+
+    /// Caller handles remote HLS separately. Supply a frontier ONLY for loopback.
+    /// Software bufferedPosition can be a decoded-frame cushion, including in a gap.
+    static func reading(now: Double, seeking: Bool, loopbackEnd: Double?,
+                        ranges: [ClosedRange<Double>], cachedBytes: Int64?) -> Reading? {
+        guard !seeking, now.isFinite, now >= 0 else { return nil }
+        let current = ranges.lazy.filter {
+            $0.lowerBound.isFinite && $0.lowerBound >= 0 && $0.upperBound.isFinite &&
+                $0.lowerBound <= now && now < $0.upperBound
+        }.max { $0.upperBound < $1.upperBound }
+        let end = loopbackEnd ?? current?.upperBound
+        let ahead = end.flatMap { $0.isFinite && $0 > now ? $0 - now : nil }
+        let bytes = cachedBytes.flatMap { $0 > 0 ? $0 : nil }
+        guard ahead != nil || bytes != nil || current != nil else { return nil }
+        return Reading(ahead: ahead, cached: current, residentBytes: bytes)
+    }
+}
+
+@MainActor enum VortXAetherLogRegistration {
+    private static var sink: (@Sendable (String) -> Void)?
+
+    static func record(_ event: String) { sink?(event) }
+
+    static func install(_ receive: @escaping @Sendable (String) -> Void) {
+        guard sink == nil, EngineLog.structuredHandler == nil else { return }
+        sink = receive
+        let gate = OSAllocatedUnfairLock(initialState: VortXAetherLogFilter())
+        let queue = DispatchQueue(label: "vortx.aether.log", qos: .utility)
+        EngineLog.structuredHandler = { @Sendable raw, category, level in
+            guard case .info = level, category == .engine || category == .swPlayback else { return }
+            guard let event = VortXAetherLogFilter.event(raw, engine: category == .engine),
+                  gate.withLockIfAvailable({ $0.admit(event, at: DispatchTime.now().uptimeNanoseconds) }) == true
+            else { return }
+            queue.async { receive(event) }
+        }
+    }
+}
+
+/// Closed grammar for Aether 7.85. Nothing outside a bounded ASCII number is copied.
+struct VortXAetherLogFilter: Sendable {
+    private var last: [String: UInt64] = [:]
+
+    mutating func admit(_ event: String, at now: UInt64) -> Bool {
+        // Let the first clear after an empty table through, even on the same tick.
+        let key = event.hasPrefix("coverage ") && event.hasSuffix("audio_empty=0 video_empty=0")
+            ? "tables_present" : String(event.prefix { $0 != " " })
+        if let previous = last[key], now < previous || now - previous < 1_000_000_000 { return false }
+        last[key] = now
+        return true
+    }
+
+    static func event(_ raw: String, engine: Bool) -> String? {
+        // Avoid regex work on the decoder's unrelated messages.
+        guard raw.utf8.count <= 4096 else { return nil }
+        if engine {
+            guard raw.hasPrefix("[AetherEngine] memprobe ") || raw.hasPrefix("[AetherEngine] cpuprobe ") else { return nil }
+        } else {
+            guard raw.hasPrefix("[SWCacheCoverage] flags=") || raw.hasPrefix("[SWReadAhead] consumer starved: ") ||
+                  raw.hasPrefix("[SWHost] audio lead exhausted ") || raw.hasPrefix("[SWHost] rebuffered") ||
+                  raw.hasPrefix("[SWHost] packet cache ") || raw.hasPrefix("[DualLayerVideoDecoder] compose stalled") else { return nil }
+        }
+        guard raw.utf8.allSatisfy({ (32...126).contains($0) }) else { return nil }
+        if engine {
+            if let m = raw.prefixMatch(of: #/\[AetherEngine\] cpuprobe t=([0-9]{1,8})s cpu=([0-9]{1,5}(?:\.[0-9])?)% main=([0-9]{1,5}(?:\.[0-9])?)% threads=[0-9]{1,6} top=/#) {
+                return "cpu elapsed_s=\(m.1) process_pct=\(m.2) main_pct=\(m.3)"
+            }
+            guard let m = raw.prefixMatch(of: #/\[AetherEngine\] memprobe t=([0-9]{1,8})s rss=([0-9]{1,8})MB /#) else { return nil }
+            var out = "memory elapsed_s=\(m.1) rss_mib=\(m.2)"
+            if let d = raw.firstMatch(of: #/ swDropped=([0-9]{1,10})\/([0-9]{1,10}) /#) {
+                out += " sw_dropped=\(d.1) sw_total=\(d.2)"
+            }
+            if let s = raw.firstMatch(of: #/ swAhead=([0-9]{1,6}\.[0-9]{2})s /#) { out += " decoded_s=\(s.1)" }
+            if let s = raw.firstMatch(of: #/ swDelay=([0-9]{1,7}\.[0-9]{2})s /#) { out += " delay_s=\(s.1)" }
+            if let p = raw.firstMatch(of: #/ pumpAheadMB=([0-9]{1,8}) pumpParked=([01]) /#) {
+                out += " reader_ahead_mib=\(p.1) reader_parked=\(p.2)"
+            }
+            return out
+        }
+        if let m = raw.wholeMatch(of: #/\[SWCacheCoverage\] flags=([0-9]{1,5})/#), let flags = UInt16(m.1), flags < 16384 {
+            return "coverage flags=\(flags) audio_empty=\((flags >> 7) & 1) video_empty=\((flags >> 13) & 1)"
+        }
+        if let m = raw.prefixMatch(of: #/\[SWReadAhead\] consumer starved: waits=([0-9]{1,10}) blocked=([0-9]{1,8}\.[0-9]{2})s reservoir=([0-9]{1,6}\.[0-9]|n\/a)s qos=/#) {
+            let reservoir = m.3 == "n/a" ? "" : " reservoir_s=\(m.3)"
+            return "starved waits=\(m.1) blocked_s=\(m.2)" + reservoir
+        }
+        if raw.hasPrefix("[SWHost] ") {
+            if let m = raw.wholeMatch(of: #/\[SWHost\] audio lead exhausted \((-?[0-9]{1,5}\.[0-9]{2})s\); pausing clock for rebuffer/#) {
+                return "lead_exhausted lead_s=\(m.1)"
+            }
+            if let m = raw.wholeMatch(of: #/\[SWHost\] rebuffered to (-?[0-9]{1,5}\.[0-9]{2})s audio lead; resuming clock/#) {
+                return "rebuffered lead_s=\(m.1)"
+            }
+            if let m = raw.wholeMatch(of: #/\[SWHost\] rebuffered: resuming clock \(lead=(-?[0-9]{1,5}\.[0-9]{2})s ahead=(-?[0-9]{1,5}\.[0-9]{2})s\)/#) {
+                return "live_rebuffered lead_s=\(m.1) ahead_s=\(m.2)"
+            }
+            if let m = raw.wholeMatch(of: #/\[SWHost\] packet cache in memory: forward ([0-9]{1,5}) MB, history ([0-9]{1,5}) MB/#) {
+                return "packet_memory forward_mib=\(m.1) history_mib=\(m.2)"
+            }
+            if raw == "[SWHost] packet cache unavailable; retaining direct playback" { return "packet_unavailable" }
+            if let m = raw.wholeMatch(of: #/\[SWHost\] packet cache seek generation=[0-9]{1,20} result=(hit|miss) target_s=-?[0-9]{1,8}\.[0-9]{3} resident_bytes=([0-9]{1,12})/#) {
+                return "packet_seek hit=\(m.1 == "hit" ? 1 : 0) resident_bytes=\(m.2)"
+            }
+            if raw.wholeMatch(of: #/\[SWHost\] packet cache seek generation=[0-9]{1,20} result=error/#) != nil { return "packet_seek_error" }
+        } else if raw.hasPrefix("[DualLayerVideoDecoder] compose stalled") {
+            if let m = raw.wholeMatch(of: #/\[DualLayerVideoDecoder\] compose stalled: no GPU slot for ([0-9]{1,3}) waits of ([0-9]{1,6}) ms; sending frames as the base layer until the GPU frees one/#) {
+                return "compose_stalled waits=\(m.1) slice_ms=\(m.2)"
+            }
+            if raw.wholeMatch(of: #/\[DualLayerVideoDecoder\] compose stalled for good \([0-9]{1,6} (?:frames sent as the base layer without a free GPU slot|stalls without [0-9]{1,6} healthy compositions between)\); reporting a fatal decode error/#) != nil {
+                return "compose_fatal"
+            }
+        }
+        return nil
     }
 }

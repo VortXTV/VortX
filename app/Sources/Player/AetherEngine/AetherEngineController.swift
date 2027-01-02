@@ -36,6 +36,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 issuedAudioDelay = nil
                 nextAudioRecoveryOwner = nil
                 nextAudioLanguages = nil
+                nextCacheHint = nil
             }
         }
     }
@@ -77,6 +78,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     /// One-shot: the next load mounts paused (the surface was asked to start paused).
     var holdsNextLoadPaused = false
     var nextAudioLanguages: [String]?
+    var nextCacheHint: VortXAetherCacheHint?
     /// The local copy of the selected add-on subtitle, and the request allowed to replace it.
     private var sidecarFile: URL?
     private var sidecarFiles: Set<URL> = []
@@ -107,6 +109,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
             startError = error.localizedDescription
         }
         super.init()
+        player?.installEngineLog? { @Sendable event in
+            if VXProbe.enabled { VXProbe.log("aether", "stage=engine event=" + event) }
+        }
     }
 
     private func emit(_ name: String, _ data: Any?) {
@@ -174,12 +179,16 @@ final class AetherEngineController: NSObject, PlayerEngine {
             guard let self, ownsMount(generation) else { return }
             hasFirstFrame = true
             trace?.firstFrame(route: self.player?.videoRoute ?? "")
-            if terminalMount != generation, let current = self.player { trace?.samplePicture(current) }
+            if terminalMount != generation, let current = self.player {
+                trace?.samplePicture(current)
+                trace?.sampleCache(current)
+            }
         }
         player.onTime = { [weak self] (seconds: Double) in
             guard let self, ownsMount(generation) else { return }
             if let trace, terminalMount != generation, !awaitingSeekCompletion, let current = self.player {
                 trace.samplePicture(current)
+                trace.sampleCache(current)
             }
             publishTime(seconds)
         }
@@ -211,6 +220,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
         motionOrigin = nil
         awaitingPlaybackMotion = waiting
         trace?.buffering(waiting)
+        if let player { trace?.sampleCache(player, waiting: waiting) }
+        VXProbeState.shared.setPlayer(engine: "aether", buffering: waiting)
         emit(MPVProperty.pausedForCache, waiting)
     }
 
@@ -240,6 +251,11 @@ final class AetherEngineController: NSObject, PlayerEngine {
         if settled {
             settledProgressPosition = seconds
             if lastPaused == false { trace?.advancing(seconds) }
+            if seconds < Double(Int.max) {
+                let duration = player?.duration ?? 0
+                let length = duration.isFinite && duration > 0 && duration < Double(Int.max) ? Int(duration) : nil
+                VXProbeState.shared.setPlayer(pos: Int(seconds), dur: length, engine: "aether")
+            }
         }
         playDelegate?.propertyChange(propertyName: MPVProperty.timePos,
             data: PlayerTimePositionEvent(seconds: seconds, loadToken: token, positionSettled: settled),
@@ -257,6 +273,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private func emitPause(_ paused: Bool) {
         guard paused != lastPaused else { return }
         lastPaused = paused
+        VXProbeState.shared.setPlayer(state: paused ? "paused" : "playing", engine: "aether")
         motionOrigin = nil
         emit(MPVProperty.pause, paused)
     }
@@ -272,7 +289,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
         let admission = nextNativeMediaAdmission
         nextNativeMediaAdmission = nil
         let languages = nextAudioLanguages ?? []
+        let cache = nextCacheHint
         nextAudioLanguages = nil
+        nextCacheHint = nil
         let audioOwner = nextAudioRecoveryOwner
         nextAudioRecoveryOwner = nil
         guard admission?() != false else { return PlayerLoadToken() }
@@ -339,7 +358,6 @@ final class AetherEngineController: NSObject, PlayerEngine {
         wire(generation: generation, input: url)
         loadedResumeOriginSeconds = start?.doubleValue ?? 0
         player.keepsPlayingInBackground = Self.keepsPlayingInBackground
-        player.prepareAudioLanguagesForNextLoad?(languages)
         if let admission {
             guard let authorise = player.authoriseNextLoad else {
                 scheduleTerminal(error: String(localized: "This source needs a fresh player."))
@@ -362,6 +380,12 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 return request.seconds
             }
         }
+        player.prepareAudioLanguagesForNextLoad?(languages)
+        if let cache {
+            player.prepareVODForNextLoad?(cache.bytes.map { NSNumber(value: $0) }, seconds: cache.seconds.map { NSNumber(value: $0) },
+                                         disc: cache.disc, dolbyVision: cache.dolbyVision, dualDisk: cache.dualDisk)
+        }
+        VXProbeState.shared.setPlayer(state: "buffering", pos: 0, dur: 0, source: "-", engine: "aether", buffering: false)
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
             guard let self, ownsMount(generation), terminalMount != generation else { return }
             guard let error else {
@@ -1104,13 +1128,11 @@ final class AetherEngineController: NSObject, PlayerEngine {
             }
             if let path {
                 var input = PlaybackMeterInput(path: path, revision: seekRevision, running: lastPaused == false)
-                if path == .sampleBuffer {
-                    let ahead = player.bufferedPosition - player.currentTime
-                    if ahead > 0 { input.ahead = ahead }
-                } else {
-                    input.ahead = sample["contiguousBuffer"] as? Double
-                    if let start = sample["bufferStart"] as? Double, let end = sample["bufferEnd"] as? Double,
-                       start.isFinite, end.isFinite, start < end { input.cached = start...end }
+                input.ahead = sample["contiguousBuffer"] as? Double
+                if let start = sample["bufferStart"] as? Double, let end = sample["bufferEnd"] as? Double,
+                   start.isFinite, end.isFinite, start < end { input.cached = start...end }
+                if input.ahead == nil, let bytes = sample["cachedBytes"] as? Int64, bytes > 0 {
+                    add("Cached", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                 }
                 if let readMeter {
                     if player.positionIsSettled {

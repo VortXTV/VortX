@@ -142,6 +142,8 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     @objc optional func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double)
     /// One physical load only. Older kits retain their existing language selection.
     @objc optional func prepareAudioLanguagesForNextLoad(_ languages: [String])
+    @objc optional func prepareVODForNextLoad(_ bytes: NSNumber?, seconds: NSNumber?, disc: Bool, dolbyVision: Bool, dualDisk: Bool)
+    @objc optional func installEngineLog(_ receive: @escaping @Sendable (String) -> Void)
     @objc optional var ownsAudioSessionActivation: Bool { get }
     /// Only for an admitted return from background. Check authority again before resuming.
     @objc optional func restoreForegroundVideo(current: @escaping (Bool) -> Bool)
@@ -223,4 +225,14 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     var audioDelivery: String { get }
     var videoRoute: String { get }
     var isDolbyVisionPresented: Bool { get }
+}
+
+// Only primitive values cross the late-loaded Objective-C boundary. This describes one
+// on-demand load, and is absent for restricted connections, live and local playback.
+public struct VortXAetherCacheHint: Sendable {
+    let bytes: Int64?
+    let seconds: Double?
+    let disc: Bool
+    let dolbyVision: Bool
+    let dualDisk: Bool
 }

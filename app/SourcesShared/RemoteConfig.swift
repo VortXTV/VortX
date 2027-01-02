@@ -240,6 +240,7 @@ struct RemoteConfigData: Decodable {
         let refindSources: Bool?       // "Re-find sources" control master gate (baked ON; backend kill switch)
         let communityJSPlugins: Bool?  // JSProviderSource master gate (baked OFF; ships dark, remote ON enables)
         let watchPartyBeta2: Bool?     // Only the verified beta may consult the room availability endpoint.
+        let aetherDualDisk: Bool?      // Experimental dual-layer packet cache on A15 or newer Apple TV
         let aetherEngine: Bool?        // AetherEngine player choice on every Apple app (baked ON; remote OFF is the kill switch)
         let skipVortxLayer: Bool?
         let aniSkip: Bool?
@@ -1141,6 +1142,7 @@ actor RemoteConfig {
             put("collectionsHub", f.collectionsHub)
             put("watchPartyBeta2", f.watchPartyBeta2)
             put("aetherEngine", f.aetherEngine)
+            put("aetherDualDisk", f.aetherDualDisk)
             put("torBoxSearch", f.torBoxSearch)
             put("refindSources", f.refindSources)
             put("communityJSPlugins", f.communityJSPlugins)

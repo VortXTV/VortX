@@ -154,6 +154,17 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private var nextLoadAdmission: (() -> Bool)?
     private var nextAudioDelay: (() -> Double)?
     private var nextAudioLanguages: [String] = []
+    private var nextCache: VortXAetherCacheHint?
+
+    public func prepareVODForNextLoad(_ bytes: NSNumber?, seconds: NSNumber?, disc: Bool, dolbyVision: Bool, dualDisk: Bool) {
+        nextCache = VortXAetherCacheHint(bytes: bytes?.int64Value, seconds: seconds?.doubleValue,
+                                        disc: disc, dolbyVision: dolbyVision, dualDisk: dualDisk)
+    }
+
+    public func installEngineLog(_ receive: @escaping @Sendable (String) -> Void) {
+        player.installEngineLog(receive)
+    }
+
     private var foregroundTask: Task<Void, Never>?
     private var playAfterRestore = false
 
@@ -176,6 +187,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         let admission = nextLoadAdmission
         let delay = nextAudioDelay
         let languages = nextAudioLanguages
+        let cache = nextCache
         cancelLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -193,7 +205,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
             }
             do {
                 try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay,
-                                      audioDelaySeconds: delay?() ?? 0, preferredAudioLanguages: languages,
+                                      audioDelaySeconds: delay?() ?? 0, preferredAudioLanguages: languages, cache: cache,
                                       admission: admission)
                 completion(Task.isCancelled || generation != loadGeneration || admission?() == false ? Self.error(.cancelled) : nil)
             } catch is CancellationError {
@@ -213,6 +225,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         nextLoadAdmission = nil
         nextAudioDelay = nil
         nextAudioLanguages = []
+        nextCache = nil
         foregroundTask?.cancel()
         foregroundTask = nil
         playAfterRestore = false

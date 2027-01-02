@@ -32,7 +32,23 @@ public enum SpatialSpeakerLayout: String, Sendable {
     public var channelCount: Int { Int(channelLayoutTag & 0xffff) }
 }
 public enum ObjectAudioRendering: Equatable { case off, render(SpatialSpeakerLayout) }
+public enum EngineLog {
+    public enum Level { case info, other }
+    public enum Category { case engine, swPlayback, other }
+    nonisolated(unsafe) public static var structuredHandler: (@Sendable (String, Category, Level) -> Void)?
+}
+public struct CacheStatus {
+    public enum Route { case loopbackFMP4, other }
+    public enum Capability { case active, other }
+    public var route = Route.other, capability = Capability.other, currentResidentBytes = 0
+}
+public struct Diagnostics { public var sessionCacheStatus = CacheStatus() }
 public struct LoadOptions {
+    public enum Storage { case automatic, disk }
+    public var softwarePacketCacheStorage = Storage.automatic
+    public var forwardBufferSegments: Int?
+    public var sessionCacheByteBudget: Int?
+    public var sessionCacheFreeReserveBytes: Int?
     public var preferDualLayerDolbyVision = false
     public var foldsDolbyVisionFEL = true
     public var objectAudioRendering: ObjectAudioRendering = .off
@@ -46,6 +62,7 @@ public struct LoadOptions {
     public init() {}
 }
 public struct LiveTelemetry {
+    public var cachedBytes: Int64?
     public var droppedFrameCount: Int?, instantBitrateMbps: Double?, observedFps: Double?, forwardBufferSeconds: Double?
     public var networkTransferredBytes: Int64?, networkThroughputMbps: Double?, accumulatedFrameDelaySeconds: Double?
     public var demuxerBytesFetched: Int64 = 0, softwareCacheSourceEpoch: UInt64?, producerRestartCount = 0
@@ -132,6 +149,10 @@ public final class AetherPlayerView: NSView {}
     @Published public var secondarySubtitleCues: [SubtitleCue] = []
     @Published public var isSecondarySubtitleActive = false
     public var isSeeking = false
+    public var isLive = false
+    public var diagnostics = Diagnostics()
+    public var residentRanges: [ClosedRange<Double>] = []
+    @discardableResult nonisolated public static func prewarmDualLayerDolbyVision() async -> Bool { true }
     public var canSeek = true
     public var currentTime: Double { clock.currentTime }
     public var sourceTime: Double { clock.sourceTime }
