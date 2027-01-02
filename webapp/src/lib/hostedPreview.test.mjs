@@ -82,7 +82,7 @@ test("movie and episode routes require an exact IMDb identity and physical file 
 });
 
 function fixture({ allow = true, reply, decode, options, captureLocal = true, duration = 20,
-  row = media, ep = episode, identity = ["show", "installed A"] } = {}) {
+  row = media, ep = episode, movie = false, identity = ["show", "installed A"] } = {}) {
   const calls = [], draws = [], decoded = [];
   const grant = previewEditor("viewer");
   if (allow && !grant?.enabled) assert.ok(grant?.allow(origin));
@@ -110,7 +110,7 @@ function fixture({ allow = true, reply, decode, options, captureLocal = true, du
   const create = document.createElement.bind(document);
   document.createElement = name => Object.assign(create(name), { getContext: canvas.getContext });
   const frames = scrubFrames(video, canvas, {
-    identity, url: row.url, current: () => admitted, preview: previewTarget(show, ep, row),
+    identity, url: row.url, current: () => admitted, preview: previewTarget(movie ? film : show, movie ? undefined : ep, row),
   }, captureLocal, { viewer: viewerLocal("saved-moments"), ...options });
   document.createElement = create;
   return { frames, video, canvas, calls, draws, decoded, bitmap, revoke: () => { admitted = false; },
@@ -231,7 +231,7 @@ test("reject untrusted indexes, URLs, oversized bodies and mismatched or oversiz
     ["foreign", index().replace("2.jpg", "https://elsewhere.invalid/2.jpg")],
     ["overlap", index().replace("10.000 -->", "08.000 -->")],
     ["gap", index().replace("10.000 -->", "11.000 -->")],
-    ["duration", index().replace("20.000", "28.000")],
+    ["duration", index().replace("00:00:20.000", "00:02:50.001")],
     ["repeated tile", index().replace("160,0,160", "0,0,160")],
     ["response type", index(), { "Content-Type": "text/html" }],
     ["partial", index(), { "Content-Range": "bytes 0-10/100" }],
@@ -383,10 +383,11 @@ for (const outcome of ["hit", "denied", "cancelled"]) {
         f.sample();
         f.frames.show(3);
         assert.equal(f.canvas.hidden, false, "the mounted file still supplies new local frames");
-        assert.notEqual(f.draws.at(-1)[0], f.bitmap);
+        const local = f.draws.at(-1)[0];
+        assert.notEqual(local, f.bitmap);
         for (let i = 0; i < 10; i++) await tick();
         assert.notEqual(f.draws.at(-1)[0].closed, true);
-        if (outcome === "hit") assert.equal(f.draws.at(-1)[0].closed, false);
+        assert.equal(f.draws.at(-1)[0], local, "a late sheet cannot replace the local picture");
       }
       assert.equal(f.calls.length, count);
       assert.equal(f.calls[0][1].signal.aborted, true);
@@ -445,8 +446,10 @@ test("a permitted network request ignores cost hints while cached images need no
     connection.type = "none";
     window.dispatchEvent(new Event("offline"));
     f.frames.show(5);
-    assert.equal(f.draws.at(-1)[0], f.bitmap);
+    assert.notEqual(f.draws.at(-1)[0], f.bitmap, "keep the viewer's own picture in the same cue");
     assert.equal(f.draws.at(-1)[1], 0);
+    f.frames.show(12);
+    assert.equal(f.draws.at(-1)[0], f.bitmap, "other cues are still available offline");
     f.frames.dispose();
     const offline = fixture();
     try {
@@ -462,24 +465,110 @@ test("a permitted network request ignores cost hints while cached images need no
   } finally { f.frames.dispose(); window.matchMedia = before; }
 });
 
-test("a hosted sheet must match the original rounded duration within two seconds and keep its actual cue boundaries", async () => {
-  for (const [duration, last, match] of [[20, "19.999", true], [22.499, "20.000", true], [17.5, "20.000", true],
-      [17.499, "20.000", false], [22.5, "20.000", false], [20, "22.499", true], [20, "22.500", false]]) {
-    const f = fixture({ duration, reply: (url, _options, response) =>
-      response(url, url.endsWith(".vtt") ? index().replace("20.000", last) : jpeg) });
-    try {
-      f.frames.show(15);
-      await until(() => f.calls[0]?.[1].signal.aborted || !f.canvas.hidden);
-      assert.equal(f.calls.length, match ? 2 : 1, String(duration) + "/" + last);
-      assert.equal(f.canvas.hidden, !match);
-      if (match) {
+for (const movie of [false, true]) {
+  test("the original timeline has a wide window for " + (movie ? "films" : "episodes"), async () => {
+    const windowSeconds = movie ? 300 : 150;
+    const base = movie ? "/movie/tt1111111" : "/series/tt1111111/1/2";
+    for (const delta of [0, 8, -8, windowSeconds, -windowSeconds, windowSeconds + 0.01, -windowSeconds - 0.01]) {
+      const duration = 3438 + delta, match = Math.abs(delta) <= windowSeconds;
+      const sheet = index().replace("00:00:20.000", "00:57:18.000").replaceAll("2.jpg", movie ? "tt1111111.jpg" : "2.jpg");
+      const f = fixture({ movie, duration, reply: (url, _, response) => response(url, url.endsWith(".vtt") ? sheet : jpeg) });
+      try {
+        f.frames.show(duration - 1);
+        await until(() => f.calls[0]?.[1].signal.aborted || !f.canvas.hidden);
+        assert.equal(f.canvas.hidden, !match, "difference " + delta);
+        assert.deepEqual(f.calls.map(([url]) => url), (match ? [".vtt", ".jpg"] : [".vtt"]).map(ext => origin + base + ext));
+        if (!match) continue;
+        assert.equal(f.draws.at(-1)[1], 160, "use the final tile through the remaining runtime");
         f.frames.show(9.999);
         assert.equal(f.draws.at(-1)[1], 0, "never retime the thumbnail grid");
         f.frames.show(10);
         assert.equal(f.draws.at(-1)[1], 160);
-        f.frames.show(Math.min(+last, duration));
-        assert.ok(f.canvas.hidden, "no extrapolated final tile");
+        f.frames.show(duration);
+        assert.ok(f.canvas.hidden, "the seek itself cannot pass the mounted end");
+      } finally { f.frames.dispose(); window.dispatchEvent(new Event("pagehide")); }
+    }
+  });
+}
+
+test("a local picture wins the matching cue before or after the hosted response", async () => {
+  for (const early of [true, false]) {
+    const f = fixture();
+    try {
+      if (early) f.sample();
+      f.frames.show(4);
+      await until(() => f.decoded.length > 0 && (early || !f.canvas.hidden));
+      await tick();
+      if (!early) {
+        assert.equal(f.draws.at(-1)[0], f.bitmap);
+        f.sample();
       }
+      assert.equal(f.canvas.hidden, false);
+      assert.notEqual(f.draws.at(-1)[0], f.bitmap);
+      f.frames.show(14);
+      assert.equal(f.draws.at(-1)[0], f.bitmap, "prefer the covering tile over a different local interval");
+      f.video.currentTime = 13;
+      f.sample();
+      assert.notEqual(f.draws.at(-1)[0], f.bitmap, "a local capture updates a stationary tip");
+      f.frames.show(9.9);
+      assert.equal(f.draws.at(-1)[1], 0, "the closer sample at 13 belongs to the next cue");
+      assert.notEqual(f.draws.at(-1)[0], f.bitmap);
+      assert.equal(f.calls.length, 2);
+    } finally { f.frames.dispose(); window.dispatchEvent(new Event("pagehide")); }
+  }
+});
+
+test("a hidden scene anywhere between the last tile and the target blocks a tail preview", async () => {
+  let hidden = true;
+  const f = fixture({ duration: 170, options: { allow: (start, end) => !hidden || end <= 46 || start >= 47 } });
+  try {
+    f.frames.show(4);
+    await until(() => !f.canvas.hidden);
+    f.frames.show(160);
+    assert.ok(f.canvas.hidden);
+    hidden = false;
+    f.frames.show(160);
+    assert.equal(f.canvas.hidden, false);
+    assert.equal(f.draws.at(-1)[1], 160);
+    hidden = true;
+    f.video.paused = true;
+    f.sample();
+    assert.ok(f.canvas.hidden, "a silent edit still hides a stationary preview");
+    assert.equal(f.calls.length, 2);
+  } finally { f.frames.dispose(); }
+});
+
+test("a shorter local film sheet can supply its last nearby picture across a clear tail", () => {
+  const first = fixture({ allow: false, movie: true, duration: 120 });
+  first.video.currentTime = 118;
+  first.sample();
+  first.frames.dispose();
+  let hidden = false;
+  const f = fixture({ allow: false, movie: true, duration: 420, options: {
+    allow: (start, end) => !hidden || end <= 400 || start >= 401,
+  } });
+  try {
+    f.frames.show(419);
+    assert.equal(f.canvas.hidden, false);
+    assert.equal(f.draws.length, 1);
+    hidden = true;
+    f.video.paused = true;
+    f.sample();
+    assert.equal(f.canvas.hidden, true);
+    assert.deepEqual(f.calls, []);
+  } finally { f.frames.dispose(); }
+});
+
+test("a missing or refused sheet never fans out into extra lookups", async () => {
+  for (const status of [403, 404, 429, 503]) {
+    const f = fixture({ reply: (url, _, response) => response(url, "", {}, status) });
+    try {
+      f.frames.show(5);
+      await until(() => f.calls[0]?.[1].signal.aborted);
+      for (const time of [12, 15, 8, 3]) { f.frames.show(time); await tick(); }
+      assert.equal(f.calls.length, 1);
+      assert.equal(f.decoded.length, 0);
+      assert.equal(f.canvas.hidden, true);
     } finally { f.frames.dispose(); window.dispatchEvent(new Event("pagehide")); }
   }
 });
@@ -586,14 +675,14 @@ test("a re-opened file reuses only its verified sheet, without drifting or fetch
   await until(() => !first.canvas.hidden);
   first.frames.dispose();
   assert.ok(first.bitmap.closed, "release decoded pixels between plays");
-  const second = fixture({ duration: 22.499, row: { ...media, url: media.url.replace("secret", "rotated") } });
+  const second = fixture({ duration: 170, row: { ...media, url: media.url.replace("secret", "rotated") } });
   second.video.seeking = true;
   second.frames.show(3);
   await until(() => !second.canvas.hidden);
   assert.deepEqual(second.calls, []);
   assert.equal(second.draws.at(-1)[1], 0);
   second.frames.dispose();
-  const third = fixture({ duration: 22.5 });
+  const third = fixture({ duration: 170.01 });
   try {
     third.frames.show(11);
     await until(() => third.calls[0]?.[1].signal.aborted || !third.canvas.hidden);
@@ -623,7 +712,7 @@ test("same-tab local previews survive normal exit and natural end, without a new
     first.sample();
     if (end) { first.video.ended = true; first.video.dispatchEvent(new Event("ended")); }
     first.frames.dispose();
-    const again = fixture({ allow: false, duration: 22.499 });
+    const again = fixture({ allow: false, duration: 170 });
     again.frames.show(4);
     assert.equal(again.canvas.hidden, false, "a saved sample is immediately visible");
     assert.equal(again.draws.length, 1);
@@ -632,9 +721,9 @@ test("same-tab local previews survive normal exit and natural end, without a new
     again.sample();
     assert.equal(again.draws.length, 1, "no duplicate capture");
     again.frames.dispose();
-    const drift = fixture({ allow: false, duration: 22.5 });
+    const drift = fixture({ allow: false, duration: 170.01 });
     drift.frames.show(4);
-    assert.ok(drift.canvas.hidden, "never chain the two-second tolerance through remounts");
+    assert.ok(drift.canvas.hidden, "never chain the duration window through remounts");
     drift.frames.dispose();
     window.dispatchEvent(new Event("pagehide"));
   }
@@ -668,17 +757,17 @@ test("a saved sparse sheet fills both sides of a gap without crossing a hidden s
   } finally { again.frames.dispose(); }
 });
 
-test("a small duration correction in place keeps previews but does not move the original duration", async () => {
+test("a duration correction in place keeps previews within the original window", async () => {
   for (const hosted of [false, true]) {
     const f = fixture({ allow: hosted, captureLocal: !hosted });
     f.sample();
     f.frames.show(4);
     await until(() => !f.canvas.hidden);
-    for (const duration of [21.1, 22.499, 22.5]) {
+    for (const duration of [21.1, 28, 170, 170.01]) {
       f.video.duration = duration;
       f.video.dispatchEvent(new Event("durationchange"));
       f.frames.show(4);
-      assert.equal(f.canvas.hidden, duration === 22.5, "duration " + duration);
+      assert.equal(f.canvas.hidden, duration === 170.01, "duration " + duration);
     }
     assert.equal(f.calls.length, hosted ? 2 : 0);
     f.frames.dispose();
