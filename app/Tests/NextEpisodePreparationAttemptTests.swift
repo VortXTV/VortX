@@ -163,7 +163,17 @@ struct DebridEpisode: Sendable {
     let episode: Int
 }
 
+// This transport fixture never supplies an alternate-release ticket.
+@MainActor final class EpisodeSourceReceipt {
+    func considerAlternate(_ video: CoreVideo, from source: PlaybackMeta?,
+                           groups: [CoreStreamSourceGroup], providers: [EpisodeSourceProvider],
+                           choice: SeriesSourceSticky.Snapshot?, deadline: TimeInterval) async {
+        preconditionFailure("unexpected alternate in transport fixture")
+    }
+}
+
 enum EpisodeSourceCollection {
+    @TaskLocal static var preparingAlternate: EpisodeSourceReceipt?
     @TaskLocal static var preparingFrom: (stream: CoreStream?, meta: PlaybackMeta?)?
 }
 

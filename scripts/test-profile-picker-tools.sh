@@ -14,7 +14,13 @@ for source, token in [('Sources/PlayerScreen.swift','playbackGateToken'),('Sourc
     # Swapping a physical engine bypasses the in-place decoder load function.
     for newEngine in ('avEngineFailed = true', 'aetherEngineFailed = true', 'aetherLatch = true', 'aetherLatch = toAether'):
         assert host.count(newEngine) == 1
-        assert f'RecentPlayback.shared.record(.load, screen: {token})' in host.split(newEngine)[0].splitlines()[-2], f'{source} {newEngine} missing remount'
+        # Only these synchronous latch assignments may separate the checkpoint from the mount.
+        prefix = host.split(newEngine)[0].rstrip().splitlines()
+        if newEngine == 'aetherEngineFailed = true':
+            assert prefix.pop().strip() == 'manualEngineAVPlayer = tryNative'
+        if newEngine != 'avEngineFailed = true':
+            assert prefix.pop().strip() == 'automaticAether = false'
+        assert prefix[-1].strip() == f'if privatePlayback == nil {{ RecentPlayback.shared.record(.load, screen: {token}) }}', f'{source} {newEngine} missing remount'
 summary=(root/'app/SourcesShared/RecentPlayback.swift').read_text()
 assert 'DiagnosticsLog' not in summary and 'UserDefaults' not in summary
 subprocess.run(['nice','-n','15','swiftc','-swift-version','6','-strict-concurrency=complete',
