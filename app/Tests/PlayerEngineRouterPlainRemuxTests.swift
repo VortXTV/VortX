@@ -36,6 +36,17 @@ enum RemoteConfig {
     nonisolated(unsafe) static var snapshot = ResolvedConfig()
 }
 
+#if VORTX_AETHER_ENGINE
+enum RemoteConfigDefaults {
+    static let featureAetherEngine = true
+    static let featureAetherDolbyVision = true
+}
+
+enum AetherEngineLoader {
+    nonisolated(unsafe) static var isSupported = true
+}
+#endif
+
 enum DVDisplaySupport {
     @MainActor static var isCapable = true
 }
@@ -343,6 +354,48 @@ check(PlayerEngineRouter.engine(for: nntp, isTorrent: false, isDolbyVision: true
       "NNTP explicit AV preference cannot bypass remux disabled")
 
 resetFlags()
+#if VORTX_AETHER_ENGINE
+func prefersAether(_ source: URL, _ choice: PlayerEngineRouter.Override = .auto, dv: Bool = true,
+                   torrent: Bool = false, live: Bool = false, capable: Bool = true, needsAV: Bool = false) -> Bool {
+    PlayerEngineRouter.prefersAetherForDolbyVision(for: source, isTorrent: torrent, isDolbyVision: dv,
+                                                  isLive: live, override: choice, dvDisplayCapable: capable,
+                                                  requiresAVPlayer: needsAV)
+}
+for accepted in [dvMKV, queryMKV, extensionless, plainMP4, hlsManifest, nntp, url("file:///media/marked.mov")] {
+    check(prefersAether(accepted), "Auto prefers AetherEngine for eligible Dolby Vision \(accepted.pathExtension)")
+    check(PlayerEngineRouter.engine(for: accepted, isTorrent: false, isDolbyVision: true,
+                                    override: .auto, dvDisplayCapable: true) == .avfoundation,
+          "the original AVPlayer fallback remains available")
+}
+for excluded in [plainAVI, plainWebM, plainTS, loopbackMKV, url("file:///media/offline.movpkg"),
+                 url("vortx-plex://library/movie.mp4"), url("ftp://media.example/clip.mp4")] {
+    check(!prefersAether(excluded), "Auto leaves this transport alone \(excluded.pathExtension)")
+}
+for pick in PlayerEngineRouter.Override.allCases where pick != .auto {
+    check(!prefersAether(dvMKV, pick), "the Auto rule never substitutes for an explicit \(pick.rawValue) choice")
+}
+check(!prefersAether(plainMP4, dv: false) && !prefersAether(hlsManifest, dv: false), "unmarked files and HLS stay on the old route")
+check(!prefersAether(hlsManifest, live: true) && !prefersAether(dvMKV, torrent: true), "live and torrent vetoes")
+check(!prefersAether(plainMP4, capable: false) && !prefersAether(dvMKV, needsAV: true), "display and native playback requirements")
+RemoteConfig.snapshot.features["dvRemux"] = false
+check(!prefersAether(dvMKV) && prefersAether(plainMP4), "the remux switch gates only remuxed Dolby Vision")
+UserDefaults.standard.set(false, forKey: PlayerEngineRouter.dvRemuxKey)
+RemoteConfig.snapshot.features["dvRemux"] = true
+check(!prefersAether(dvMKV), "local remux opt-out still wins")
+resetFlags()
+UserDefaults.standard.set("aether", forKey: PlayerEngineRouter.overrideKey)
+RemoteConfig.snapshot.features["aetherDolbyVision"] = false
+check(!prefersAether(dvMKV) && PlayerEngineRouter.currentOverride == .aether &&
+      PlayerEngineRouter.offeredOverrides.contains(.aether), "Auto rollback preserves explicit AetherEngine")
+RemoteConfig.snapshot.features = ["aetherEngine": false, "aetherDolbyVision": true]
+check(!prefersAether(plainMP4) && PlayerEngineRouter.currentOverride == .auto &&
+      !PlayerEngineRouter.offeredOverrides.contains(.aether), "the general switch still wins")
+RemoteConfig.snapshot.features = [:]
+AetherEngineLoader.isSupported = false
+check(!prefersAether(plainMP4) && PlayerEngineRouter.currentOverride == .auto, "unavailable or retired loader")
+AetherEngineLoader.isSupported = true
+resetFlags()
+#endif
 if failures > 0 {
     print("\n\(failures) FAILURE(S)")
     exit(1)

@@ -198,6 +198,7 @@ enum RemoteConfigDefaults {
     static let featureSpoilerBlur = true        // vortx.spoilerBlur default (user setting wins)
     static let featureAetherEngine = true       // AetherEngine player choice on every Apple app; remote OFF is the
                                                 // emergency kill switch (hides it, routes a saved pick to Auto)
+    static let featureAetherDolbyVision = true // Auto only. Off restores AVPlayer first for Dolby Vision.
     static let featureTorBoxSearch = false      // TorBox SEARCH-as-a-source master gate. Baked OFF: its search
                                                 // host, search-api.torbox.app, went DNS-dead, and every detail
                                                 // page paid for the failed lookup. An explicit remote ON still
@@ -242,6 +243,7 @@ struct RemoteConfigData: Decodable {
         let watchPartyBeta2: Bool?     // Only the verified beta may consult the room availability endpoint.
         let aetherDualDisk: Bool?      // Experimental dual-layer packet cache on A15 or newer Apple TV
         let aetherEngine: Bool?        // AetherEngine player choice on every Apple app (baked ON; remote OFF is the kill switch)
+        let aetherDolbyVision: Bool?   // Auto Dolby Vision routing, independent of the explicit choice
         let skipVortxLayer: Bool?
         let aniSkip: Bool?
         let spoilerBlur: Bool?
@@ -1142,6 +1144,7 @@ actor RemoteConfig {
             put("collectionsHub", f.collectionsHub)
             put("watchPartyBeta2", f.watchPartyBeta2)
             put("aetherEngine", f.aetherEngine)
+            put("aetherDolbyVision", f.aetherDolbyVision)
             put("aetherDualDisk", f.aetherDualDisk)
             put("torBoxSearch", f.torBoxSearch)
             put("refindSources", f.refindSources)

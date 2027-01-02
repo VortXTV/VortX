@@ -965,6 +965,7 @@ struct TVPlayerView: View {
     /// Whether this playback mounts AetherEngine, LATCHED once at start like `engineLatch`, so a RemoteConfig
     /// refresh or a failed engine load can't swap the surface mid-play; only `demoteAetherToMPV` leaves it.
     @State private var aetherLatch: Bool?
+    @State private var automaticAether = false
     /// The engine routing decision, LATCHED once per playback (seeded in onAppear), mirroring
     /// PlayerScreen.engineLatch. `useAVPlayerEngine` is read by `playerSurface` on every SwiftUI body pass
     /// (4-9x/sec during playback), and re-running the full route each render (regex + UserDefaults +
@@ -1860,7 +1861,12 @@ struct TVPlayerView: View {
             // rebuilds the whole view via `.id(req.id)` and reseeds. In-place switchStream deliberately
             // keeps the launch route, and the demote lane (avEngineFailed) stays outside the latch.
             if engineLatch == nil { engineLatch = routedToAVPlayer }
-            if aetherLatch == nil { aetherLatch = routedToAether }
+            if aetherLatch == nil {
+                let chosen = routedToAether
+                automaticAether = chosen && (initialEnginePreference ?? PlayerEngineRouter.currentOverride) == .auto
+                aetherLatch = chosen
+                if automaticAether { DiagnosticsLog.log("dv", "Auto selected AetherEngine") }
+            }
             // A source tag and a routing preference cannot establish the display's output.
             if curURL == url, StreamRanking.isDolbyVision(curHint ?? ""), PlayerEngineRouter.currentOverride == .mpv {
                 DiagnosticsLog.log("dv", "Dolby Vision source tag with libmpv override")
@@ -2273,7 +2279,7 @@ struct TVPlayerView: View {
 
     // MARK: - Video surface (engine-routed under the same chrome)
 
-    /// The viewer chose AetherEngine for this playback, in Settings or the per-source menu.
+    /// AetherEngine may be explicitly selected or chosen by Auto for a Dolby Vision source.
     private var useAetherEngine: Bool {
         if (curURL ?? url).scheme == "vortx-plex" { return false }
         if forceMPV || aetherEngineFailed || manualEngineAVPlayer != nil
@@ -2287,7 +2293,15 @@ struct TVPlayerView: View {
         if (curURL ?? url).scheme == "vortx-plex" { return false }
         #if VORTX_AETHER_ENGINE
         guard PlayerEngineRouter.aetherEngineAvailable else { return false }
-        return (initialEnginePreference ?? PlayerEngineRouter.currentOverride) == .aether
+        let preference = initialEnginePreference ?? PlayerEngineRouter.currentOverride
+        if preference == .aether { return true }
+        let loopback = PlayerEngineRouter.isLoopbackURL(url) && !PlayerEngineRouter.isLocalNNTPURL(url)
+        let native = coordinator.player as? AVPlayerEngineController
+        let requiresNative = native?.player.isExternalPlaybackActive == true
+        return PlayerEngineRouter.prefersAetherForDolbyVision(
+            for: url, isTorrent: torrent || loopback, isDolbyVision: StreamRanking.isDolbyVision(sourceHint ?? ""),
+            isLive: initialLiveMode, override: preference, dvDisplayCapable: DVDisplaySupport.isCapable,
+            requiresAVPlayer: requiresNative)
         #else
         return false
         #endif
@@ -11216,6 +11230,7 @@ struct TVPlayerView: View {
             bufferGraceUsed = 0; lastBufferedAtWatchdog = -1; bufferedTime = 0
             engineSwitchedAt = Date()
             if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
+            automaticAether = false
             aetherLatch = true
             aetherEngineFailed = false
             engineLatch = false
@@ -11392,6 +11407,7 @@ struct TVPlayerView: View {
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = reconcileResume
         if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
+        automaticAether = false
         aetherLatch = toAether
         if toAether {
             aetherEngineFailed = false
@@ -11447,36 +11463,40 @@ struct TVPlayerView: View {
         withAnimation { showOptions = false }
     }
 
-    /// AetherEngine could not open or keep playing this source: replay the SAME source on libmpv in place,
+    /// AetherEngine could not open or keep playing this source: retry the same source in place,
     /// carrying the position, instead of hopping to another source. One way for the rest of this playback,
     /// like the AVPlayer demote, so a failure cannot bounce between engines. Mirrors
     /// `performPlayerEngineSwitch(toAVPlayer: false)`: the old engine is fully down before the surface swaps,
-    /// and the one-shot latches, watchdog and speed re-arm for the fresh libmpv mount. Returns false when
+    /// and the one-shot latches, watchdog and speed re-arm for the new mount. Returns false when
     /// AetherEngine is not the mounted engine, so the caller runs its ordinary failure path.
     @discardableResult
     private func demoteAetherToMPV(reason: String, notify: Bool = true) -> Bool {
         #if VORTX_AETHER_ENGINE
         guard coordinator.player is AetherEngineController, !aetherEngineFailed else { return false }
+        // An automatic DV launch may try the native path once. A manual switch,
+        // a different file, or a failed AVPlayer must never bounce back into it.
+        let tryNative = notify && automaticAether && !avEngineFailed && !hasStartedPlaying
+            && firstFrameRenderedAt == nil && (curURL ?? url) == url && canUseAVPlayerEngine
         if let owner = coordinator.player?.activeLoadToken { adoptResumeSurfaceIfCurrent(loadToken: owner) }
         resetRapidBufferingRecovery(reason: "AetherEngine fallback")
         let desiredPaused = playbackDeadlineClock.isPaused
         captureRecoverySelections()
         queueIncomingTransportIntent(paused: desiredPaused)
-        DiagnosticsLog.log("player", "AetherEngine fallback -> libmpv (same source, carry position) class=\(safeFailureClass(reason))")
+        DiagnosticsLog.log("player", tryNative ? "AetherEngine fallback to AVPlayer" : "AetherEngine fallback to VortX Player")
         resumeRetryGeneration &+= 1
         let reissueEpisodeGeneration = episodeSwitchGeneration
         let reissueSourceGeneration = sourceSwitchGeneration
         let reissueMediaGeneration = resumeRetryGeneration
         let reissuePendingVideoID = pendingAdvance?.meta.videoId
         if let retiringOwner = coordinator.player?.activeLoadToken {
-            engineSurfaceTransfer = .init(retiringOwner: retiringOwner, context: resumeSurfaceContext(engine: .libmpv))
+            engineSurfaceTransfer = .init(retiringOwner: retiringOwner, context: resumeSurfaceContext(engine: tryNative ? .avPlayer : .libmpv))
         }
         libmpvResumeWatchdog?.cancel(); libmpvResumeWatchdog = nil
         clearPostFrameResumeSeekWatchdog()
         let reconcileResume: Double? = recoveryResumeTarget()
         let carriedPlayHead = hasStartedPlaying || resumeIsMidPlayRecovery
         demotedEngineLoadToken = coordinator.player?.activeLoadToken
-        prepareResumeSurfaceTransfer(engine: .libmpv, origin: reconcileResume ?? 0)
+        prepareResumeSurfaceTransfer(engine: tryNative ? .avPlayer : .libmpv, origin: reconcileResume ?? 0)
         coordinator.player?.stop()          // straddle invariant: old engine fully down before the surface swap
         nextVideo.didLoad(nil)
         finalTransportFallback.clear()
@@ -11486,7 +11506,9 @@ struct TVPlayerView: View {
         engineSurfaceUsesActiveTuple = true
         avSurfaceResumeOrigin = reconcileResume
         if privatePlayback == nil { RecentPlayback.shared.record(.load, screen: progressUploadHoldToken) }
-        aetherEngineFailed = true           // useAetherEngine now reads false: playerSurface mounts libmpv
+        automaticAether = false
+        manualEngineAVPlayer = tryNative
+        aetherEngineFailed = true
         engineSwitchedAt = Date()           // grace window swallows a stale event from the outgoing engine
         hasStartedPlaying = false; buffering = true; appliedVolume = false; appliedSize = false; appliedResume = false
         appliedAutoTracks = false; loadErrorMsg = ""
@@ -11499,7 +11521,7 @@ struct TVPlayerView: View {
         resumeSeconds = reconcileResume
         resumeIsMidPlayRecovery = carriedPlayHead
         startLoadTimeout()
-        if notify {
+        if notify && !tryNative {
             showEngineNote(String(localized: "AetherEngine couldn't play this source, so VortX Player took over."))
         }
         // A pending episode needs an explicit issued load to rebind its pending-token transaction to the new
