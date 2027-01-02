@@ -95,7 +95,7 @@ grep -q 'static func baselines' "$budget_dir/Baselines.swift" || { echo "baselin
     printf '%s\n' '}' 'enum VortxNativeProfileEditHost {'
     sed -n '/^    static func events(/,/^    }$/p; /^    static func validateSource(/,/^    }$/p; /^    static func valueHash(/,/^}$/p' app/SourcesShared/VortxNativeProfileEditHost.swift
     printf '%s\n' 'enum VortxNativeWebsiteAddonEdits {'
-    sed -n '/^    static let maximum/p; /^    static func events(/,/^    }$/p; /^    static func validateSource(/,/^    }$/p; /^    static func validateIncomingIdentities(/,/^    }$/p' app/SourcesShared/VortxNativeWebsiteAddonEdits.swift
+    sed -n '/^    static let maximum/p; /^    private static let lastSafeArchive/p; /^    static func events(/,/^    }$/p; /^    static func validateSource(/,/^    }$/p; /^    static func validateIncomingIdentities(/,/^    }$/p' app/SourcesShared/VortxNativeWebsiteAddonEdits.swift
     printf '%s\n' '}' 'enum VortXSyncManager {'
     sed -n '/^    nonisolated private static func decodeDecryptedSyncDocument(/,/^    }$/p; /^    nonisolated private static func nativeWebsiteEvents(/,/^    }$/p; /^    nonisolated private static func nativeWebsiteAddonEvents(/,/^    }$/p' app/SourcesShared/VortXSyncManager.swift | sed 's/nonisolated private static/nonisolated static/'
     printf '%s\n' '}' 'extension MergeBudget {'

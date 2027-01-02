@@ -109,6 +109,26 @@ struct SyncMainActorBudget {
         let bytes = try JSONSerialization.data(withJSONObject: document)
         let expected = try VortXSyncManager.nativeWebsiteEvents(document)
         let expectedAddons = try VortXSyncManager.nativeWebsiteAddonEvents(document)
+        // The cached structural check cannot bless a different numeric case with
+        // the same JSON bytes, new credentials or a colliding incoming identity.
+        let event = VortxJSON.object(["eventId": .string("a"), "version": .integer(1)])
+        try VortxNativeWebsiteAddonEdits.validateSource([event])
+        try VortxNativeWebsiteAddonEdits.validateSource([event])
+        for changed: VortxJSON in [
+            .object(["eventId": .string("a"), "version": .number(1)]),
+            .object(["eventId": .string("a"), "version": .unsigned(1)]),
+            .object(["eventId": .string("a"), "authKey": .string("fixture")])
+        ] {
+            do {
+                try VortxNativeWebsiteAddonEdits.validateSource([changed])
+                preconditionFailure("a cached archive skipped typed or credential validation")
+            } catch {}
+        }
+        try VortxNativeWebsiteAddonEdits.validateSource([event, event])
+        do {
+            _ = try VortxNativeWebsiteAddonEdits.events(.object(["schemaVersion": .integer(1), "events": .array([event, event])]))
+            preconditionFailure("checked archive bytes do not certify incoming identities")
+        } catch {}
         let heartbeat = Heartbeat()
         let ticker = Task { @MainActor in
             while !Task.isCancelled {

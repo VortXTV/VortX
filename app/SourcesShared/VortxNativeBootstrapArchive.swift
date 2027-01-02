@@ -480,13 +480,17 @@ enum VortxNativeBootstrapArchive {
         guard depth <= 64 else { throw rejected(.opaquePreference, path: path, diagnostics: diagnostics, carrier: .depthLimit) }
         // Typed SHA-256 evidence is hexadecimal, not a base64 JSON carrier. Some valid hashes
         // (for example e9...) decode to a leading brace plus arbitrary bytes under base64 probing.
-        let typedDigest = ["/valueHash", "/fingerprint", "/sourceDocumentSha256", "/metadataResponseSha256", "/profileOverlaySha256", "/typedCarrierFingerprint"].contains(where: path.hasSuffix)
-            || path.range(of: #"(?:^|/)ownAccountOverlayQuarantine/[0-9a-f]{64}/rootDocumentSha256$"#, options: .regularExpression) != nil
-            || path.range(of: #"/nativeSync/legacyImport/acceptedFingerprints/[0-9]+$"#, options: .regularExpression) != nil
-            || path.range(of: #"/nativeSync/legacyImport/ownAccountSourceHistory/[0-9A-F-]{36}/[0-9a-f]{64}$"#, options: .regularExpression) != nil
-            || path.range(of: #"/nativeSync/accountSlots/[^/]+/slots/[^/]+/sourceHistory/[0-9a-f]{64}$"#, options: .regularExpression) != nil
-        if let text = value as? String, typedDigest,
-           text.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil { return text }
+        // Most archive leaves are short strings, numbers or containers. Only a possible
+        // digest needs the four path patterns; keep both admission tests identical.
+        if let text = value as? String, text.utf8.count >= 64,
+           text.range(of: "^[0-9a-f]{64}$", options: .regularExpression) != nil {
+            let typedDigest = ["/valueHash", "/fingerprint", "/sourceDocumentSha256", "/metadataResponseSha256", "/profileOverlaySha256", "/typedCarrierFingerprint"].contains(where: path.hasSuffix)
+                || path.range(of: #"(?:^|/)ownAccountOverlayQuarantine/[0-9a-f]{64}/rootDocumentSha256$"#, options: .regularExpression) != nil
+                || path.range(of: #"/nativeSync/legacyImport/acceptedFingerprints/[0-9]+$"#, options: .regularExpression) != nil
+                || path.range(of: #"/nativeSync/legacyImport/ownAccountSourceHistory/[0-9A-F-]{36}/[0-9a-f]{64}$"#, options: .regularExpression) != nil
+                || path.range(of: #"/nativeSync/accountSlots/[^/]+/slots/[^/]+/sourceHistory/[0-9a-f]{64}$"#, options: .regularExpression) != nil
+            if typedDigest { return text }
+        }
         if var object = value as? [String: Any] {
             let websiteEventID = typedWebsiteEventID(object)
             let addonDescriptor = isAddonDescriptor(object)

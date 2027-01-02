@@ -1,4 +1,6 @@
 import Foundation
+import CryptoKit
+import os
 
 /// Public adapter for immutable website add-on events. The private runtime owns fingerprints,
 /// causality, binding validation and membership ordering; this host only stages their receipts.
@@ -42,12 +44,25 @@ enum VortxNativeWebsiteAddonEdits {
         return collisions
     }
 
+    // Parsing, the incoming queue and the combined queue often validate the exact
+    // same archive. Keep one content digest, never edits, identities or receipts.
+    private static let lastSafeArchive = OSAllocatedUnfairLock(initialState: SHA256.Digest?.none)
+
     static func validateSource(_ events: [VortxJSON]) throws {
-        guard events.count <= maximumEvents,
-              try JSONEncoder().encode(VortxJSON.object(["schemaVersion": .integer(1), "events": .array(events)])).count <= maximumBytes else {
-            throw VortxNativeError.invalidSnapshot
-        }
+        guard events.count <= maximumEvents else { throw VortxNativeError.invalidSnapshot }
+        if events.isEmpty { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let envelope = VortxJSON.object(["schemaVersion": .integer(1), "events": .array(events)])
+        let bytes = try encoder.encode(envelope)
+        guard bytes.count <= maximumBytes else { throw VortxNativeError.invalidSnapshot }
+        let digest = SHA256.hash(data: bytes)
+        // Encoded JSON alone cannot distinguish integer(1) from number(1.0).
+        // Preserve the original typed round-trip check even for a known-safe payload.
+        if lastSafeArchive.withLock({ $0 == digest }),
+           try JSONDecoder().decode(VortxJSON.self, from: bytes) == envelope { return }
         try VortxNativeProfileEditHost.validateSource(events)
+        lastSafeArchive.withLock { $0 = digest }
     }
 
     static func validateJournal(_ local: VortxNativeHostPreferences.Local) throws {
