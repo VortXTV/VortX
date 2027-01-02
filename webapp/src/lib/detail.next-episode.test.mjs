@@ -3165,6 +3165,38 @@ for (const mode of ["no preference", "same name elsewhere", "same name twice wit
 }
 
 const episodeAt = (season, episode) => ({ id: `tt7:${season}:${episode}`, season, episode });
+for (const mode of ["Next","EOF","panel","prepared","season break","wrong number","different show"]) {
+  test("an adjacent running number keeps the catalogue episode in Detail (" + mode + ")", async t => {
+    t.after(() => closeDetail());
+    const from = mode === "season break" ? episodeAt(6,31) : episodeAt(7,1);
+    const to = episodeAt(7,mode === "season break" ? 1 : 2);
+    const file = (n,title = "Harbour") => {
+      const filename = title + ".S01E" + n + ".2160p.WEB-DL.AV1-Crew.mp4";
+      return { name:"[RD+] 4K", url:"https://media.invalid/" + filename,
+        behaviorHints:{ filename,bingeGroup:"edition",videoSize:1_500_000_000 } };
+    };
+    const right = file(144), blocked = mode === "wrong number" || mode === "different show";
+    const rows = [file(145),file(142),file(143)];
+    if (!blocked) rows.push(right);
+    if (mode === "different show") rows.push(file(144,"Rivals"));
+    const f = fixture(id => id === from.id ? [addon("a",file(143))] : [addon("a",...rows)]);
+    f.meta = async () => ({ ...series, videos:[from,to] });
+    await openDetail(newHost(), [],"series",series.id);
+    await action("open-episode",{videoId:from.id}); await flush();
+    await action("play-best");
+    const start = episodeFrame(f);
+    if (mode === "prepared") { start.onPrepareNextEpisode(); await flush(); }
+    if (mode === "panel") start.browse.play(start.browse.episodes().find(v => v.id === to.id));
+    else start.onNextEpisode(mode === "Next" ? undefined : "eof");
+    await flush();
+    assert.equal(f.played[1]?.url,blocked ? undefined : right.url);
+    if (!blocked) {
+      assert.equal(f.played[1].options.item.resumeId,to.id);
+      assert.equal(f.calls(to.id),1);
+    }
+  });
+}
+
 function drawerRow(video, tag = "", options) {
   const item = releaseMember(video.episode, tag, options);
   item.behaviorHints.filename = item.behaviorHints.filename.replace("S01", "S0" + video.season);

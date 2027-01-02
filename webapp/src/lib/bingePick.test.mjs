@@ -2775,6 +2775,112 @@ function advanceChoice(first, rows, { from = chapter(1), next = chapter(2), titl
   return episodeSiblings(filtered.map(g=>group(g.transportUrl,...g.streams)),source,next,0,[],EMPTY_RELEASES,"",original);
 }
 
+test("the watched file identifies a running count for the adjacent episode", () => {
+  const g = "a|1080p|web|en", other = "a|1080p|bluray|en", show = "Naruto Shippuden";
+  const make = (filename, bingeGroup = g) => ({ name:"[TB+] 1080p", url:"https://cdn.invalid/play/" +
+    [...filename + bingeGroup].reduce((hash,c) => (hash*31 + c.charCodeAt(0)) >>> 0,123456789),
+    behaviorHints:{ filename, bingeGroup, videoSize:711482194 } });
+  const noise = Array.from({length:20},(_,i)=>make("Other.Show.Naming." + i + ".1080p.mkv","x|" + i));
+  const pad = n => String(n).padStart(2,"0");
+  const first = chapter(1,7), second = chapter(2,7), failures = [];
+  let total = 0;
+  function check(label, watched, rows, want, title = show, from = first, next = second) {
+    const list = [from,next];
+    noteEpisodeNumbers("tt7",list,list);
+    const choice = advanceChoice(make(watched),want ? [...rows,...noise] : rows,{title,from,next});
+    const got = choice[0]?.behaviorHints.filename;
+    if (got !== want) failures.push([label,got,want]);
+    total++;
+  }
+  function follow(label, name, n = 143, ...args) {
+    const a = name(n), b = name(n+1), d = name(n+2), p = name(n-1);
+    check(label+" alone",a,[make(b)],b,...args);
+    check(label+" among others",a,[make(d),make(p),make(a),make(b)],b,...args);
+    check(label+" only others",a,[make(d),make(p)],undefined,...args);
+  }
+  const dash = n => '[Team] Naruto Shippuden - '+n+' (1080p AV1).mkv';
+  const dots = n => 'Naruto.Shippuden.'+n+'.1080p.WEB-DL.AV1-Team.mkv';
+  const e = n => 'Naruto.Shippuden.E'+n+'.1080p.AV1-Team.mkv';
+  const season = (s,n) => 'Naruto.Shippuden.S0'+s+'E'+pad(n)+'.1080p.WEB.AV1-Team.mkv';
+  const alt = n => season(8,n);
+  follow("dash",dash);
+  follow("dash title",n=>'Naruto Shippuden - '+n+' - Some Title '+(n%7===0?"A":"B")+'.mkv');
+  follow("dots",dots);
+  follow("spaces",n=>'Naruto Shippuden '+n+' 1080p AV1 Opus.mkv');
+  follow("underscore",n=>'[Team]_Naruto_Shippuden_'+n+'_[1080p].mkv');
+  follow("E",e);
+  follow("Ep",n=>'Naruto Shippuden Ep '+n+' 1080p AV1.mkv');
+  follow("Episode",n=>'Naruto Shippuden Episode '+n+' [1080p].mkv');
+  follow("number first",n=>n+' - Naruto Shippuden [1080p AV1].mkv');
+  follow("number only",n=>n+'.mkv');
+  follow("other spelling",n=>'[Team] Naruto Shippuuden - '+n+' [1080p].mkv');
+  follow("local season",n=>season(7,n));
+  follow("season one",n=>season(1,n));
+  follow("other season",alt,20);
+  follow("both numbers",n=>'Naruto Shippuden - S07E'+pad(n-142)+' ('+n+') [1080p AV1].mkv');
+  follow("season end",dash,142,show,chapter(31,6),chapter(1,7));
+  follow("other season end",alt,20,show,chapter(31,6),chapter(1,7));
+  const old = ["Naruto",chapter(1,2),chapter(2,2)];
+  follow("old dash",n=>'[Team] Naruto - '+n+' (1080p AV1).mkv',58,...old);
+  follow("old season",n=>'Naruto.S01E'+n+'.1080p.WEB.AV1-Team.mkv',58,...old);
+  follow("old zero",n=>'Naruto - 0'+pad(n)+' [1080p AV1].mkv',58,...old);
+  const local = ["Naruto",chapter(8),chapter(9)];
+  follow("first dots",n=>'Naruto.0'+pad(n)+'.1080p.AV1-Team.mkv',8,...local);
+  follow("first dash",n=>'[Team] Naruto - '+pad(n)+' (1080p AV1).mkv',8,...local);
+  follow("first plain",n=>'Naruto.S01E'+pad(n)+'.1080p.AV1-Team.mkv',8,...local);
+  const current = season(7,1), right = 'Naruto.Shippuden.S07E02.1080p.BluRay.x265-Other.mkv';
+  for (const n of [dash(144),dots(144).replace("WEB-DL.",""),season(1,144),e(144)]) {
+    check("catalogue to "+n,current,[make(n)],n === season(1,144) ? undefined : n);
+  }
+  for (const n of [dash(143),dots(143).replace("WEB-DL.",""),season(1,143),alt(20)]) {
+    check(n+" to catalogue",n,[make(right,other)],right);
+  }
+  for (const n of ["[Team] Naruto - 144 (1080p AV1).mkv","Boruto.Naruto.Next.Generations.S01E144.1080p.AV1-Team.mkv",
+    "Naruto.Shippuden.The.Movie.2007.1080p.BluRay.AV1-Team.mkv"]) check("wrong show "+n,dash(143),[make(n)]);
+  assert.equal(total,80);
+  assert.deepEqual(failures,[]);
+});
+
+test("a running count cannot override catalogue evidence, title, delivery or another episode", () => {
+  const item = (stem, tail = ".1080p.WEB-DL.AV1-Crew.mp4") => chapterFile(1,stem+tail);
+  const file = n => item("Harbour.S01E"+n);
+  const from = chapter(1,7), next = chapter(2,7), jump = chapter(3,7);
+  const videos = [from,next,jump];
+  noteEpisodeNumbers("tt7",videos,videos);
+  const pick = (first,rows,settings = {}) => advanceChoice(first,rows,{from,next,...settings});
+  assert.deepEqual(pick(file(143),[file(144)],{next:jump,action:"drawer"}),[]);
+  assert.deepEqual(pick(file(143),[file(144)],{action:"retry",next:from}),[]);
+  const local = item("Harbour.S07E01");
+  assert.deepEqual(pick(local,[file(145),file(144)]),[]);
+  assert.deepEqual(pick(local,[file(3)]),[]);
+  assert.deepEqual(pick(local,[file(144)]),[], "an explicit season change needs corroboration");
+  const seasons = [24,24,24,24,24,22].flatMap((size,i)=>Array.from({ length:size },(_,j)=>chapter(j+1,i+1)));
+  const inventory = [...seasons,...videos];
+  noteEpisodeNumbers("tt7",inventory,inventory);
+  assert.deepEqual(pick(local,[file(144)]),[file(144)], "142 prior episodes prove the next ordinal");
+  assert.deepEqual(pick(local,[file(145)]),[]);
+  noteEpisodeNumbers("tt7",videos,videos);
+
+  for (const [label,wrong] of [
+    ["season",item("Harbour.S08E144")],["show",item("Other.S01E144")],
+    ["film",item("Harbour.The.Movie.144")],["adjacent extra",item("Harbour.S01E144-E145")],
+    ["path contradiction",{...file(144),url:file(145).url}],
+    ["label contradiction",{...file(144),title:"Harbour.S01E145"}],
+    ["other provider",{...file(144),url:file(144).url.replace("media.invalid","elsewhere.invalid")}],
+    ["smaller",{...item("Harbour.S01E144",".720p.WEB-DL.AV1-Crew.mp4"),name:"[RD+] 720p"}],
+    ["earlier file",{...file(144),url:file(143).url}], ["no cache",{...file(144),name:"1080p"}],
+    ["hidden source",{...file(144),description:"Audio: French"}],
+  ]) assert.deepEqual(pick(file(143),[wrong],{settings:{preferredAudioOnly:true}}),[],label);
+  for (const [a,b] of [["2023","2024"],["143.6.GB","144.6.GB"],["143fps","144fps"],["143.bit","144.bit"],
+    ["AV143","AV144"],["2023.06.12","2023.06.11"],["719","720"],["143p","144p"]]) {
+    const form = n => item("Harbour."+n);
+    assert.deepEqual(pick(form(a),[file(144)]),[],a);
+    assert.deepEqual(pick(file(143),[form(b)]),[],b);
+  }
+  noteEpisodeNumbers("tt7",[{...from,absoluteNumber:143},{...next,absoluteNumber:151}],[from,next]);
+  assert.deepEqual(pick(file(143),[file(144)]),[]);
+});
+
 const pictureFile = (n, range = "") => chapterFile(n,
   chapterName(n).replace("HEVC-Crew", "H265" + (range ? "." + range : "") + "-Crew"));
 
