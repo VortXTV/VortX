@@ -60,6 +60,17 @@ struct VXProbeRedactionTests {
     static func main() {
         armWatchdog()
 
+        let accountKey = "key=vortx.sync.dirtySettings.short-private-owner value=(profile=private-value)"
+        let retained = VXProbeRedaction.scrub("01:00 [settings] " + accountKey)
+        expect(retained == "01:00 [settings] key=vortx.sync.dirtySettings"
+               && VXProbeRedaction.scrub(retained) == retained, "sync setting exports retain only the field name")
+        let written = VXProbeRedaction.durableLine(timestamp: "01:01", category: "settings", message: accountKey)
+        expect(written == "01:01 [settings] key=vortx.sync.dirtySettings\n", "sync setting safe at write time")
+        expect(VXProbeRedaction.scrub("key=vortx.sync.pendingAddonOrder.owner value=private") == "key=vortx.sync",
+               "other per-account settings have no visible suffix or payload")
+        expect(VXProbeRedaction.scrub("key=vortx.appearance value=warm") == "key=vortx.appearance value=warm",
+               "ordinary setting diagnostics retain the change")
+
         let hash = "bbe3eb70b55e5ffc0e4eb30fbf33c2ca92fad49e"
         let passkey = "0123456789abcdef0123456789abcdef01234567"
 

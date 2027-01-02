@@ -309,6 +309,14 @@ enum VXProbeRedaction {
     static func scrub(_ raw: String) -> String {
         let normalized = neutralizeControls(fold(raw))
         var text = bound(normalized)
+        // Exports re-scrub retained lines from earlier builds. The account can
+        // be a short plain identifier and the value can contain nested keys.
+        if let key = text.range(of: "key=vortx.sync.") {
+            let field = text[key.upperBound...]
+            let safeKey = field == "dirtySettings" || field.hasPrefix("dirtySettings.")
+                ? "key=vortx.sync.dirtySettings" : "key=vortx.sync"
+            text = String(text[..<key.lowerBound]) + safeKey
+        }
         text = redactAll(text)
         return bound(text)
     }
