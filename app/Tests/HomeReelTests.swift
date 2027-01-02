@@ -187,16 +187,21 @@ struct FocusedHero: Equatable {
         night.reel.setActive(true)
         for _ in 0..<50 {
             await night.play()
+            if night.log.isEmpty { precondition(night.reel.keepsAwake, "early trailers keep the display awake") }
             await night.wait(90)
             night.reel.trailerEnded(.finished)
             await night.wait(2)
         }
-        precondition(!night.reel.isRolling && night.clock.pendingSleeps == 0, "after an hour the system may have the screen")
-        let shown = night.log.count
-        precondition(shown >= 38 && shown <= 41)
+        precondition(night.reel.isRolling && !night.reel.keepsAwake, "let tvOS sleep after an idle hour")
+        precondition(night.log.count == 50, "keep changing titles as long as Home remains on screen")
         night.reel.viewerMoved()
         await night.wait(20)
-        precondition(night.log.count == shown + 1, "the remote starts it again")
+        precondition(night.log.count == 51 && !night.reel.isRolling, "the remote restores ordinary rotation")
+        await night.play()
+        precondition(night.reel.keepsAwake, "a new interaction renews the awake interval")
+        night.reel.setActive(false)
+        precondition(!night.reel.keepsAwake && !night.reel.isRolling && night.clock.pendingSleeps == 0,
+                     "leaving Home releases the screen and every timer")
         print("PASS current titles only, empty lists and an hour without the remote")
     }
 

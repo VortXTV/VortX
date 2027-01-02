@@ -29,6 +29,7 @@ import UIKit
 
     /// A trailer has moved and another one follows it. The page stays faded in between.
     @Published private(set) var isRolling = false
+    @Published private(set) var keepsAwake = false
 
     private let timer: MainQueueTimer.Start
     private var active = false
@@ -97,7 +98,11 @@ import UIKit
         missed = 0
         setRolling(false)
         resting?.cancel()
-        resting = timer(Self.rest) { [weak self] in self?.stop() }
+        resting = timer(Self.rest) { [weak self] in
+            // Let tvOS put the screen to sleep without freezing a visible Home.
+            self?.resting = nil
+            self?.keepsAwake = false
+        }
         if !moving { arm() }
     }
 
@@ -117,6 +122,8 @@ import UIKit
 
     private func setRolling(_ now: Bool) {
         if isRolling != now { isRolling = now }
+        let hold = now && resting != nil
+        if keepsAwake != hold { keepsAwake = hold }
     }
 
     private func arm() {
@@ -244,7 +251,7 @@ struct HomeReelHost: ViewModifier {
                       !update.focusHeading.isEmpty else { return }
                 reel.viewerMoved()
             }
-            .onReceive(reel.$isRolling) { hold($0) }
+            .onReceive(reel.$keepsAwake) { hold($0) }
             .onDisappear {
                 run(false)
                 hold(false)
