@@ -129,6 +129,7 @@ struct LiveStationMembership: Sendable {
 }
 enum LiveTypes {
     static func contains(_ type: String) -> Bool { type != "movie" && type != "series" && !type.isEmpty }
+    static func canHaveEpisodeCalendar(_ id: String) -> Bool { true }
 }
 
 final class CoreBridge: @unchecked Sendable {

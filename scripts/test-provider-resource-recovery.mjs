@@ -48,7 +48,7 @@ const modelMarkers = [
   mode === 'baseline' ? 'struct PlayerLoadProvenanceState {' : 'struct PlayerLoadProvenanceState: Sendable {',
   'enum EpisodePlaybackIdentity {', 'struct CoreStream:', 'struct CoreStreamBehaviorHints:', 'struct CoreProxyHeaders:'
 ];
-if (mode === 'current') modelMarkers.push('extension CoreStream {');
+if (mode === 'current') modelMarkers.push('extension CoreStream {', 'extension CoreMetaDetails {');
 const episodeMarkers = ['struct AppleCWSeriesEpisode:', 'struct AppleCWSeriesInventory:',
   'enum AppleCWSeriesRefreshResult:', 'enum AppleCWSeriesTerminalDecision:', 'enum AppleCWSeriesTerminalPolicy {'];
 const output = path.join(runRoot, mode);
