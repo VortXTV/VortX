@@ -136,6 +136,13 @@ public final class AetherPlayerView: NSView {}
         return nil
     }
     public let clock = PlaybackClock()
+    public struct PlaybackErrorInfo {
+        public enum Kind { case softwarePipelineFailed, sourceRefused }
+        public let kind: Kind
+        public init(kind: Kind) { self.kind = kind }
+    }
+    public var errorInfo: PlaybackErrorInfo?
+    public var isSessionReady = true
     @Published public var state = PlaybackState.idle
     @Published public var duration = 0.0
     @Published public var isBuffering = false
@@ -182,14 +189,29 @@ public final class AetherPlayerView: NSView {}
     public var needsForegroundVideoRestore = false
     public private(set) var restoredAutoplay: [Bool] = []
     public var duringRestore: (() -> Void)?
+    public enum CorrectionBehavior { case rebuild, refuse, ignore }
+    public var correctionBehavior = CorrectionBehavior.rebuild
+    public private(set) var correctionAttempts = 0
+    public private(set) var playRequests = [PlaybackState]()
     public struct Correction { public let rebuilt: Bool }
     @discardableResult
     public func reloadAtCurrentPosition(applying change: (inout LoadOptions) -> Void) async throws -> Correction {
+        correctionAttempts += 1
+        switch correctionBehavior {
+        case .refuse: throw NSError(domain: "synthetic", code: 1)
+        case .ignore: return Correction(rebuilt: false)
+        case .rebuild: break
+        }
         change(&lastOptions)
+        if case .error = state {
+            lastOptions.autoplay = false
+            errorInfo = nil
+        }
         restoredAutoplay.append(lastOptions.autoplay)
         needsForegroundVideoRestore = false
         state = .loading
         duringRestore?()
+        if case .error = state { throw NSError(domain: "synthetic", code: 2) }
         await Task.yield()
         try Task.checkCancellation()
         state = lastOptions.autoplay ? .playing : .paused
@@ -207,7 +229,7 @@ public final class AetherPlayerView: NSView {}
         audioDelaySeconds = options.audioDelaySeconds
         state = .loading; hasFirstFrameReadyForDisplay = false; clock.currentTime = startPosition ?? 0
     }
-    public func play() { state = .playing }
+    public func play() { playRequests.append(state); state = .playing }
     public func pause() { state = .paused }
     public func stop() {
         state = .idle; hasFirstFrameReadyForDisplay = false; isSeeking = false

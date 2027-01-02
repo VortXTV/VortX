@@ -115,6 +115,9 @@ public enum VortXAetherState: Sendable, Equatable {
     let admitted: (() -> Bool)?
     var action: Task<Void, Never>?
     var committed = false
+    var fatalPlay: Bool?
+    var redirected = false
+    var terminalSent = false
     private var mounted = false
     var stops = VortXAetherDualStops()
 
@@ -148,6 +151,7 @@ public enum VortXAetherState: Sendable, Equatable {
     }
 
     var composed: Bool { Self.owners.withLock { $0.count == 1 && $0[id]?.rising == true } }
+    var previouslyComposed: Bool { Self.owners.withLock { $0.count == 1 && ($0[id]?.total ?? 0) > 0 } }
 
     func interrupt(rebuilding: Bool = false) {
         guard !committed else { return }
@@ -487,8 +491,15 @@ public final class VortXAetherPlayer {
         return await engine.vodScrubThumbnail(atSeconds: seconds, maxWidth: 480)
     }
 
-    public func play() { engine.play() }
-    public func pause() { dualWatch?.interrupt(); engine.pause() }
+    public func play() {
+        if let watch = dualWatch, watch.fatalPlay != nil { watch.fatalPlay = true; return }
+        engine.play()
+    }
+    public func pause() {
+        if let watch = dualWatch, watch.fatalPlay != nil { watch.fatalPlay = false; return }
+        dualWatch?.interrupt()
+        engine.pause()
+    }
     public func stop() {
         scrubEnabled = false
         observationGeneration &+= 1
@@ -507,6 +518,7 @@ public final class VortXAetherPlayer {
     /// AetherEngine's `seek(to:exact:)`: exact lands on the target on the AV1 software route too, at the cost
     /// of decoding from the keyframe before it. Every other route is exact either way.
     public func seek(to seconds: Double, exact: Bool) async {
+        if let watch = dualWatch, watch.fatalPlay != nil { watch.redirected = true }
         dualWatch?.interrupt()
         await engine.seek(to: seconds, exact: exact)
     }
@@ -740,15 +752,101 @@ public final class VortXAetherPlayer {
         dualWatch = nil
     }
 
-    private func canCorrectDual(_ watch: VortXAetherDualWatch) -> Bool {
+    private func canCorrectDual(_ watch: VortXAetherDualWatch, fatal: Bool = false) -> Bool {
+        return mayRestoreDualVideo && dualWatch === watch && !watch.committed && !isStopping && watch.admitted?() != false
+            && engine.state == .playing && engine.canSeek && !engine.isSeeking && !seekNeedsLanding
+            && positionIsSettled && engine.hasFirstFrameReadyForDisplay
+            && engine.currentTime.isFinite && engine.currentTime > 1 // SDK skips the resume seek at the head.
+            && engine.sourceDVProfile == 7 && videoRoute == "software"
+            && (fatal ? watch.previouslyComposed : watch.composed)
+    }
+
+    private var mayRestoreDualVideo: Bool {
         #if os(iOS) || os(tvOS)
         guard UIApplication.shared.applicationState == .active, !engine.pictureInPictureActive else { return false }
         #endif
-        return dualWatch === watch && !watch.committed && !isStopping && watch.admitted?() != false
-            && engine.state == .playing && engine.canSeek && !engine.isSeeking && !seekNeedsLanding
-            && positionIsSettled && engine.hasFirstFrameReadyForDisplay && !engine.needsForegroundVideoRestore
-            && engine.currentTime.isFinite && engine.currentTime > 1 // SDK skips the resume seek at the head.
-            && engine.sourceDVProfile == 7 && videoRoute == "software" && watch.composed
+        return !engine.needsForegroundVideoRestore
+    }
+
+    private func reloadWithCurves() async throws -> Bool {
+        let result = try await engine.reloadAtCurrentPosition {
+            $0.preferDualLayerDolbyVision = false
+            $0.foldsDolbyVisionFEL = true
+            if $0.forwardBufferSegments == 20 { $0.forwardBufferSegments = 2700 }
+        }
+        return result.rebuilt
+    }
+
+    // AetherEngine 7.85 exposes no separate public composer error kind. Match only
+    // the exact session error, including its classification, never a global log.
+    private static let composerStopped = "Playback error: Dolby Vision FEL composition stalled: the GPU stopped completing frames and did not recover"
+
+    private func handlesDualFailure(_ state: PlaybackState) -> Bool {
+        guard let watch = dualWatch else { return false }
+        if watch.fatalPlay != nil {
+            // The replacement can publish its own error before reload throws.
+            // A retiring decoder's EOF cannot count as completion of this title.
+            switch state {
+            case .error, .ended:
+                guard !watch.terminalSent else { return true }
+                watch.terminalSent = true
+                if case .ended = state { onState?(.failed(Self.composerStopped)); return true }
+            default: break
+            }
+            return false
+        }
+        // @Published willSet still holds the transport that failed. The error
+        // kind has already been assigned. Never revive a cold or paused mount.
+        guard case .error(Self.composerStopped) = state,
+              engine.errorInfo?.kind == .softwarePipelineFailed,
+              canCorrectDual(watch, fatal: true), engine.isSessionReady,
+              engine.duration.isFinite, engine.currentTime < engine.duration - 0.5 else { return false }
+        let generation = observationGeneration, anchor = engine.currentTime
+        watch.action?.cancel()
+        watch.committed = true
+        watch.fatalPlay = true
+        watch.action = Task { @MainActor [weak self, weak watch] in
+            guard let self, let watch else { return }
+            defer { if dualWatch === watch { dualWatch = nil } }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && generation == observationGeneration && dualWatch === watch
+                    && !isStopping && !watch.terminalSent && watch.admitted?() != false
+            }
+            @MainActor func fail() {
+                guard current() else { return }
+                watch.terminalSent = true
+                VortXAetherLogRegistration.record("dual fatal curves reload unavailable")
+                onState?(.failed(Self.composerStopped))
+            }
+            guard current(), engine.state == .error(Self.composerStopped),
+                  engine.errorInfo?.kind == .softwarePipelineFailed, watch.fatalPlay == true,
+                  !watch.redirected, !engine.isSeeking, !seekNeedsLanding, mayRestoreDualVideo,
+                  engine.currentTime == anchor, engine.isSessionReady, engine.hasFirstFrameReadyForDisplay
+            else { fail(); return }
+            VortXAetherLogRegistration.record("dual fatal, requesting curves")
+            do {
+                guard try await reloadWithCurves() else { fail(); return }
+                // A rebuild from .error always mounts paused. Wait for the new
+                // item, not the old decoder, and never turn a user pause into Play.
+                let deadline = ContinuousClock.now + .seconds(10)
+                while current() {
+                    if watch.redirected { return }
+                    guard engine.state == .loading || engine.state == .paused,
+                          mayRestoreDualVideo else { fail(); return }
+                    if engine.state == .paused, engine.isSessionReady, engine.canSeek, engine.errorInfo == nil,
+                       !engine.isSeeking, !seekNeedsLanding, engine.currentTime.isFinite,
+                       abs(engine.currentTime - anchor) <= 1.0 / 600,
+                       engine.duration.isFinite, engine.currentTime < engine.duration - 0.5 {
+                        VortXAetherLogRegistration.record("dual fatal curves reload ready")
+                        if watch.fatalPlay == true { engine.play() }
+                        return
+                    }
+                    guard ContinuousClock.now < deadline else { fail(); return }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            } catch { fail() }
+        }
+        return true
     }
 
     /// SoftwarePlaybackHost raises isBuffering when it actually parks the audio clock.
@@ -775,13 +873,9 @@ public final class VortXAetherPlayer {
             defer { if dualWatch === watch { dualWatch = nil } }
             VortXAetherLogRegistration.record("dual two stops, requesting curves")
             do {
-                let result = try await engine.reloadAtCurrentPosition {
-                    $0.preferDualLayerDolbyVision = false
-                    $0.foldsDolbyVisionFEL = true
-                    if $0.forwardBufferSegments == 20 { $0.forwardBufferSegments = 2700 }
-                }
+                let rebuilt = try await reloadWithCurves()
                 guard !Task.isCancelled, dualWatch === watch, watch.admitted?() != false else { return }
-                VortXAetherLogRegistration.record(result.rebuilt ? "dual curves reload complete" : "dual curves unchanged")
+                VortXAetherLogRegistration.record(rebuilt ? "dual curves reload complete" : "dual curves unchanged")
             } catch is CancellationError {
                 return
             } catch {
@@ -811,6 +905,7 @@ public final class VortXAetherPlayer {
         #endif
         engine.$state.removeDuplicates().sink { [weak self] state in
             guard let self else { return }
+            if handlesDualFailure(state) { return }
             if state != .playing { dualWatch?.interrupt(rebuilding: state == .loading) }
             // A same-source audio/background rebuild also has a new readiness phase.
             if case .loading = state { resetPositionObservation() }
@@ -892,6 +987,7 @@ public final class VortXAetherPlayer {
         switch event.outcome {
         case .began:
             phase = .began
+            if let watch = dualWatch, watch.fatalPlay != nil { watch.redirected = true }
             dualWatch?.interrupt()
             deferredSupersessionRevision = nil
             latestSeekID = event.id

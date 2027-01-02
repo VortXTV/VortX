@@ -766,11 +766,13 @@ private final class DualLayerChoice: UserDefaults {
     let permit = DualLayerPermit()
     let engine: AetherEngine
     var failures = [String]()
+    var ends = 0
     init() throws {
         player = try VortXAetherPlayer(preferences: DualLayerChoice())
         player.detectAudioLayout = { nil }
         engine = AetherEngine.latest
         player.onState = { [weak self] in
+            if case .ended = $0 { self?.ends += 1 }
             if case .failed(let reason) = $0 { self?.failures.append(reason) }
         }
     }
@@ -836,6 +838,141 @@ private final class DualLayerChoice: UserDefaults {
         check(!s.start(at: 132.001) && !s.finish(at: 134), "a hold outside 60s becomes the first of a new pair")
         move(&s)
         check(s.start(at: 150) && s.finish(at: 152), "rolling 60s window")
+    }
+
+    // SDK 7.85 sends the same kind for a failed primary open. Match its final
+    // compositor diagnosis only, from a session that really presented frames.
+    private static let fatal = "Playback error: Dolby Vision FEL composition stalled: the GPU stopped completing frames and did not recover"
+
+    private static func composerFailures() async throws {
+        func fire(_ f: DualLayerFixture, _ message: String = fatal,
+                  _ kind: AetherEngine.PlaybackErrorInfo.Kind = .softwarePipelineFailed) {
+            f.engine.errorInfo = .init(kind: kind)
+            f.engine.state = .error(message)
+        }
+        func prepared() async throws -> DualLayerFixture {
+            let f = try DualLayerFixture()
+            try await f.mount()
+            f.engine.duration = 3600
+            f.prove("83"); f.prove("83") // Positive work before a run of bypasses.
+            return f
+        }
+        func settle(_ ms: Int = 25) async throws { try await Task.sleep(for: .milliseconds(ms)) }
+
+        do {
+            let f = try DualLayerFixture()
+            try await f.player.load(url: URL(fileURLWithPath: "/synthetic-never-opened.mkv"),
+                                    headers: nil, live: false, startPosition: 35)
+            f.engine.sourceDVProfile = 7
+            f.engine.videoRoute = "software"
+            f.engine.duration = 3600
+            f.prove()
+            fire(f)
+            check(f.failures == [fatal] && f.engine.correctionAttempts == 0 && f.engine.playRequests.isEmpty,
+                  "cold composer failure goes straight to existing fallback")
+            f.player.stop()
+        }
+        for condition in ["primary", "credentials", "other text", "paused", "seek", "head", "tail", "invalid clock",
+                          "native", "no frame", "not ready", "no composition", "profile"] {
+            let f = try await prepared(), e = f.engine
+            var message = fatal
+            switch condition {
+            case "primary": message = "Playback error: Decoder session failed"
+            case "other text": message += " "
+            case "paused": f.player.pause()
+            case "seek": e.isSeeking = true
+            case "head": e.clock.currentTime = 1
+            case "tail": e.clock.currentTime = e.duration - 0.5
+            case "invalid clock": e.clock.currentTime = .nan
+            case "native": e.videoRoute = "loopback"
+            case "no frame": e.hasFirstFrameReadyForDisplay = false
+            case "not ready": e.isSessionReady = false
+            case "no composition": f.prove("0")
+            case "profile": e.sourceDVProfile = 5
+            default: break
+            }
+            fire(f, message, condition == "credentials" ? .sourceRefused : .softwarePipelineFailed)
+            check(f.failures == [message] && f.ends == 0 && e.correctionAttempts == 0 && e.playRequests == [.loading],
+                  "no composer correction for \(condition)")
+            f.player.stop()
+        }
+        do {
+            let f = try await prepared(), e = f.engine, clock = e.currentTime
+            f.player.setAudioDelay(-0.325)
+            e.activeAudioTrackIndex = 6
+            e.activeSubtitleTrackIndex = 9
+            fire(f)
+            check(f.failures.isEmpty && e.correctionAttempts == 0 && e.state == .error(fatal),
+                  "never reload from inside the old state setter")
+            try await settle()
+            check(e.correctionAttempts == 1 && e.restoredAutoplay == [false] && e.playRequests == [.loading, .paused] &&
+                  e.state == .playing && f.failures.isEmpty && f.ends == 0,
+                  "one authorized Play after the replacement becomes ready")
+            check(e.currentTime == clock && e.lastOptions.foldsDolbyVisionFEL && !e.lastOptions.preferDualLayerDolbyVision &&
+                  e.activeAudioTrackIndex == 6 && e.activeSubtitleTrackIndex == 9 && e.audioDelaySeconds == -0.325,
+                  "preserve settled time, both track picks and signed delay")
+            fire(f)
+            try await settle()
+            check(e.correctionAttempts == 1 && f.failures == [fatal], "a second fatal cannot demote again")
+            f.player.stop()
+        }
+        for change in ["pause", "seek", "clock", "revoked", "stop", "replace", "new error", "old EOF"] {
+            let f = try await prepared(), e = f.engine
+            fire(f)
+            switch change {
+            case "pause": f.player.pause()
+            case "seek": await f.player.seek(to: 55, exact: true)
+            case "clock": e.clock.currentTime += 1
+            case "revoked": f.permit.current = false
+            case "stop": f.player.stop()
+            case "replace": try await f.mount()
+            case "new error": e.state = .error("source failed")
+            case "old EOF": e.state = .ended
+            default: break
+            }
+            try await settle()
+            let expected = ["stop", "revoked", "replace"].contains(change) ? [] : (change == "new error" ? ["source failed"] : [fatal])
+            check(e.correctionAttempts == 0 && f.failures == expected && f.ends == 0 && !e.playRequests.contains(.error(fatal)),
+                  "between fatal and reload, \(change) takes precedence")
+            f.player.stop()
+        }
+        for change in ["refusal", "no rebuild", "pause", "new play", "stop", "revoked", "error", "same fatal",
+                       "old EOF", "new seek", "late ready"] {
+            let f = try await prepared(), e = f.engine, clock = e.currentTime
+            if change == "refusal" { e.correctionBehavior = .refuse }
+            if change == "no rebuild" { e.correctionBehavior = .ignore }
+            e.duringRestore = {
+                switch change {
+                case "pause": f.player.pause()
+                case "new play": f.player.pause(); f.player.play()
+                case "stop": f.player.stop()
+                case "revoked": f.permit.current = false
+                case "error": e.state = .error("replacement failed")
+                case "same fatal": fire(f)
+                case "old EOF": e.state = .ended
+                case "new seek": e.send(.init(id: 13, origin: .programmatic, outcome: .began, target: 200))
+                case "late ready": e.isSessionReady = false; e.clock.currentTime = 0
+                default: break
+                }
+            }
+            fire(f)
+            try await settle()
+            if change == "late ready" {
+                check(e.playRequests == [.loading] && f.failures.isEmpty, "wait for replacement readiness")
+                e.isSessionReady = true
+                try await settle(100)
+                check(e.playRequests == [.loading] && f.failures.isEmpty, "never restart from zero on readiness alone")
+                e.clock.currentTime = clock
+                try await settle(100)
+            }
+            let expected = ["refusal", "no rebuild", "same fatal", "old EOF"].contains(change) ? [fatal] :
+                (change == "error" ? ["replacement failed"] : [])
+            let plays: [PlaybackState] = ["new play", "late ready"].contains(change) ? [.loading, .paused] : [.loading]
+            check(e.correctionAttempts == 1 && e.playRequests == plays && f.failures == expected && f.ends == 0,
+                  "during fatal correction, \(change) gives one owned outcome")
+            e.duringRestore = nil
+            f.player.stop()
+        }
     }
 
     static func run() async throws {
@@ -937,5 +1074,12 @@ private final class DualLayerChoice: UserDefaults {
               "a published fatal error plus a thrown reload is reported once")
         fallback.engine.duringRestore = nil
         fallback.player.stop()
+
+        let boundary = receipt().count
+        try await composerFailures()
+        let corrections = receipt().dropFirst(boundary)
+        check(corrections.contains("dual fatal curves reload ready") &&
+              corrections.allSatisfy { !$0.contains("://") && !$0.contains(fatal) },
+              "composer correction records bounded status only")
     }
 }
