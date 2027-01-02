@@ -291,6 +291,11 @@ import Foundation
         // EOF can claim the preload before Play Now arrives, while pendingAdvance is still nil.
         // A duplicate at 99 ms must join before either the preparation or the deadline is replaced.
         let advance = ios.components(separatedBy: "private func goToEpisode(_ videoId: String,").last!
+        for surface in [ios, tv] {
+            precondition(!surface.contains("if let held = preparedAlternate, held.videoID ==")
+                && surface.contains("ticket.groups != nil"),
+                "a spare can survive a silent retry but cannot block the next scheduled preparation")
+        }
         let beforeTake = advance.components(separatedBy: "let retainedPreparedEpisode = takePreparedEpisode(").first!
         let join = beforeTake.components(separatedBy: "if origin != .retry, origin != .languageRecovery,").last!
         precondition(join != beforeTake && join.contains("owner.videoID == videoId")

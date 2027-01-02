@@ -159,6 +159,13 @@ enum Issue240PlaybackFailureTests {
         }
         let property = section(player, from: "private func handleProperty(", to: "if let loadToken, loadToken == recoveryPauseOwner")
         check("terminal overlay fences late playback callbacks", property.contains("guard !loadFailed else { return }"))
+        let changed = section(player, from: "guard resultIsCurrent else {", to: "let healthyPending")
+        check("a retired lookup at the end exits to a new choice only while it owns the episode",
+              changed.contains("autoAdvance && resolutionBudget.origin == .automatic")
+              && changed.contains("!Task.isCancelled && pendingAdvance == nil")
+              && changed.contains("currentEpisodeResolutionOwner == resolutionOwner && !episodeResolutionAdmitted")
+              && changed.contains("failedEpisodeResolutionID = videoId")
+              && changed.contains("presentTerminalLoadFailure()") && changed.contains("showExhaustedEpisodeSources()"))
         let nilEpisode = section(player, from: "guard let es = resolved, resolutionBudget.canAdmit(", to: "guard EpisodePlaybackIdentity.canIssueEpisodeSwitch(")
         check("failed next-episode resolution cannot silently dismiss playback",
               !nilEpisode.isEmpty && !nilEpisode.contains("onClose()") && nilEpisode.contains("presentTerminalLoadFailure()"))

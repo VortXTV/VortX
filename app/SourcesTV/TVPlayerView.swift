@@ -18120,7 +18120,6 @@ struct TVPlayerView: View {
             preloadTarget = .init(episodeID: next.id, generation: preloadGeneration)
         }
         guard nextVideo.conflictingSource(episode: next.id, generation: preloadGeneration) == nil else { return }
-        if let held = preparedAlternate, held.videoID == next.id, held.isFresh, held.choice == continuityChoice { return }
         // Keep the Up next pick so a debrid link can still be re-minted at the press.
         if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation {
             let clock = Date()
@@ -18260,7 +18259,8 @@ struct TVPlayerView: View {
                 await ticket.considerAlternate(next, from: currentMeta, groups: completeGroups,
                     providers: providers, choice: choice, deadline: attempt.deadline)
                 guard admitsPreload(), choice == continuityChoice else { return }
-                preparedAlternate = ticket.preparedAlternate
+                // An unanswered retry cannot replace or renew an earlier spare.
+                if ticket.groups != nil { preparedAlternate = ticket.preparedAlternate }
             }
             let preparedMeta = selected == nil ? nil : currentMeta.map {
                 PlaybackMeta(

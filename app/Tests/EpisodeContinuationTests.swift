@@ -140,6 +140,14 @@ import Foundation
                                       choice: preferred, deadline: .infinity)
         check(early.preparedAlternate?.row == lasting,
               "a miss on the normal preparation path retains a direct fallback from the watched reply")
+        let watchedFile = file("watched", "fresh", audio: ".MULTi", team: "First",
+                               path: "media/\(exact.behaviorHints!.filename!)")
+        let refreshed = press()
+        await refreshed.considerAlternate(video, from: source,
+            groups: [.init(id: base, addon: addon, streams: [lasting, watchedFile])], providers: [provider],
+            choice: preferred, deadline: .infinity)
+        check(refreshed.preparedAlternate?.row == watchedFile,
+              "a later listing can replace the early spare with the watched release")
         let mismatch = press()
         await mismatch.considerAlternate(video, from: source, groups: [group], providers: [provider, provider],
                                          choice: preferred, deadline: .infinity)

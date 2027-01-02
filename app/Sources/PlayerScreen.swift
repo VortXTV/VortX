@@ -13044,7 +13044,6 @@ struct PlayerScreen: View {
         else { reportPreparationHold(.inventory); return }
         guard preparingEpisodeID != nextID,
               nextVideo.conflictingSource(episode: nextID, generation: nextEpisodePreparationGeneration) == nil else { return }
-        if let held = preparedAlternate, held.videoID == nextID, held.isFresh, SeriesSourceSticky.admits(held.choice) { return }
         // This runs on every accepted tick past the prepare gate. The attempt policy decides on a copy
         // first: the source owner below snapshots every installed add-on manifest, so it is built only
         // when the policy would launch an attempt or change its own state.
@@ -13213,7 +13212,8 @@ struct PlayerScreen: View {
                 return
             }
             preparingEpisodeID = nil
-            if !attempt.refreshesReadyValue {
+            // Keep the spare through an unanswered retry, without renewing its lifetime.
+            if !attempt.refreshesReadyValue, result != nil || ticket.groups != nil || !episodeHasAired(nextID) {
                 preparedAlternate = result == nil && episodeHasAired(nextID) ? ticket.preparedAlternate : nil
             }
             let accepted = result.map {
@@ -14013,9 +14013,24 @@ struct PlayerScreen: View {
                 // only this generation's switch state; a newer episode request owns the state when generations
                 // differ and must never be reset by this stale completion.
                 if !playbackExited, episodeGeneration == episodeSwitchGeneration {
+                    // A provider or account change invalidated the answer, but the
+                    // ended episode still owns this advance. No older URL can open.
+                    let needsChoice = autoAdvance && resolutionBudget.origin == .automatic
+                        && !Task.isCancelled && pendingAdvance == nil && episodeResolutionOwner == resolutionOwner
+                        && currentEpisodeResolutionOwner == resolutionOwner && !episodeResolutionAdmitted
                     invalidateEpisodeResolution()
                     episodeResolveGeneration = nil
                     if restoreSupersededAdvance() { return }
+                    if needsChoice {
+                        switchingEpisode = false
+                        reconnecting = false
+                        buffering = false
+                        failedEpisodeResolutionID = videoId
+                        loadErrorMsg = "Your sources changed. Choose a source for the next episode."
+                        presentTerminalLoadFailure()
+                        showExhaustedEpisodeSources()
+                        return
+                    }
                     let healthyPending = pendingAdvance != nil && pendingAdvance?.terminal != true
                     switchingEpisode = healthyPending
                     reconnecting = healthyPending
