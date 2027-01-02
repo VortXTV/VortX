@@ -899,6 +899,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private var badgeVideoRange: PlaybackMetadataFacts.DynamicRange = .unknown
     private var badgeNativeAudioChannels = 0
     private var infoFormat = AVPlaybackInfo.Format()
+    private var infoNativeProfile: Int?
     private var subTracks: [MPVTrack] = []
     /// Source-container audio identities published by the active remux. Unlike AVMediaSelection options these
     /// IDs survive replacement mounts and include every deliverable track without spawning parallel muxers.
@@ -5378,6 +5379,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         badgeMetadataAttempted = false; badgeMetadataItem = nil; badgeMetadataSelection = nil
         badgeVideoRange = .unknown; badgeNativeAudioChannels = 0
         infoFormat = .init()
+        infoNativeProfile = nil
     }
 
     /// Owned KVO events invalidate both successful and unavailable samples. No self-published retry loop.
@@ -5406,7 +5408,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 dolbyVision: remuxHLSServer?.signaling?.dolbyVision
                     ?? remuxRemoteMount?.carriesDolbyVision ?? false,
                 hdrFallback: usingHDRFallbackItem,
-                videoRange: remuxHLSServer?.signaling?.videoRange ?? remuxRemoteMount?.videoRange)
+                videoRange: remuxHLSServer?.signaling?.displayVideoRange ?? remuxRemoteMount?.videoRange)
             switch range {
             case .dolbyVision: badgeVideoRange = .dolbyVision
             case .hdr10: badgeVideoRange = .pq
@@ -5426,6 +5428,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     && self.selectedRemuxAudioSourceIndex == sourceAudioIndex
             }
             var info = AVPlaybackInfo.Format(sourceAudioIndex: sourceAudioIndex)
+            var nativeProfile: Int?
             var range = self.badgeVideoRange
             let enabledVideo = item.tracks.filter {
                 $0.isEnabled && $0.assetTrack?.mediaType == .video
@@ -5444,6 +5447,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     let atoms = CMFormatDescriptionGetExtension(
                         format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)
                         as? [String: Any]
+                    if !self.isRemuxMounted, formats.count == 1,
+                       let config = DVPlaybackPolicy.NativeDVConfiguration(
+                           dvcC: atoms?["dvcC"] as? Data, dvvC: atoms?["dvvC"] as? Data),
+                       config.hasRPU, config.hasBaseLayer {
+                        nativeProfile = config.profile
+                    }
                     if codec == 0x64766831 || codec == 0x64766865
                         || atoms?["dvvC"] != nil || atoms?["dvcC"] != nil || atoms?["dvwC"] != nil {
                         return PlaybackMetadataFacts.DynamicRange.dolbyVision.rawValue
@@ -5472,8 +5481,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     #else
                     let supportsDV = range == .dolbyVision && DVDisplaySupport.isCapable
                     #endif
-                    range = PlaybackMetadataFacts.avRange(observed: base, mounted: range,
-                                                         supportsDolbyVision: supportsDV)
+                    // A fallback master excludes the DV variant even when the init still carries a DV atom.
+                    if !self.usingHDRFallbackItem {
+                        range = PlaybackMetadataFacts.avRange(observed: base, mounted: range,
+                                                             supportsDolbyVision: supportsDV)
+                    }
                 } else if !formats.isEmpty {
                     range = .unknown // Mixed format descriptions are not proof of a currently selected range.
                 }
@@ -5495,6 +5507,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // A default SDR display request does not prove the stream is SDR.
             if range != .unknown, range != .sdr { info.range = range }
             self.infoFormat = info
+            self.infoNativeProfile = nativeProfile
             self.badgeVideoRange = range; self.badgeNativeAudioChannels = channels
             self.badgeMetadataTask = nil
             // Through the topology gate: readyToPlay starts this load before the audio and subtitle groups
@@ -5533,8 +5546,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             && infoFormat.sourceAudioIndex == selectedRemuxAudioSourceIndex
         let format = current ? infoFormat : AVPlaybackInfo.Format()
         let signaling = remuxHLSServer?.signaling
-        if remuxHLSServer != nil || remuxRemoteMount != nil { add("Container", "HLS · fMP4") }
-        else if isRemuxMounted { add("Container", "fMP4") }
+        add("Container", PlaybackInfo.container(signaling?.sourceContainer))
+        if remuxHLSServer != nil || remuxRemoteMount != nil { add("Video path", "AVPlayer · HLS remux") }
+        else if isRemuxMounted { add("Video path", "fMP4") }
         if let width = Int(exactly: item.presentationSize.width), let height = Int(exactly: item.presentationSize.height) {
             add("Resolution", PlaybackInfo.resolution(width, height))
         }
@@ -5546,7 +5560,27 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if playingRates.count == 1 {
             add("Measured FPS", PlaybackInfo.fps(Double(playingRates[0].currentVideoFrameRate)))
         }
-        add("Input range", PlaybackInfo.range(format.range.rawValue))
+        // A Profile 7 source can be served as 8.1 and then fall back to only its HDR base.
+        let nativeProfile = !isRemuxMounted && format.range == .dolbyVision ? infoNativeProfile : nil
+        let profile = (signaling?.sourceDolbyVisionProfile ?? nativeProfile).flatMap {
+            (1...10).contains($0) ? $0 : nil
+        }
+        let carriesDV = signaling?.dolbyVision ?? remuxRemoteMount?.carriesDolbyVision ?? false
+        let inputRange = profile != nil || carriesDV ? "dolbyVision" : signaling?.sourceTransfer ?? format.range.rawValue
+        add("Input range", PlaybackInfo.range(inputRange))
+        add("Dolby Vision profile", profile.map(String.init))
+        if isRemuxMounted {
+            let delivered: String?
+            if usingHDRFallbackItem {
+                let base = signaling?.videoRange ?? remuxRemoteMount?.videoRange
+                delivered = base?.utf8.count == 3 && base?.uppercased() == "HLG" ? "HLG" : "PQ"
+            } else if format.range != .unknown {
+                delivered = format.range.rawValue
+            } else {
+                delivered = carriesDV ? "dolbyVision" : signaling?.sourceTransfer
+            }
+            add("Renderer range", PlaybackInfo.range(delivered))
+        }
         if let selectedRemuxAudioSourceIndex,
            let source = remuxSourceAudioTracks.first(where: { $0.sourceIndex == selectedRemuxAudioSourceIndex }) {
             if source.delivery == .transcode {
@@ -5752,7 +5786,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             ?? remuxRemoteMount?.authoritativeFrameRate ?? 0
         if let fps = DVPlaybackPolicy.frameRate(
             classified: classifiedFPS, assetTrack: assetFPS) {
-            let videoRange = remuxHLSServer?.signaling?.videoRange
+            let videoRange = remuxHLSServer?.signaling?.displayVideoRange
                 ?? remuxRemoteMount?.videoRange
             let range = DVPlaybackPolicy.remuxDisplayRange(
                 dolbyVision: remuxHLSServer?.signaling?.dolbyVision

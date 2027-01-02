@@ -218,6 +218,12 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         /// can never switch the panel or declare DV. Mode-derived, not profile-derived, so DV-mode behavior is
         /// bit-identical (a P8 with an unknown compat id still counts as DV, exactly as before).
         let dolbyVision: Bool
+
+        // File facts stay separate from the converted output and the playlist attributes.
+        let sourceContainer: String?
+        let sourceDolbyVisionProfile: Int?
+        let sourceTransfer: String?
+        var displayVideoRange: String? { dolbyVision ? videoRange : sourceTransfer }
     }
 
     /// Verified source-level facts that let tvOS begin preparing its Dolby Vision output while the remux thread
@@ -4312,11 +4318,25 @@ final class VortXMKVRemuxStream: @unchecked Sendable {
         // FRAME-RATE comes from the INPUT base-video stream: parameters_copy never sets the OUTPUT stream's
         // avg_frame_rate, and inCtx must be read at baseVideoIn specifically because a Profile 7 source carries
         // an enhancement-layer video track too, so "the first video stream" is the wrong one.
-        let fps = baseVideoIn >= 0 ? Self.frameRate(inCtx.pointee.streams[baseVideoIn]) : 0
+        let input = (0..<Int(inCtx.pointee.nb_streams)).contains(baseVideoIn)
+            ? inCtx.pointee.streams?[baseVideoIn] : nil
+        let fps = Self.frameRate(input)
+        let transfer: String?
+        switch input?.pointee.codecpar?.pointee.color_trc {
+        case AVCOL_TRC_SMPTE2084: transfer = "PQ"
+        case AVCOL_TRC_ARIB_STD_B67: transfer = "HLG"
+        case AVCOL_TRC_BT709, AVCOL_TRC_SMPTE170M: transfer = "SDR"
+        default: transfer = nil
+        }
+        let container = inCtx.pointee.iformat?.pointee.name.flatMap { name in
+            strnlen(name, 64) < 64 ? String(validatingCString: name) : nil
+        }
         hlsSignaledVideoFrameDuration = fps.isFinite && fps > 0 ? 1 / fps : nil
         let sig = HLSSignaling(videoCodec: videoCodec, supplementalCodec: supplemental, videoRange: range,
                                audioCodec: audio, width: info.width, height: info.height, bandwidth: bandwidth, fps: fps,
-                               dolbyVision: mode == .dolbyVision)
+                               dolbyVision: mode == .dolbyVision, sourceContainer: container,
+                               sourceDolbyVisionProfile: (1...10).contains(info.dvProfile) ? info.dvProfile : nil,
+                               sourceTransfer: transfer)
         hlsLock.lock(); _hlsSignaling = sig; hlsLock.unlock()
         DiagnosticsLog.log("dv", "hls signaling codecs=\(videoCodec)\(audio.map { ",\($0)" } ?? "") supplemental=\(supplemental ?? "none") range=\(range ?? "none") fps=\(String(format: "%.3f", fps)) bw=\(bandwidth) dv=\(mode == .dolbyVision)")
     }
