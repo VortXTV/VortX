@@ -1312,6 +1312,11 @@ final class MPVMetalViewController: PlatformViewController {
     private var framePresentationStartedGeneration: UInt64?
     private var framePresentationPriorCscale: String?
     private var framePresentationMitigationApplied = false
+    /// Output drops went on in settled playback of the current file. Kept until the next load, so the
+    /// cheaper chroma scaler never comes and goes within one film.
+    private var framePresentationDropsSustained = false
+    /// Kept until the app ends. A device that was too slow for one 4K HDR file is not asked again by the next one.
+    private static var deviceNeedsCheaperChroma = false
     private var framePresentationRestorePending = false
     private var framePresentationVOPassesWork: DispatchWorkItem?
     private static let framePresentationVOPassesCooldown: TimeInterval = 2
@@ -2029,6 +2034,14 @@ final class MPVMetalViewController: PlatformViewController {
         appliedVideoUpscaling = upscaling
         appliedVideoScalingOptions = scalingBaseline
         appliedCustomOptionKeys = customOptionKeys
+        // Broadcast and disc video shows combed edges without this. mpv decides per decoded frame, so
+        // progressive video keeps its direct path to the renderer.
+        if let deinterlace = MPVOutputPolicy.deinterlaceMode(customOptionKeys: customOptionKeys) {
+            let err = mpv_set_option_string(mpv, "deinterlace", deinterlace)
+            if err < 0 {
+                mpvLog.error("deinterlace rejected: \(String(cString: mpv_error_string(err)), privacy: .public)")
+            }
+        }
         // Anime4K preset: the scaler prerequisites above came from mpvOptions; the glsl-shaders chain
         // itself is a list of bundle paths only knowable at runtime, so set it here. Resolved + joined
         // by anime4kShaderPaths; an empty result (preset not anime4k, or a missing/incomplete bundle)
@@ -2605,7 +2618,7 @@ final class MPVMetalViewController: PlatformViewController {
         guard let sink = bingePrefetchCommands else { return false }
         let outcome = bingePrefetch.arm(owner: owner, url: url.absoluteString, requestIdentityMatches: matches,
                                         diskCacheArmed: diskCacheOnDiskArmed, sink: sink)
-        let target = "host=\(url.host?.lowercased() ?? "-") url=\(VXProbeRedaction.token("url", url.absoluteString))"
+        let target = "url=\(VXProbeRedaction.token("url", url.absoluteString))"
         switch outcome {
         case .armed(let entryID):
             bingePrefetchCacheSampledAt = 0
@@ -3369,7 +3382,10 @@ final class MPVMetalViewController: PlatformViewController {
             let effectiveCeiling = self.bitrateBoundedRampCeiling(configured: ceiling, handle: handle)
             let dropCount = self.diagnosticInt(MPVProperty.frameDropCount, handle: handle) ?? self.cacheReadaheadRampLastFrameDrop
             let stalled = self.diagnosticFlag(MPVProperty.pausedForCache, handle: handle) ?? false
-            let dropDelta = dropCount - self.cacheReadaheadRampLastFrameDrop
+            // Deinterlacing doubles the picture rate, so a display at the file's own rate drops every second
+            // picture. That says nothing about the fill and must not hold the buffer at its opening depth.
+            let deinterlacing = self.diagnosticFlag("deinterlace-active", handle: handle) ?? false
+            let dropDelta = deinterlacing ? 0 : dropCount - self.cacheReadaheadRampLastFrameDrop
             self.cacheReadaheadRampLastFrameDrop = dropCount
             let floor = max(1, self.cacheReadaheadRampStartSecs)
             if !seeked, dropDelta > Self.diskCacheReadaheadRampBurstDropThreshold {
@@ -4060,6 +4076,7 @@ final class MPVMetalViewController: PlatformViewController {
         framePresentationVOPassesWork = nil
         framePresentationDiagnostics.end()
         lastReceiptFrameDropsPerMinute = nil   // a new file must not inherit the previous title's drop rate
+        framePresentationDropsSustained = false
         framePresentationGeneration &+= 1
         framePresentationLoadedGeneration = nil
         framePresentationStartedGeneration = nil
@@ -4191,6 +4208,21 @@ final class MPVMetalViewController: PlatformViewController {
         }
     }
 
+    private func framePresentationDropsBecameSustained(
+        generation: UInt64,
+        loadToken: PlayerLoadToken
+    ) {
+        guard framePresentationStartedGeneration == generation,
+              PlayerLoadProvenanceState.accepts(
+                callbackToken: loadToken,
+                activeToken: activeLoadToken
+              ) else {
+            return
+        }
+        framePresentationDropsSustained = true
+        updateFramePresentationPolicy()
+    }
+
     /// Applies only the single requested runtime property. Every other scaler and
     /// renderer option stays untouched, and an unreadable prior value fails closed.
     private func updateFramePresentationPolicy() {
@@ -4209,7 +4241,8 @@ final class MPVMetalViewController: PlatformViewController {
             gamma: getString(MPVProperty.videoParamsGamma) ?? "",
             dolbyVision: contentIsDolbyVision,
             signalPeak: getDouble(MPVProperty.videoParamsSigPeak),
-            customOptionKeys: PlaybackSettings.parsedCustomMpvOptions.map { $0.key }
+            customOptionKeys: PlaybackSettings.parsedCustomMpvOptions.map { $0.key },
+            sustainedDrops: framePresentationDropsSustained || Self.deviceNeedsCheaperChroma
         )
         // The prior read is EMPTY on `.standard` (libplacebo default is unset), and diagnosticString
         // maps empty -> nil. The pure decision treats that nil as the default sentinel and arms,
@@ -4231,12 +4264,12 @@ final class MPVMetalViewController: PlatformViewController {
         case .arm: armActionName = "arm"
         }
         let customScaler = TVOSFramePresentationPolicy.hasCustomRendererOrScaler(input.customOptionKeys)
-        let decisionSignature = "\(armActionName)|up=\(input.standardQuality)|\(input.videoWidth)x\(input.videoHeight)|g=\(input.gamma)|dv=\(input.dolbyVision)|sp=\(input.signalPeak)|cs=\(customScaler)"
+        let decisionSignature = "\(armActionName)|up=\(input.standardQuality)|\(input.videoWidth)x\(input.videoHeight)|g=\(input.gamma)|dv=\(input.dolbyVision)|sp=\(input.signalPeak)|cs=\(customScaler)|drops=\(input.sustainedDrops)"
         if decisionSignature != lastFramePresentationDecisionSignature {
             lastFramePresentationDecisionSignature = decisionSignature
             DiagnosticsLog.log(
                 "perf",
-                "tvOS frame presentation decision armAction=\(armActionName) upscaling=\(PlaybackSettings.videoUpscaling.rawValue) vparams=\(input.videoWidth)x\(input.videoHeight) gamma=\(input.gamma.isEmpty ? "na" : input.gamma) dv=\(input.dolbyVision) sigPeak=\(input.signalPeak) customScaler=\(customScaler) shouldApply=\(shouldApply)"
+                "tvOS frame presentation decision armAction=\(armActionName) upscaling=\(PlaybackSettings.videoUpscaling.rawValue) vparams=\(input.videoWidth)x\(input.videoHeight) gamma=\(input.gamma.isEmpty ? "na" : input.gamma) dv=\(input.dolbyVision) sigPeak=\(input.signalPeak) customScaler=\(customScaler) sustainedDrops=\(input.sustainedDrops) shouldApply=\(shouldApply)"
             )
         }
         switch action {
@@ -4255,6 +4288,7 @@ final class MPVMetalViewController: PlatformViewController {
             }
             framePresentationPriorCscale = prior
             framePresentationMitigationApplied = true
+            Self.deviceNeedsCheaperChroma = true
             DiagnosticsLog.log(
                 "perf",
                 "tvOS frame presentation armed gate=production-4k-hdr size=\(input.videoWidth)x\(input.videoHeight) gamma=\(input.gamma) sigPeak=\(input.signalPeak) priorCscale=\(prior)"
@@ -4540,8 +4574,10 @@ final class MPVMetalViewController: PlatformViewController {
             DiagnosticsLog.log("hdr", "display switch suppressed: \(startMuted ? "muted hero preview" : "trailer") never drives the panel mode")
         } else {
             HDRDisplayMode.claimDisplay(for: self)
+            // Deinterlacing shows every field as a picture of its own. At the file's rate the television would take
+            // only each second one, and the full queue would hold the picture behind the sound.
             let requested = HDRDisplayMode.request(range,
-                fps: getDouble("container-fps"),
+                fps: getDouble("container-fps") * (getFlag("deinterlace-active") ? 2 : 1),
                 width: getInt("video-params/w"),
                 height: getInt("video-params/h"),
                 in: view.window)
@@ -8121,6 +8157,9 @@ final class MPVMetalViewController: PlatformViewController {
                 // and their file records are sampled; error and terminal events are never gated.
                 let nativeSeekEvent = eventID == MPV_EVENT_SEEK || eventID == MPV_EVENT_PLAYBACK_RESTART
                 let nativeSeekNow = ProcessInfo.processInfo.systemUptime
+                #if os(tvOS)
+                if nativeSeekEvent { self.framePresentationDiagnostics.restartSustainedDrops(now: nativeSeekNow) }
+                #endif
                 let diagnosticAdmission = nativeSeekEvent && self.seekSettlement.current != nil
                     ? rawSeekOwner.flatMap { self.nativeSeekDiagnostics.admit(owner: $0, now: nativeSeekNow) }
                     : nil
@@ -8286,6 +8325,19 @@ final class MPVMetalViewController: PlatformViewController {
                                     )
                                 }
                             }
+                            // Not gated on presentationSettled: a seek that never had to refill leaves its
+                            // cache hold armed, and the measurement restarts on seeks and refills by itself.
+                            if sample.delta > 0, self.framePresentationDiagnostics.recordSustainedDrop(
+                                now: ProcessInfo.processInfo.systemUptime,
+                                displaySettled: HDRDisplayMode.isSwitchSettled
+                            ) {
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.framePresentationDropsBecameSustained(
+                                        generation: sample.generation,
+                                        loadToken: loadToken
+                                    )
+                                }
+                            }
                         case MPVProperty.decoderFrameDropCount:
                             guard let loadToken = self.callbackLoadToken(
                                     requiresLoadedFile: true
@@ -8325,6 +8377,8 @@ final class MPVMetalViewController: PlatformViewController {
                             VXProbe.event(self.probeChannel, "buffering \(buffering ? "start" : "end")")
                             self.emit(propertyName, buffering)
                             #if os(tvOS)
+                            self.framePresentationDiagnostics.restartSustainedDrops(
+                                now: ProcessInfo.processInfo.systemUptime)
                             // Seek cache hold: buffering just ended, so the held seek's refill reached
                             // cache-pause-wait and playback resumed. Release the one-shot hold back to
                             // the fast defaults (main hop, mirroring pausedStateChanged below).

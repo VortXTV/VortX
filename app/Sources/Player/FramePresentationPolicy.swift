@@ -1,6 +1,7 @@
 import Foundation
 
-/// Pure decision for the narrow tvOS HDR chroma-scaling mitigation.
+/// Pure decision for the narrow tvOS HDR chroma-scaling mitigation. The cheaper scaler softens colour
+/// edges, so a film keeps the default one until this device has shown that it cannot keep up with it.
 enum TVOSFramePresentationPolicy {
     struct Input: Equatable {
         let fullPlayer: Bool
@@ -11,6 +12,8 @@ enum TVOSFramePresentationPolicy {
         let dolbyVision: Bool
         let signalPeak: Double
         let customOptionKeys: [String]
+        /// `SustainedDropWindow` has reported for the current file.
+        let sustainedDrops: Bool
     }
 
     /// The 4K/UHD gate shared by the chroma mitigation and the trickplay-capture skip, so both
@@ -23,7 +26,7 @@ enum TVOSFramePresentationPolicy {
         let gamma = input.gamma.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hdr = gamma == "pq" || gamma == "hlg" || input.dolbyVision
             || (input.signalPeak.isFinite && input.signalPeak > 1)
-        return input.fullPlayer && input.standardQuality
+        return input.sustainedDrops && input.fullPlayer && input.standardQuality
             && isUltraHighDefinition(width: input.videoWidth, height: input.videoHeight) && hdr
             && !hasCustomRendererOrScaler(input.customOptionKeys)
     }
@@ -118,6 +121,41 @@ struct FramePresentationDropCounter: Equatable {
     }
 }
 
+/// Tells a renderer that is too slow for the file from the odd lost frame. It counts the seconds that held
+/// an output drop, not the drops, so one stall is one short run however many frames it cost, while a
+/// renderer that misses its deadline misses it again every second or two.
+///
+/// Six such seconds in 30 are twelve a minute. A healthy device lost 57 frames over 51 minutes of film,
+/// about one a minute, so the limit sits ten times above that, and a renderer that is really too slow
+/// still reaches it in six to twelve seconds.
+struct SustainedDropWindow: Equatable {
+    static let spanSeconds = 30
+    static let droppingSecondsLimit = 6
+
+    private var quietUntil: Double
+    private var droppingSeconds: Set<Int> = []
+    private(set) var hasReported = false
+
+    init(quietUntil: Double) {
+        self.quietUntil = quietUntil
+    }
+
+    /// Start over after something that costs frames on any device.
+    mutating func restart(quietUntil: Double) {
+        self.quietUntil = quietUntil
+        droppingSeconds = []
+    }
+
+    /// True once, for the drop that reaches the limit.
+    mutating func observeDrop(now: Double) -> Bool {
+        guard !hasReported, now.isFinite, now >= quietUntil else { return false }
+        let second = Int(now)
+        droppingSeconds = droppingSeconds.filter { $0 > second - Self.spanSeconds }.union([second])
+        hasReported = droppingSeconds.count >= Self.droppingSecondsLimit
+        return hasReported
+    }
+}
+
 struct FramePresentationVOPassesSnapshot: Equatable, Sendable {
     let count: Int
     let averageMilliseconds: Double
@@ -176,6 +214,7 @@ final class FramePresentationDiagnosticsAccumulator: @unchecked Sendable {
         var frameDrops: FramePresentationDropCounter
         var decoderDrops: FramePresentationDropCounter
         var outputDropContextEmitted = false
+        var sustainedDrops: SustainedDropWindow
         var subtitleCues = 0
         var lastSubtitleStart: Double?
         var voPasses: FramePresentationVOPassesSnapshot?
@@ -190,7 +229,9 @@ final class FramePresentationDiagnosticsAccumulator: @unchecked Sendable {
             generation: generation, intervalStartedAt: now.isFinite ? now : 0,
             generationStartedAt: now.isFinite ? now : 0,
             frameDrops: FramePresentationDropCounter(initialRaw: frameDropRaw),
-            decoderDrops: FramePresentationDropCounter(initialRaw: decoderDropRaw)
+            decoderDrops: FramePresentationDropCounter(initialRaw: decoderDropRaw),
+            sustainedDrops: SustainedDropWindow(
+                quietUntil: (now.isFinite ? now : 0) + Self.presentationSettleSeconds)
         )
         lock.unlock()
     }
@@ -281,6 +322,28 @@ final class FramePresentationDiagnosticsAccumulator: @unchecked Sendable {
         }
         state = current
         return (current.generation, delta, shouldEmitOutputContext)
+    }
+
+    /// A seek, a refill and the first picture cost frames on any device, so the sustained-drop
+    /// measurement starts over and waits out the same settle time as a new generation.
+    func restartSustainedDrops(now: Double) {
+        lock.lock()
+        if now.isFinite {
+            state?.sustainedDrops.restart(quietUntil: now + Self.presentationSettleSeconds)
+        }
+        lock.unlock()
+    }
+
+    /// True once per generation, when output drops have gone on long enough to blame the renderer. A drop
+    /// during a display mode switch belongs to the switch and starts the measurement over.
+    func recordSustainedDrop(now: Double, displaySettled: Bool) -> Bool {
+        guard displaySettled else {
+            restartSustainedDrops(now: now)
+            return false
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return state?.sustainedDrops.observeDrop(now: now) ?? false
     }
 
     /// `nil` or non-finite means the property is unavailable and resets deduplication.

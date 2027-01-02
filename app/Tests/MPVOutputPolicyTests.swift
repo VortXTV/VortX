@@ -267,6 +267,93 @@ private func audioOutput() {
 }
 
 @MainActor
+private func deinterlacing() {
+    check("deinterlacing waits for a frame that is marked interlaced",
+          MPVOutputPolicy.deinterlaceMode(customOptionKeys: []) == "auto")
+    check("unrelated custom options keep the deinterlace default",
+          MPVOutputPolicy.deinterlaceMode(customOptionKeys: ["cscale", "af", "vfoo", "vd-lavc-dr"]) == "auto")
+    // Applied after the default, so mpv ends on the viewer's value whichever it is.
+    check("a custom deinterlace option wins by order, not by removing the default",
+          MPVOutputPolicy.deinterlaceMode(customOptionKeys: ["deinterlace"]) == "auto")
+    for key in ["vf", "vf-add", "vf-append", "vf_pre", " VF "] {
+        check("a custom \(key) chain is not fed deinterlaced pictures",
+              MPVOutputPolicy.deinterlaceMode(customOptionKeys: ["af", key]) == nil)
+    }
+}
+
+/// The drops of one playback, `start` being the moment the generation began. Returns the seconds after
+/// `start` at which the drops were reported as sustained.
+private func reports(
+    dropsAt times: [Double],
+    restartsAt restarts: [Double] = [],
+    switchingDuring switching: Range<Double>? = nil
+) -> [Double] {
+    let start = 1_000.0
+    let accumulator = FramePresentationDiagnosticsAccumulator()
+    accumulator.begin(generation: 1, now: start, frameDropRaw: 0, decoderDropRaw: 0)
+    var pending = restarts.sorted()
+    return times.sorted().filter { time in
+        while let next = pending.first, next <= time {
+            accumulator.restartSustainedDrops(now: start + next)
+            pending.removeFirst()
+        }
+        return accumulator.recordSustainedDrop(
+            now: start + time, displaySettled: switching.map { !$0.contains(time) } ?? true)
+    }
+}
+
+private func every(_ step: Double, from: Double, to: Double) -> [Double] {
+    Array(stride(from: from, to: to, by: step))
+}
+
+@MainActor
+private func sustainedDrops() {
+    check("a renderer that drops every second is reported once, in the sixth second",
+          reports(dropsAt: every(0.5, from: 10, to: 120)) == [15])
+    check("a drop every other second is reported after ten seconds",
+          reports(dropsAt: every(2, from: 10, to: 120)) == [20])
+    check("57 drops over 51 minutes are never reported",
+          reports(dropsAt: every(51 * 60 / 57, from: 10, to: 51 * 60)).isEmpty)
+    check("ten drops a minute stay below the limit",
+          reports(dropsAt: every(6, from: 10, to: 3_600)).isEmpty)
+    check("a stall of four seconds is one run, however many frames it cost",
+          reports(dropsAt: every(0.02, from: 60.1, to: 64.1)).isEmpty)
+    check("a stall every minute never adds up",
+          reports(dropsAt: (1...60).flatMap { every(0.1, from: Double($0) * 60, to: Double($0) * 60 + 3) }).isEmpty)
+    check("drops while playback starts do not count",
+          reports(dropsAt: every(0.1, from: 0, to: 4.9)).isEmpty
+            && reports(dropsAt: every(1, from: 0, to: 20)) == [10])
+    check("a seek or a refill clears what was counted and waits for playback to settle",
+          reports(dropsAt: every(1, from: 10, to: 15) + every(1, from: 16, to: 40), restartsAt: [15.5]) == [26])
+    check("seeking again and again never reaches the limit",
+          reports(dropsAt: every(0.25, from: 10, to: 300), restartsAt: every(8, from: 10, to: 300)).isEmpty)
+    check("drops during a display mode switch belong to the switch",
+          reports(dropsAt: every(0.25, from: 10, to: 20), switchingDuring: 10..<20).isEmpty
+            && reports(dropsAt: every(1, from: 10, to: 40), switchingDuring: 14..<17) == [26])
+
+    let accumulator = FramePresentationDiagnosticsAccumulator()
+    check("no drop is reported before a generation begins",
+          !accumulator.recordSustainedDrop(now: 2_000, displaySettled: true))
+    accumulator.begin(generation: 1, now: 1_000, frameDropRaw: 0, decoderDropRaw: 0)
+    let first = (0..<10).map { accumulator.recordSustainedDrop(now: 1_010 + Double($0), displaySettled: true) }
+    accumulator.begin(generation: 2, now: 1_100, frameDropRaw: 0, decoderDropRaw: 0)
+    let second = (0..<10).map { accumulator.recordSustainedDrop(now: 1_110 + Double($0), displaySettled: true) }
+    check("every file is measured on its own", first == second && first.filter { $0 }.count == 1)
+    check("a clock without a value is ignored",
+          !accumulator.recordSustainedDrop(now: .nan, displaySettled: true))
+
+    func wantsCheaperChroma(drops: Bool, width: Int = 3_840) -> Bool {
+        TVOSFramePresentationPolicy.shouldUseBilinearChroma(.init(
+            fullPlayer: true, standardQuality: true, videoWidth: width, videoHeight: 2_160,
+            gamma: "pq", dolbyVision: false, signalPeak: 1, customOptionKeys: [], sustainedDrops: drops))
+    }
+    check("a 4K HDR film keeps the default chroma scaler", !wantsCheaperChroma(drops: false))
+    check("a 4K HDR film that keeps dropping frames gets the cheaper one", wantsCheaperChroma(drops: true))
+    check("drops alone never change the scaler of a smaller picture",
+          !wantsCheaperChroma(drops: true, width: 1_920))
+}
+
+@MainActor
 private func productionWiring(root: URL) {
     let controllerURL = root.appendingPathComponent("app/Sources/Player/MPVMetalViewController.swift")
     guard let controller = try? String(contentsOf: controllerURL, encoding: .utf8) else {
@@ -298,6 +385,45 @@ private func productionWiring(root: URL) {
     check("setup records what it applied for later runtime diffs",
           upscaling?.contains("appliedVideoScalingOptions = ") == true
             && upscaling?.contains("appliedVideoUpscaling = upscaling") == true)
+
+    let beforeCustomOptions = section(
+        controller, from: "    func setupMpv()",
+        to: "        // Power-user rendering/audio options retain their existing precedence.")
+    check("the deinterlace default is set once, ahead of the viewer's own options",
+          beforeCustomOptions?.contains("MPVOutputPolicy.deinterlaceMode(customOptionKeys: customOptionKeys)") == true
+            && beforeCustomOptions?.contains("mpv_set_option_string(mpv, \"deinterlace\", deinterlace)") == true
+            && controller.components(separatedBy: "\"deinterlace\"").count == 2)
+    let ramp = section(controller, from: "private nonisolated func scheduleDiskCacheReadaheadRampStep(",
+                       to: "let floor = max(1, self.cacheReadaheadRampStartSecs)")
+    check("pictures dropped by the doubled rate do not hold the buffer back",
+          ramp?.contains("self.diagnosticFlag(\"deinterlace-active\", handle: handle) ?? false") == true
+            && ramp?.contains("let dropDelta = deinterlacing ? 0 : dropCount") == true)
+
+    let dropEvent = section(controller, from: "case MPVProperty.frameDropCount:\n",
+                            to: "case MPVProperty.decoderFrameDropCount:")
+    check("only output drops outside a display switch are measured",
+          dropEvent?.contains("if sample.delta > 0, self.framePresentationDiagnostics.recordSustainedDrop(") == true
+            && dropEvent?.contains("displaySettled: HDRDisplayMode.isSwitchSettled") == true
+            && controller.components(separatedBy: "recordSustainedDrop(").count == 2)
+    check("seeks and refills restart the measurement",
+          controller.contains(
+            "if nativeSeekEvent { self.framePresentationDiagnostics.restartSustainedDrops(now: nativeSeekNow) }")
+            && section(controller, from: "case MPVProperty.pausedForCache:\n", to: "case MPVProperty.duration:")?
+                .contains("self.framePresentationDiagnostics.restartSustainedDrops(") == true)
+    let sustained = section(controller, from: "private func framePresentationDropsBecameSustained(", to: "\n    }\n")
+    check("a report from an earlier file is refused",
+          sustained?.contains("guard framePresentationStartedGeneration == generation") == true
+            && sustained?.contains("callbackToken: loadToken") == true)
+    let freshLoad = section(controller, from: "private func beginFramePresentationLoad() {", to: "\n    }\n")
+    check("each load counts its own drops, and a device that proved too slow is not asked again",
+          freshLoad?.contains("framePresentationDropsSustained = false") == true
+            && controller.components(separatedBy: "framePresentationDropsSustained = false").count == 3
+            && controller.components(separatedBy: "framePresentationDropsSustained = true").count == 2
+            && controller.contains("sustainedDrops: framePresentationDropsSustained || Self.deviceNeedsCheaperChroma")
+            && controller.components(separatedBy: "Self.deviceNeedsCheaperChroma = true").count == 2
+            && !controller.contains("deviceNeedsCheaperChroma = false\n        "))
+    check("the television is asked for the rate that deinterlacing really shows",
+          controller.contains("fps: getDouble(\"container-fps\") * (getFlag(\"deinterlace-active\") ? 2 : 1)"))
 
     let reconfig = section(controller, from: "case MPV_EVENT_VIDEO_RECONFIG:", to: "case MPV_EVENT_END_FILE:")
     check("macOS re-evaluates scaling on every video reconfiguration",
@@ -383,6 +509,8 @@ private struct MPVOutputPolicyTests {
         earlySourceSize()
         audioOutput()
         customAudioOutput()
+        deinterlacing()
+        sustainedDrops()
         productionWiring(root: root)
         if failures > 0 {
             print("\(failures) FAILED")

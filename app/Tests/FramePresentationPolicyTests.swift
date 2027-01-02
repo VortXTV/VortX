@@ -390,13 +390,14 @@ private func input(
     gamma: String = "pq",
     dv: Bool = false,
     peak: Double = 1,
-    custom: [String] = []
+    custom: [String] = [],
+    drops: Bool = true
 ) -> TVOSFramePresentationPolicy.Input {
     .init(
         fullPlayer: full, standardQuality: standard,
         videoWidth: width, videoHeight: height,
         gamma: gamma, dolbyVision: dv, signalPeak: peak,
-        customOptionKeys: custom
+        customOptionKeys: custom, sustainedDrops: drops
     )
 }
 
@@ -429,11 +430,11 @@ private func productionWiring() {
             name: "production controller state",
             file: "MPVMetalViewController.swift",
             start: "#if os(tvOS)\n"
-                + "    private let framePresentationDiagnostics",
+                + "    private nonisolated let framePresentationDiagnostics",
             end: "override func viewDidLoad()",
             exactSection: """
                 #if os(tvOS)
-                private let framePresentationDiagnostics = FramePresentationDiagnosticsAccumulator()
+                private nonisolated let framePresentationDiagnostics = FramePresentationDiagnosticsAccumulator()
                 private var lastFramePresentationDecisionSignature: String?
                 private var lastReceiptFrameDropsPerMinute: Double?
                 private var framePresentationGeneration: UInt64 = 0
@@ -441,6 +442,8 @@ private func productionWiring() {
                 private var framePresentationStartedGeneration: UInt64?
                 private var framePresentationPriorCscale: String?
                 private var framePresentationMitigationApplied = false
+                private var framePresentationDropsSustained = false
+                private static var deviceNeedsCheaperChroma = false
                 private var framePresentationRestorePending = false
                 private var framePresentationVOPassesWork: DispatchWorkItem?
                 private static let framePresentationVOPassesCooldown: TimeInterval = 2
@@ -454,7 +457,7 @@ private func productionWiring() {
             start: "var isFullPlayerPresentation = false {",
             end: """
                 #if os(tvOS)
-                private let framePresentationDiagnostics
+                private nonisolated let framePresentationDiagnostics
             """,
             exactSection: """
                 var isFullPlayerPresentation = false {
@@ -763,8 +766,8 @@ private func productionWiring() {
         "frame source contract: frame-drop sampling uses local event handle",
         sourceSlice(
             controllerSource,
-            after: "while true {",
-            from: "guard let handle = self.mpv else { break }",
+            after: "fileprivate nonisolated func enqueueEventDrain(",
+            from: "context.withBorrow { handle in",
             to: "let event = mpv_wait_event(handle, 0)"
         ) != nil && eventPasses(controllerSource)
     )
@@ -856,6 +859,8 @@ private enum FramePresentationPolicyTests {
         check("signal peak evidence applies", TVOSFramePresentationPolicy.shouldUseBilinearChroma(
             input(gamma: "bt.1886", peak: 1.001)
         ))
+        check("no sustained drops keeps the default scaler",
+              !TVOSFramePresentationPolicy.shouldUseBilinearChroma(input(drops: false)))
         check("embedded player vetoes", !TVOSFramePresentationPolicy.shouldUseBilinearChroma(
             input(full: false)
         ))
