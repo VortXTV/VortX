@@ -277,6 +277,38 @@ enum SubtitleFileFetcher {
     }
 
     private static func testRefill() async {
+        // Rebuilding audio while paused can briefly make an already
+        // running bridge report a settled 0:00. Keep the real playhead.
+        for delay in [true, false] {
+            let (engine, bridge, _) = refillSource()
+            bridge.activeAudioTrackID = 1
+            engine.pause()
+            bridge.sample(190, ahead: 12)
+            bridge.onTime?(190)
+            let owner = engine.activeLoadToken
+            if delay { engine.setAudioDelay(0.15) } else { engine.setAudioTrack(2) }
+            bridge.onState?(.loading, nil)
+            bridge.sample(0, ahead: 0)
+            bridge.onState?(.paused, nil)
+            bridge.onTime?(0)
+            check(engine.admittedProgressPosition(0, owner: owner) == 190 && engine.playbackPositionSeconds == 190,
+                  "leaving after a paused sound change keeps 3:10")
+            engine.seek(by: 10)
+            check(bridge.seekRequests.last?.seconds == 200 && bridge.isPaused,
+                  "the next relative step uses the paused position")
+            bridge.sample(200, ahead: 11)
+            for _ in 0..<10 { await Task.yield() }
+            bridge.onTime?(200)
+            bridge.onState?(.loading, nil)
+            engine.seek(to: 0)
+            bridge.onState?(.loading, nil)
+            bridge.sample(0, ahead: 10)
+            for _ in 0..<10 { await Task.yield() }
+            bridge.onTime?(0)
+            check(engine.admittedProgressPosition(0, owner: owner) == 0,
+                  "an intentional seek to the start still works after a rebuild")
+            engine.stop()
+        }
         let (cold, a, display) = refillSource()
         let owner = cold.activeLoadToken
         cold.seek(to: 240)

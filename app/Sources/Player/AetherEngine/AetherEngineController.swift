@@ -45,6 +45,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private var resumeOriginSeconds = 0.0
     private var loadedResumeOriginSeconds: Double?
     private var settledProgressPosition: Double?
+    /// A rebuild that comes back paused keeps the SDK clock at zero until it plays again.
+    private var rebuiltFrom: Double?
     // A logical playback token may survive a retry. Callbacks belong to one physical load.
     private var mount: UInt64 = 0
     private var terminalMount: UInt64?
@@ -118,6 +120,11 @@ final class AetherEngineController: NSObject, PlayerEngine {
         refill = nil
         if clear && wait.loading && !engineWaiting { publishBuffering(false) }
         return wait.held
+    }
+
+    /// A sound change rebuilds in the transport it finds, so our own wait ends before one is asked for.
+    private func endRefillBeforeRebuild() {
+        if retireRefill(clear: true), !viewerPaused, lastPaused == false { player?.play() }
     }
 
     private func refillIntent(paused: Bool) {
@@ -329,6 +336,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
             case .failed: audioCaptions = nil; trace?.retire("failed"); scheduleTerminal(error: message ?? "AetherEngine stopped")
             case .loading:
                 motionOrigin = nil
+                needsMotionAfterRefill = true // the first filling after a rebuild is no stall
+                if !awaitingSeekCompletion, let last = settledProgressPosition, last > 1 { rebuiltFrom = last }
                 // A same-mount audio rebuild can inherit our pause. Keep its
                 // bounded poll alive to restore play outside this callback.
                 if refill?.held != true { retireRefill() }
@@ -390,6 +399,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private func publishTime(_ seconds: Double) {
         if let wait = refill, wait.held, wait.seek == seekRevision { return }
         guard let token = activeLoadToken, seconds.isFinite, seconds >= 0 else { return }
+        if rebuiltFrom != nil {
+            if seconds < 0.05 { return }
+            if player?.positionIsSettled == true { rebuiltFrom = nil }
+        }
         let generation = mount
         emitSeekability()
         guard generation == mount else { return }
@@ -515,6 +528,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         nativeMediaAdmission = admission
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
+        rebuiltFrom = nil
         seekRevision &+= 1
         awaitingSeekCompletion = false
         contributionLoad = .init(token: token)
@@ -610,6 +624,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         nativeMediaAdmission = nil
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
+        rebuiltFrom = nil
         seekRevision &+= 1
         awaitingSeekCompletion = false
         sidecarRevision &+= 1
@@ -701,6 +716,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
 
     private func sendSeek(to seconds: Double, exact: Bool, input: AetherPlaybackTrace.Input?) {
         guard let player, let token = activeLoadToken else { return }
+        rebuiltFrom = nil
         let admission = nativeMediaAdmission
         let revision = seekRevision
         if refill == nil, !engineWaiting, input?.reason.hasPrefix("watch-party") != true,
@@ -738,7 +754,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
     func seek(by seconds: Double) {
         noteSeekInput("relative", since: DispatchTime.now().uptimeNanoseconds)
-        seek(to: (player?.currentTime ?? 0) + seconds)
+        seek(to: playbackPositionSeconds + seconds)
     }
     func setSpeed(_ speed: Double) {
         self.speed = speed
@@ -764,6 +780,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         hasFirstFrame = false
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
+        rebuiltFrom = nil
         seekRevision &+= 1
         awaitingSeekCompletion = false
         resumeOriginSeconds = 0
@@ -868,6 +885,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
                                       credential: CredentialScopeRegistry.shared.capture(), epoch: epoch)
             }
         }
+        endRefillBeforeRebuild()
         player.selectAudioTrack(id: id)
         restoreAudioCaptions()
     }
@@ -1215,6 +1233,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
               audioDelayReading(for: activeLoadToken) != nil else { return false }
         let requested = min(2, max(-2, seconds))
         issuedAudioDelay = requested == 0 ? nil : (requested, current)
+        endRefillBeforeRebuild()
         player.setAudioDelay(requested)
         return true
     }
@@ -1396,7 +1415,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         guard activeLoadToken != nil, let player else { return false }
         return ["pq", "hlg", "dolbyVision"].contains(player.videoDynamicRange)
     }
-    var playbackPositionSeconds: Double { player?.currentTime ?? 0 }
+    var playbackPositionSeconds: Double { rebuiltFrom ?? player?.currentTime ?? 0 }
 
     var replayMediaEligible: Bool {
         activeLoadToken != nil && hasFirstFrame && nativeMediaAdmission?() != false && player?.canSeek == true
