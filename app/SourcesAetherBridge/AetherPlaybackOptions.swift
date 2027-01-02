@@ -55,7 +55,8 @@ private struct AetherPlaybackControls: View {
             note("This build has no optional AetherEngine features available on this device.")
         }
         if features.hasCurves || features.hasDualLayer {
-            choice("Dolby Vision Profile 7", options: pictureModes, selection: $picture)
+            choice("Dolby Vision Profile 7", options: pictureModes,
+                   selection: Binding(get: { features.resolvedPicture(picture) }, set: { picture = $0 }))
             if features.hasCurves {
                 note("FEL curves approximate the enhancement layer in the native player. Starting or seeking may take longer.")
             }

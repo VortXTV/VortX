@@ -301,7 +301,7 @@ public final class VortXAetherPlayer {
         publishSubtitle(nil)
         var options = LoadOptions()
         let features = VortXAetherFeatures(Self.builtFeatures)
-        let mode = preferences.string(forKey: VortXAetherFeatures.pictureKey) ?? features.defaultPicture
+        let mode = features.resolvedPicture(preferences.string(forKey: VortXAetherFeatures.pictureKey))
         // Aether enables the curve fold by default in builds that include it.
         options.foldsDolbyVisionFEL = !live && features.hasCurves && mode == VortXAetherFeatures.curves
         options.preferDualLayerDolbyVision = !live && features.hasDualLayer && mode == VortXAetherFeatures.dual

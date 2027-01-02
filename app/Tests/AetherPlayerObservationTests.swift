@@ -113,13 +113,22 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         defaults.set("5.1.2", forKey: standard.audioKey)
         try await open()
         _ = await kit.scrubImage(at: 23)
-        check(!engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL
-              && engine.scrubRequests == [21], "missing traits ignore old preferences without switching modes")
+        check(!engine.lastOptions.preferDualLayerDolbyVision && engine.lastOptions.foldsDolbyVisionFEL
+              && engine.scrubRequests == [21], "a saved dual-layer choice uses available curves on a standard build")
+        check(defaults.string(forKey: VortXAetherFeatures.pictureKey) == VortXAetherFeatures.dual,
+              "the fallback never rewrites the choice for a future capable kit")
+        defaults.set("off", forKey: VortXAetherFeatures.pictureKey)
+        try await open()
+        check(!engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL,
+              "an explicit off stays off when curves are available")
         if #available(macOS 26, *) {
             check(engine.lastOptions.objectAudioRendering == .render(.l512), "a DTS:X-only build can render heights")
         }
         AetherEngine.builtFeatures = []
+        defaults.set(VortXAetherFeatures.dual, forKey: VortXAetherFeatures.pictureKey)
         try await open()
+        check(!engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL,
+              "no picture components means no profile 7 processing")
         check(engine.lastOptions.objectAudioRendering == .off, "a build without spatial traits cannot enable them")
     }
 

@@ -54,6 +54,11 @@ struct VortXAetherFeatures: Sendable {
     static let layouts = ["5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.6"]
 
     var defaultPicture: String { hasCurves ? Self.curves : "off" }
+    // A device can switch between kits without losing the viewer's original choice.
+    func resolvedPicture(_ saved: String?) -> String {
+        guard let saved else { return defaultPicture }
+        return saved == Self.dual && !hasDualLayer ? defaultPicture : saved
+    }
     static let defaultScrubStills = true
 
     let hasCurves: Bool
