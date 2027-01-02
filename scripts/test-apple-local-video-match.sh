@@ -21,7 +21,7 @@ shared=app/SourcesShared
     sed -n '/^enum StreamRanking /,/^@main/{ /^@main/!p; }' app/Tests/PrivatePlaybackSessionTests.swift |
         sed 's/^struct CoreStream {/struct CoreStream: Decodable, Sendable, Equatable { var ytId: String?/'
     # Exercise actual decoder, provider, stale-load and episode-parent guards.
-    sed -n '/^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p;
+    sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p;
         /^struct CoreLink:/,/^}/p; /^struct CoreVideo:/,/^}/p; /^extension Array where Element == CoreVideo {/,/^}/p;
         /^extension ISO8601DateFormatter {/,/^}/p; /^struct CoreResourceRequest:/,/^}/p;
         /^struct CoreResourcePath:/,/^}/p; /^enum CoreLoadable</,/^}/p; /^extension CoreLoadable: Sendable/p;

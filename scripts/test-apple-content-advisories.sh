@@ -10,7 +10,7 @@ export TMPDIR="$(cd "$dir" && pwd)"
 {
     echo 'import Foundation'
     echo 'struct CoreStream: Decodable, Equatable, Sendable { let ytId: String? }'
-    sed -n '/^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p;
+    sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p;
         /^struct CoreLink:/,/^}/p; /^struct CoreVideo:/,/^}/p; /^extension Array where Element == CoreVideo {/,/^}/p;
         /^extension ISO8601DateFormatter {/,/^}/p' app/SourcesShared/CoreModels.swift
     sed -n '/^struct CoreResourceRequest:/,/^}/p; /^struct CoreResourcePath:/,/^}/p;

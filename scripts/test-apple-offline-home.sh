@@ -10,7 +10,7 @@ shared=app/SourcesShared
 {
   echo 'import Foundation'
   sed -n '/^struct PlaybackMeta:/,/^}/p' "$shared/StremioAccount.swift"
-  sed -n '/^struct CoreCWItem:/,/^}/p; /^struct CoreLibState:/,/^}/p' "$shared/CoreModels.swift"
+  sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreCWItem:/,/^}/p; /^struct CoreLibState:/,/^}/p' "$shared/CoreModels.swift"
   echo 'enum EpisodePlaybackIdentity {'
   sed -n '/^    struct EpisodeNumbers:/,/^    }/p; /^    static func provenEpisodeNumbers(/,/^    }/p; /^    static func usesSeriesLifecycle(/,/^    }/p; /^    static func isEpisodicContext(/,/^    }/p' "$shared/CoreModels.swift"
   echo '}'

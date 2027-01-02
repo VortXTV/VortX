@@ -10,7 +10,7 @@ types = ["struct CoreDiscover:", "struct CoreDiscoverSelectable:", "struct CoreS
          "struct CoreSelectableType:", "struct CoreSelectableCatalog:", "struct CoreSelectableExtra:",
          "struct CoreSelectableExtraOption:", "struct CoreCatalogPage:", "struct CoreResourceRequest:",
          "struct CoreResourcePath:", "enum CoreLoadable<", "struct CoreRequest:", "struct CoreRequestPath:",
-         "struct CoreMeta:", "struct CoreLink:"]
+         "enum LiveTypes {", "struct CoreMeta:", "struct CoreLink:"]
 parts = ["import Foundation"] + [decl(core, name) for name in types]
 parts.append("enum CoreMetaItem { " + decl(core, "struct Credit: Equatable, Sendable {", "    ") + " }")
 parts += [decl(prefs, name) for name in ["struct DiscoverFilters:", "extension CoreMeta {", "extension DiscoverFilters {"]]

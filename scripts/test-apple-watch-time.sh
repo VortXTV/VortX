@@ -9,7 +9,7 @@ shared=app/SourcesShared
   echo 'import Foundation'
   sed -n '/^indirect enum VortxJSON:/,/^}/p' "$shared/VortxResourceBridge.swift"
   sed -n '/^struct PlaybackMeta:/,/^}/p' "$shared/StremioAccount.swift"
-  sed -n '/^struct CoreCWItem:/,/^}/p; /^struct CoreLibState:/,/^}/p; /^struct CoreMeta:/,/^}/p; /^struct CoreLink:/,/^}/p' "$shared/CoreModels.swift"
+  sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreCWItem:/,/^}/p; /^struct CoreLibState:/,/^}/p; /^struct CoreMeta:/,/^}/p; /^struct CoreLink:/,/^}/p' "$shared/CoreModels.swift"
   echo 'struct CoreMetaItem { let id, type: String; let runtime: String?'
   sed -n '/^    var runtimeSeconds: Double? {/,/^    }/p; /^    struct Credit: Equatable, Sendable {/,/^    }/p' "$shared/CoreModels.swift"
   echo '}'

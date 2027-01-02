@@ -45,7 +45,7 @@ if (!card) throw new Error('Missing production AppleCWCard fields');
 const resumeCard = card[0] + '}';
 // CoreLink uses the production credit decoder. Only the Home cache fixture already defines CoreMetaItem.
 const credit = block(models, 'struct Credit: Equatable, Sendable {');
-const declarations = ['struct CoreCWItem:', 'struct CoreLibState:', 'struct CoreMeta:', 'struct CoreLink:']
+const declarations = ['enum LiveTypes {', 'struct CoreCWItem:', 'struct CoreLibState:', 'struct CoreMeta:', 'struct CoreLink:']
   .map(start => block(models, start));
 declarations.push(`enum CoreMetaItem { ${credit} }`);
 declarations.push(block(read('app/SourcesShared/ProfileSync.swift'), 'struct WatchEntry:'));
@@ -74,7 +74,7 @@ struct ProductionHomeProjection {
   ${block(root, 'private var homeHistoryKey:').replace('private var', 'var')}
 }
 `);
-const cacheDeclarations = ['struct CoreMeta:', 'struct CoreLink:'].map(start => block(models, start));
+const cacheDeclarations = ['enum LiveTypes {', 'struct CoreMeta:', 'struct CoreLink:'].map(start => block(models, start));
 cacheDeclarations.push(`extension CoreMetaItem { ${credit} }`);
 cacheDeclarations.push(block(read('app/SourcesShared/ProfileSync.swift'), 'struct WatchEntry:'));
 cacheDeclarations.push(block(root, 'struct RailItem:'));

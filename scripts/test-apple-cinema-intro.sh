@@ -24,7 +24,7 @@ struct CoreStream: Decodable, Equatable, Sendable {
     var isYouTubeTrailer: Bool { ytId != nil }
 }
 SWIFT
-    sed -n '/^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p;
+    sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p;
         /^struct CoreLink:/,/^}/p; /^struct CoreVideo:/,/^}/p; /^extension Array where Element == CoreVideo {/,/^}/p;
         /^extension ISO8601DateFormatter {/,/^}/p' app/SourcesShared/CoreModels.swift
     sed -n '/^enum SettingsBackup {/,/^    static func isSyncable(/p;

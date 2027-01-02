@@ -14,7 +14,7 @@ s=app/SourcesShared
     sed -n '/^enum VortxNativeError:/,/^}$/p' "$s/VortxNativeRuntime.swift"
     sed -n '/^indirect enum VortxJSON:/,/^}$/p; /^struct VortxResourceRequest:/,/^}$/p; /^struct VortxResourceAddon:/,/^}$/p; /^struct VortxResourceGroup:/,/^}$/p; /^struct VortxResourceSnapshot:/,/^}$/p' "$s/VortxResourceBridge.swift"
     sed -n '/^enum VortxResourceProjection {/,/^}$/p' "$s/VortxResourceProjection.swift"
-    sed -n '/^struct CoreSearchCard:/,/^}$/p; /^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreCWItem:/,/^}$/p; /^struct CoreLibState:/,/^}$/p' "$s/CoreModels.swift"
+    sed -n '/^enum LiveTypes /,/^}$/p; /^struct CoreSearchCard:/,/^}$/p; /^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreCWItem:/,/^}$/p; /^struct CoreLibState:/,/^}$/p' "$s/CoreModels.swift"
     echo 'enum CoreMetaItem {'
     sed -n '/^    struct Credit: Equatable, Sendable {$/,/^    }$/p' "$s/CoreModels.swift"
     echo '}'

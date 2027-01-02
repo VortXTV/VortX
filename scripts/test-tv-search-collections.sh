@@ -31,7 +31,7 @@ const hub = read('app/SourcesShared/CollectionsHubModel.swift');
 const models = read('app/SourcesShared/CoreModels.swift');
 const declarations = [block(hub, 'enum HubTarget:'),
   block(read('app/SourcesShared/CatalogPreferences.swift'), 'enum HubCategoryKey'),
-  block(models, 'struct CoreMeta:'), block(models, 'struct CoreLink:'),
+  block(models, 'enum LiveTypes {'), block(models, 'struct CoreMeta:'), block(models, 'struct CoreLink:'),
   `enum CoreMetaItem { ${block(models, 'struct Credit: Equatable, Sendable {')} }`,
   block(read('app/SourcesShared/TitleSearchRefinement.swift'), 'enum SearchRowOrder')];
 const current = read('app/SourcesTV/SearchView.swift');

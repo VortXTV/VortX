@@ -11,7 +11,7 @@ s=app/SourcesShared
     echo 'import Foundation'
     echo 'import Combine'
     sed -n '/^indirect enum VortxJSON:/,/^}$/p' "$s/VortxResourceBridge.swift"
-    sed -n '/^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreBoardRow:/,/^}$/p' "$s/CoreModels.swift"
+    sed -n '/^enum LiveTypes /,/^}$/p; /^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreBoardRow:/,/^}$/p' "$s/CoreModels.swift"
     echo 'enum CoreMetaItem {'
     sed -n '/^    struct Credit: Equatable, Sendable {$/,/^    }$/p' "$s/CoreModels.swift"
     echo '}'

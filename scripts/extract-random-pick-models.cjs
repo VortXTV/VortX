@@ -35,7 +35,7 @@ process.stdout.write('import Foundation\n' +
     full('    struct Credit: Equatable, Sendable {') + full('    private struct CreditRows: Decodable, Equatable, Sendable {') +
     full('    private static func guests(_ row: KeyedDecodingContainer<CodingKeys>)') +
     full('    private static func originalLogo(_ row: KeyedDecodingContainer<CodingKeys>)')) +
-  full('struct CoreLink: Decodable, Equatable, Sendable {') + full('struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {') +
+  full('struct CoreLink: Decodable, Equatable, Sendable {') + full('struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {') + full('enum LiveTypes {') +
   full('struct CoreStreamGroup: Decodable, Sendable {') +
   fs.readFileSync(process.argv[2] + '/app/SourcesShared/DetailMetaRecoveryPolicy.swift', 'utf8') + '\n' +
   prefix('struct CoreCWItem: Decodable, Identifiable, Sendable {', '    /// 0…1 watch progress') +

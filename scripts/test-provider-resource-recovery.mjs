@@ -38,6 +38,7 @@ function declaration(source, marker) {
   return source.slice(start, end + 2);
 }
 const modelMarkers = [
+  'enum LiveTypes {',
   'struct CoreCWItem:', 'struct CoreLibState:', 'struct CoreBoardState:', 'struct CoreSearchSelected:',
   'struct CoreCatalogPage:', 'struct CoreResourceRequest:', 'struct CoreResourcePath:', 'enum CoreLoadable<',
   'struct CoreMeta:', 'struct CoreMetaSelection:', 'struct CoreMetaDetails:', 'struct CoreMetaEntry:',

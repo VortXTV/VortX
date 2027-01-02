@@ -15,7 +15,7 @@ swiftc -swift-version 6 -warnings-as-errors -o "$dir/reminders" app/SourcesShare
 {
     echo 'import Foundation'
     echo 'struct CoreStream: Decodable, Equatable, Sendable { let ytId: String? }'
-    sed -n '/^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p; /^struct CoreLink:/,/^}/p;
+    sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p; /^struct CoreLink:/,/^}/p;
             /^struct CoreVideo:/,/^}/p; /^extension Array where Element == CoreVideo {/,/^}/p;
             /^extension ISO8601DateFormatter {/,/^}/p' app/SourcesShared/CoreModels.swift
 } > "$dir/metadata.swift"

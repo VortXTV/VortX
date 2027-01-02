@@ -19,7 +19,7 @@ check ContinueWatchingDisplayTests "${policy[@]}"
 {
     echo 'import Foundation'
     echo 'struct CoreStream: Decodable, Equatable, Sendable { let ytId: String? }'
-    sed -n '/^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p; /^struct CoreLink:/,/^}/p; /^struct CoreVideo:/,/^}/p; /^extension Array where Element == CoreVideo {/,/^}/p; /^extension ISO8601DateFormatter {/,/^}/p' app/SourcesShared/CoreModels.swift
+    sed -n '/^enum LiveTypes /,/^}/p; /^struct CoreMetaItem:/,/^}/p; /^struct CoreMetaBehaviorHints:/,/^}/p; /^struct CoreLink:/,/^}/p; /^struct CoreVideo:/,/^}/p; /^extension Array where Element == CoreVideo {/,/^}/p; /^extension ISO8601DateFormatter {/,/^}/p' app/SourcesShared/CoreModels.swift
     sed -n '/^extension CWAirInventory {/,/^}/p' app/SourcesShared/ContinueWatchingDisplayView.swift
 } > "$out/Metadata.swift"
 check ContinueWatchingInventoryTests "${policy[@]}" "$out/Metadata.swift"

@@ -29,7 +29,7 @@ types = ['struct CoreDiscover:', 'struct CoreDiscoverSelectable:', 'struct CoreS
          'struct CoreSelectableType:', 'struct CoreSelectableCatalog:', 'struct CoreSelectableExtra:',
          'struct CoreSelectableExtraOption:', 'struct CoreCatalogPage:', 'struct CoreResourceRequest:',
          'struct CoreResourcePath:', 'enum CoreLoadable<', 'struct CoreRequest:', 'struct CoreRequestPath:',
-         'struct CoreMeta:', 'struct CoreLink:']
+         'enum LiveTypes {', 'struct CoreMeta:', 'struct CoreLink:']
 parts = [declaration(models, marker) for marker in types]
 parts.append(declaration(resources, 'indirect enum VortxJSON:'))
 parts.append('enum CoreMetaItem { ' + declaration(models, 'struct Credit: Equatable, Sendable {', '    ') + ' }')
