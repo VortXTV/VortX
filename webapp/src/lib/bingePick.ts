@@ -26,7 +26,7 @@ export interface WatchedSource {
   readonly picture?: PictureMode;
   /** Bound to the exact episode requested while this file was playing. */
   readonly member?: (row: Stream, episode: Video, checkedPath?: string, use?: "advance", listing?: EpisodeListing) =>
-    { priority: number; route: string; opaque?: boolean; transfer?: boolean; sameTeam?: boolean; audio?: "last" | "eligible" } | undefined;
+    { priority: number; route: string; opaque?: boolean; transfer?: boolean; alternate?: boolean; sameTeam?: boolean; audio?: "last" | "eligible" } | undefined;
   /** Extra proof for a labelled transfer. Keep unknown decoder tracks disabled. */
   readonly labelledTransfer?: WatchedSource["member"];
   /** A labelled-only or cold handoff has no sibling callback. */
@@ -212,6 +212,7 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
   const installed = groups.filter(group => watched.installedAt(group.base));
   if (!watched.member || installed.length !== 1) return [];
   const cap = maxRes > 0 ? Math.max(lines(maxRes), watched.floor) : 0;
+  const candidates: { row: Stream; match: NonNullable<ReturnType<typeof watched.member>> }[] = [];
   const routes = new Map<string, Stream>(), matches = new Map<Stream, EpisodeSiblingMatch>();
   let unique: ((row: Stream) => boolean) | undefined;
   const copies = original && episodeCopies(original, episode, !watched.release);
@@ -224,6 +225,12 @@ export function episodeSiblings(groups: readonly RankedGroup[], watched: Watched
     const match = watched.member(row, episode, undefined, "advance", { audio });
     if (!match || (repeats && match.opaque)) continue;
     if (match.transfer && !(unique ??= uniqueReply(original, watched))(row)) continue;
+    if (isPlayable(row)) candidates.push({ row, match });
+  }
+  // A refused or dead member cannot reserve its release. Keep the original
+  // sibling queue intact whenever any of its playable members survived.
+  const preferred = candidates.filter(({ match }) => !match.alternate);
+  for (const { row, match } of preferred.length ? preferred : candidates) {
     const withinCap = !cap || lines(resolutionOf(row)) <= cap;
     const priority = match.priority * 2 + Number(withinCap), last = match.audio === "last";
     const previous = routes.get(match.route);
@@ -2005,8 +2012,12 @@ function uniqueReply(groups: readonly StreamGroup[] | undefined, source: Watched
 // Only a complete episode name on an ordinary media URL or the provider's
 // playback route can stand in for an absent group. A provider proxy may
 // retain the original delivery only. Never add a new proxy or a peer job.
-function namedDelivery(row: Stream, member: EpisodeMember, existingProxy = false) {
-  if (!member.namedFile || !member.named?.explicit || !member.publicHost || !member.team || !member.label ||
+function namedDelivery(row: Stream, member: EpisodeMember, existingProxy = false, alternate?: Video) {
+  // A known provider slot can carry the file name in its structured hint.
+  // A different release still needs the exact episode and its own route.
+  const identified = member.namedFile || (alternate && ((member.opaqueLeaf && member.tier === "cached") ||
+    printedMember(row, alternate, member.path, true)));
+  if (!identified || !member.named?.explicit || !member.publicHost || !member.team || !member.label ||
       member.headers || member.proxy || member.endpoint || member.returned || member.playlist || member.hashIndex ||
       member.marked || member.download || member.hdts || !row.url || row.infoHash !== undefined || row.fileIdx !== undefined) return false;
   const coordinate = chapterClaims(member.file).explicit;
@@ -2177,18 +2188,28 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const perFile = !group || !minimum.release || rotating;
     const suffix = !perFile ? languageSuffix(minimum.release, group, current.label, grade) : undefined;
     const changedLanguage = !sameRelease && !!suffix;
-    if (!sameRelease && !perFile && !changedLanguage) return;
+    // Only a measured advance can leave the release. A different team must
+    // independently prove the requested episode on this same delivery route.
+    const alternate = !sameRelease && !perFile && !changedLanguage;
+    if (alternate && (!group.trim() || !proven || use !== "advance" || !grade ||
+        !(named || namedDelivery(stream, current, false, from)) ||
+        current.origin !== candidate.origin || current.delivery !== candidate.delivery ||
+        !isWebReady(row) || isEpisodeSupplement(candidate.file, next, candidate.team))) return;
     const nextGrade = episodeGrade(row, candidate.file);
     const verifiedRoute = proven && use === "advance" && sameRelease &&
       sameServiceRoute(row, current, candidate, grade, nextGrade);
     // Renewals and retries use the original release and route checks.
-    const transfer = use === "advance" && named && !current.mislabelled && !candidate.mislabelled && (!minimum.release || !group ||
+    const transfer = use === "advance" && (named || alternate) && !current.mislabelled && !candidate.mislabelled && (alternate || !minimum.release || !group ||
       (sameRelease && current.delivery !== candidate.delivery && current.tier === candidate.tier &&
-        current.service === candidate.service)) && namedDelivery(row, candidate);
+        current.service === candidate.service)) && namedDelivery(row, candidate, false, alternate ? next : undefined);
     const namedTitle = currentTitle || titleLabel(candidate.file, next);
+    if (alternate && !transfer) return;
     if ((transfer || namedTitle) && (nextGrade < grade || (releaseClassScore({ name:candidate.file }) || nextGrade) < grade)) return;
     if (transfer) {
-      if (candidate.named?.series !== series || current.team !== candidate.team ||
+      const offered = candidate.named?.series;
+      const dated = alternate && offered && series && (offered.replace(/ (?:19|20)\d\d$/, "") === series ||
+        series.replace(/ (?:19|20)\d\d$/, "") === offered);
+      if ((offered !== series && !dated) || (!alternate && current.team !== candidate.team) ||
           (candidate.label ?? 0) < (current.label ?? 0) ||
           candidate.service !== current.service || candidate.tier !== current.tier ||
           (current.resolver && candidate.resolver && current.resolver.provider !== candidate.resolver.provider) ||
@@ -2238,7 +2259,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     if (changedLanguage && (current.label !== candidate.label || current.tier !== candidate.tier ||
         current.service !== candidate.service || current.origin !== candidate.origin)) return;
     const sameTeam = !!current.team && candidate.team === current.team;
-    if (current.team && candidate.team && !sameTeam && (namespace || !sameRelease || !candidate.named ||
+    if (!alternate && current.team && candidate.team && !sameTeam && (namespace || !sameRelease || !candidate.named ||
         !candidate.label || episodeGrade(row, candidate.file) < grade ||
         (current.tier === "cached" && candidate.tier !== "cached"))) return;
     // A different main language is a last resort only on this same release.
@@ -2249,6 +2270,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const groupLanguage = !tracks.languages.size && suffix?.length === 1 ? suffix[0] : undefined;
     const heard = tracks.languages.has(language) || groupLanguage === language;
     const different = !!language && !tracks.mixed && !!(tracks.languages.size || groupLanguage) && !heard;
+    if (alternate && language && tracks.languages.size && !heard) return;
     const unmarkedFile = sameRelease && sameTeam && grade &&
       candidate.publicHost && current.origin === candidate.origin && current.namedFile && candidate.namedFile &&
       !candidate.service && candidate.tier === "direct" && !candidate.proxy && !candidate.delivery &&
@@ -2261,7 +2283,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       (releaseClassScore({ name:candidate.file }) || nextGrade) >= grade &&
       !sameMedia(row) && !supplemental(row, candidate.file, next) &&
       (verifiedSource ??= uniqueReply(groups, minimum)(stream));
-    const eligible = allowDifferent && !!(transfer || lastProxy || sameRelease || changedLanguage ||
+    const eligible = !alternate && allowDifferent && !!(transfer || lastProxy || sameRelease || changedLanguage ||
       (rotating && sameTeam && grade && current.label === candidate.label)) &&
       (!candidate.team || !current.team || sameTeam) &&
       (unmarkedFile || verifiedRoute || (candidate.service === current.service && candidate.tier === current.tier)) &&
@@ -2289,7 +2311,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +
       Number((candidate.service || candidate.resolver?.provider) === service) * (sameTeam && service ? 16 : 2) + Number(candidate.tier === current.tier) -
       Number(candidate.unusual) * 16 - (yearOnly ? 20 : short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);
-    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, transfer: transfer || lastProxy, sameTeam, audio };
+    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named, transfer: transfer || lastProxy, alternate, sameTeam, audio };
   } };
 }
 

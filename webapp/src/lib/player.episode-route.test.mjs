@@ -7,7 +7,9 @@ import { createFakeDom, FakeEvent } from "./fixtures/fakeDom.mjs";
 // Exercise the real Detail -> play -> failure -> sibling -> next episode path.
 // Only the add-on response, account storage and browser media device are simulated.
 const route = globalThis.episodeRoute = {};
-const store = `export const installedUrls=()=>globalThis.episodeRoute.providers?.map(a=>a.transportUrl) ?? [], captureProgressAdmission=()=>{ const id=globalThis.episodeRoute.viewer; return ()=>globalThis.episodeRoute.viewer===id; },
+const store = `export const installedUrls=()=>globalThis.episodeRoute.providers?.map(a=>a.transportUrl) ?? [], captureProgressAdmission=()=>{ const id=globalThis.episodeRoute.viewer; const current=()=>globalThis.episodeRoute.viewer===id;
+    if (globalThis.episodeRoute.child) current.childPlayback=current;
+    return current; },
   recordProgress=(_,at,duration,admit,source)=>{
     globalThis.episodeRoute.progress?.push([at,duration]);
     globalThis.episodeRoute.keys?.push(source);
@@ -206,6 +208,62 @@ function drawer(n) {
   const card = host.querySelectorAll(".pb-episode")[n - 1];
   card.onclick();
   if (card.isConnected) card.onclick();
+}
+for (const action of ["Next","EOF","drawer"]) for (const mode of ["episode","missing","valid"]) {
+  test("watched group and 116 alternatives (" + action + ", " + mode + ")", async t => {
+    route.quality = "";
+    const member = (episode, copy) => {
+      const item = row(episode,copy);
+      item.description = "Audio: English";
+      if (copy !== 1) {
+        item.behaviorHints.filename = item.behaviorHints.filename.replace("-Crew","-Other");
+        item.url = item.url.replace("-Crew","-Other");
+        item.behaviorHints.bingeGroup = "other"+copy;
+      }
+      return item;
+    };
+    const first = await start(t,member,{},undefined,true);
+    const others = Array.from({ length:116 }, (_,i) => member(2,i + 2));
+    const streams = mode === "missing" ? others : [member(mode === "episode" ? 3 : 2,1),...others];
+    let reads = 0;
+    route.read = () => { reads++; return [{ transportUrl:"a",addonName:"A",streams }]; };
+    if (action === "EOF") {
+      Object.assign(first, { currentTime:first.duration, ended:true });
+      first.dispatchEvent(new FakeEvent("ended"));
+    } else if (action === "drawer") drawer(2);
+    else await next();
+    await flush();
+    if (mode === "valid") assert.equal(video()?.src,member(2,1).url);
+    else assert.ok(others.some(row => row.url === video()?.src));
+    assert.equal(reads,1);
+  });
+}
+for (const mode of ["same host","other host","other installation"]) {
+  test("a child can advance to another release on the watched host only (" + mode + ")", async t => {
+    const { activeProfile } = await import("./profiles.ts");
+    const viewer = activeProfile();
+    viewer.kids = route.child = true;
+    const { installedUrls } = await import("./store.ts");
+    const catalogue = route.catalogue = { transportUrl:installedUrls()[0],manifest:{id:"meta",name:"Meta",resources:["meta","stream"]} };
+    route.providers = [catalogue];
+    const key = "vortx.web.profiles.v1", prior = localStorage.getItem(key);
+    localStorage.setItem(key,JSON.stringify([viewer]));
+    t.after(() => {
+      if (prior === null) localStorage.removeItem(key); else localStorage.setItem(key,prior);
+      delete viewer.kids; delete route.child; delete route.providers; delete route.catalogue;
+    });
+    route.quality = "";
+    const serve = async id => [{ transportUrl:catalogue.transportUrl, addonName:"Meta", streams:[row(+id.at(-1),1)] }];
+    await start(t,row,{},undefined,false,playing,serve);
+    const candidate = row(2,2);
+    candidate.behaviorHints.bingeGroup = "another";
+    candidate.behaviorHints.filename = candidate.behaviorHints.filename.replace("-Crew","-Other");
+    candidate.url = candidate.url.replace("-Crew","-Other");
+    if (mode === "other host") candidate.url = candidate.url.replace("media.invalid","elsewhere.invalid");
+    route.read = () => [{ transportUrl:mode === "other installation" ? "b" : catalogue.transportUrl,addonName:"A",streams:[row(3,1),candidate] }];
+    await next();
+    assert.deepEqual(route.opens,mode === "same host" ? [row(1,1).url,candidate.url] : [row(1,1).url]);
+  });
 }
 function recoveryFile(n, kind, key) {
   const item = row(n || 1,1);

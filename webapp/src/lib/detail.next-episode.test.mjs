@@ -2853,7 +2853,7 @@ for (const mode of ["unobserved", "foreign", "duplicate", "title conflict", "siz
     const start = f.played[0].options;
     if (mode !== "unobserved") start.onMainEnglish(from.url, { width: 3840, height: 2160, current: () => true });
     start.onNextEpisode("eof"); await flush();
-    if (["unobserved", "duplicate", "title conflict", "size conflict", "foreign"].includes(mode)) {
+    if (["unobserved", "duplicate", "title conflict", "size conflict", "foreign", "other release"].includes(mode)) {
       assert.equal(f.played[1]?.url, a.url, "the first identified member remains playable");
       assert.equal(f.played[1].options.continuity.allowUnknownAudio, true);
       assert.deepEqual(f.refreshes, []);
@@ -2865,7 +2865,7 @@ for (const mode of ["unobserved", "foreign", "duplicate", "title conflict", "siz
     const choice = currentHost.querySelector('[data-action="play-stream"]');
     assert.ok(choice);
     assert.equal(dom.document.activeElement, choice);
-    if (mode === "other release") {
+    if (mode === "lower") {
       await handleDetailClick(choice);
       assert.equal(f.played[1].options.item.resumeId, "tt7:1:2");
     }
@@ -3104,7 +3104,7 @@ for (const mode of ["declared first", "declared last", "known played", "no label
     start.onNextEpisode(mode === "explicit next" ? undefined : "eof"); await flush();
     const expected = mode.startsWith("declared") || mode === "unsafe sibling" ? known :
       ["known played", "no labels", "foreign with unknown", "explicit next", "repeated exact row", "contrary played",
-        "contrary track", "other service", "ambiguous identity", "unsafe duplicate", "preferred only", "foreign mix"].includes(mode)
+        "contrary track", "other release", "other service", "ambiguous identity", "unsafe duplicate", "preferred only", "foreign mix"].includes(mode)
         ? a : mode === "other team" || mode.startsWith("foreign") ? rows[0] : undefined;
     assert.equal(f.played[1]?.url, expected?.url);
     if (!expected) assert.ok(currentHost.innerHTML.includes(HELD_NOTE) || currentHost.querySelector('[data-action="refresh-sources"]'));
@@ -3186,8 +3186,8 @@ for (const [mode, origin, destination] of [
     const tag = mode === "unknown then named" ? "English." : mode === "multi" ? "MULTi.TRUEFRENCH." : "und.";
     const matches = Array.from({ length: 6 }, (_, i) => drawerRow(to, tag + "V" + i + "."));
     const other = Array.from({ length: 85 }, (_, i) => drawerRow(to, "English.V" + i + ".", { release: "other-" + i }));
-    const f = fixture(id => id === from.id ? [addon("a", played)] : [addon("a", ...other,
-      ...(mode === "retry" && !f.refreshes.length ? [] : matches))]);
+    const f = fixture(id => id === from.id ? [addon("a", played)] : mode === "retry" && !f.refreshes.length
+      ? [addon("a", ...other.map(row => ({ ...row, url:row.url + "?e=1" })))] : [addon("a", ...other, ...matches)]);
     f.meta = async () => ({ ...series, videos });
     await openDetail(newHost(), [], "series", series.id);
     await action("open-episode", { videoId: from.id }); await flush();
@@ -3232,7 +3232,8 @@ for (const mode of ["future", "duplicate coordinates", "wrong ID", "changed requ
     if (mode === "retired viewer") f.account++;
     pending.resolve([addon(mode === "other provider" ? "b" : "a", row)]);
     await flush();
-    assert.equal(f.played.length, 1);
+    if (mode === "other release") assert.equal(f.played[1]?.url, row.url);
+    else assert.equal(f.played.length, 1);
   });
 }
 

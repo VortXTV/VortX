@@ -1563,7 +1563,52 @@ test("the Instant filter retains a title word and explicit provider evidence for
   }
 });
 
-test("a different release on the same installation is manual only", () => {
+for (const mode of ["title","link","clip","dead","year","unknown","opaque","language","mixed","torrent","smaller",
+  "team abroad","foreign host","missing cache","expired","ambiguous","no listing","retry","missing proof","refused title","bonus"]) {
+  test("other release follows only a verified advance (" + mode + ")", () => {
+    const file = (n, team, suffix = "") => {
+      const filename = "Harbour.S01E0" + n + suffix + ".1080p.WEB-DL.AV1-" + team + ".mp4";
+      return { name:"[RD+] 1080p", url:"https://media.invalid/" + filename,
+        behaviorHints:{ filename, bingeGroup:team, videoSize:1_500_000_000 } };
+    };
+    const from = chapter(1), next = mode === "retry" ? from : chapter(2);
+    const prior = file(1,"Crew"), refused = file(mode === "dead" ? 2 : 3,"Crew");
+    const row = file(next.episode,"Other",".High.Tide");
+    const alter = (item, a, b) => {
+      item.behaviorHints.filename = item.behaviorHints.filename.replace(a,b);
+      item.url = item.url.replace(a,b);
+    };
+    if (mode === "title") alter(refused,"Harbour.S01E03","Rivals.S01E02");
+    if (mode === "link") { alter(refused,"E03","E02"); refused.url += "?e=1"; }
+    if (mode === "clip") alter(refused,"E03","E02.Behind.The.Scenes");
+    if (mode === "year") alter(row,"Harbour","Harbour.2021");
+    if (mode === "opaque") {
+      prior.url = "https://media.invalid/api/v1/debrid/playback/config/-/FHBlQSmfirst/unknown";
+      row.url = prior.url.replace("first","next");
+    }
+    if (mode === "language") row.description = "Audio: French";
+    if (mode === "mixed") row.description = "Audio: English, French, German";
+    if (mode === "team abroad") row.description = "Audio: French, German";
+    if (mode === "torrent") { delete row.url; row.infoHash = "b".repeat(40); row.fileIdx = 1; }
+    if (mode === "smaller") { row.name = "[RD+] 720p"; alter(row,"1080p","720p"); }
+    if (mode === "foreign host") row.url = row.url.replace("media.invalid","other.invalid");
+    if (mode === "missing cache") row.name = "1080p";
+    if (mode === "expired") row.url += "?e=1";
+    if (mode === "refused title") alter(row,"Harbour","Rivals");
+    if (mode === "bonus") alter(row,"High.Tide","Extras");
+    const reply = streams => [{ transportUrl:"a", addonName:"A", streams }];
+    const audio = mode === "unknown" ? "" : "en";
+    const watched = episodeSource(reply([prior]),prior,audio,from,next,
+      { width:1920,height:1080,language:audio },null,mode === "retry" ? "retry" : "next",mode === "missing proof" ? undefined : "Harbour");
+    const rows = [refused,row], raw = reply(rows);
+    if (mode === "ambiguous") raw[0].incompleteIdentity = true;
+    const releases = { verdict:item => mode === "dead" && item === refused ? "dead" : undefined };
+    const actual = bingePick([group("a", ...rows)],watched,0,[],releases,"",next,mode === "no listing" ? undefined : raw);
+    assert.equal(actual,["title","link","clip","dead","year","unknown","opaque","mixed"].includes(mode) ? row : undefined);
+  });
+}
+
+test("a different release without a measured named episode is manual only", () => {
   assert.equal(pick([group("a", row("A 2160p", { behaviorHints: { bingeGroup: "another" } }))]), undefined);
 });
 
