@@ -2616,20 +2616,87 @@ extension EpisodeSourceReceipt {
         return directNext != nil
     }
 
+    /// Keep a single, directly playable fallback after normal preparation misses.
+    /// Only the watched installation can contribute. The player ranks it again at Next.
+    func considerAlternate(_ video: CoreVideo, from source: PlaybackMeta?,
+                           groups: [CoreStreamSourceGroup], providers: [EpisodeSourceProvider],
+                           choice: SeriesSourceSticky.Snapshot?, deadline: TimeInterval) async {
+        guard let source, directNext != nil, providers.count == 1, let provider = providers.first,
+              provider.matchesWatchedInstallation == true, groups.count == 1, let group = groups.first,
+              group.id == provider.source.base, !group.streams.isEmpty, owner.isCurrent,
+              !Task.isCancelled, ProcessInfo.processInfo.systemUptime < deadline else { return }
+        acceptWatched(group, seriesID: source.libraryId, provider: provider, deadline: deadline)
+        preparedAlternate = await prepareNext(video, from: source, choice: choice, deadline: deadline) {
+            $0.flatMap(\.streams)
+        }
+    }
+
+    /// No probe or pre-open. A resolver, playback handle or signed link
+    /// needs another answer at the press, even when it won the early list.
+    func prepareNext(_ video: CoreVideo, from source: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?,
+                     deadline: TimeInterval? = nil, rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async -> PreparedNext? {
+        let kids = ProfileStore.activeIsKids()
+        guard let target = directNext, !target.selectedByViewer, target.rejected.isEmpty, !answeredFromPreparation,
+              let source, let choice, let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true),
+              ProcessInfo.processInfo.systemUptime < (deadline ?? .infinity),
+              let result = await recoverNext(video, from: source, choice: choice, rank: rank),
+              let row = result.candidates.first, reply.streams.contains(row), Self.lastingFile(row),
+              !Task.isCancelled, owner.isCurrent, SeriesSourceSticky.admits(choice), ProfileStore.activeIsKids() == kids,
+              ProcessInfo.processInfo.systemUptime < (deadline ?? .infinity),
+              watchedReply(seriesID: target.seriesID, requiringFresh: true) == reply else { return nil }
+        return PreparedNext(owner: owner, source: source, current: target.current, choice: choice,
+                            videoID: videoID, row: row, base: reply.id, kids: kids)
+    }
+
+    private static func lastingFile(_ row: CoreStream) -> Bool {
+        guard let url = EpisodePreparationSelection(row)?.url, WatchedRelease.admitsDirectURL(url),
+              url.scheme == "https", url.port == nil || url.port == 443, url.query == nil,
+              row.requestHeaders?.isEmpty != false, row.behaviorHints?.proxyHeaders == nil,
+              let leaf = WatchedRelease.memberLeaf(row), leaf == url.lastPathComponent.lowercased(),
+              !url.pathComponents.contains(where: { ["resolve", "redirect", "unrestrict", "playback"].contains($0.lowercased()) })
+        else { return false }
+        return true
+    }
+
+    func recoverPreparedNext(_ held: PreparedNext?, video: CoreVideo, from source: PlaybackMeta?,
+                             choice: SeriesSourceSticky.Snapshot?, deadline: TimeInterval? = nil,
+                             rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async
+        -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+        guard let held, let target = directNext, groups == nil, target.rejected.isEmpty,
+              target.issuedFreshResolution == nil, target.ranked.isEmpty, !Task.isCancelled,
+              held.source == source, held.videoID == videoID, held.current == target.current,
+              held.choice == choice, held.kids == ProfileStore.activeIsKids(), held.claim(deadline: deadline)
+        else { return nil }
+        return await offered(video, from: source, choice: choice, prepared: held, rank: rank)
+    }
+
     /// The strict pass has priority. Only its own still-live reply can supply
     /// another edition, and it can do so only for this transition.
     func recoverNext(_ video: CoreVideo, from source: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?,
                      rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
-        guard !Task.isCancelled, owner.isCurrent, directNext?.issuedFreshResolution == nil else { return nil }
+        guard !Task.isCancelled, owner.isCurrent, let target = directNext, target.issuedFreshResolution == nil,
+              watchedReply(seriesID: target.seriesID, requiringFresh: true) != nil else { return nil }
         if let strict = recoverDirectNext(video, choice: choice, rank: rank) { return strict }
+        return await offered(video, from: source, choice: choice, prepared: nil, rank: rank)
+    }
+
+    private func offered(_ video: CoreVideo, from source: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?,
+                         prepared: PreparedNext?, rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async
+        -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
         guard let target = directNext, let choice, choice.seriesKey == target.seriesID, SeriesSourceSticky.admits(choice),
               let source, source.libraryId == target.seriesID, source.videoId != videoID, source.name == target.title,
               video.id == videoID, video.season == target.season, video.episode == target.episode, !video.indicatesLive,
               video.labelScope.allows(target.seriesID), video.releaseScope.allows(target.seriesID),
-              !answeredFromPreparation, let reply = watchedReply(seriesID: target.seriesID, requiringFresh: true),
-              let proof = owner.watchedRelease(choice, watching: target.current, seriesTitle: target.title, episodeTitle: target.episodeTitle)
-        else { return nil }
+              !answeredFromPreparation, let proof = owner.watchedRelease(choice, watching: target.current,
+                  seriesTitle: target.title, episodeTitle: target.episodeTitle) else { return nil }
+        let reply: CoreStreamSourceGroup
+        if let prepared {
+            reply = .init(id: prepared.base, addon: proof.addon, streams: [prepared.row])
+        } else {
+            guard let group = watchedReply(seriesID: target.seriesID, requiringFresh: true) else { return nil }
+            reply = group
+        }
         let revision = nextRevision
         let kids = ProfileStore.activeIsKids()
         let context = SourcePinContext(metaId: target.seriesID, isSeries: true)
@@ -2637,7 +2704,7 @@ extension EpisodeSourceReceipt {
         func current() -> Bool {
             !Task.isCancelled && revision == nextRevision && owner.isCurrent && SeriesSourceSticky.admits(choice)
                 && ProfileStore.activeIsKids() == kids && SourcePinStore.shared.effectivePin(context) == pin
-                && watchedReply(seriesID: target.seriesID, requiringFresh: true) == reply
+                && (prepared?.isFresh ?? (watchedReply(seriesID: target.seriesID, requiringFresh: true) == reply))
         }
         func group(_ rows: [CoreStream]) -> CoreStreamSourceGroup {
             .init(id: reply.id, addon: reply.addon, streams: rows)
@@ -2660,7 +2727,7 @@ extension EpisodeSourceReceipt {
               rows.contains(pick), rank([group([pick])]).contains(pick), proof.passesPlaybackFilters(pick),
               let url = EpisodePreparationSelection(pick)?.url, proof.permitsOffer(pick, url: url, target: target) else { return nil }
         directNext?.ranked = [pick]
-        offeredNext = (choice, pick, kids)
+        offeredNext = (choice, pick, kids, prepared)
         return ([group([pick])], [pick])
     }
 
@@ -2824,9 +2891,14 @@ extension EpisodeSourceReceipt {
             guard target.issuedFreshResolution == nil, offered.row == row, offered.choice == choice,
                   offered.kids == ProfileStore.activeIsKids(), SeriesSourceSticky.admits(choice),
                   target.title == meta.name, !answeredFromPreparation,
-                  let group = watchedReply(seriesID: target.seriesID, requiringFresh: true),
-                  group.id == base, group.addon == proof.addon, group.streams.contains(row),
                   proof.permitsOffer(row, url: url, target: target), proof.passesPlaybackFilters(row) else { return false }
+            if let held = offered.held {
+                guard held.isFresh, held.row == row, held.current == target.current, held.base == base, Self.lastingFile(row)
+                else { return false }
+            } else {
+                guard let group = watchedReply(seriesID: target.seriesID, requiringFresh: true),
+                      group.id == base, group.addon == proof.addon, group.streams.contains(row) else { return false }
+            }
             guard let pin = SourcePinStore.shared.effectivePin(.init(metaId: target.seriesID, isSeries: true)) else { return true }
             return SourcePinStore.matches(row, addon: proof.addon, groupID: base, pin: pin)
         }

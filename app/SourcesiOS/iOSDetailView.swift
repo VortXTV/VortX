@@ -190,6 +190,12 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     }
     @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+        if !refind, let ticket = EpisodeSourceCollection.receipt, let held = ticket.preparedAlternate,
+           let ready = await ticket.recoverPreparedNext(held, video: v, from: ticket.previousMeta,
+               choice: choice, deadline: resolutionBudget.candidateDeadline, rank: rank) {
+            return admitted() ? ready : nil
+        }
+        guard admitted() else { return nil }
         if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
         guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
             season: v.season, episode: v.episode, title: seriesName, indexSeasonFallback: defaultSeason,
@@ -8296,6 +8302,12 @@ struct iOSEpisodeStreams: View {
         }
         @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
             -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+            if !refind, let ticket = EpisodeSourceCollection.receipt, let held = ticket.preparedAlternate,
+               let ready = await ticket.recoverPreparedNext(held, video: v, from: ticket.previousMeta,
+                   choice: choice, deadline: resolutionBudget.candidateDeadline, rank: rank) {
+                return admitted() ? ready : nil
+            }
+            guard admitted() else { return nil }
             if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
             guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
                 season: v.season, episode: v.episode, title: meta.name, indexSeasonFallback: season,

@@ -384,7 +384,11 @@ import Foundation
                      commit.contains("hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)"),
                      "the active tvOS handoff keeps its fresh provider reply until the picture commits")
         precondition(ios.contains("EpisodeResolutionBudget.$current.withValue(resolutionBudget)"))
-        precondition(detail.components(separatedBy: "deadline: resolutionBudget.candidateDeadline").count == 3,
+        let preparedLimit = "deadline: resolutionBudget.candidateDeadline, rank: rank"
+        precondition(detail.components(separatedBy: preparedLimit).count == 3 && tv.contains(preparedLimit),
+                     "each retained alternate uses the candidate deadline on the press")
+        let ordinary = detail.replacingOccurrences(of: preparedLimit, with: "")
+        precondition(ordinary.components(separatedBy: "deadline: resolutionBudget.candidateDeadline").count == 3,
                      "CW and detail callbacks pass the same deadline into actual candidate helper")
         precondition(tv.contains("ref = await BoundedPreloadWorkPool.valueBeforeDeadline(legDeadline)"))
         precondition(tv.contains("isUsenet: candidate.isUsenet, remainingCandidates: candidates.count - index"))

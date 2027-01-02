@@ -117,6 +117,75 @@ import Foundation
         check(await pick(receipt([wrongTitle, offHost])) == nil, "a child cannot change host and team")
         check(await pick(receipt([wrongTitle, offHost, unknown])) == unknown, "a child may stay on the playing host")
         ProfileStore.kids = false
+        let leaf = heard.behaviorHints!.filename!
+        let lasting = file("other", "direct", path: "media/\(leaf)")
+        let signed = file("other", "signed", path: "media/\(leaf)?token=one&exp=4102444800")
+        func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
+            StreamRanking.rankedCandidates(groups, continuity: nil, binge: preferred.bingeGroup, pin: SourcePinStore.pin,
+                sticky: preferred.source, stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: "en",
+                qualityFloor: 1080, keepInstantSource: true, strictEpisode: true)
+        }
+        func prepare(_ candidate: CoreStream, deadline: TimeInterval? = nil) async -> EpisodeSourceReceipt.PreparedNext? {
+            await receipt([wrongTitle, candidate]).prepareNext(video, from: source, choice: preferred, deadline: deadline, rank: rank)
+        }
+        func press() -> EpisodeSourceReceipt {
+            let r = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            r.expectDirectNext(from: source, route: .init(after: 0, rows: rows), rows: rows,
+                               current: current, url: current.playableURL, exhausted: [], audio: "en")
+            return r
+        }
+        let early = press()
+        let group = CoreStreamSourceGroup(id: base, addon: addon, streams: [wrongTitle, lasting])
+        await early.considerAlternate(video, from: source, groups: [group], providers: [provider],
+                                      choice: preferred, deadline: .infinity)
+        check(early.preparedAlternate?.row == lasting,
+              "a miss on the normal preparation path retains a direct fallback from the watched reply")
+        let mismatch = press()
+        await mismatch.considerAlternate(video, from: source, groups: [group], providers: [provider, provider],
+                                         choice: preferred, deadline: .infinity)
+        check(mismatch.preparedAlternate == nil, "ambiguous preparation cannot supply a handoff")
+        let ambiguous = press()
+        await ambiguous.considerAlternate(video, from: source, groups: [group, group], providers: [provider],
+                                          choice: preferred, deadline: .infinity)
+        check(ambiguous.preparedAlternate == nil, "only one watched reply is reusable")
+        let held = await prepare(lasting)
+        let advance = press()
+        check(held?.isFresh == true && held?.row == lasting, "hold only the verified ordinary member")
+        check(!issue(advance, lasting), "a saved answer itself never grants a playback")
+        let prepared = await advance.recoverPreparedNext(held, video: video, from: source, choice: preferred, rank: rank)
+        check(prepared?.candidates == [lasting] && issue(advance, lasting) && !issue(advance, lasting),
+              "a rechecked ordinary member opens once on the new advance")
+        check(await press().recoverPreparedNext(held, video: video, from: source, choice: preferred, rank: rank) == nil,
+              "a second advance may not claim the same answer")
+        check(await prepare(heard) == nil, "an aggregator handle needs a fresh reply")
+        check(await prepare(signed) == nil, "a signed file needs a fresh reply")
+        check(await prepare(lasting, deadline: 0) == nil, "late preparation is discarded")
+        check(await press().recoverPreparedNext(await prepare(lasting), video: video, from: source,
+              choice: preferred, deadline: 0, rank: rank) == nil, "the handoff cannot outlive the request budget")
+        let filtered = await prepare(lasting)
+        check(await press().recoverPreparedNext(filtered, video: video, from: source, choice: preferred, rank: { _ in [] }) == nil,
+              "the actual player must still allow the row")
+        let changedChild = await prepare(lasting)
+        ProfileStore.kids = true
+        check(await press().recoverPreparedNext(changedChild, video: video, from: source, choice: preferred, rank: rank) == nil,
+              "a new child's context cannot take another viewer's choice")
+        ProfileStore.kids = false
+        let perFile = file("service|" + String(repeating: "a", count: 40), "current", episode: 1, team: "First")
+        let other = file("service|" + String(repeating: "b", count: 40), "other")
+        let grouped = receipt([other], mounted: perFile)
+        let remembered = snapshot(perFile, heard: "en")
+        check(await pick(grouped, choice: remembered) == other, "apply the final order after the per-file branch")
+        check(issue(grouped, other, choice: remembered), "a per-file fallback can issue its own exact link")
+        let canonical = file("watched", "translation", title: "Ejemplo", episode: 1, team: "First")
+        check(await pick(receipt([wrongTitle, heard], mounted: canonical), choice: snapshot(canonical, heard: "en")) == heard,
+              "the next member can use the canonical name after a translated one")
+        let family = file("watched", "year", title: "Example.2020", episode: 1, team: "First")
+        check(await pick(receipt([wrongTitle, heard], mounted: family), choice: snapshot(family, heard: "en")) == heard,
+              "an edition year can appear on the watched side only")
+        let remake = file("other", "remake", title: "Example.2024")
+        check(await pick(receipt([wrongTitle, remake], mounted: family), choice: snapshot(family, heard: "en")) == nil,
+              "a conflicting remake year still refuses")
+        let stalePin = await prepare(lasting)
         let pin = SourcePin(installation: PlaybackInstallation.pinToken(for: base, profile: profile), addon: addon,
                             quality: "1080p", flavor: "", bingeGroup: "watched")
         let changed = receipt([wrongTitle, heard])
@@ -124,6 +193,8 @@ import Foundation
         SourcePinStore.pin = .init(pin: pin, scope: .entry, profile: profile)
         check(!issue(changed, heard) && !issue(changed, unknown), "pin changes still apply at issue")
         check(await pick(receipt([wrongTitle, heard])) == nil, "a pin cannot be crossed")
+        check(await press().recoverPreparedNext(stalePin, video: video, from: source, choice: preferred, rank: rank) == nil,
+              "a pin set after preparation wins")
         SourcePinStore.pin = nil
     }
 

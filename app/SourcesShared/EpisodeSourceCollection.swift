@@ -183,7 +183,50 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     // exclusions, issued file, or accepted groups invalidates its duplicate checks.
     var previousMeta: PlaybackMeta?
     private(set) var nextRevision: UInt = 0
-    var offeredNext: (choice: SeriesSourceSticky.Snapshot, row: CoreStream, kids: Bool)?
+    /// A single ordinary file, never the add-on's whole answer. The viewer,
+    /// source and choice must still agree when Next consumes it.
+    @MainActor final class PreparedNext {
+        let owner: EpisodeSourceOwner
+        let source: PlaybackMeta
+        let current: CoreStream
+        let choice: SeriesSourceSticky.Snapshot
+        let videoID: String
+        let row: CoreStream
+        let base: String
+        let kids: Bool
+        private let saved = Date()
+        private let until = ProcessInfo.processInfo.systemUptime + 120
+        private(set) var deadline: TimeInterval?
+        private var claimed = false
+
+        init(owner: EpisodeSourceOwner, source: PlaybackMeta, current: CoreStream, choice: SeriesSourceSticky.Snapshot,
+             videoID: String, row: CoreStream, base: String, kids: Bool) {
+            self.owner = owner
+            self.source = source
+            self.current = current
+            self.choice = choice
+            self.videoID = videoID
+            self.row = row
+            self.base = base
+            self.kids = kids
+        }
+
+        var isFresh: Bool {
+            let now = ProcessInfo.processInfo.systemUptime
+            return owner.isCurrent && (0..<120).contains(Date().timeIntervalSince(saved)) &&
+                now < until && now < (deadline ?? .infinity)
+        }
+
+        func claim(deadline: TimeInterval?) -> Bool {
+            guard !claimed, isFresh else { return false }
+            claimed = true
+            self.deadline = deadline
+            return isFresh
+        }
+    }
+
+    var preparedAlternate: PreparedNext?
+    var offeredNext: (choice: SeriesSourceSticky.Snapshot, row: CoreStream, kids: Bool, held: PreparedNext?)?
     var directNext: DirectNext? {
         didSet {
             checkedMembers = nil
@@ -362,6 +405,7 @@ enum EpisodeSourceCollection {
     @TaskLocal static var receipt: EpisodeSourceReceipt?
     /// The iOS and Mac preparer lives outside the player. Scope provider comparison
     /// to this one warm request, without adding the active URL to a saved pick.
+    @TaskLocal static var preparingAlternate: EpisodeSourceReceipt?
     @TaskLocal static var preparingFrom: (stream: CoreStream?, meta: PlaybackMeta?)?
 
     enum Purpose {

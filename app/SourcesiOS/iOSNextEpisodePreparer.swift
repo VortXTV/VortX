@@ -224,6 +224,10 @@ final class iOSNextEpisodePreparer: ObservableObject {
             preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
             keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: targetTitle,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }, debridCachedHashes: context.cachedHashes)
+        if candidates.isEmpty, admitted(), let ticket = EpisodeSourceCollection.preparingAlternate {
+            await ticket.considerAlternate(video, from: EpisodeSourceCollection.preparingFrom?.meta,
+                groups: groups, providers: providers, choice: choice, deadline: request.deadline)
+        }
         // Decide on the first eligible ranked source. Do not skip a denied
         // candidate and silently prepare a lower-ranked release.
         guard let best = candidates.first, admitted(), let selection = EpisodePreparationSelection(best) else { return nil }

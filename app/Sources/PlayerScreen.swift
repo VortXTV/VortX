@@ -3316,6 +3316,7 @@ struct PlayerScreen: View {
     @State private var episodeSourceHydrationGeneration = UUID()
     @State private var nextEpisodePreparationTask: Task<Void, Never>?
     @State private var nextSourceJoin: EpisodeSourceJoin?
+    @State private var preparedAlternate: EpisodeSourceReceipt.PreparedNext?
     @State private var nextEpisodePreparationGeneration = 0
     @State private var nextEpisodeAttemptPolicy = PreparedEpisodeAttemptPolicy()
     @State private var showShare = false             // system share sheet
@@ -12969,6 +12970,7 @@ struct PlayerScreen: View {
         else { reportPreparationHold(.inventory); return }
         guard preparingEpisodeID != nextID,
               nextVideo.conflictingSource(episode: nextID, generation: nextEpisodePreparationGeneration) == nil else { return }
+        if let held = preparedAlternate, held.videoID == nextID, held.isFresh, SeriesSourceSticky.admits(held.choice) { return }
         // This runs on every accepted tick past the prepare gate. The attempt policy decides on a copy
         // first: the source owner below snapshots every installed add-on manifest, so it is built only
         // when the policy would launch an attempt or change its own state.
@@ -13079,6 +13081,12 @@ struct PlayerScreen: View {
             }
         } else { sourceJoin = nil }
         nextSourceJoin = sourceJoin
+        let ticket = EpisodeSourceReceipt(videoID: nextID, owner: sourceOwner)
+        if !attempt.refreshesReadyValue, let current = curMeta {
+            ticket.expectDirectNext(from: current, route: automaticEpisodeRoute, rows: episodeSnapshot.navigation,
+                current: currentStream, url: curURL, exhausted: exhaustedURLs, audio: choice?.audioLanguage,
+                episodeTitle: catalogueTitle(for: nextID))
+        }
         let rewarm = rewarmNextEpisode
         preparingEpisodeID = nextID
         DiagnosticsLog.log("binge", "next prepare trigger target=\(VXProbeRedaction.identityToken(nextID)) generation=\(generation) attempt=\(attempt.sequence) credits=\(attempt.nearCredits ? "Y" : "N") refresh=\(attempt.refreshesReadyValue ? "Y" : "N")")
@@ -13107,7 +13115,9 @@ struct PlayerScreen: View {
                 result = await SeriesSourceSticky.$resolvingChoice.withValue(choice) {
                     await EpisodeSourceJoin.$current.withValue(sourceJoin) {
                         await EpisodeSourceCollection.$preparingFrom.withValue((stream: currentStream, meta: curMeta)) {
-                            await warm(request)
+                            await EpisodeSourceCollection.$preparingAlternate.withValue(ticket) {
+                                await warm(request)
+                            }
                         }
                     }
                 }
@@ -13129,6 +13139,9 @@ struct PlayerScreen: View {
                 return
             }
             preparingEpisodeID = nil
+            if !attempt.refreshesReadyValue {
+                preparedAlternate = result == nil && episodeHasAired(nextID) ? ticket.preparedAlternate : nil
+            }
             let accepted = result.map {
                 nextVideo.conflictingSource(episode: nextID, generation: generation) != $0.url &&
                 episodeHasAired(nextID) && PreparedEpisodeRetentionPolicy.admitsPreparedValue(
@@ -13259,6 +13272,7 @@ struct PlayerScreen: View {
         }
         nextSourceJoin?.cancel()
         nextSourceJoin = nil
+        preparedAlternate = nil
         nextEpisodePreparationGeneration &+= 1
         nextEpisodePreparationTask?.cancel()
         nextEpisodePreparationTask = nil
@@ -13339,6 +13353,7 @@ struct PlayerScreen: View {
         if !keepPersistedPick { removePersistedPreparedPick() }
         nextSourceJoin?.cancel()
         nextSourceJoin = nil
+        preparedAlternate = nil
         nextEpisodePreparationGeneration &+= 1
         nextEpisodePreparationTask?.cancel()
         nextEpisodePreparationTask = nil
@@ -13774,6 +13789,9 @@ struct PlayerScreen: View {
         let heldGeneration = nextEpisodePreparationGeneration
         let conflictingURLs = nextVideo.beginAdvance(episode: videoId, generation: heldGeneration)
         let rejectedStreams = languageRejectedStreams
+        if autoAdvance, resolutionBudget.origin == .automatic {
+            sourceReceipt.preparedAlternate = preparedAlternate
+        }
         let retainedPreparedEpisode = takePreparedEpisode(for: videoId)
         let buffered = nextVideo.take(retainedPreparedEpisode.map {
             .init(episode: $0.meta.videoId, generation: heldGeneration, source: $0.url)

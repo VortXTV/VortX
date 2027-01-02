@@ -1402,6 +1402,7 @@ struct TVPlayerView: View {
     @State private var preloadTask: Task<Void, Never>?
     @State private var transportRefreshTask: Task<Void, Never>?
     @State private var nextSourceJoin: EpisodeSourceJoin?
+    @State private var preparedAlternate: EpisodeSourceReceipt.PreparedNext?
     @State private var preloadTorrentLease: NextEpisodeTorrentPreparationLease?
     @State private var preloadGeneration = 0
     @State private var switchingEpisode = false        // re-entrancy guard: a rapid double Next / Up-Next-Select must not launch two overlapping episode resolves (mirrors iOS goToEpisode)
@@ -17274,6 +17275,9 @@ struct TVPlayerView: View {
                                           exhausted: exhaustedURLs, choice: choice, releaseDate: automaticReleaseDate(v.id),
                                           episodeTitle: targetTitle, verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)
         }
+        if origin == .automatic, resolutionBudget.origin == .automatic {
+            handoff.preparedAlternate = preparedAlternate
+        }
         // A ranked hash is not a prepared torrent. Its tracker-bearing lease and measured warm
         // must both still belong to this target before the preparation is suspended for adoption.
         let preparedEpisode: PreloadedEpisode?
@@ -17589,6 +17593,12 @@ struct TVPlayerView: View {
             }
             @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
                 -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+                if !refind, let held = handoff.preparedAlternate,
+                   let ready = await handoff.recoverPreparedNext(held, video: v, from: handoff.previousMeta,
+                       choice: choice, deadline: resolutionBudget.candidateDeadline, rank: rank) {
+                    return admitted() ? ready : nil
+                }
+                guard admitted() else { return nil }
                 if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
                 guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: m.libraryId, videoID: v.id,
                     season: v.season, episode: v.episode, title: m.name,
@@ -18041,6 +18051,7 @@ struct TVPlayerView: View {
             preloadTarget = .init(episodeID: next.id, generation: preloadGeneration)
         }
         guard nextVideo.conflictingSource(episode: next.id, generation: preloadGeneration) == nil else { return }
+        if let held = preparedAlternate, held.videoID == next.id, held.isFresh, held.choice == continuityChoice { return }
         // Keep the Up next pick so a debrid link can still be re-minted at the press.
         if let held = preloaded, held.episodeID == next.id, held.generation == preloadTarget.generation {
             let clock = Date()
@@ -18172,6 +18183,16 @@ struct TVPlayerView: View {
                 attemptSequence: attempt.sequence
             )
             guard admitsPreload(), choice == continuityChoice else { return }
+            if selected == nil, let currentMeta, preloaded == nil {
+                let ticket = EpisodeSourceReceipt(videoID: nextID, owner: sourceOwner)
+                ticket.expectDirectNext(from: currentMeta, route: automaticEpisodeRoute, rows: episodeSnapshot.navigation,
+                    current: currentStream, url: curURL, exhausted: exhaustedURLs, audio: choice?.audioLanguage,
+                    episodeTitle: nextSourceTitle)
+                await ticket.considerAlternate(next, from: currentMeta, groups: completeGroups,
+                    providers: providers, choice: choice, deadline: attempt.deadline)
+                guard admitsPreload(), choice == continuityChoice else { return }
+                preparedAlternate = ticket.preparedAlternate
+            }
             let preparedMeta = selected == nil ? nil : currentMeta.map {
                 PlaybackMeta(
                     libraryId: $0.libraryId,
@@ -18377,6 +18398,7 @@ struct TVPlayerView: View {
         if !keepPersistedPick { removePersistedPreparedPick() }
         nextSourceJoin?.cancel()
         nextSourceJoin = nil
+        preparedAlternate = nil
         preloadGeneration &+= 1
         preloadTask?.cancel()
         preloadTask = nil
@@ -18397,6 +18419,7 @@ struct TVPlayerView: View {
     private func suspendNextEpisodePreparationForAdmission(reason: String) {
         nextSourceJoin?.cancel()
         nextSourceJoin = nil
+        preparedAlternate = nil
         preloadGeneration &+= 1
         preloadTask?.cancel()
         preloadTask = nil
