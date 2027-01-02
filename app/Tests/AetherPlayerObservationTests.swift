@@ -160,6 +160,22 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         engine.sourceDVProfile = nil
         _ = await kit.playbackStill(at: 170)
         check(engine.scrubRequests.suffix(2) == [140, 170], "a saved dual preference does not disable native stills")
+        engine.videoRoute = "software"
+        engine.sourceVideoFormat = .sdr
+        engine.hasFirstFrameReadyForDisplay = false
+        _ = await kit.playbackStill(at: 200)
+        engine.hasFirstFrameReadyForDisplay = true
+        engine.sourceVideoFormat = .dolbyVision
+        _ = await kit.playbackStill(at: 230)
+        engine.sourceDVProfile = 5
+        _ = await kit.playbackStill(at: 260)
+        check(engine.scrubRequests.last == 170, "unsettled or potentially corrected Dolby Vision stays protected")
+        engine.sourceVideoFormat = .hdr10
+        engine.sourceDVProfile = nil
+        _ = await kit.playbackStill(at: 290)
+        engine.sourceVideoFormat = .sdr
+        _ = await kit.playbackStill(at: 320)
+        check(engine.scrubRequests.suffix(2) == [290, 320], "ordinary software-route HDR and SDR keep saving previews")
     }
 
     static func exerciseAudioRoutes() async throws {

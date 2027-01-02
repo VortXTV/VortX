@@ -513,9 +513,16 @@ public final class VortXAetherPlayer {
 
     /// Unlike a drag, sampling the playhead must not keep a 4K still decoder warm.
     func playbackStill(at seconds: Double) async -> CGImage? {
-        // Dual is a preference. Native loopback did not start the two-decoder
-        // compositor, even for Profile 7 when the disc or device needs a fallback.
-        guard !dualLayerRequested || videoRoute == "loopback", !stillsSuspended, !engine.isSeeking,
+        // Dual is a preference. Native loopback and settled non-DV software
+        // playback don't run the two-decoder compositor. A DV record alone
+        // cannot rule it out because the bitstream may correct the profile.
+        if dualLayerRequested {
+            let route = videoRoute
+            let nonDV = route == "software" && engine.hasFirstFrameReadyForDisplay
+                && engine.sourceDVProfile == nil && engine.sourceVideoFormat != .dolbyVision
+            guard route == "loopback" || nonDV else { return nil }
+        }
+        guard !stillsSuspended, !engine.isSeeking,
               ProcessInfo.processInfo.systemUptime >= stillCooldown,
               scrubEnabled, engine.supportsCacheBackedStills, seconds.isFinite, seconds >= 0 else { return nil }
         let generation = observationGeneration
