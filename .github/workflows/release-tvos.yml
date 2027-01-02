@@ -1311,7 +1311,8 @@ jobs:
           xcrun simctl boot "$SIM_UDID"
           xcrun simctl bootstatus "$SIM_UDID" -b > "$SMOKE_TMP/bootstatus.log" 2>&1 &
           BOOTSTATUS_PID=$!
-          for _ in $(seq 1 60); do
+          # Boot, install and launch took up to 105 seconds together for 0.5.8 Beta 3.
+          for _ in $(seq 1 150); do
             if ! jobs -pr | grep -qx "$BOOTSTATUS_PID"; then break; fi
             sleep 2
           done
@@ -1319,7 +1320,7 @@ jobs:
             kill "$BOOTSTATUS_PID" >/dev/null 2>&1 || true
             wait "$BOOTSTATUS_PID" >/dev/null 2>&1 || true
             cat "$SMOKE_TMP/bootstatus.log"
-            echo "::error::tvOS simulator did not finish booting within 120 seconds"
+            echo "::error::tvOS simulator did not finish booting within 300 seconds"
             exit 1
           fi
           if ! wait "$BOOTSTATUS_PID"; then
