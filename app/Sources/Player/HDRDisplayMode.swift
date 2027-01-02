@@ -225,6 +225,7 @@ enum HDRDisplayMode {
     @MainActor
     static func claimDisplay(for renderer: AnyObject) {
         displayOwner = renderer
+        notedWish = nil
     }
 
     @MainActor
@@ -232,6 +233,21 @@ enum HDRDisplayMode {
         guard displayOwner === renderer else { return }
         displayOwner = nil
         reset(in: window)
+    }
+
+    /// What the television says it can show, beside what this playback wants from it. Log only: the answer has to
+    /// prove itself on real televisions before anything is decided on it. A player claims the display for each
+    /// playback, so this writes one line for it, and another only when the wish itself changes.
+    @MainActor
+    private static var notedWish: String?
+    @MainActor
+    private static func noteTelevision(wanted wish: String, on manager: AVDisplayManager) {
+        guard notedWish != wish else { return }
+        notedWish = wish
+        let modes = AVPlayer.availableHDRModes
+        let names = [modes.contains(.hdr10) ? "hdr10" : nil, modes.contains(.hlg) ? "hlg" : nil,
+                     modes.contains(.dolbyVision) ? "dolbyVision" : nil].compactMap { $0 }
+        note("television lists \(names.isEmpty ? "no HDR" : names.joined(separator: "+")) raw=\(modes.rawValue), wanted \(wish), match content \(manager.isDisplayCriteriaMatchingEnabled ? "on" : "off")")
     }
 
     @MainActor
@@ -260,6 +276,7 @@ enum HDRDisplayMode {
             return false
         }
         guard let manager = displayManager(of: window) else { return false }
+        noteTelevision(wanted: "the file's own criteria", on: manager)
         guard manager.isDisplayCriteriaMatchingEnabled else {
             note("native display criteria skipped: Match Dynamic Range is OFF (tvOS Settings > Video and Audio > Match Content)")
             if !matchRangeHintPosted {
@@ -316,16 +333,20 @@ enum HDRDisplayMode {
         // 2026-06-10, .ips on file). Real hardware has it since tvOS 11.2. Guard at
         // runtime too in case some device variant ever lacks it.
         guard let manager = displayManager(of: window) else { return false }
+        // Every request we build ourselves passes here, so this is the one place that turns a file rate into one
+        // the television has. The ledger below compares the result: two spellings of one rate stay one request.
+        let displayRate = DVPlaybackPolicy.displayRate(for: fps)
         // SDR: historically an unconditional reset (clear the criteria, let the panel sit in its default
         // mode). With Match Frame Rate ON and a KNOWN frame rate we instead fall through to the criteria
         // path below, which builds an SDR criteria carrying `fps` so 24p films stop juddering. Toggle OFF,
         // or an unknown/absent frame rate (nothing to match), keeps the historical reset unchanged: there is
         // no rate to ask for, and defaulting to 60 like the HDR path does would be a made-up request.
         let isFrameRateMatch = (range == .sdr)
-        if isFrameRateMatch, !(matchFrameRateEnabled && fps > 0) {
+        if isFrameRateMatch, !(matchFrameRateEnabled && displayRate != nil) {
             reset(in: window)
             return true
         }
+        noteTelevision(wanted: "\(range.rawValue) @\(displayRate.map { "\($0)" } ?? "unknown rate") (file \(fps))", on: manager)
         guard manager.isDisplayCriteriaMatchingEnabled else {
             // Same silent-refusal guardrail for both kinds of request, but the actionable setting differs, so
             // the hint names the one the user actually has to turn on. tvOS exposes ONE combined flag here
@@ -358,8 +379,8 @@ enum HDRDisplayMode {
         }
         // Never manufacture 60Hz for an unknown track. The remux master carries the classifier's authoritative
         // session rate, and AVPlayerEngine preserves that value when its local HLS asset exposes no track rate.
-        guard let resolvedRate = DVPlaybackPolicy.frameRate(classified: fps, assetTrack: 0) else {
-            note("display switch deferred: frame rate is unknown")
+        guard let resolvedRate = displayRate else {
+            note("display switch deferred: no usable frame rate (\(fps))")
             return false
         }
         let rate = Float(resolvedRate)

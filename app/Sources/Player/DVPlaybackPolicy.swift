@@ -804,6 +804,26 @@ enum DVPlaybackPolicy {
         return nil
     }
 
+    /// File rates and the refresh rate to ask the television for. Apple TV has the eight that stand for
+    /// themselves, and tvOS drops a request with any other rate as a whole, its HDR part included. So 48 goes to
+    /// 60, and 100 and 120 go to half, where every second picture still falls on a refresh.
+    private static let displayRates: [(file: Double, display: Double)] = [
+        (24_000 / 1_001, 24_000 / 1_001), (24, 24), (25, 25), (30_000 / 1_001, 30_000 / 1_001), (30, 30),
+        (50, 50), (60_000 / 1_001, 60_000 / 1_001), (60, 60),
+        (48_000 / 1_001, 60_000 / 1_001), (48, 60), (100, 50), (120_000 / 1_001, 60_000 / 1_001), (120, 60),
+    ]
+
+    /// The refresh rate to ask the television for, or nil when the file states no usable rate.
+    ///
+    /// 24 and 24000/1001 lie 0.1 percent apart, and taking one for the other repeats or drops a picture about
+    /// every 42 seconds. 0.03 percent around each rate takes the short forms files carry (23.97, 23.98, 29.97)
+    /// and leaves a strip between the two where nothing is claimed. An average of uneven frame times (23.81,
+    /// 27.3) lies far outside. Both pass unchanged: a rate nobody stated would be a guess.
+    static func displayRate(for file: Double) -> Double? {
+        guard file.isFinite, file > 0, file <= 130 else { return nil }
+        return displayRates.first { abs(file - $0.file) <= $0.file * 0.000_3 }?.display ?? file
+    }
+
     /// Manager-owned request memory. Pending requests coalesce while an assignment is in flight, failed
     /// assignments are retryable, and replacing the AVDisplayManager invalidates the previous manager's state.
     struct DisplayRequestLedger {

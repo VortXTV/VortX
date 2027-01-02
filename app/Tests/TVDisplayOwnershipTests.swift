@@ -35,16 +35,29 @@ private enum DiagnosticsLog {
 @MainActor final class UIWindow {
     let manager = AVDisplayManager()
 }
+// The television's own answer. It may be read for the log only.
+private enum AVPlayer {
+    struct HDRMode: OptionSet {
+        let rawValue: Int
+        static let hlg = HDRMode(rawValue: 1), hdr10 = HDRMode(rawValue: 2), dolbyVision = HDRMode(rawValue: 4)
+    }
+    @MainActor static var availableHDRModes: HDRMode = [.hlg, .hdr10]
+}
 enum DisplayFixture {
     @MainActor static var fallbackWindow: UIWindow?
     static let userHintNotification = Notification.Name("test")
     static let matchFrameRateEnabled = true
     @MainActor static var matchRangeHintPosted = false
     @MainActor static var matchFrameRateHintPosted = false
-    static func note(_ value: String) {}
+    @MainActor static var notes: [String] = []
+    @MainActor static var builtRates: [Float] = []
+    static func note(_ value: String) {
+        if Thread.isMainThread { MainActor.assumeIsolated { notes.append(value) } }
+    }
     @MainActor static func displayManager(of window: UIWindow) -> AVDisplayManager? { window.manager }
     @MainActor static func makeCriteria(range: ContentDynamicRange, rate: Float, width: Int, height: Int) -> AVDisplayCriteria? {
-        AVDisplayCriteria()
+        builtRates.append(rate)
+        return AVDisplayCriteria()
     }
     // PRODUCTION
 }
@@ -114,6 +127,43 @@ enum TVDisplayOwnershipTests {
         DisplayFixture.releaseDisplay(for: av, in: nil)
         precondition(manager.preferredDisplayCriteria == nil, "a reused controller can release its next session")
         print("PASS tvOS display ownership across native, remux and third-party replacements")
+
+        // The television has no 48 or 120. Asking for them would lose the HDR part of the request too.
+        func ask(_ fps: Double, _ range: ContentDynamicRange = .hdr10) -> Bool {
+            DisplayFixture.request(range, fps: fps, width: 3840, height: 2160, in: window)
+        }
+        for (file, display) in [(23.976, 24_000.0 / 1_001), (24, 24), (47.952, 60_000.0 / 1_001), (48, 60), (100, 50), (120, 60)] {
+            precondition(ask(file) && DisplayFixture.builtRates.last == Float(display), "\(file) must ask for \(display)")
+            DisplayFixture.reset(in: window)
+        }
+        // The container and the decoded track spell one rate differently. That is one mode and one HDMI switch.
+        var writes = manager.writes
+        precondition(ask(23.976) && ask(24_000.0 / 1_001) && ask(23.976216) && manager.writes == writes + 1)
+        precondition(ask(24) && manager.writes == writes + 2, "24 is a mode of its own")
+        // No rate to ask for: HDR waits, SDR gives the television back.
+        writes = manager.writes
+        for broken in [0, -1, Double.nan, 240] {
+            precondition(!ask(broken) && manager.writes == writes && manager.preferredDisplayCriteria != nil)
+        }
+        precondition(ask(240, .sdr) && manager.preferredDisplayCriteria == nil)
+        print("PASS only rates the television has reach it, and one rate is one request")
+
+        // One line per playback and wish with what the television says, whatever it says.
+        func lines() -> [String] { DisplayFixture.notes.filter { $0.hasPrefix("television lists") } }
+        DisplayFixture.notes = []
+        DisplayFixture.claimDisplay(for: av)
+        precondition(ask(48) && ask(48) && lines().count == 1)
+        precondition(lines()[0].contains("hdr10+hlg") && lines()[0].contains("wanted hdr10 @60.0 (file 48.0)"), lines()[0])
+        DisplayFixture.claimDisplay(for: av)
+        AVPlayer.availableHDRModes = []
+        precondition(ask(48) && lines().count == 2 && lines()[1].contains("lists no HDR"), "the next film on the same player")
+        manager.isDisplayCriteriaMatchingEnabled = false
+        DisplayFixture.claimDisplay(for: av)
+        precondition(!ask(48) && lines().count == 3 && lines()[2].contains("match content off"))
+        manager.isDisplayCriteriaMatchingEnabled = true
+        precondition(DisplayFixture.applyNativePreferredCriteria(native, in: window) && lines().count == 4)
+        DisplayFixture.releaseDisplay(for: av, in: nil)
+        print("PASS the television's own list is logged once per playback and changes nothing")
 
         // Start can post synchronously while the copy setter is on stack.
         // HLS reads the shared lock directly, without a manager progress flag.
