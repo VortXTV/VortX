@@ -86,6 +86,7 @@ struct TrickplayCaptureSource: Equatable {
 struct FixtureViewer: Equatable {
     struct Stamp: Equatable { var stamp = "user" }
     var viewer = Stamp()
+    var accountPreviewNamespace: String?
 }
 struct HostedScrubClaim: Equatable {
     var source: TrickplayCaptureSource
@@ -110,6 +111,7 @@ struct SeekPreviewVisit: Equatable {
     var edition: HostedScrubPreview.Edition?
     var localFile: String?
     var options = SeekPreviewOptions(delay: .instant)
+    var accountMedia: String?
     var isEpisode = true
 }
 extension SeekPreviewOptions {

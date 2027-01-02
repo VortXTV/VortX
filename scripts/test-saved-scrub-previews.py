@@ -86,6 +86,7 @@ struct TrickplayCaptureSource: Equatable, Sendable {
 }
 struct SeekPreviewViewer: Equatable, Sendable {
     var viewer = Stamp()
+    var accountPreviewNamespace: String?
     struct Stamp: Equatable, Sendable { var stamp = "stamp1" }
     @MainActor static var active: SeekPreviewViewer? = SeekPreviewViewer()
     @MainActor static func current() -> Self? { active }
@@ -120,6 +121,7 @@ struct SeekPreviewVisit: Equatable {
     var window: SeekPreviewWindow
     var edition: Edition?
     var localFile: String? = nil
+    var accountMedia: String?
     var isEpisode = true
     let options = SeekPreviewOptions()
 }

@@ -513,7 +513,9 @@ public final class VortXAetherPlayer {
 
     /// Unlike a drag, sampling the playhead must not keep a 4K still decoder warm.
     func playbackStill(at seconds: Double) async -> CGImage? {
-        guard !dualLayerRequested, !stillsSuspended, !engine.isSeeking,
+        // Dual is a preference. Native loopback did not start the two-decoder
+        // compositor, even for Profile 7 when the disc or device needs a fallback.
+        guard !dualLayerRequested || videoRoute == "loopback", !stillsSuspended, !engine.isSeeking,
               ProcessInfo.processInfo.systemUptime >= stillCooldown,
               scrubEnabled, engine.supportsCacheBackedStills, seconds.isFinite, seconds >= 0 else { return nil }
         let generation = observationGeneration

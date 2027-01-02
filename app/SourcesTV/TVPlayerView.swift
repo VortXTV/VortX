@@ -20099,7 +20099,10 @@ struct TVPlayerView: View {
                                 isEpisode: isEpisodePlaybackContext, timeline: skipTimeline, pending: skipTimingPending, personal: sceneCareInput, edition: edition,
                                 localFile: downloadedPlayback == nil && curMeta?.matchesPreviewTimeline == true
                                     ? CoreStream.localPreviewFile(stream: curSourceStream, playing: curURL ?? url,
-                                        installation: mountedInstallation, debrid: curDebridRef) : nil)
+                                        installation: mountedInstallation, debrid: curDebridRef) : nil,
+                                accountMedia: privatePlayback == nil && !isTrailer && !isCurrentLiveStream
+                                    && downloadedPlayback == nil && curMeta?.matchesPreviewTimeline == true
+                                    ? trickplayLocalCacheKey : nil)
     }
 
     private func prepareSavedPreviews() {

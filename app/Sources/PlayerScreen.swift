@@ -6825,7 +6825,10 @@ struct PlayerScreen: View {
                                 isEpisode: isEpisodePlaybackContext, timeline: skipTimeline, pending: skipTimingPending, personal: sceneCareInput, edition: edition,
                                 localFile: downloadedPlayback == nil && curMeta?.matchesPreviewTimeline == true
                                     ? CoreStream.localPreviewFile(stream: curSourceStream, playing: curURL ?? url,
-                                        installation: mountedInstallation, debrid: curDebridRef) : nil)
+                                        installation: mountedInstallation, debrid: curDebridRef) : nil,
+                                accountMedia: privatePlayback == nil && !isTrailer && !isLive
+                                    && downloadedPlayback == nil && curMeta?.matchesPreviewTimeline == true
+                                    ? trickplayLocalCacheKey : nil)
     }
 
     private func prepareSavedPreviews() {
@@ -6933,7 +6936,7 @@ struct PlayerScreen: View {
                 firstFrame: firstFrameRenderedAt, displaySettled: HDRDisplayMode.isSwitchSettled,
                 current: { [weak aether] in
                     guard let aether, coordinator.player === aether, !scrubbing, !buffering, !isPaused,
-                          !loadFailed, !switchingEpisode, !leftPlayback, !isTrailer, !isCurrentLiveStream,
+                          !loadFailed, !switchingEpisode, !playbackExited, !castOwnsPlayback, !isTrailer, !isLive,
                           hasStartedPlaying, isSeekable else { return nil }
                     return seekPreviewVisit
                 }) {

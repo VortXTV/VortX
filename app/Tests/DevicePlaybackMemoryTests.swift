@@ -381,6 +381,26 @@ struct DevicePlaybackMemoryTests {
         let defaults = Fixture.defaults
         let owner = Fixture.owner
         let second = Fixture.second
+        let account = UUID()
+        func previewScope(_ unrestricted: Bool = true) -> String? {
+            DevicePreviewSlot.namespace(for: account, unrestricted: unrestricted, defaults: defaults)
+        }
+        Fixture.removeEverything()
+        expect(previewScope() == nil, "an unclaimed installation has no account picture namespace")
+        DevicePlaybackMemory.claim(accountID: account.uuidString.lowercased(), defaults: defaults)
+        let scope = previewScope()
+        expect(scope != nil && previewScope(false) == nil, "PIN and restricted viewers cannot use account pictures")
+        expect(DevicePreviewSlot.namespace(for: UUID(), unrestricted: true, defaults: defaults) == nil,
+               "another account cannot consult this installation")
+        DevicePlaybackMemory.purge(profileID: second, defaults: defaults)
+        expect(previewScope() == scope, "a roster edit does not retire the account picture namespace")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(previewScope() == nil && defaults.object(forKey: DevicePreviewSlot.generationKey) == nil,
+               "sign-out retires the local picture namespace")
+        DevicePlaybackMemory.claim(accountID: account.uuidString.lowercased(), defaults: defaults)
+        expect(previewScope() != scope, "signing in again cannot resurrect retired pictures")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        Fixture.removeEverything()
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,

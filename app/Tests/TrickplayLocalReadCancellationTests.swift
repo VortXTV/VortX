@@ -70,12 +70,12 @@ private enum TrickplayLocalReadCancellationTests {
         }
     }
 
-    static func settles(_ preview: PreviewHarness, to expected: Int) async {
+    static func settles(_ preview: PreviewHarness, to expected: Int, line: Int = #line) async {
         for _ in 0..<100 {
             if value(preview.image) == expected { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
-        fatalError("preview did not replace its placeholder with saved frame \(expected)")
+        fatalError("preview did not replace its placeholder with saved frame \(expected) at line \(line)")
     }
 
     static func testDurationReuse(cache: LocalTrickplayFrameCache, disk: TrickplayFrameDiskStore,
@@ -322,6 +322,128 @@ private enum TrickplayLocalReadCancellationTests {
                 rejected.clear()
             }
         }
+    }
+
+    static func testAccountRestart(directory: URL) async throws {
+        let slot = "test-account"
+        let disk = TrickplayFrameDiskStore(directory: directory)
+        for series in [true, false] {
+            let media = series ? "v:show:show:1:4" : "v:film:film"
+            let title = SeekPreviewFrameKeys(viewer: slot, media: media, file: "title", duration: 3600)!
+            let key = "renderer:" + title.primary
+            let cache = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
+            let host = PreviewHarness(cache: cache, key: media)
+            let controller = AetherEngineController()
+            var state = SeekPreviewVisit(window: .init(duration: 3600, pending: false, protected: []),
+                                         accountMedia: media, isEpisode: series)
+            state.owner.viewer.accountPreviewNamespace = slot
+            let visit = state // No stable file fingerprint on the first watch.
+            host.viewer = visit.owner.viewer
+            host.observeNativeCaptureDuration(3600, source: visit.owner.source)
+            expect(host.captureAether(at: 1200, player: controller, now: ProcessInfo.processInfo.systemUptime,
+                firstFrame: 0, displaySettled: true, current: { visit }), "identified title can sample on the first watch")
+            controller.request?(frame(210).0)
+            for _ in 0..<200 where cache.exactMemoryImage(for: key, time: 1200) == nil {
+                try? await Task.sleep(for: .milliseconds(3))
+            }
+            _ = await read(cache, key: "barrier", time: 10)
+            let receipt = disk.captureReceiptName(mediaKey: key, bucket: 600)
+            expect(disk.data(mediaKey: key, bucket: 600) != nil && host.sessionFrames.isEmpty &&
+                   !FileManager.default.fileExists(atPath: directory.appendingPathComponent(receipt).path),
+                   "the extra account picture must never create upload evidence")
+            host.clear()
+
+            func reopen(_ seconds: Double, namespace: String? = "test-account", title: String? = nil,
+                        eligible: Bool = true, hidden: Bool = false, pending: Bool = false,
+                        exact: Bool = false, expected: Int? = nil) async {
+                let id = title ?? media
+                let cold = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
+                let target = PreviewHarness(cache: cold, key: id)
+                let link = exact ? "my-file" : "refreshed-link"
+                var item = SeekPreviewVisit(window: .init(duration: seconds, pending: pending, protected: [], hasHiddenScenes: hidden),
+                    localFile: link, accountMedia: eligible ? id : nil, isEpisode: series)
+                item.owner.source.engine = 2
+                item.owner.viewer.viewer.stamp = "another-profile"
+                item.owner.viewer.accountPreviewNamespace = namespace
+                let fresh = item
+                if exact {
+                    let own = SeekPreviewFrameKeys(viewer: "another-profile", media: id, file: link, duration: seconds)!
+                    let (image, data) = frame(40)
+                    cold.store(image: image, data: data, for: own.primary, time: 1200)
+                }
+                target.viewer = fresh.owner.viewer
+                target.observeNativeCaptureDuration(seconds, source: fresh.owner.source)
+                target.requestPreview(at: 1200, visit: fresh, current: { fresh }) { target.show(time: 1200) }
+                for _ in 0..<200 where target.pendingLocalReadToken != nil {
+                    try? await Task.sleep(for: .milliseconds(3))
+                }
+                expect(target.pendingLocalReadToken == nil && value(target.visibleImage(at: 1200, for: fresh)) == expected,
+                       "restart at \(seconds) for \(id) expected \(String(describing: expected)), got \(String(describing: value(target.image)))")
+                target.clear()
+            }
+            let limit = series ? 150.0 : 300.0
+            await reopen(3600 - limit, expected: 210)
+            await reopen(3600 + limit, expected: 210)
+            await reopen(3602, expected: 210)
+            await reopen(3601 + limit)
+            await reopen(3600, namespace: "other-account")
+            await reopen(3600, namespace: nil)
+            await reopen(3600, title: media + "-different")
+            await reopen(3600, eligible: false)
+            await reopen(3600, hidden: true)
+            await reopen(3600, pending: true)
+            AetherEngineController.allowsScrubPreviews = false
+            await reopen(3600)
+            AetherEngineController.allowsScrubPreviews = true
+            await reopen(3600, exact: true, expected: 40)
+            // A cold read must not extend a picture's lifetime in the memory cache.
+            final class Clock { var instant = Date() }
+            let clock = Clock()
+            let last = LocalTrickplayFrameCache(diskWorker: .init(directory: directory), now: { clock.instant })
+            let path = directory.appendingPathComponent(disk.captureFrameName(mediaKey: key, bucket: 600)).path
+            try FileManager.default.setAttributes([.modificationDate: clock.instant.addingTimeInterval(-47 * 3600)], ofItemAtPath: path)
+            let old = await read(last, key: key, time: 1200)
+            expect(old == 210, "a picture saved 47 hours ago is still valid")
+            clock.instant.addTimeInterval(2 * 3600)
+            expect(last.exactMemoryImage(for: key, time: 1200) == nil &&
+                   last.placeholder(for: [key], time: 1200, allowed: 596..<605) == nil,
+                   "the original age must survive a disk read and apply to warm placeholders")
+            // The first scrub after a long break can precede the first new capture.
+            try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-49 * 3600)], ofItemAtPath: path)
+            await reopen(3600)
+        }
+    }
+
+    static func testCorrectedAccountDuration(directory: URL) async {
+        let cache = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
+        let media = "v:series:series:3:4"
+        let player = AetherEngineController()
+        let host = PreviewHarness(cache: cache, key: media)
+        var state = SeekPreviewVisit(window: .init(duration: 3600, pending: false, protected: []), accountMedia: media)
+        state.owner.viewer.accountPreviewNamespace = "playback-account"
+        let initial = state
+        host.viewer = initial.owner.viewer
+        host.observeNativeCaptureDuration(3600, source: initial.owner.source)
+        host.requestPreview(at: 10, visit: initial, current: { initial }) { host.show(time: 10) }
+        host.clear()
+        state.window = .init(duration: 3700, pending: false, protected: [])
+        let corrected = state
+        host.observeNativeCaptureDuration(3700, source: corrected.owner.source)
+        expect(host.captureAether(at: 300, player: player, now: ProcessInfo.processInfo.systemUptime,
+            firstFrame: 0, displaySettled: true, current: { corrected }), "corrected timeline permits capture")
+        player.request?(frame(203).0)
+        let k = "renderer:" + host.currentKey!
+        for _ in 0..<200 where cache.exactMemoryImage(for: k, time: 300) == nil {
+            try? await Task.sleep(for: .milliseconds(3))
+        }
+        _ = await read(cache, key: "barrier", time: 10)
+        let disk = TrickplayFrameDiskStore(directory: directory)
+        func stored(_ seconds: Double) -> Bool {
+            let key = SeekPreviewFrameKeys(viewer: "playback-account", media: media, file: "title", duration: seconds)!
+            return disk.data(mediaKey: "renderer:" + key.primary, bucket: 150) != nil
+        }
+        expect(stored(3700) && !stored(3600), "a corrected episode must not match a 3500-second watch using the initial duration")
+        host.clear()
     }
 
     static func testPlaybackStills(directory: URL) async {
@@ -691,6 +813,8 @@ private enum TrickplayLocalReadCancellationTests {
                "stale same-media read cannot publish after A→B→A")
         await testAetherReuse(directory: directory)
         await testPlaybackStills(directory: directory)
+        try await testAccountRestart(directory: directory)
+        await testCorrectedAccountDuration(directory: directory)
         print("Trickplay actual-cache reuse/cancellation/retry: \(checks) passed")
     }
 }

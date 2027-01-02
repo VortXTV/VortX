@@ -149,6 +149,17 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         _ = await kit.playbackStill(at: 120)
         _ = await kit.scrubImage(at: 121)
         check(engine.scrubRequests == [21, 60, 121], "memory pressure disables periodic work but preserves a drag")
+        defaults.set(VortXAetherFeatures.dual, forKey: VortXAetherFeatures.pictureKey)
+        try await open()
+        engine.sourceDVProfile = 7
+        engine.videoRoute = "software"
+        _ = await kit.playbackStill(at: 130)
+        check(engine.scrubRequests.last == 121, "a possible dual decode remains protected")
+        engine.videoRoute = "loopback"
+        _ = await kit.playbackStill(at: 140)
+        engine.sourceDVProfile = nil
+        _ = await kit.playbackStill(at: 170)
+        check(engine.scrubRequests.suffix(2) == [140, 170], "a saved dual preference does not disable native stills")
     }
 
     static func exerciseAudioRoutes() async throws {

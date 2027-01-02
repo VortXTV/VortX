@@ -13,6 +13,17 @@ struct SeekPreviewViewer: Equatable {
         return Self(viewer: viewer, profile: binding.profileID)
     }
 
+    @MainActor var accountPreviewNamespace: String? {
+        guard Self.current() == self, case .native(let binding?) = viewer.target,
+              case .account(let id) = binding.credential.scope,
+              let active = ProfileStore.shared.active, active.id == profile else { return nil }
+        var namespace: String?
+        VortXSyncManager.suppressHousekeeping {
+            namespace = DevicePreviewSlot.namespace(for: id, unrestricted: !active.hasPin && !active.isKids, defaults: .standard)
+        }
+        return namespace
+    }
+
     @MainActor var options: SeekPreviewOptions {
         guard Self.current() == self else { return .init(density: .off) }
         return SeekPreviewOptions.read(profile: profile, stamp: viewer.stamp)
@@ -42,11 +53,12 @@ struct SeekPreviewVisit: Equatable {
     let window: SeekPreviewWindow
     let edition: HostedScrubPreview.Edition?
     let localFile: String?
+    let accountMedia: String?
     let isEpisode: Bool
 
     @MainActor init?(owner: PlayerVideoVisit?, duration: Double?, isEpisode: Bool, timeline: SkipTimeline, pending: Bool,
                      personal: @autoclosure () -> PlayerSceneCare.Input?, edition: HostedScrubPreview.Edition?,
-                     localFile: @autoclosure () -> String? = nil) {
+                     localFile: @autoclosure () -> String? = nil, accountMedia: String? = nil) {
         guard let owner, let duration, duration.isFinite, duration > 0,
               !pending, !timeline.hasIncompleteCache else { return nil }
         let options = owner.viewer.options
@@ -66,6 +78,7 @@ struct SeekPreviewVisit: Equatable {
         self.window = window
         self.edition = edition
         self.isEpisode = isEpisode
+        self.accountMedia = accountMedia
         self.localFile = edition == nil && !window.hasHiddenScenes ? localFile() : nil
     }
 }
