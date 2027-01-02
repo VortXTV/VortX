@@ -11,7 +11,20 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     static var latest: VortXAetherPlayer!
     static var builtFeatures: [String] { ["DolbyVisionStillReshaping"] }
     var scrubEnabled = false
-    func scrubImage(at seconds: Double) async -> CGImage? { nil }
+    var stills = [Double]()
+    var periodicDecoder: CheckedContinuation<Void, Never>?
+    func scrubImage(at seconds: Double) async -> CGImage? {
+        precondition(periodicDecoder == nil)
+        stills.append(seconds)
+        return nil
+    }
+    func playbackStill(at seconds: Double) async -> CGImage? {
+        stills.append(seconds)
+        await withCheckedContinuation { periodicDecoder = $0 }
+        precondition(Task.isCancelled)
+        periodicDecoder = nil
+        return nil
+    }
     init() throws { Self.latest = self }
     let view = NSView()
     var onState: ((VortXAetherState) -> Void)?
@@ -120,6 +133,21 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     }
     final class Flag { var allowed = true }
     static func main() async throws {
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer()
+            let fake = VortXAetherPlayer.latest!
+            fake.scrubEnabled = true
+            _ = await issue(bridge, sourceA).value()
+            bridge.requestPlaybackStill?(at: 30, current: { true }) { _ in preconditionFailure() }
+            for _ in 0..<150 where fake.periodicDecoder == nil { try await Task.sleep(for: .milliseconds(10)) }
+            check(fake.stills == [30], "one background decoder owns the playhead")
+            bridge.requestScrubImage?(at: 88, current: { true }) { _ in preconditionFailure() }
+            bridge.requestPlaybackStill?(at: 60, current: { true }) { _ in preconditionFailure() }
+            fake.periodicDecoder?.resume()
+            for _ in 0..<150 where fake.stills.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+            check(fake.stills == [30, 88], "a drag preempts the decoder, waits for release and cannot be replaced by a timer")
+            bridge.cancelLoad()
+        }
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer()
             let fake = VortXAetherPlayer.latest!

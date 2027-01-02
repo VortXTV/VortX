@@ -571,6 +571,9 @@ final class ScrubThumbnailsStore: ObservableObject {
         scopedFrameKey = nil
         alternateFrameKeys = []
         wideRead = nil
+        #if VORTX_AETHER_ENGINE
+        nextPlaybackStill = 0
+        #endif
         retireHostedPreview()
         cancelPendingLocalRead()
         retireCommunityUploadIfNeeded()
@@ -721,25 +724,66 @@ final class ScrubThumbnailsStore: ObservableObject {
             previewState = .ready
 
             guard let visit, visit.edition != nil || visit.localFile != nil,
-                  let key = scopedFrameKey, let pixels = frame.cgImageForCrop,
-                  (1...480).contains(pixels.width), (1...1024).contains(pixels.height),
                   captureBudget.begin(now: ProcessInfo.processInfo.systemUptime, interval: captureInterval)
             else { return }
-            Task { @MainActor [weak self] in
-                let data = await Task.detached(priority: .utility) { () -> Data? in
-                    guard let data = pixels.jpegData(quality: 0.7),
-                          TrickplayFrameByteFloor.keepCapture(byteCount: data.count, image: { pixels })
-                    else { return nil }
-                    return data
-                }.value
-                guard let self, let data, showToken == token, activeScrubTime == time, image === frame,
-                      self.visit == visit, scopedFrameKey == key, previewCurrent?() == true, current(),
-                      permitsApproximation, enabled, viewer == visit.owner.viewer, Self.allowsAetherPreviews,
-                      captureBudget.admit(bytes: data.count, now: ProcessInfo.processInfo.systemUptime)
-                else { return }
-                // Local JPEG only. Never create a contribution or durable export receipt.
-                Self.localFrameCache.store(image: frame, data: data, for: "renderer:" + key, time: time)
+            saveAether(frame, at: time, visit: visit) { [weak self] in
+                guard let self else { return false }
+                return showToken == token && activeScrubTime == time && image === frame
+                    && previewCurrent?() == true && permitsApproximation && current()
             }
+        }
+    }
+
+    private var nextPlaybackStill: TimeInterval = 0
+
+    /// An idle renderer may sample the cached playhead. Never take over a scrub,
+    /// and never pass an approximate keyframe to the contribution pipeline.
+    @discardableResult
+    func captureAether(at time: Double, player: AetherEngineController, now: TimeInterval,
+                       firstFrame: TimeInterval?, displaySettled: Bool,
+                       current: @escaping () -> SeekPreviewVisit?) -> Bool {
+        guard now >= nextPlaybackStill, activeScrubTime == nil, enabled, Self.allowsAetherPreviews else { return false }
+        let uhd = player.needsConservativePreviewCadence
+        guard TrickplayPresentationReadinessPolicy.isReady(elapsedSinceFirstFrame: firstFrame.map { now - $0 },
+                displaySwitchSettled: displaySettled, isUltraHighDefinitionHDR: uhd) else { return false }
+        let interval = uhd ? max(30, captureInterval) : captureInterval
+        // Avoid rebuilding the viewer and timeline on every tick while no file is identified.
+        nextPlaybackStill = now + min(2, interval)
+        guard let visit = current(), visit.edition != nil || visit.localFile != nil,
+              !visit.window.hasHiddenScenes, visit.window.permitsCapture(at: time),
+              accept(visit, time: time), !savedPreviewCovers(time, visit: visit),
+              captureBudget.begin(now: now, interval: interval) else { return false }
+        nextPlaybackStill = now + interval
+        let token = showToken
+        let valid = { [weak self] in
+            guard let self else { return false }
+            return showToken == token && activeScrubTime == nil && self.visit == visit && enabled
+                && Self.allowsAetherPreviews && current() == visit
+        }
+        player.requestScrubImage(at: time, periodic: true, current: valid) { [weak self] frame in
+            guard valid() else { return }
+            self?.saveAether(frame, at: time, visit: visit, current: valid)
+        }
+        return true
+    }
+
+    private func saveAether(_ frame: ScrubImage, at time: Double, visit: SeekPreviewVisit,
+                            current: @escaping () -> Bool) {
+        guard let key = scopedFrameKey, let pixels = frame.cgImageForCrop,
+              (1...480).contains(pixels.width), (1...1024).contains(pixels.height) else { return }
+        Task { @MainActor [weak self] in
+            let data = await Task.detached(priority: .utility) { () -> Data? in
+                guard let data = pixels.jpegData(quality: 0.7),
+                      TrickplayFrameByteFloor.keepCapture(byteCount: data.count, image: { pixels })
+                else { return nil }
+                return data
+            }.value
+            guard let self, let data, current(), self.visit == visit, scopedFrameKey == key,
+                  enabled, viewer == visit.owner.viewer, Self.allowsAetherPreviews,
+                  captureBudget.admit(bytes: data.count, now: ProcessInfo.processInfo.systemUptime)
+            else { return }
+            // Local JPEG only. Never create a contribution or durable export receipt.
+            Self.localFrameCache.store(image: frame, data: data, for: "renderer:" + key, time: time)
         }
     }
 

@@ -20192,10 +20192,6 @@ struct TVPlayerView: View {
     }
 
     private func maybeCaptureLocalTrickplay(at time: Double) {
-        #if VORTX_AETHER_ENGINE
-        // Aether supplies cache-backed stills on demand only.
-        if coordinator.player is AetherEngineController { return }
-        #endif
         guard scrubThumbnails.enabled, !localTrickplayCaptureBreaker.isOpen else { return }
         guard assetSanityAttempt.isAccepted(owner: coordinator.player?.activeLoadToken) else { return }
         guard TrickplayCaptureCadencePolicy.shouldCapture(
@@ -20206,6 +20202,22 @@ struct TVPlayerView: View {
             isScrubbing: scrubbing,
             captureInFlight: localTrickplayCaptureInFlight
         ) else { return }
+        #if VORTX_AETHER_ENGINE
+        if let aether = coordinator.player as? AetherEngineController {
+            let now = ProcessInfo.processInfo.systemUptime
+            if scrubThumbnails.captureAether(at: time, player: aether, now: now,
+                firstFrame: firstFrameRenderedAt, displaySettled: HDRDisplayMode.isSwitchSettled,
+                current: { [weak aether] in
+                    guard let aether, coordinator.player === aether, !scrubbing, !buffering, !isPaused,
+                          !loadFailed, !switchingEpisode, !leftPlayback, !isTrailer, !isCurrentLiveStream,
+                          hasStartedPlaying, isSeekable else { return nil }
+                    return seekPreviewVisit
+                }) {
+                lastLocalTrickplayCapture = time
+            }
+            return
+        }
+        #endif
         // UHD HDR aggravator (diag-23): a local frame grab is serviced inline on mpv's VO thread inside
         // MetalLayer.nextDrawable (an MPS scale + cmd.commit). On a heavy UHD HDR frame that extends the
         // next drawable wait and can tip the output pipeline into a drop. Skip only the local/community

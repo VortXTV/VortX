@@ -36,9 +36,12 @@ const imageHelpers = common.slice(common.indexOf('extension ScrubImage {'), comm
 for (const host of ['app/Sources/PlayerScreen.swift', 'app/SourcesTV/TVPlayerView.swift']) {
   const text = fs.readFileSync(path.join(root, host), 'utf8');
   const start = text.indexOf('private func maybeCaptureLocalTrickplay(at time: Double)');
-  const stop = text.indexOf('TrickplayCaptureCadencePolicy.shouldCapture', start);
-  if (start < 0 || stop < start || !text.slice(start, stop).includes('if coordinator.player is AetherEngineController { return }'))
-    throw Error('Aether must bypass unsupported periodic captures in ' + host);
+  const gate = text.indexOf('TrickplayCaptureCadencePolicy.shouldCapture', start);
+  const branch = text.indexOf('scrubThumbnails.captureAether(at: time', gate);
+  const ordinary = text.indexOf('currentLocalTrickplayCaptureDecision()', start);
+  if (start < 0 || gate <= start || branch <= gate || ordinary <= branch ||
+      !text.slice(branch, ordinary).includes('return\n        }\n        #endif'))
+    throw Error('Aether must sample only after the cadence gate and bypass community capture in ' + host);
 }
 const cancel = section('    private func cancelPendingLocalRead()', '    func configure(localCacheKey: String?)');
 for (const required of [
@@ -66,8 +69,13 @@ enum VortXAetherFeatures { static let defaultScrubStills = true }
 @MainActor final class AetherEngineController {
     static var allowsScrubPreviews = true
     var request: ((NSImage) -> Void)?
-    func requestScrubImage(at seconds: Double, current: @escaping () -> Bool, completion: @escaping (NSImage) -> Void) {
-        if current() { request = completion }
+    var needsConservativePreviewCadence = true
+    var periodic = [Double]()
+    func requestScrubImage(at seconds: Double, periodic: Bool = false, current: @escaping () -> Bool, completion: @escaping (NSImage) -> Void) {
+        if current() {
+            if periodic { self.periodic.append(seconds) }
+            request = completion
+        }
     }
 }
 struct TrickplayCaptureSource: Equatable {
@@ -130,6 +138,7 @@ extension SeekPreviewOptions {
     var savedFrameToken: Int?
     var communityEpisode: Int? = 1
     var canReadSavedPreviews: Bool { false }
+    func savedPreviewCovers(_ time: Double, visit: SeekPreviewVisit) -> Bool { false }
     func displaySavedPreview(at time: Double) -> Bool { false }
     func displayNearbySavedPreview(at time: Double) -> Bool { false }
     var activeScrubTime: Double?

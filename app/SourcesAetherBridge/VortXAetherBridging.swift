@@ -111,6 +111,10 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     @objc optional func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
                                          completion: @escaping (VortXAetherBridgeImage) -> Void)
 
+    /// Background stills need explicit support for decoder release and pressure limits.
+    @objc optional func requestPlaybackStill(at seconds: Double, current: @escaping () -> Bool,
+                                           completion: @escaping (VortXAetherBridgeImage) -> Void)
+
     /// The view the engine presents into. Host it full screen; the engine swaps its layer per session.
     var view: VortXAetherBridgeView { get }
 

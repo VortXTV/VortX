@@ -77,6 +77,7 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         defaults.set(false, forKey: VortXAetherFeatures.scrubKey)
         try await open()
         check(!engine.lastOptions.foldsDolbyVisionFEL && !kit.scrubEnabled, "saved Off overrides both defaults")
+        _ = await kit.playbackStill(at: 30)
         check(!original.autoplay && original.httpHeaders == ["X-Test": "1"] && original.audioDelaySeconds == 0.35,
               "Aether enhancements preserve load arguments")
         defaults.set("DolbyVisionFelCurves", forKey: VortXAetherFeatures.pictureKey)
@@ -105,6 +106,8 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         try await open()
         check(engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL
               && engine.lastOptions.objectAudioRendering == .off, "full FEL is explicit and corrupt layouts fail closed")
+        _ = await kit.playbackStill(at: 60)
+        check(engine.scrubRequests == [21] && engine.stillReleases == 0, "dual-layer playback never leases a second decoder")
         try await open(live: true)
         _ = await kit.scrubImage(at: 22)
         check(!engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL
@@ -131,6 +134,21 @@ struct Sample: Sendable { let time: Double; let settled: Bool }
         check(!engine.lastOptions.preferDualLayerDolbyVision && !engine.lastOptions.foldsDolbyVisionFEL,
               "no picture components means no profile 7 processing")
         check(engine.lastOptions.objectAudioRendering == .off, "a build without spatial traits cannot enable them")
+        AetherEngine.builtFeatures = Set(all)
+        defaults.set(VortXAetherFeatures.curves, forKey: VortXAetherFeatures.pictureKey)
+        try await open()
+        engine.liveTelemetry = LiveTelemetry(drops: 0)
+        _ = await kit.playbackStill(at: 60)
+        check(engine.scrubRequests == [21, 60] && engine.stillReleases == 1, "a miss still closes the playback decoder")
+        engine.liveTelemetry = LiveTelemetry(drops: 1)
+        try await Task.sleep(for: .milliseconds(2200))
+        _ = await kit.playbackStill(at: 90)
+        check(engine.scrubRequests == [21, 60], "frame drops after a still pause background work")
+        try await open()
+        kit.suspendPlaybackStills()
+        _ = await kit.playbackStill(at: 120)
+        _ = await kit.scrubImage(at: 121)
+        check(engine.scrubRequests == [21, 60, 121], "memory pressure disables periodic work but preserves a drag")
     }
 
     static func exerciseAudioRoutes() async throws {

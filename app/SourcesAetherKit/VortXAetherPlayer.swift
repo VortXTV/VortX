@@ -256,6 +256,14 @@ public final class VortXAetherPlayer {
 
     private let preferences: UserDefaults
     private(set) var scrubEnabled = false
+    private var stillsSuspended = false
+    private var dualLayerRequested = false
+    private var stillCooldown: TimeInterval = 0
+    #if os(macOS)
+    private let memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+    #else
+    private var memoryPressure: AnyCancellable?
+    #endif
 
     public init(preferences: UserDefaults = .standard) throws {
         self.preferences = preferences
@@ -276,6 +284,13 @@ public final class VortXAetherPlayer {
         container.addSubview(playerView)
         container.addSubview(subtitleCanvas)
         view = container
+        #if os(macOS)
+        memoryPressure.setEventHandler { [weak self] in self?.suspendPlaybackStills() }
+        memoryPressure.activate()
+        #else
+        memoryPressure = NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)
+            .sink { [weak self] _ in self?.suspendPlaybackStills() }
+        #endif
         subtitleCanvas.nativeVideoRectProvider = { [weak self] in self?.nativeSubtitleVideoRect() }
         engine.bind(view: playerView)
         observe()
@@ -402,6 +417,8 @@ public final class VortXAetherPlayer {
                      audioDelaySeconds: Double = 0, preferredAudioLanguages: [String] = [],
                      cache: VortXAetherCacheHint? = nil, admission: (() -> Bool)? = nil) async throws {
         retireDualWatch()
+        stillsSuspended = false
+        stillCooldown = 0
         observationGeneration &+= 1
         #if os(iOS) || os(tvOS)
         retirePictureInPicture()
@@ -416,6 +433,7 @@ public final class VortXAetherPlayer {
         // Aether enables the curve fold by default in builds that include it.
         options.foldsDolbyVisionFEL = !live && features.hasCurves && mode == VortXAetherFeatures.curves
         options.preferDualLayerDolbyVision = !live && features.hasDualLayer && mode == VortXAetherFeatures.dual
+        dualLayerRequested = options.preferDualLayerDolbyVision
         if options.preferDualLayerDolbyVision, cache?.dolbyVision != false {
             Task(priority: .utility) { await AetherEngine.prewarmDualLayerDolbyVision() }
         }
@@ -489,6 +507,30 @@ public final class VortXAetherPlayer {
     func scrubImage(at seconds: Double) async -> CGImage? {
         guard scrubEnabled, seconds.isFinite, seconds >= 0, engine.supportsCacheBackedStills else { return nil }
         return await engine.vodScrubThumbnail(atSeconds: seconds, maxWidth: 480)
+    }
+
+    func suspendPlaybackStills() { stillsSuspended = true }
+
+    /// Unlike a drag, sampling the playhead must not keep a 4K still decoder warm.
+    func playbackStill(at seconds: Double) async -> CGImage? {
+        guard !dualLayerRequested, !stillsSuspended, !engine.isSeeking,
+              ProcessInfo.processInfo.systemUptime >= stillCooldown,
+              scrubEnabled, engine.supportsCacheBackedStills, seconds.isFinite, seconds >= 0 else { return nil }
+        let generation = observationGeneration
+        let before = engine.liveTelemetry?.droppedFrameCount
+        let image = await scrubImage(at: seconds)
+        guard generation == observationGeneration else { return nil }
+        await engine.releaseScrubPreviewDecoders()
+        guard generation == observationGeneration, !stillsSuspended else { return nil }
+        if let before {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, observationGeneration == generation,
+                      let after = engine.liveTelemetry?.droppedFrameCount, after > before else { return }
+                stillCooldown = ProcessInfo.processInfo.systemUptime + 120
+            }
+        }
+        return image
     }
 
     public func play() {
@@ -769,6 +811,7 @@ public final class VortXAetherPlayer {
     }
 
     private func reloadWithCurves() async throws -> Bool {
+        let generation = observationGeneration
         let result = try await engine.reloadAtCurrentPosition {
             $0.preferDualLayerDolbyVision = false
             $0.foldsDolbyVisionFEL = true
@@ -781,6 +824,7 @@ public final class VortXAetherPlayer {
                 }
             }
         }
+        if generation == observationGeneration && result.rebuilt { dualLayerRequested = false }
         return result.rebuilt
     }
 

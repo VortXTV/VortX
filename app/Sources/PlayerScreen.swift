@@ -6912,10 +6912,6 @@ struct PlayerScreen: View {
     }
 
     private func maybeCaptureLocalTrickplay(at time: Double) {
-        #if VORTX_AETHER_ENGINE
-        // Aether supplies cache-backed stills on demand only.
-        if coordinator.player is AetherEngineController { return }
-        #endif
         guard scrubThumbnails.enabled, !localTrickplayCaptureBreaker.isOpen else { return }
         // Player-AGNOSTIC capture: both engines emit MPVProperty.timePos (libmpv's coalesced tick and the
         // AVPlayer engine's periodic time observer), so this drives capture on Mac/iOS for libmpv AND AVPlayer.
@@ -6930,6 +6926,22 @@ struct PlayerScreen: View {
             isScrubbing: scrubbing,
             captureInFlight: localTrickplayCaptureInFlight
         ) else { return }
+        #if VORTX_AETHER_ENGINE
+        if let aether = coordinator.player as? AetherEngineController {
+            let now = ProcessInfo.processInfo.systemUptime
+            if scrubThumbnails.captureAether(at: time, player: aether, now: now,
+                firstFrame: firstFrameRenderedAt, displaySettled: HDRDisplayMode.isSwitchSettled,
+                current: { [weak aether] in
+                    guard let aether, coordinator.player === aether, !scrubbing, !buffering, !isPaused,
+                          !loadFailed, !switchingEpisode, !leftPlayback, !isTrailer, !isCurrentLiveStream,
+                          hasStartedPlaying, isSeekable else { return nil }
+                    return seekPreviewVisit
+                }) {
+                lastLocalTrickplayCapture = time
+            }
+            return
+        }
+        #endif
         // A denied UHD capture never advances the success clock. Limit those
         // synchronous media queries separately, always rechecking before a grab.
         let now = ProcessInfo.processInfo.systemUptime

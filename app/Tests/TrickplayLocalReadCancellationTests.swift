@@ -324,6 +324,69 @@ private enum TrickplayLocalReadCancellationTests {
         }
     }
 
+    static func testPlaybackStills(directory: URL) async {
+        let cache = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
+        let disk = TrickplayFrameDiskStore(directory: directory)
+        let player = AetherEngineController()
+        let visit = SeekPreviewVisit(window: .init(duration: 3600, pending: false, protected: []),
+            edition: .init(torrent: false, videoHash: "1234567890ABCDEF", videoSize: 499))
+        let host = PreviewHarness(cache: cache, key: "dv-episode")
+        host.observeNativeCaptureDuration(3600, source: visit.owner.source)
+        let clock = ProcessInfo.processInfo.systemUptime
+        func tick(_ offset: Double, settled: Bool = true) -> Bool {
+            host.captureAether(at: 1200 + offset, player: player, now: clock + offset, firstFrame: clock - 30,
+                               displaySettled: settled, current: { visit })
+        }
+        expect(!tick(-1) && !tick(0, settled: false), "UHD waits for playback and display settling")
+        expect(tick(0) && !tick(10) && !tick(29), "UHD samples no more than once every 30 seconds")
+        let key = "renderer:" + host.currentKey!
+        player.request?(frame(205).0)
+        for _ in 0..<200 where cache.exactMemoryImage(for: key, time: 1200) == nil {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        _ = await read(cache, key: "barrier", time: 10)
+        let receipt = disk.captureReceiptName(mediaKey: key, bucket: 600)
+        expect(disk.data(mediaKey: key, bucket: 600) != nil && host.image == nil &&
+               disk.data(mediaKey: host.currentKey!, bucket: 600) == nil && host.sessionFrames.isEmpty &&
+               !FileManager.default.fileExists(atPath: directory.appendingPathComponent(receipt).path),
+               "background pictures are renderer only, never shown or contributed at capture time")
+        expect(tick(30), "the next playhead sample is eligible")
+        let previous = player.request
+        host.requestPreview(at: 600, visit: visit, current: { visit }) {
+            host.show(time: 600)
+            host.showAetherFallback(at: 600, player: player, current: { true })
+        }
+        previous?(frame(42).0)
+        player.request?(frame(190).0)
+        expect(value(host.visibleImage(at: 600)) == 210 && !tick(60), "a scrub wins over an in-flight and a subsequent sample")
+        host.clear()
+        _ = await read(cache, key: "barrier", time: 10)
+        expect(disk.data(mediaKey: key, bucket: 615) == nil, "a superseded capture cannot write a file")
+        let restored = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
+        let next = PreviewHarness(cache: restored, key: "dv-episode")
+        var resumed = visit
+        resumed.owner.session = "resume-at-minute-40"
+        resumed.owner.source = .init(engine: 2)
+        next.observeNativeCaptureDuration(3600, source: resumed.owner.source)
+        next.requestPreview(at: 1200, visit: resumed, current: { resumed }) { next.show(time: 1200) }
+        await settles(next, to: 210)
+        expect(value(next.visibleImage(at: 1200)) == 210, "a new session can seek to minute 20 from disk")
+        next.clear()
+        AetherEngineController.allowsScrubPreviews = false
+        expect(!tick(61), "disabled Aether previews never start background work")
+        AetherEngineController.allowsScrubPreviews = true
+        host.enabled = false
+        expect(!tick(62), "disabled seek previews never start a capture")
+        host.enabled = true
+        var hidden = visit
+        hidden.window.hasHiddenScenes = true
+        expect(!host.captureAether(at: 1510, player: player, now: clock + 310, firstFrame: clock,
+            displaySettled: true, current: { hidden }), "no approximate captures on a hidden-scene timeline")
+        expect(player.periodic == [1200, 1230], "only eligible positions reached the background decoder")
+        player.needsConservativePreviewCadence = false
+        expect(tick(315) && !tick(320) && tick(325), "lower resolutions keep the viewer cadence")
+    }
+
     static func testAetherReuse(directory: URL) async {
         let disk = TrickplayFrameDiskStore(directory: directory)
         let cache = LocalTrickplayFrameCache(diskWorker: .init(directory: directory))
@@ -627,6 +690,7 @@ private enum TrickplayLocalReadCancellationTests {
         expect(!TrickplayPreviewReadGate.accepts(requestToken: 1, requestMediaKey: "a", currentToken: 3, currentMediaKey: "a"),
                "stale same-media read cannot publish after A→B→A")
         await testAetherReuse(directory: directory)
+        await testPlaybackStills(directory: directory)
         print("Trickplay actual-cache reuse/cancellation/retry: \(checks) passed")
     }
 }

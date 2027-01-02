@@ -135,6 +135,8 @@ public final class AetherPlayerView: NSView {}
     }
     public var supportsCacheBackedStills = true
     public private(set) var scrubRequests: [Double] = []
+    public private(set) var stillReleases = 0
+    public func releaseScrubPreviewDecoders() async { stillReleases += 1 }
     public func vodScrubThumbnail(atSeconds seconds: Double, maxWidth: Int) async -> CGImage? {
         scrubRequests.append(seconds)
         return nil

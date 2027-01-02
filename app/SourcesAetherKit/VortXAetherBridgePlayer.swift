@@ -20,6 +20,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private let player: VortXAetherPlayer
     private var loadTask: Task<Void, Never>?
     private var scrubTask: Task<Void, Never>?
+    private var scrubRevision: UInt64 = 0
     private var subtitleTask: Task<Void, Never>?
     private var subtitleGeneration: UInt64 = 0
     private var loadGeneration = 0
@@ -48,15 +49,31 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
 
     public func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
                                   completion: @escaping (VortXAetherBridgeImage) -> Void) {
-        scrubTask?.cancel()
+        requestStill(at: seconds, periodic: false, current: current, completion: completion)
+    }
+
+    public func requestPlaybackStill(at seconds: Double, current: @escaping () -> Bool,
+                                     completion: @escaping (VortXAetherBridgeImage) -> Void) {
+        guard scrubTask == nil else { return }
+        requestStill(at: seconds, periodic: true, current: current, completion: completion)
+    }
+
+    private func requestStill(at seconds: Double, periodic: Bool, current: @escaping () -> Bool,
+                              completion: @escaping (VortXAetherBridgeImage) -> Void) {
+        let previous = scrubTask
+        previous?.cancel()
         guard player.scrubEnabled, acceptsCallbacks, current() else { return }
+        scrubRevision &+= 1
+        let revision = scrubRevision
         let generation = loadGeneration
         scrubTask = Task { @MainActor [weak self] in
-            // Coalesce rapid scrubbing and let the existing thumbnail cache answer first.
+            // Finish the previous decoder release before letting the next scrub open one.
+            await previous?.value
+            defer { if self?.scrubRevision == revision { self?.scrubTask = nil } }
             do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-            guard let self, generation == loadGeneration, acceptsCallbacks, current(),
-                  let image = await player.scrubImage(at: seconds), !Task.isCancelled,
-                  generation == loadGeneration, acceptsCallbacks, current() else { return }
+            guard let self, !Task.isCancelled, generation == loadGeneration, acceptsCallbacks, current() else { return }
+            let still = periodic ? await player.playbackStill(at: seconds) : await player.scrubImage(at: seconds)
+            guard let image = still, !Task.isCancelled, generation == loadGeneration, acceptsCallbacks, current() else { return }
             #if os(macOS)
             completion(NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
             #else
@@ -220,6 +237,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     /// Retires the physical session synchronously, including one whose load already
     /// completed. No callback may cross the gap before a replacement load enters.
     public func cancelLoad() {
+        scrubRevision &+= 1
         scrubTask?.cancel()
         scrubTask = nil
         nextLoadAdmission = nil

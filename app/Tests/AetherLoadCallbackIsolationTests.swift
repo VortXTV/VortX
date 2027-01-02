@@ -66,6 +66,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     static var builtFeatures: [String] { ["DolbyVisionStillReshaping"] }
     var scrubEnabled = false
     func scrubImage(at seconds: Double) async -> CGImage? { nil }
+    func playbackStill(at seconds: Double) async -> CGImage? { nil }
     init() throws { Self.latest = self }
     let view = NSView()
     var onState: ((VortXAetherState) -> Void)?

@@ -1395,8 +1395,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
     var hardwareDecoding: Bool { true }
     func setAudioOutputMode(_ mode: AudioOutputMode) {}
 
-    /// Local, user-initiated requests stay separate from the periodic community capture path.
-    func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
+    var needsConservativePreviewCadence: Bool {
+        guard let player, player.videoWidth > 0, player.videoHeight > 0 else { return true }
+        return player.videoWidth >= 3_840 || player.videoHeight >= 2_160
+    }
+
+    /// Both paths are local only. An older kit may service a drag, never a periodic capture.
+    func requestScrubImage(at seconds: Double, periodic: Bool = false, current: @escaping () -> Bool,
                            completion: @escaping (VortXAetherBridgeImage) -> Void) {
         let generation = mount
         let valid = { [weak self] in
@@ -1404,9 +1409,14 @@ final class AetherEngineController: NSObject, PlayerEngine {
             return hasFirstFrame && ownsMount(generation) && current()
         }
         guard seconds.isFinite, seconds >= 0, valid() else { return }
-        player?.requestScrubImage?(at: seconds, current: valid) { image in
+        let deliver: (VortXAetherBridgeImage) -> Void = { image in
             guard valid() else { return }
             completion(image)
+        }
+        if periodic {
+            player?.requestPlaybackStill?(at: seconds, current: valid, completion: deliver)
+        } else {
+            player?.requestScrubImage?(at: seconds, current: valid, completion: deliver)
         }
     }
 
