@@ -142,7 +142,10 @@ struct SyncMainActorBudget {
         heartbeat.sample()
         ticker.cancel()
         let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
-        precondition(heartbeat.samples > 2 && heartbeat.maxGap < elapsed / 3, "large website edits blocked the main actor")
+        guard heartbeat.samples > 2 && heartbeat.maxGap < elapsed / 3 else {
+            timingFailure("website edits samples=\(heartbeat.samples) (need > 2) elapsedMs=\(elapsed) "
+                          + "maxGapMs=\(heartbeat.maxGap) (need < \(elapsed / 3))")
+        }
         precondition(edits.profiles.count == 2 && edits.profiles == expected && edits.addons == expectedAddons)
         for invalid in [#"{"profileEditEvents":{"schemaVersion":-1,"events":[]}}"#,
                         #"{"webAddonEdits":{"schemaVersion":1,"events":[{"eventId":"a"},{"eventId":"a"}]}}"#,
@@ -203,7 +206,11 @@ struct SyncMainActorBudget {
             try await worker.encode(capture, material: nil, authenticatedSourceArchive: nil)
         }
         heartbeat.sample()
-        precondition(heartbeat.samples > 2, "main actor did not run during archive preparation")
+        guard heartbeat.samples > 2 else {
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - encoded) / 1e6
+            timingFailure("archive preparation samples=\(heartbeat.samples) (need > 2) "
+                          + "elapsedMs=\(elapsed) maxGapMs=\(heartbeat.maxGap)")
+        }
         let decoded = try JSONDecoder().decode(VortxJSON.self, from: capture.document)
         precondition(document == decoded && document["nativeSync"] == expectedDocument["nativeSync"])
         try compareArchiveFields(capture.document, expected.document)
@@ -265,8 +272,8 @@ struct SyncMainActorBudget {
             heartbeat.reset()
         }
         guard heartbeat.samples > runs else {
-            FileHandle.standardError.write(Data("Watchlist validation blocked the main actor for every iteration.\n".utf8))
-            exit(1)
+            timingFailure("watchlists samples=\(heartbeat.samples) (need > \(runs)) "
+                          + "medianMs=\(elapsed.sorted()[runs / 2]) maxGapMs=\(heartbeat.maxGap)")
         }
         print(String(format: "  watchlist validation median %.1f ms, main actor samples %d, longest interval %.1f ms",
                      elapsed.sorted()[runs / 2], heartbeat.samples, heartbeat.maxGap))
@@ -363,7 +370,10 @@ struct SyncMainActorBudget {
             // Exclude the reference comparisons from the UI probe.
             heartbeat.reset()
         }
-        precondition(heartbeat.samples > runs, "the main actor must be available throughout a large pull")
+        guard heartbeat.samples > runs else {
+            timingFailure("background read samples=\(heartbeat.samples) (need > \(runs)) "
+                          + "medianMs=\(elapsed.sorted()[runs / 2]) maxGapMs=\(heartbeat.maxGap)")
+        }
         print(String(format: "  background read median %.1f ms, main actor samples %d, longest interval %.1f ms",
                      elapsed.sorted()[runs / 2], heartbeat.samples, heartbeat.maxGap))
         for json in [#"{"nativeOwnerHistorySources":{}}"#, #"{"nativeSync":{"schemaVersion":6}}"#,
@@ -382,6 +392,12 @@ struct SyncMainActorBudget {
         } catch OwnerHistoryExactJSON.Failure.malformed {}
         let invalid = try await reader.read(Data("{}".utf8)) { _ in throw OwnerHistoryExactJSON.Failure.missing }
         guard case .rejected = invalid else { preconditionFailure("strict rejection") }
+    }
+
+    // Optimized preconditions can trap without a message in CI.
+    private static func timingFailure(_ message: String, line: UInt = #line) -> Never {
+        FileHandle.standardError.write(Data("FAIL SyncMainActorBudgetTests.swift:\(line) \(message)\n".utf8))
+        exit(1)
     }
 
     @MainActor private final class Heartbeat {
