@@ -2197,6 +2197,26 @@ function alternateRoute(row: Stream, member: EpisodeMember) {
   return match && match[1] + (match[2] ?? "");
 }
 
+// Which add-on inside an installation resolves this link.
+const upstream = (m: EpisodeMember) => m.returned === "comet" ? "comet" :
+  /^\/(resolve|streaming_provider|stremio\/(?:torz|store)|v0\/store\/link)\//i.exec(m.path)?.[1].toLowerCase();
+
+// Torrentio and Torz can expose the same file through different links.
+function selectedSlot(m: EpisodeMember) {
+  if (!m.resolver && !m.path.startsWith("/stremio/torz/")) return;
+  const file = /\/([a-f0-9]{40})\/(?:(?:null|\d+)\/)?(\d+)\/[^/]+$/i.exec(m.path);
+  return file && file[1].toLowerCase() + "/" + Number(file[2]);
+}
+
+function checkedUpstream(m: EpisodeMember) {
+  if (m.returned === "comet" || m.resolver?.scope) return true;
+  if (!m.linked || !m.service) return false;
+  const directory = m.path.slice(0, -m.file.length);
+  const torz = /^\/stremio\/torz\/[\w.=-]+\/_\/strem\/tt\d+:\d+:\d+\/(rd|tb|ad|pm|dl)\/[a-f0-9]{40}\/\d+\/$/i.exec(directory);
+  const fusion = /^\/streaming_provider\/[\w.=-]+\/playback\/([\w-]+)\/[a-f0-9]{40}\/\d+\/\d+\/$/i.exec(directory);
+  return torz?.[1].toLowerCase() === m.service || (!!fusion && resolverServices.get(fusion[1].toLowerCase()) === m.service);
+}
+
 // A measured installation may change its media host. Keep resolver
 // accounts and services bound, and never move a forwarding endpoint.
 function sameDownloadRoute(first: Stream, a: EpisodeMember, row: Stream, b: EpisodeMember) {
@@ -2220,20 +2240,22 @@ function sameServiceRoute(row: Stream, a: EpisodeMember, b: EpisodeMember, grade
   if (a.resolver || b.resolver) {
     // An unchanged service may lose its badge. A provider switch needs
     // positive availability on the target, never just a Web link.
-    if (!a.resolver?.scope || !b.resolver || a.resolver.scope !== b.resolver.scope ||
+    if (!a.resolver?.scope || !b.resolver?.scope ||
         (a.resolver.selector && a.resolver.selector === b.resolver.selector)) return false;
+    // Each service has its own key in the link. Only the same service keeps it.
+    if (a.resolver.provider === b.resolver.provider && a.resolver.scope !== b.resolver.scope) return false;
     const changed = a.resolver.provider !== b.resolver.provider || (a.service && b.service && a.service !== b.service);
     if (changed && (b.tier !== "cached" || !cachedForService(row, b.resolver.provider))) return false;
   } else if (!a.delivery && !a.returned && (actionPath.test(a.path) || actionPath.test(b.path))) return false;
   return !!a.team && a.team === b.team && a.namedFile && b.namedFile && a.named?.seasonal && b.named?.seasonal &&
-    a.named.series === b.named.series && !!a.label && a.label === b.label && !!grade && nextGrade >= grade &&
+    a.named.series === b.named.series && !!a.label && a.label === b.label && nextGrade >= grade &&
     a.origin === b.origin && a.publicHost && b.publicHost && a.delivery === b.delivery && a.returned === b.returned &&
     !a.playlist && !b.playlist && !a.endpoint && !b.endpoint && !a.headers && !b.headers && !a.proxy && !b.proxy &&
     !a.download && !b.download && !a.marked && !b.marked;
 }
 
 function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade: number, nextGrade: number,
-  verifiedRoute = false, sameStore = false) {
+  verifiedRoute = false, sameStore = false, handoff = false) {
   if (a.codedStore !== b.codedStore || a.proxy !== b.proxy || a.endpoint !== b.endpoint || a.headers !== b.headers ||
       (a.origin !== b.origin && !!a.headers) ||
       (b.processing && b.processing !== a.processing)) return false;
@@ -2249,6 +2271,18 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
   if ((a.rendition || b.rendition) && (!fixed || !a.team || a.team !== b.team || !grade || grade !== nextGrade ||
       a.service !== b.service || a.tier !== b.tier || a.origin !== b.origin)) return false;
   const sameRoute = a.delivery === b.delivery && a.playlist === b.playlist && a.returned === b.returned;
+  const selected = selectedSlot(a);
+  if (selected && a.named?.episode.id !== b.named?.episode.id && selected === selectedSlot(b)) return false;
+  if (upstream(a) && upstream(b) && upstream(a) !== upstream(b)) {
+    // Do not fall through to sameRoute when both deliveries are absent.
+    return handoff && fixed && checkedUpstream(a) && checkedUpstream(b) && a.publicHost && b.publicHost &&
+      a.namedFile && b.namedFile && !!a.service && a.service === b.service && a.tier === "cached" && b.tier === "cached" &&
+      !a.mislabelled && !b.mislabelled && !!a.team && a.team === b.team && !!a.label && a.label === b.label && grade === nextGrade &&
+      !!a.named && !!b.named && a.named.explicit === b.named.explicit && a.named.series === b.named.series &&
+      !a.proxy && !a.endpoint && !a.headers && !a.playlist && !b.playlist && !a.download && !b.download && !a.marked && !b.marked;
+  }
+  if (a.resolver?.scope && b.resolver && a.resolver.scope !== b.resolver.scope &&
+      (a.resolver.provider === b.resolver.provider || !handoff)) return false;
   if (a.mislabelled || b.mislabelled ||
       (a.resolver && b.resolver && a.resolver.provider !== b.resolver.provider)) return verifiedRoute;
   if (a.service !== b.service || a.tier !== b.tier) {
@@ -2363,6 +2397,11 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // A season label or a pack title alone cannot identify the next file.
     if (use === "advance" && counted && sameRelease && checked === next && !chapterClaims(candidate.file).match) return;
     const moved = candidate.origin !== current.origin;
+    const handoff = (!!upstream(current) && !!upstream(candidate) && upstream(current) !== upstream(candidate)) ||
+      (!!current.resolver?.scope && !!candidate.resolver?.scope && current.resolver.scope !== candidate.resolver.scope &&
+        current.resolver.provider !== candidate.resolver.provider);
+    if (handoff && (!measured || use !== "advance" || !proven || !sameRelease ||
+        !(verifiedSource ??= uniqueReply(groups, minimum)(stream)))) return;
     // A different team within one pack is a last resort. The complete
     // series must prove both dash numbers, or the new file must state
     // the requested local season and episode. Never infer this from a hash.
@@ -2397,8 +2436,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // both plain files explicitly name the season and episode. sameDelivery checks the paths.
     if (moved && current.service && candidate.service && current.service !== candidate.service &&
         ![current, candidate].every(m => m.named?.explicit && m.named.seasonal && !m.delivery && !m.resolver && !m.returned)) return;
-    if (moved && !sameStore && [current,candidate].every(m => m.resolver || m.returned === "comet" ||
-        m.path.startsWith("/streaming_provider/") || m.path.startsWith("/stremio/torz/"))) return;
+    if (moved && !sameStore && upstream(current) && upstream(current) === upstream(candidate)) return;
     if (checked !== next && (!candidate.publicHost ||
         (!sameStore && (moved || candidate.delivery !== current.delivery)) ||
         candidate.tier !== current.tier || candidate.service !== current.service ||
@@ -2455,7 +2493,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
           sameMedia(row) || supplemental(row, candidate.file, next) ||
           !(verifiedSource ??= uniqueReply(groups, minimum)(stream))) return;
     } else if (!sameDelivery(current, candidate, sameRelease, grade, nextGrade, verifiedRoute,
-        sameStore && (current.team === candidate.team || dashReserve))) return;
+        sameStore && (current.team === candidate.team || dashReserve), handoff)) return;
     if (labelledOnly) {
       // The ordinary labelled rule stays strict for retry and recovery. A
       // measured, named title can also account for its own picture label.
@@ -2554,7 +2592,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +
       Number((candidate.service || candidate.resolver?.provider) === service) * (sameTeam && service ? 16 : 2) + Number(candidate.tier === current.tier) -
       Number(candidate.unusual) * 16 - (yearOnly ? 20 : short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);
-    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named && checked === next, transfer: transfer || lastProxy || checked !== next || !!(moved && sameStore) || dashReserve,
+    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named && checked === next, transfer: transfer || handoff || lastProxy || checked !== next || !!(moved && sameStore) || dashReserve,
       alternate: alternate || dashReserve, sameTeam: current.team && candidate.team ? sameTeam : undefined, audio };
   } };
 }
