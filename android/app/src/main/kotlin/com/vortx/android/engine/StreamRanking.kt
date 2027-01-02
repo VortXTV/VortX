@@ -391,11 +391,12 @@ object StreamRanking {
         val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}""" +
             """(?=(?:-(?:postbot|xpost|obfuscated))?(?: *\[(?:tgx|rartv|rarbg|eztv(?:\.re)?|ettv|publichd|no-rar)])?""" +
             """(?:\.(?:mkv|mp4|m4v|webm|mov))?$)""")?.substringAfterLast('-')
-        return listOfNotNull(prefix, suffix).filterNot { value ->
-            re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
-                langTokens.values.any { value in it }
-        }.distinct().sorted().joinToString("|").ifEmpty { null }
+        return listOfNotNull(prefix, suffix).filterNot(::nonTeamTag).distinct().sorted().joinToString("|").ifEmpty { null }
     }
+
+    internal fun nonTeamTag(value: String) =
+        re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
+            langTokens.values.any { value in it }
 
     /// Prefer the next episode from the same release family as what is playing: same resolution and flavor
     /// usually means the same release group, which the provider often already has hot. Mirrors Apple

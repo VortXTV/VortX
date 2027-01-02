@@ -224,6 +224,7 @@ class ContinueWatchingLabelTest {
             verify(format + tail, ep(6, 31), old, named = false)
         }
         verify("[TeamOne]_Example_Chronicles_143_[1080p].mkv")
+        verify("Example Chronicles - 143 [1080p]-TeamOne.mkv")
         verify("143.mkv")
         verify("Example.Chronicles.112.1080p.hdtv-team.mkv", ep(1, 12), ep(2, 1), compact = true)
     }
