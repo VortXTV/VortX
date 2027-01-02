@@ -228,6 +228,58 @@ class ContinueWatchingLabelTest {
         verify("Example.Chronicles.112.1080p.hdtv-team.mkv", ep(1, 12), ep(2, 1), compact = true)
     }
 
+    @Test fun aSavedPackProofNamesOneFileAndAllowsOnlyItsDistinctNeighbour() {
+        val from = Episode("tt0001:7:1", "Episode 1", 7, 1)
+        val to = Episode("tt0001:7:2", "Episode 2", 7, 2)
+        val detail = show("Harbour").copy(videos = listOf(from, to))
+        val hash = "a".repeat(40)
+        for (pack in listOf(true, false)) {
+            fun member(n: Int): StreamSource {
+                val name = "[SubsPlease] Harbour - $n (1080p) [ABCD12" + (n % 90) + "].mkv"
+                val base = if (pack) "https://torrentio.strem.fun/resolve/realdebrid/KEY/$hash/null/$n/"
+                    else "https://$n-4.download.real-debrid.com/d/ABCDEFGH$n/"
+                return row(name).copy(title = "[RD+] 1080p", nativePlaybackToken = name, videoSize = 1_500_000_000,
+                    videoHash = "10abcdef00000$n", url = base + link(name).substringAfterLast('/'),
+                    bingeGroup = if (pack) "torrentio|$hash" else "x|1080p|web")
+            }
+            val old = member(143)
+            val right = member(144)
+            val wrong = member(145)
+            val watch = Playable(old.url!!, detail.name, watchPartyVideoId = from.id,
+                mediaRef = MediaRef(true, detail.id, season = 7, episode = 1, title = detail.name))
+            store().saveReady(detail.id, detail.type, watch, old, null, null, "mounted", listOf(group(old)))
+            LastStreamStore.resetOwnerForTest()
+            LastStreamStore.activateAccount("viewer")
+            val saved = requireNotNull(store().load(detail.id, detail.type))
+            assertNull(saved.source.filename)
+            assertTrue(saved.url.isEmpty())
+            val resume = requireNotNull(resumeLabels(detail, from, saved, old, listOf(group(old)), profile)) { "pack=$pack" }
+            assertTrue(ContinueWatchingStart(from, 123, resume).acceptsPlayback(watch, detail.id, profile, null))
+            assertFalse(saved.samePresentedMember(right))
+            if (!pack) {
+                val prior = saved.copy(countMember = null, countVideo = null)
+                val legacy = prior.copy(nextCount = requireNotNull(prior.countKey(old)))
+                assertTrue(legacy.samePresentedMember(old))
+                assertFalse(legacy.followsCount(right, to))
+            }
+            fun choose(row: StreamSource, owner: String = profile): Boolean {
+                val groups = listOf(group(row))
+                val check = upNextLabels(detail, to, saved, groups, owner)
+                return continueWatchingSources(null, row, listOf(row), null, to, episodeCheck = check).isNotEmpty() &&
+                    ContinueWatchingStart(to, 0, check.forSource(row))
+                        .acceptsPlayback(Playable(row.url!!, detail.name), detail.id, owner, null)
+            }
+            assertTrue("pack=$pack", choose(right))
+            assertFalse(choose(wrong))
+            assertFalse(choose(right, "other"))
+            assertFalse(choose(right.copy(videoHash = old.videoHash)))
+            assertFalse(choose(right.copy(url = wrong.url)))
+            val sameFile = if (pack) right.url!!.replace("/144/", "/143/")
+                else right.url!!.replace("ABCDEFGH144", "ABCDEFGH143")
+            assertFalse(choose(right.copy(url = sameFile)))
+        }
+    }
+
     @Test fun aPlainNumberedFileMaySupplyTheRegionOfItsOwnSeasonPack() {
         val detail = show("The Office", "2005-2013")
         for (news in listOf(false, true)) for (family in listOf("addon|1080p|web", null)) {

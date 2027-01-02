@@ -544,10 +544,10 @@ internal class WatchedRelease private constructor(
                 playedContext?.owner == video.playbackContext?.owner && playedContext?.nativeSessionRevision == owner.revision &&
                 automaticSuccessor(detail.videos, target) == next &&
                 source.sourceInstallation === row.sourceInstallation && source.addon == row.addon &&
-                !source.bingeGroup.isNullOrBlank() && source.bingeGroup == row.bingeGroup && source.fixedGroup() &&
+                !source.bingeGroup.isNullOrBlank() && source.bingeGroup == row.bingeGroup && source.countedGroup() &&
                 row.requestHeaders.isEmpty() && !row.isTorrent && !row.isUsenet && file.follows(before, origin, next) &&
                 link.pathSegments.last() == row.filename && link.query == null &&
-                playedUrl.toHttpUrlOrNull()?.let { it.sameFolder(link) && it.encodedPath != link.encodedPath } == true &&
+                playedUrl.toHttpUrlOrNull()?.let { sameCountedDelivery(row, it, link) && it.encodedPath != link.encodedPath } == true &&
                 link.episodeLinkAgrees(file.coordinate.season, file.coordinate.episode)
         }
         if (requiresHeldTorrent && (!row.isTorrent || video.isTorrent)) return false
@@ -1064,6 +1064,15 @@ internal class WatchedRelease private constructor(
         else -> false
     }
 
+    private fun sameCountedDelivery(row: StreamSource, prior: HttpUrl, link: HttpUrl): Boolean {
+        if (row === source) return true
+        val before = countRoute(source)
+        val next = countRoute(row)
+        if (before == null && next == null) return prior.sameFolder(link)
+        return before != null && next != null && before.host == next.host && before.folder == next.folder &&
+            before.member != next.member && source.bingeGroup == row.bingeGroup && samePickedTeam(source, row)
+    }
+
     // Learn the provider's count from this viewer's mounted file, never from
     // a history row. Keep the catalogue identity for progress and the player.
     private fun countedSuccessor(before: FileCount, group: StreamGroup, visible: List<StreamGroup>, detail: MetaDetail,
@@ -1088,9 +1097,9 @@ internal class WatchedRelease private constructor(
         fun valid(row: StreamSource, file: FileCount, episode: Episode, link: HttpUrl, voice: String): Boolean {
             val name = row.filename ?: return false
             val tags = name.releaseTags().retaining(StreamRanking.episodeFile(row))
-            if (row.isTorrent || row.isUsenet || row.bingeGroup.isNullOrBlank() || !row.fixedGroup() || row.requestHeaders.isNotEmpty() ||
+            if (row.isTorrent || row.isUsenet || row.bingeGroup.isNullOrBlank() || !row.countedGroup() || row.requestHeaders.isNotEmpty() ||
                 row.member() != name || !link.ordinaryDelivery() || link.port != 443 ||
-                link.host != watched.host || !link.sameFolder(watched) || link.query != null ||
+                !sameCountedDelivery(row, watched, link) || link.query != null ||
                 link.pathSegments.last().let { it != name && !opaqueId.matches(it) } ||
                 !row.consistentService(service) || row.deliveryService(true) != service ||
                 name.junkMember() || supplement(row, episode.title) || row.isEpisodeSupplement(show, show, episode.title) ||
@@ -1180,7 +1189,7 @@ internal class WatchedRelease private constructor(
         if (wrapped && !stableDirectGroup) return emptyList()
         val origin = if (picked == null) detail.automaticEpisode(target) else mountedEpisode(detail)
         if (origin == null) return emptyList()
-        val countedOrigin = if (stableDirectGroup && open != null && source.fixedGroup() &&
+        val countedOrigin = if (stableDirectGroup && open != null && source.countedGroup() &&
             !source.bingeGroup.isNullOrBlank()) source.filename?.fileCount(detail.name) else null
         val mounted = if (mountedAudio != wantedAudio) source.fileAudioEvidence(wantedAudio, origin.title) else source
         if (provider) {
@@ -2581,7 +2590,7 @@ internal class WatchedRelease private constructor(
                 row.vortxProvider != null || row.communityJsTransport || row.sourceInstallation == null ||
                 row.nativePlaybackToken.isNullOrBlank() || row.requestHeaders.isNotEmpty() || row.infoHash != null ||
                 row.fileIdx != null || row.fileMustInclude != null || row.externalUrl != null || row.ytId != null ||
-                row.bingeGroup.isNullOrBlank() || !row.fixedGroup() || row.member() != name || link.query != null ||
+                row.bingeGroup.isNullOrBlank() || !row.countedGroup() || row.member() != name || link.query != null ||
                 link.pathSegments.last().let { it != name && !opaqueId.matches(it) } ||
                 !link.episodeLinkAgrees(count.coordinate.season, count.coordinate.episode) ||
                 name.junkMember() || supplement(row, "") || name.clipMember(null, "", count.title) ||
@@ -3304,8 +3313,8 @@ internal class WatchedRelease private constructor(
             val host: String, val service: String, val file: StreamRanking.EpisodeFile, val height: Int,
         )
 
-        private fun StreamSource.bracketPack(): BracketPack? {
-            val name = filename?.takeIf { it.startsWith('[') && it.isVideoMember() } ?: return null
+        private fun StreamSource.bracketPack(counted: Boolean = false): BracketPack? {
+            val name = filename?.takeIf { (counted || it.startsWith('[')) && it.isVideoMember() } ?: return null
             val group = bingeGroup?.takeIf(perFile::matches) ?: return null
             val hash = group.substringAfterLast('|')
             val link = url?.toHttpUrlOrNull() ?: return null
@@ -3317,7 +3326,7 @@ internal class WatchedRelease private constructor(
                 parts[2].equals("undefined", true) ||
                 parts[3] != hash || parts[4] != "null" || infoHash != null && !infoHash.equals(hash, true) ||
                 parts[5].any { it !in '0'..'9' } || link.pathSegments[6] != name || name != member() ||
-                name.withoutMemberCredit() == null || episodeMarker.findAll(name.numberedLabel()).singleOrNull() == null)
+                name.withoutMemberCredit() == null || !counted && episodeMarker.findAll(name.numberedLabel()).singleOrNull() == null)
                 return null
             val index = parts[5].toIntOrNull() ?: return null
             if (fileIdx != null && fileIdx != index || !StreamRanking.hasCachedBadge(this)) return null
@@ -3329,6 +3338,30 @@ internal class WatchedRelease private constructor(
             if (file.team == null) return null
             return BracketPack(link.host, parts[1], file, height)
         }
+
+        // A resolver's index and the service's download ID identify a file.
+        // The torrent hash names a pack and a CDN hostname can rotate per file.
+        internal class CountRoute(val host: String, val folder: String, val member: String)
+        private val rdServer = Regex("""[a-z0-9-]+\.download\.real-debrid\.com""")
+        private val rdMember = Regex("""[A-Za-z0-9_-]{8,128}""")
+        internal fun countRoute(row: StreamSource): CountRoute? {
+            val link = episodeDelivery(row.url ?: return null) ?: return null
+            val name = row.filename ?: return null
+            if (link.query != null || row.isTorrent || row.isUsenet || row.requestHeaders.isNotEmpty() ||
+                row.infoHash != null || row.fileIdx != null || link.pathSegments.last() != name ||
+                !StreamRanking.hasCachedBadge(row) || StreamRanking.reportsCacheMiss(row)) return null
+            val path = link.encodedPathSegments
+            if (!row.fixedGroup()) {
+                if (link.host != "torrentio.strem.fun" || row.bracketPack(counted = true) == null) return null
+                return CountRoute(link.host, path.take(5).joinToString("/"), path[5].toInt().toString())
+            }
+            if (!rdServer.matches(link.host) || path.size != 3 || path[0] != "d" || !rdMember.matches(path[1]) ||
+                aliasService(row) != StreamRanking.ServiceProvider.REAL_DEBRID.name ||
+                StreamRanking.episodeFile(row).team == null) return null
+            return CountRoute("download.real-debrid.com", "d", path[1])
+        }
+
+        private fun StreamSource.countedGroup() = fixedGroup() || countRoute(this) != null
 
         private fun StreamSource.sharedPackMember(wanted: String, caption: String?) =
             requestHeaders.isEmpty() && provesEdition(wanted, caption, requirePack = true)
@@ -3954,7 +3987,7 @@ internal class WatchedRelease private constructor(
                     !(stableGroup() && url.toHttpUrlOrNull()?.let { it.homeAddress() || it.plainFile(this) } == true) ||
                 !SourceWarmer.canStageLocally(this) ||
                 advertisesPeers() || !StreamRanking.isCachedSource(this)) return false
-            if (stableGroup()) return plainHeaders() && provesEdition(wanted, caption, counted = counted)
+            if (stableGroup() || counted && countRoute(this) != null) return plainHeaders() && provesEdition(wanted, caption, counted = counted)
             if (!wrappedPerFile()) return true
             // An aggregator can preserve the provider's per-file group. Bind its
             // named release to the exact HTTPS delivery, without carrying headers.
@@ -5063,7 +5096,10 @@ internal class WatchedRelease private constructor(
             // A closed language list cannot attest to a different sole track.
             // A deliberate alternate main still keeps its original intent.
             if (!continued && group != null && group.codes.size > 1 && !group.permits(observed)) return null
-            val shared = source.stableGroup() || source.sharedPackMember(observed, playable.episodeTitle)
+            val countedPack = !advancingTo.isNullOrBlank() && target != advancingTo && origin?.isSeriesEpisode == true &&
+                !source.fixedGroup() && countRoute(source) != null && source.filename?.fileCount(origin.title) != null
+            val shared = source.stableGroup() || source.sharedPackMember(observed, playable.episodeTitle) ||
+                countedPack && source.provesEdition(observed, playable.episodeTitle, counted = true)
             // A MULTi release may list only one of the available tracks. It cannot prove
             // what was heard or contradict the viewer's explicit choice on the next file.
             val declared = StreamRanking.continuityLanguage(source)?.takeUnless {
@@ -5072,7 +5108,7 @@ internal class WatchedRelease private constructor(
             }
             val wanted = if (shared) audio ?: declared ?: source.memberLanguage() ?: source.groupLanguage() ?: "en" else "en"
             val mounted = if ((continued || listed || named) && shared) observed else wanted
-            val counted = !advancingTo.isNullOrBlank() && target != advancingTo && origin?.isSeriesEpisode == true &&
+            val counted = countedPack || !advancingTo.isNullOrBlank() && target != advancingTo && origin?.isSeriesEpisode == true &&
                 !named && source.fixedGroup() && !source.bingeGroup.isNullOrBlank() &&
                 source.filename?.fileCount(origin.title) != null
             val direct = source.url == playable.url && playable.privateSession == null && playable.mountIdentity != null &&

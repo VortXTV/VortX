@@ -3381,6 +3381,42 @@ class ColdEpisodeAdvanceTest {
             assertEquals(rival, choose(origin, nextFile.copy(videoSize = 1_000_000L), rival))
         }
 
+        val hash = "a".repeat(40)
+        for (pack in listOf(true, false)) {
+            fun member(n: Int): StreamSource {
+                val name = "[SubsPlease] Naruto Shippuden - $n (1080p) [ABCD12" + (n % 90) + "].mkv"
+                val base = if (pack) "https://torrentio.strem.fun/resolve/realdebrid/KEY/$hash/null/$n/"
+                    else "https://$n-4.download.real-debrid.com/d/ABCDEFGH$n/"
+                return row(name).copy(title = "[RD+] 1080p", videoHash = "10abcdef00000$n",
+                    url = base + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20"),
+                    bingeGroup = if (pack) "torrentio|$hash" else "x|1080p|web")
+            }
+            val origin = member(143)
+            val right = member(144)
+            val wrong = member(145)
+            for (mode in listOf("next", "panel", "auto")) {
+                assertEquals("pack=$pack $mode", right, choose(origin, wrong, right, origin, mode = mode))
+                assertNull(choose(origin, wrong, mode = mode))
+            }
+            val address = right.url!!
+            assertNull(choose(origin, right.copy(videoHash = origin.videoHash)))
+            assertNull(choose(origin, right.copy(url = wrong.url)))
+            assertNull(choose(origin, right.copy(url = address + "?episode=145")))
+            assertNull(choose(origin, right.copy(url = address.replace("https://", "https://viewer@"))))
+            assertNull(choose(origin, right.copy(requestHeaders = mapOf("X-Header" to "fixture"))))
+            assertNull(choose(origin, right.copy(title = "[TB+] 1080p")))
+            if (pack) {
+                assertNull(choose(origin, right.copy(url = address.replace("/144/", "/143/"))))
+                assertNull(choose(origin, right.copy(url = address.replace(hash, "b".repeat(40)))))
+                assertNull(choose(origin, right.copy(url = address.replace("/KEY/", "/OTHER/"))))
+            } else {
+                assertNull(choose(origin, right.copy(url = address.replace("ABCDEFGH144", "ABCDEFGH143"))))
+                assertNull(choose(origin, right.copy(url = address.replace(".com/", ".com.invalid/"))))
+                assertEquals(right.copy(url = address.replace("144-4", "143-4")),
+                    choose(origin, right.copy(url = address.replace("144-4", "143-4"))))
+            }
+        }
+
         val plain = row("Naruto.Shippuden.S07E01.1080p.WEB.AV1-Team.mkv")
         val running = row(formats.last().replace("143", "144"))
         assertEquals(good, choose(plain, good))
