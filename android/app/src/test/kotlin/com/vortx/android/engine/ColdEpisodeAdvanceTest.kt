@@ -3370,6 +3370,17 @@ class ColdEpisodeAdvanceTest {
             assertNull(choose(seen, row(good.filename!!.replace(".mkv", ".$suffix.mkv"))))
         for (n in listOf(2021, 720, 1080, 2160)) assertNull(choose(row("Naruto.Shippuden.$n.1080p.mkv"),
             row("Naruto.Shippuden.${n + 1}.1080p.mkv")))
+        for (tail in listOf("WEBRip.AV1.10bit.Opus.2.0", "BluRay.x265.10bit.AAC.2.0")) {
+            fun file(label: String, team: String = "TeamOne") =
+                row("Naruto.Shippuden.$label.1080p.$tail-$team.mkv")
+            val origin = file("S01E143")
+            val nextFile = file("S01E144")
+            assertEquals(nextFile, choose(origin, file("S07E02"), file("S01E144", "Other"), nextFile))
+            val rival = file("S01E144", "Other")
+            assertEquals(rival, choose(origin, rival))
+            assertEquals(rival, choose(origin, nextFile.copy(videoSize = 1_000_000L), rival))
+        }
+
         val plain = row("Naruto.Shippuden.S07E01.1080p.WEB.AV1-Team.mkv")
         val running = row(formats.last().replace("143", "144"))
         assertEquals(good, choose(plain, good))

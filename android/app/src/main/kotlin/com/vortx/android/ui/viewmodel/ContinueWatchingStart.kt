@@ -199,6 +199,7 @@ private fun Episode?.acceptsLink(url: String?, floor: Int?, check: EpisodeLabelC
 
 internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: String, profile: String, floor: Int?): Boolean {
     if (playable.isTorrent || playable.isLive || playable.isTrailer || playable.privateSession != null ||
+        episodeCheck?.countedRow?.let { it.url != playable.url || playable.transportUrl?.let { url -> url != it.url } == true } == true ||
         !episode.acceptsLink(playable.url, floor, episodeCheck) || !episode.acceptsLink(playable.transportUrl, floor, episodeCheck) ||
         !episode.acceptsLabel(playable.title, floor, episodeCheck)) return false
     val video = episode?.id ?: id
@@ -214,7 +215,8 @@ internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStr
                          groups: List<StreamGroup>, profile: String, priorSeason: Int? = null,
                          wholeList: Boolean = false): EpisodeLabelCheck {
     val witness = watched?.takeIf { it.mediaId == detail.id && it.mediaType == MediaType.SERIES &&
-        !it.source.isTorrent && it.format != null && it.installation != null && it.videoKey != null && !it.sameVideo(episode.id) }
+        !it.source.isTorrent && (it.format != null || it.nextCount != null) && it.installation != null &&
+        it.videoKey != null && !it.sameVideo(episode.id) }
     val rows = witness?.let { saved ->
         groups.singleOrNull { LastStreamStore.installationKey(it, profile) == saved.installation }
             ?.streams?.filter { it.addon == saved.source.addon && it.sourceInstallation != null &&
@@ -222,9 +224,15 @@ internal fun upNextLabels(detail: MetaDetail, episode: Episode, watched: LastStr
     }
     val season = priorSeason ?: witness?.mediaRef?.season
     if (rows == null) return EpisodeLabelCheck(detail, episode, priorSeason = season, wholeList = wholeList)
+    val counted = if (witness.nextCount == null) emptySet() else {
+        val from = detail.videos.singleOrNull { it.season == season && it.episode == witness.mediaRef?.episode &&
+            witness.sameVideo(it.id) && detail.automaticEpisode(it.id) == it }
+        if (from != null && automaticSuccessor(detail.videos, from.id) == episode &&
+            detail.automaticEpisode(episode.id) == episode) rows.filterTo(mutableSetOf()) { witness.followsCount(it, episode) } else emptySet()
+    }
     // A translated or longer title is evidence only on the installation that presented it.
     return EpisodeLabelCheck(detail, episode, remembered = witness::rememberedSeries, witnessRows = rows,
-        priorSeason = season, wholeList = wholeList)
+        priorSeason = season, wholeList = wholeList, countedRows = counted)
 }
 
 // A fallback track cannot replace an explicit language or add-on order.
@@ -308,7 +316,8 @@ internal fun resumeFileLabels(detail: MetaDetail, episode: Episode, saved: LastS
     row: StreamSource, sameInstallation: Boolean): EpisodeLabelCheck? {
     val check = if (sameInstallation) EpisodeLabelCheck(detail, episode,
         remembered = saved::rememberedSeries, witnessRows = setOf(row),
-        priorSeason = episode.season, presentedFile = row.filename)
+        priorSeason = episode.season, presentedFile = row.filename,
+        countedRow = row.takeIf { saved.nextCount != null && saved.samePresentedMember(it) })
     else EpisodeLabelCheck(detail, episode, presentedFile = row.filename)
     // The same file may carry a translated heading already seen at playback.
     // New display claims must stand on their own, even on an opaque delivery.
@@ -486,7 +495,7 @@ internal fun List<StreamSource>.orderedForUpNext(
         return this
     val keepOrder = pinned || prefs.useAddonOrder
     val teamOnly = prior.editionKey == null
-    if (teamOnly && prior.format?.rankingTeam == null) return this
+    if (teamOnly && prior.format?.rankingTeam == null && prior.nextCount == null) return this
     val heard = prior.format?.rankingLanguage
     val rankLanguage = prior.resumeLanguage(prefs, keepOrder)
     val hint = prior.withUpNextFormat(this, groups, profile, target.season, target.episode)
@@ -516,7 +525,10 @@ internal fun List<StreamSource>.orderedForUpNext(
         if (match == LastStreamStore.UpNextMatch.CONFLICT) return@mapIndexedNotNull null
         if (teamOnly && !hint.allowsAlias(row) &&
             (!allowAlternate || !hint.cachedAlternative(row))) return@mapIndexedNotNull null
-        val matching = if (slots != null) {
+        val matching = if (prior.nextCount != null) {
+            groups.any { row in it.streams && LastStreamStore.installationKey(it, profile) == prior.installation } &&
+                prior.followsCount(row, target)
+        } else if (slots != null) {
             val same = hint.teamMatch(row, groups, profile, target.season, target.episode) ?: return@mapIndexedNotNull null
             slots[index] = false
             same
@@ -540,7 +552,7 @@ internal fun List<StreamSource>.orderedForUpNext(
             StreamRanking.episodePicture(row.filename)?.changesFrom(it)
         } else null
         UpNextChoice(row, matching, voice, priority, picture ?: 0,
-            namedMember, WatchedRelease.supplement(row, target.title),
+            namedMember || matching && prior.nextCount != null, WatchedRelease.supplement(row, target.title),
             StreamRanking.episodeFile(row).height, hint.cachedAlternative(row))
     }
     if (pinned || choices.size < 2) return place(choices.map { it.row })
@@ -588,7 +600,8 @@ internal fun List<StreamSource>.orderedForUpNext(
         unavailable = { !keepOrder && it.cache > 0 },
         picture = { if (keepOrder) 0 else it.picture },
     ).thenBy { !keepOrder && it.matching && firstHeight != null && it.height != null && it.height < firstHeight }
-        .thenByDescending { !keepOrder && it in plain }.thenBy { !keepOrder && it.alternative })
+        .thenByDescending { !keepOrder && it in plain }.thenBy { !keepOrder && it.alternative }
+        .thenByDescending { !keepOrder && it.matching && prior.matchesCountTeam(it.row) })
     val ranked = ordered.map { it.row }
     if (teamOnly || keepOrder) return place(ranked)
     val team = ordered.filter { it.matching && !it.supplement && !short(it) }.associate { it.row to it.voice }
