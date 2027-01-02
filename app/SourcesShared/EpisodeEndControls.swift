@@ -160,6 +160,7 @@ struct EpisodeEndDetails: View {
                     Text(verbatim: overview).font(.subheadline).lineLimit(preview.compact ? 1 : 2)
                 }
                 Text(verbatim: preview.message).font(.subheadline.weight(.semibold))
+                    .contentTransition(.identity)
                     .monospacedDigit().fixedSize(horizontal: false, vertical: true).layoutPriority(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
