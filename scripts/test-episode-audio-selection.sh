@@ -66,7 +66,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-
     -j 1 -num-threads 1 -whole-module-optimization -module-cache-path "$root/episode-audio-cache" \
     "$src"/{AppleCWStart,AppleCWSourceChoice,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint}.swift \
     "$src"/{UsenetStreamValidation,DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess}.swift \
-    "$src"/{SourceIndexContract,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
+    "$src"/{SourceIndexContract,ReceiverURLPolicy,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
     "$src"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore,EpisodeResolutionBudget}.swift \
     app/Sources/Player/AudioLanguagePolicy.swift "$src/CoreModels.swift" "$out/Selection.swift" \
     app/Tests/EpisodeAudioSelectionTests.swift app/Tests/EpisodeContinuationTests.swift app/Tests/NamelessEpisodeTests.swift -o "$out/check"

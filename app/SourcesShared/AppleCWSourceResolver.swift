@@ -1136,16 +1136,22 @@ struct CWInstalledSource: Sendable {
                 text.range(of: plainEpisode, options: .regularExpression).flatMap { Int(text[$0].filter(\.isNumber)) }
             }.first
         }
-        if let own = label([row.name, row.description]), own != target.episode {
-            guard let before = label([watched.name, watched.description]), let from = watched.episode, before != from,
-                  own - before == target.episode - from else { return true }
+        func counts(_ own: Int?, from before: Int?) -> Bool {
+            guard let own, own != target.episode else { return true }
+            guard let before, let from = watched.episode, before != from else { return false }
+            return own - before == target.episode - from
         }
+        guard counts(label([row.name, row.description]), from: label([watched.name, watched.description])) else { return true }
         func namesClip(_ texts: [String?]) -> Bool {
             texts.contains { $0?.range(of: clipWords + #"|(?i)(?<![a-z0-9])(?:sample|clip)(?![a-z0-9])"#, options: .regularExpression) != nil }
         }
         if namesClip([row.name, row.description]), !namesClip([watched.name, watched.description, watched.title]) { return true }
         guard let last = watched.url, let next = row.url.flatMap(URL.init(string:)) else { return false }
         if last.host == next.host, last.path == next.path, !next.pathExtension.isEmpty { return true }
+        func spelled(_ url: URL) -> Int? {
+            url.path.range(of: addressEpisode, options: .regularExpression).flatMap { Int(url.path[$0].reversed().prefix(while: \.isNumber).reversed().map(String.init).joined()) }
+        }
+        guard counts(spelled(next), from: spelled(last)) else { return true }
         let changed = zip(last.pathComponents, next.pathComponents).filter { $0 != $1 }.map { [$0, $1].map { Int($0.split(separator: ".").first ?? "") } }
         guard let from = watched.episode, last.pathComponents.count == next.pathComponents.count,
               changed.allSatisfy({ !$0.contains(nil) }) else { return false }
@@ -1162,6 +1168,9 @@ struct CWInstalledSource: Sendable {
     }
 
     private static let plainEpisode = #"(?i)(?<![\p{L}\p{N}])(?:[eé]p[ií]s[oó]d(?:e|io)|folge|odcinek|b[oö]l[uü]m|cap[ií]tulo|aflevering|avsnitt|afsnit|эпизод|серия|ep|e)[ ._#-]{0,3}[0-9]{1,4}(?![\p{L}\p{N}])"#
+
+    /// "season/1/episode/7" or "s01/e07". A bare "e7" may be part of a key.
+    private static let addressEpisode = #"(?i)/(?:(?:season|s)[/_-]?[0-9]{1,2}[/_-](?:episode|ep|e)|episode|ep)[/_-]?[0-9]{1,4}(?![\p{L}\p{N}])"#
 
     /// The episode number and the size differ from one episode to the next, although the line is the same.
     private static let changesPerEpisode = #"(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]*e[0-9]{1,4}|[0-9]{1,3}x[0-9]{1,4}|(?:ep?|episode)[ ._-]*[0-9]{1,4}|[0-9]+(?:[.,][0-9]+)?[ ]?[kmgt]i?b)(?![a-z0-9])"#

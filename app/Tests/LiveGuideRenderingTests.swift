@@ -336,14 +336,16 @@ enum LiveGuideRenderingTests {
                     !hit.indicatesLive && ![hit].excludingUnboundLive(.init(policy: nil)).isEmpty]
         }
         let calendar = #""behaviorHints":{"defaultVideoId":null,"hasScheduledVideos":true}"#
-        guard ["tt9335498", "kitsu:41370", "tmdb:85937", "tvdb:348545", "mal:38000", "show_12"].allSatisfy({
+        guard ["tt9335498", "kitsu:41370", "tmdb:85937", "tmdb:tv:85937", "tvdb:348545", "mal:38000", "anilist:101922"].allSatisfy({
             shown($0, "series", calendar) == [true, true, true]
         }) else {
             print("FAIL a channel lock hides ordinary shows")
             exit(1)
         }
         for (id, type, marks) in [("tt9335498", "movie", calendar), ("channel:1", "series", calendar), ("iptv:one:2", "series", calendar),
-                                  ("TV-7", "series", calendar), ("kitsu:41370", "tv", calendar), ("", "series", calendar),
+                                  ("TV-7", "series", calendar), ("show_12", "series", calendar), ("kitsu:one", "series", calendar),
+                                  ("kitsu:", "series", calendar), ("tmdb:channel:7", "series", calendar), ("bbc1:7", "series", calendar),
+                                  ("kitsu:41370", "tv", calendar), ("", "series", calendar),
                                   ("kitsu:41370", "series", #""hasScheduledVideos":true"#),
                                   ("kitsu:41370", "series", #""behaviorHints":{"hasScheduledVideos":true,"scheduled":true}"#),
                                   ("tt9335498", "series", #""hasScheduledVideos":true"#),
@@ -622,7 +624,7 @@ enum LiveGuideRenderingTests {
         check([("kitsu:41370", "kitsu:41370:1"), ("tmdb:85937", "tmdb:85937:1:1"), ("tmdb:85937", "tt9335498:1:1")]
             .allSatisfy(isCalendar), "a show from any catalogue opens with its episodes")
         check(![("kitsu:41370", "news-at-nine"), ("channel:1", "channel:1:1:1"), ("tt1234567", "tt7654321:1:1"),
-                ("tmdb:85937", "tt9335498:1:2")].contains(where: isCalendar), "a programme list stays Live")
+                ("tmdb:85937", "tt9335498:1:2"), ("tmdb:85937", "ttnews:1:1"), ("show_12", "show_12:1:1")].contains(where: isCalendar), "a programme list stays Live")
         check(!restricted.permitsMetadata(series, from: base) && restricted.permitsMetadata(series, from: other),
               "a locked episode alias still withholds the matching provider's series")
         let art = [

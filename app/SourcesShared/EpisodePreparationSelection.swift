@@ -799,12 +799,8 @@ struct WatchedRelease: Sendable {
         return match
     }
 
-    /// This device's own server and link-local addresses are never an add-on's file host.
-    private static func ownDevice(_ host: String) -> Bool {
-        let host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
-        return host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "::" || host.hasPrefix("fe80:")
-            || ["127.", "169.254.", "0."].contains(where: host.hasPrefix)
-    }
+    /// This device's own server, link-local and disguised addresses are never an add-on's file host.
+    private static func ownDevice(_ host: String) -> Bool { ReceiverURLPolicy.scope(host) == .forbidden }
 
     private static func homeHost(_ host: String) -> Bool {
         if host.lowercased().hasSuffix(".local") {

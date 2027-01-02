@@ -66,6 +66,14 @@ extension EpisodeAudioSelectionTests {
             add("the labelled language first", hd, [row("Server 1 1080p", "b/1x.mp4"), row("Server 2 1080p English", "b/2x.mp4")], plays: 1)
             add("a row without a picture after a labelled one", hd, [row("Mobile English", "b/1x.mp4"), row("2160p English", "b/2x.mp4")], plays: 1)
             add("another episode in the address", row("1080p English", "show/1/2.mp4"), [row("1080p English", "show/1/5.mp4")], plays: nil)
+            for path in ["series/Name/season/1/episode/7/master.m3u8", "show/s01/e07/master.m3u8", "ep-7/index.m3u8"] {
+                add("an address that spells another episode \(path)", hd, [row("1080p English", path)], plays: nil)
+                add("an address that spells the episode \(path)", hd, [row("1080p English", path.replacingOccurrences(of: "7", with: "3"))], plays: 0)
+            }
+            add("an address that counts along", row("1080p English", "show/1/2/master.m3u8"), [row("1080p English", "show/1/7/master.m3u8")], plays: nil)
+            add("a key that only looks like an episode", hd, [row("1080p English", "a3/e7/91bd.m3u8")], plays: 0)
+            add("the watched playlist with a new end", row("1080p English", "x/master.m3u8?hdnts=exp=9999999998~hmac=ab"),
+                [row("1080p English", "x/master.m3u8?hdnts=exp=9999999999~hmac=cd")], plays: nil)
             add("another show", hd, [row("Another Show S01E03 1080p English", "a/91bd.mp4")], plays: nil)
             add("the file of another show", hd, [row("1080p English", "a/91bd.mp4", file: "Another.Show.S01E03.1080p.WEB-DL.English.x264-TEAM.mkv")], plays: nil)
             add("the watched address", hd, [row("1080p English", "a/8f3c.mp4")], plays: nil)

@@ -48,7 +48,7 @@ nice -n 15 swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-err
     -j 1 -num-threads 1 -whole-module-optimization -module-cache-path "$root/cw-selection-cache" \
     "$src"/{AppleCWStart,AppleCWSourceChoice,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint}.swift \
     "$src"/{UsenetStreamValidation,DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess}.swift \
-    "$src"/{SourceIndexContract,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
+    "$src"/{SourceIndexContract,ReceiverURLPolicy,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
     "$src"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
     app/Sources/Player/AudioLanguagePolicy.swift "$src/CoreModels.swift" "$out/Selection.swift" \
     app/Tests/AppleCWSourceChoiceTests.swift app/Tests/AppleCWSelectionTests.swift -o "$out/check"
