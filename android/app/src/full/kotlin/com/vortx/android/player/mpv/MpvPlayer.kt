@@ -976,12 +976,12 @@ class MpvPlayer private constructor(
                         metadataLoadIdentity.capture(generation, currentPlayingEntryID())?.let { read ->
                             val size = if (endCheck != null) mpv.getPropertyString("file-size")?.toLongOrNull() else null
                             val sample = mpv.getPropertyDouble(PROP_DURATION)?.takeIf { it.isFinite() && it > 0.0 }
-                            val noHeader = sample == null &&
-                                mpv.getPropertyString("file-format")?.substringBefore(',') in setOf("matroska", "mkv", "webm")
+                            val provisional = readAheadDuration(sample, mpv.getPropertyDouble(PROP_DEMUXER_CACHE_TIME),
+                                mpv::getPropertyString)
                             if (metadataLoadIdentity.accepts(read, generation, currentPlayingEntryID())) {
+                                if (provisional != null) durationEvidence = provisional
                                 durationEvidence.opened(size)
-                                if (noHeader) {
-                                    durationEvidence.noDeclaredLength()
+                                if (provisional != null) {
                                     _state.update { durationEvidence.publishDuration(it, 0L,
                                         playingIdentity?.expectedDurationMs ?: 0L, endCheck?.statedMs ?: 0L) }
                                 } else if (sample != null) durationEvidence.loadedDuration((sample * 1000).toLong())
@@ -3060,6 +3060,27 @@ class MpvPlayer private constructor(
         private const val MAX_RETAINED_SUBTITLE_BYTES = 32L * BYTES_PER_MIB
         private const val EXTERNAL_SUBTITLE_TIMEOUT_MS = 20_000
         private val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa", "sub", "smi")
+
+        // Matroska without a header length can report the newest buffered timestamp
+        // as duration. A cut connection can also exhaust the cache before the last byte.
+        internal fun readAheadDuration(sample: Double?, cacheTime: Double?,
+                                       property: (String) -> String?): MpvDurationEvidence? {
+            if (sample != null && (cacheTime == null || !cacheTime.isFinite() || cacheTime < 0.0 ||
+                    kotlin.math.abs(cacheTime - sample) > 1.0)) return null
+            if (property(PROP_FILE_FORMAT)?.substringBefore(',')?.trim()?.lowercase() !in
+                setOf("matroska", "mkv", "webm")) return null
+            if (sample != null && MpvDemuxerCacheState.atEof(property(PROP_DEMUXER_CACHE_STATE))) {
+                val size = property("file-size")?.toLongOrNull()
+                val offset = property("stream-pos")?.toLongOrNull()
+                // The last packet can precede a short index, as in MpvMetadataLoadIdentity.
+                if (size != null && size > 0L && offset != null && offset in (size - size / 1_000L)..size) return null
+            }
+            // A positive duration event may already have preceded FILE_LOADED.
+            return MpvDurationEvidence().apply {
+                noDeclaredLength()
+                if (sample != null) observe((sample * 1000).toLong(), 0L)
+            }
+        }
 
         // Observed property names (Apple MPVMetalViewController parity).
         private const val PROP_TIME_POS = "time-pos"
