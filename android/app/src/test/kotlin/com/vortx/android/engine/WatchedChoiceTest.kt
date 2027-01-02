@@ -262,6 +262,23 @@ class WatchedChoiceTest {
         assertTrue(admitted(lower.copy(description = "Ghosts S01 1080p WEB-DL\n" + lower.filename)).isEmpty())
     }
 
+    @Test fun nestedSeasonInACollectionMustAgreeWithItsMember() {
+        val heading = "Ghosts S01 S02 S03 S04 1080p/Season 1/"
+        fun member(number: Int, folder: String = heading, team: String = "NTb"): StreamSource {
+            val file = "Ghosts.S01E0$number.1080p.BluRay.x265-$team.mkv"
+            return row(number, id = "n$number-$team", name = file).copy(
+                description = folder + file, bingeGroup = "addon.id|1080p|WEB-DL")
+        }
+        for (manual in listOf(true, false)) {
+            assertEquals(listOf("n2-NTb"), admitted(member(2), watched = member(1), manual = manual))
+            val previous = member(1).copy(description = null)
+            val alternate = member(2, team = "EDITH").copy(description = null)
+            assertEquals("n2-NTb", admitted(alternate, member(2), watched = previous, manual = manual).firstOrNull())
+            for (invalid in listOf("Season 2", "Season 1-2", "Season 1/Season 2"))
+                assertTrue(invalid, admitted(member(2, heading.replace("Season 1", invalid)), watched = member(1), manual = manual).isEmpty())
+        }
+    }
+
     @Test fun aTranslatedListingCannotDeclareAudioOrAReplacementSeries() {
         val strict = prefs.copy(preferredAudioOnly = true)
         for (heading in listOf("La casa de papel (2017)", "Sousou no Frieren (2023)", "Shingeki no Kyojin (2013)")) {

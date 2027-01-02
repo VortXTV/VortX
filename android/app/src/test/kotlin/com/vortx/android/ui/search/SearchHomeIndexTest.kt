@@ -84,6 +84,46 @@ class SearchHomeIndexTest {
         assertEquals(listOf("d"), flat.map { it.id })
     }
 
+    @Test fun episodeCalendarSurvivesSearchHomeAndDiscoverWithoutRelaxingOtherDenials() {
+        val addon = VortxResourceAddon("catalog", "https://catalog.invalid/manifest.json")
+        val title = "Demon Slayer: Kimetsu no Yaiba"
+        fun show(id: String) = JSONObject().put("id", id).put("name", title).put("type", "series")
+            .put("behaviorHints", JSONObject().put("hasScheduledVideos", true).put("defaultVideoId", JSONObject.NULL))
+        val wanted = show("tt9335498")
+        val rows = JSONArray().put(wanted).put(show("tt9213456").put("private", true))
+            .put(show("tt9111111").put("adult", true)).put(show("tt9222222").put("is_live", true))
+            .put(show("tt9333333").put("behaviorHints", JSONObject().put("hasScheduledVideos", true).put("featuredVideoId", "live")))
+            .put(show("tt9444444").put("permissions", JSONObject().put("visible", false)))
+            .put(show("tt9555555").put("videos", JSONArray().put(JSONObject().put("isLive", true))))
+            .put(show("tt9666666").put("behavior_hints", JSONObject().put("featuredVideoId", "station")))
+            .put(show("tt9777777").put("videos", "unreadable"))
+        val request = VortxResourceRequest(VortxResourceRequest.Resource.CATALOG, "series", "top")
+        fun board(envelope: JSONObject): String {
+            val group = VortxResourceGroup(addon.id, "ready", envelope.put("metas", rows).toString(), null)
+            val page = VortxResourceProjection.entry(group, request, listOf(addon))
+            return JSONObject().put("selected", JSONObject()).put("catalogs", JSONArray().put(JSONArray().put(page))).toString()
+        }
+        val json = board(JSONObject())
+        fun ids(items: List<MetaItem>) = items.map { it.id }
+        val expected = listOf("tt9335498")
+        val top = EngineState.parseSearchCatalogs(json, emptyMap()).flatMap { it.items }
+        assertEquals(expected, ids(top))
+        assertEquals(expected, ids(EngineState.parseSearchUpdate(json, 0).first))
+        val home = EngineState.parseHomeCatalogs(json, mapOf((addon.transportUrl + "|series|top") to GroupPreview(null, null)))
+        assertEquals(expected, ids(SearchHomeIndex(home, null).matches("demon").titles))
+        val discover = EngineState.parseDiscoverCatalogs(json).single().items.first()
+        assertEquals(false, discover.groupPreview?.sensitive)
+        assertEquals(false, discover.liveEvidence)
+        assertEquals(true, wanted.getJSONObject("behaviorHints").getBoolean("hasScheduledVideos"))
+        val selectedMovie = JSONObject().put("id", "tmdb:1").put("type", "movie")
+            .put("behaviorHints", JSONObject().put("defaultVideoId", "tt9335498"))
+        assertEquals("tt9335498", VortxResourceProjection.movieVideoId(selectedMovie))
+        selectedMovie.getJSONObject("behaviorHints").put("hasScheduledVideos", true)
+        assertEquals(null, VortxResourceProjection.movieVideoId(selectedMovie))
+        val denied = board(show("tt9335498"))
+        assertTrue(EngineState.parseSearchUpdate(denied, 0).first.isEmpty())
+    }
+
     @Test fun exactMatchSurvivesTheLimitAndScriptsRetainTheirFirstCharacter() {
         val screen = List(50) { MetaItem("f$it", MediaType.SERIES, "From $it") } +
             listOf(from, movie, spider.copy(name = "天空"), spider.copy(id = "3", name = "Élite"))

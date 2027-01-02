@@ -105,7 +105,7 @@ class SavedScrubFramesTest {
         fun mount(duration: Long) = requireNotNull(SavedScrubFrames.forReplay(dir, "p1", video, duration, file))
         val still = byteArrayOf(1, 2, 3)
         mount(199_500).save(29_999, still) { true }
-        for (duration in listOf(197_500L, 198_000, 199_499, 200_000, 200_499, 201_000, 202_499)) {
+        for (duration in listOf(49_500L, 197_500, 198_000, 199_499, 200_000, 200_499, 201_000, 202_499, 350_499)) {
             val disk = mount(duration)
             val now = shield.copy(duration = duration)
             assertArrayEquals("duration $duration", still, disk.read(30_050, now, 0, density))
@@ -114,8 +114,28 @@ class SavedScrubFramesTest {
         }
         assertEquals(1, dir.listFiles()!!.size)
         // Reads of a neighbour never stamp an old frame with a new duration.
-        for (duration in listOf(197_499L, 202_500, 204_000))
+        for (duration in listOf(49_499L, 350_500, 351_000))
             assertNull(mount(duration).read(29_999, shield.copy(duration = duration), 0, density))
+    }
+
+    @Test fun modernMovieKeysSpanFiveMinutesOnlyForTheSameViewerTitleAndFile() {
+        val dir = temp.newFolder()
+        val still = byteArrayOf(8)
+        fun mount(duration: Long, viewer: String = "p1", id: String = "tmdb:22", metadata: SubtitleRequestMetadata = file) =
+            SavedScrubFrames.forReplay(dir, viewer, id, duration, metadata)
+        requireNotNull(mount(500_000)).save(30_000, still) { true }
+        fun read(duration: Long, viewer: String = "p1", id: String = "tmdb:22", metadata: SubtitleRequestMetadata = file) =
+            mount(duration, viewer, id, metadata)?.read(30_000, shield.copy(duration = duration), 0, density)
+        assertArrayEquals(still, read(200_000))
+        assertArrayEquals(still, read(800_000))
+        assertNull(read(199_000))
+        assertNull(read(801_000))
+        assertNull(read(200_000, viewer = "p2"))
+        assertNull(read(200_000, id = "tmdb:23"))
+        assertNull(read(200_000, id = "tmdb:22:1:1"))
+        assertNull(read(200_000, metadata = file.copy(videoSize = 123456788L)))
+        assertNull(read(200_000, metadata = file.copy(videoHash = "0123456789abcde0")))
+        assertEquals(1, dir.listFiles()!!.size)
     }
 
     @Test fun legacyFractionalKeyIsReadableOnlyForTheSameViewerVideoAndVerifiedFile() {
@@ -180,7 +200,7 @@ class SavedScrubFramesTest {
         assertNull(remount.read(34_000, shield, 0, density))
     }
 
-    @Test fun approximateHintsOnlyServeIndexedCoverageOnUneditedTimelines() {
+    @Test fun nearestIndexedPictureKeepsRealTimeAcrossGapsAndHonoursTheWholeHiddenRange() {
         val cues = requireNotNull(TrickplayTimeline.parseVtt(
             "WEBVTT\n\n00:00:20.000 --> 00:00:25.000\nsprite.jpg#xywh=0,0,320,180\n\n" +
                 "00:00:35.000 --> 00:01:10.000\nsprite.jpg#xywh=320,0,320,180\n",
@@ -188,11 +208,21 @@ class SavedScrubFramesTest {
         ))
         assertEquals(0, coveredPreview(cues, 20_000, shield)?.tileIndex)
         assertEquals(1, coveredPreview(cues, 35_000, shield)?.tileIndex)
-        for (ms in listOf(-1L, 19_999L, 25_000L, 34_999L, 65_001L, 70_000L, shield.duration)) {
+        for (ms in listOf(0L, 19_999, 25_000, 30_000))
+            assertEquals(0, coveredPreview(cues, ms, shield)?.tileIndex)
+        for (ms in listOf(30_001L, 34_999, 65_001, 70_000, shield.duration - 1))
+            assertEquals(1, coveredPreview(cues, ms, shield)?.tileIndex)
+        for (ms in listOf(-1L, shield.duration)) {
             assertNull(coveredPreview(cues, ms, shield))
         }
         assertNull(coveredPreview(emptyList(), 21_000, shield))
-        assertNull(coveredPreview(cues, 21_000, shield.copy(duration = 24_000)))
+        assertEquals(0, coveredPreview(cues, 21_000, shield.copy(duration = 24_000))?.tileIndex)
+        assertEquals(0, coveredPreview(cues, 33_000, shield.copy(duration = 34_000))?.tileIndex)
+        assertNull(coveredPreview(cues, 18_000, shield.copy(duration = 19_000)))
+        val credits = SkipTimeline(listOf(SkipSegment(SkipSegment.Kind.CREDITS, 80.0, 90.0)), 0.0)
+        assertNull(coveredPreview(cues, 150_000, shield.copy(timeline = credits)))
+        val beyondEnd = SkipTimeline(listOf(SkipSegment(SkipSegment.Kind.PREVIEW, 24.0, 27.0)), 0.0)
+        assertNull(coveredPreview(cues, 21_000, shield.copy(duration = 24_000, timeline = beyondEnd)))
         assertNull(coveredPreview(cues, 21_000, shield.copy(scenes = null)))
         assertNull(coveredPreview(cues, 21_000, shield.copy(waiting = true)))
         val hidden = listOf(SceneRange(110_000, 120_000, SceneAction.SKIP))

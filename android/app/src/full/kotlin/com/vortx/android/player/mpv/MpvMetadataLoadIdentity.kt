@@ -91,6 +91,25 @@ internal class MpvMetadataLoadIdentity {
         clockUncertain = needsNativeCheck
     }
 
+    // A seek over the last frame need never settle. The measured length may bound its
+    // destination, but this is neither a picture receipt nor a settled playback clock.
+    fun pendingSeekDuration(generation: Long, revision: Long, playing: () -> Long?,
+                            property: (String) -> String?): Long? {
+        if (!discontinuity || revision != inputSeekRevision) return null
+        val read = capture(generation, playing()) ?: return null
+        val size = property("file-size")?.toLongOrNull() ?: return null
+        val position = property("stream-pos")?.toLongOrNull() ?: return null
+        if (size <= 0L || position !in (size - size / 1_000L)..size) return null
+        if (property("file-format")?.substringBefore(',')?.trim()?.lowercase(Locale.ROOT) !in SUPPORTED_FORMATS) return null
+        val duration = property("duration")?.toDoubleOrNull() ?: return null
+        val last = property("demuxer-cache-time")?.toDoubleOrNull() ?: return null
+        if (!duration.isFinite() || duration <= 0.0 || !last.isFinite() || last < 0.0 ||
+            abs(duration - last) > MAX_TRACK_END_SKEW ||
+            position != size && !MpvDemuxerCacheState.atEof(property("demuxer-cache-state"))) return null
+        if (!accepts(read, generation, playing()) || !discontinuity || revision != inputSeekRevision) return null
+        return (duration * 1_000).toLong().takeIf { it > 0L }
+    }
+
     // Correlate the same entry's native clock, declared duration and read cursor.
     // A demuxer cursor alone cannot establish completion of a truncated file.
     fun observeFileEnd(generation: Long, playing: () -> Long?, property: (String) -> String?) {

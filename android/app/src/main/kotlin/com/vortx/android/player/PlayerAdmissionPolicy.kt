@@ -47,6 +47,13 @@ internal fun canReportPlayerProgress(playable: Playable, positionMs: Long, durat
     playable.privateSession == null && !playable.isTrailer && !playable.isLive &&
         positionMs >= 0L && durationMs > 0L && durationMs >= minimumPlausibleRuntimeMs(playable)
 
+// A moving packet timestamp can be shorter than the ordinary minimum while the
+// episode is still playing. Only the mounted decoder can supply an estimated spot.
+internal fun PlayerState.canReportLocalProgress(playable: Playable): Boolean =
+    if (!durationEstimated) canReportPlayerProgress(playable, positionMs, durationMs)
+    else playable.privateSession == null && !playable.isTrailer && !playable.isLive &&
+        durationMs > 0L && positionMs > 0L && hasPlaybackReceipt()
+
 internal enum class MountedAudioVerdict { PENDING, ACCEPTED, WRONG, UNVERIFIED }
 
 internal fun Playable.requiredPlaybackAudio(localSession: Boolean): PlaybackAudioIntent? =
@@ -75,7 +82,7 @@ internal class AdmittedPlayerPosition(private val playable: Playable) {
                 opening: ManualEpisodeResume? = null) {
         if (opening?.protecting == true || pending || terminal || state.hasError || state.hasEnded || state.engineFallbackReason != null ||
             state.startupEvidence == PlaybackStartupEvidence.AWAITING ||
-            !canReportPlayerProgress(playable, state.positionMs, state.durationMs)) return
+            state.seekPending || !state.canReportLocalProgress(playable)) return
         // Inventory changes can arrive before the asynchronous audio verdict is reflected in the UI.
         if (required != null && inheritedAudioDecision(required, state.audioTracks).verdict != MountedAudioVerdict.ACCEPTED) return
         positionMs = state.positionMs

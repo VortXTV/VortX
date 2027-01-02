@@ -16,7 +16,7 @@ class CommunityTrickplayConsentContractTest {
         assertTrue(phoneSettings.contains("R.string.picture_preview_density"))
         assertTrue(phoneSettings.contains("previewSharing.setPreviews("))
         assertTrue(phoneSettings.contains("CommunityTrickplay.setEnabled(appContext, it)"))
-        assertTrue(session.contains("CommunityTrickplay.fetch(expected.key, control)"))
+        assertTrue(session.contains("CommunityTrickplay.fetch(expected.key, expected.request, control)"))
         assertTrue(session.contains("val sheet = expected.sheet ?: return@withLock null"))
         assertTrue(session.contains("if (!shield.permitsCommunity || !readAllowed()) return null"))
         assertTrue(session.contains("if (!permissions.canRead()) return false"))

@@ -876,6 +876,18 @@ class DebridPlaybackProvenanceTest {
         }
     }
 
+    @Test fun aGroupAndTitleAbbreviationInAnArticleIsNotARegionalEdition() {
+        fun accepts(title: String, member: String) = com.vortx.android.engine.WatchedRelease.matchesArticleVideo(
+            "$title.S05E01.1080p.BluRay.x264-TEAM",
+            DebridResolver.DebridFile(2, member, member, 1_400_000_000L),
+            DebridResolver.Episode(5, 1), soleVideo = true)
+        assertTrue(accepts("Breaking.Bad", "team-bb.s05e01.1080p.mkv"))
+        assertFalse(accepts("Breaking.Bad", "team-uk.s05e01.1080p.mkv"))
+        assertFalse(accepts("Breaking.Bad", "other-bb.s05e01.1080p.mkv"))
+        assertFalse(accepts("Breaking.Bad", "team-bb.s05e02.1080p.mkv"))
+        assertFalse(accepts("The.Office.US", "The.Office.UK.S05E01.1080p.mkv"))
+    }
+
     @Test fun soleArticleDoesNotMistakeACodecOrHeightForAnEpisode() {
         val name = "show.207.mkv"
         val file = DebridResolver.DebridFile(2, name, name, 500_000_000L)
@@ -923,13 +935,13 @@ class DebridPlaybackProvenanceTest {
     @Test fun aBoundSingleArticleUsesTheSameIdentityBeforeAReadOrAPressRequestsTheLink() = runBlocking {
         val name = "Show.S02E07.1080p.WEB-DL.DDP5.1.H.264-NTb.mkv"
         val allowed = listOf("S02E07.Title.1080p.mkv", "Show.S02.E07.mkv", "nn-s02e07-1080p.mkv",
-            "07.mkv", "E07.mkv", "207.mkv", "Show.207.1080p.web.h264-ntb.mkv",
+            "07.mkv", "E07.mkv", "207.mkv", "Show.207.1080p.web.h264-ntb.mkv", "7.mkv",
             "s02e07.mkv", "ntb-show.s02e07.1080p.mkv", "Show (2020) - S02E07.mkv",
-            "show.2020.s02e07.mkv", "video.mkv", "9f86d081884c7d659a2feaa0c55ad007.mkv")
-        val refused = listOf("Show.S02.E08.mkv", "Show.S03.E07.mkv", "abc.s02e07.mkv",
-            "08.mkv", "E08.mkv", "208.mkv", "show.208.mkv", "Other.S02E07.mkv",
-            "Other.Show.S02E07.mkv", "Show.UK.S02E07.mkv", "Show.2006.S02E07.mkv", "Show (2006) - S02E07.mkv",
-            "Other.207.1080p.web.h264-ntb.mkv", "Movie.2024.1080p.BluRay.x264-Team.mkv",
+            "show.2020.s02e07.mkv", "video.mkv", "9f86d081884c7d659a2feaa0c55ad007.mkv",
+            "abc.s02e07.mkv", "Other.S02E07.mkv", "Other.Show.S02E07.mkv", "Other.207.1080p.web.h264-ntb.mkv")
+        val refused = listOf("Show.S02.E08.mkv", "Show.S03.E07.mkv",
+            "08.mkv", "E08.mkv", "208.mkv", "show.208.mkv", "Show.UK.S02E07.mkv", "Show.2006.S02E07.mkv",
+            "Show (2006) - S02E07.mkv", "Movie.2024.1080p.BluRay.x264-Team.mkv",
             "Interview.mkv", "trailer.mkv", "Recap.mkv", "Show.S02E07E08.mkv", "Season 3/video.mkv")
         val failures = mutableListOf<String>()
         for (press in listOf(true, false)) for (member in allowed + refused) {
@@ -946,10 +958,54 @@ class DebridPlaybackProvenanceTest {
         assertTrue(failures.joinToString(), failures.isEmpty())
     }
 
-    @Test fun anArchiveAbbreviationNeedsTheSeriesInitialsOrADash() = runBlocking {
-        val f = EpisodeArticleFixture("Alpha.Beta.Charlie.S02E07.1080p.WEB-DL.H.264-NTb.mkv")
-        f.account.file.put("name", "abc.s02e07.mkv")
-        assertEquals(f.account.link, f.play().getOrNull())
+    @Test fun onlyATappedArticleRelaxesShortPostingAndUnpairedEditionChecks() = runBlocking {
+        val errors = mutableListOf<String>()
+        suspend fun check(post: String, leaf: String, ordinary: Boolean, tap: Boolean = ordinary) {
+            for (route in listOf("tap", "read", "card")) {
+                val f = EpisodeArticleFixture(post)
+                f.account.listed = route != "card"
+                f.account.file.put("name", leaf)
+                val opened = kotlinx.coroutines.withContext(EpisodeArticleListing(f.source, f.target, 2020, tapped = route == "tap")) {
+                    if (route == "card") f.play() else runCatching { f.read() }
+                }
+                val expected = if (route == "tap") tap else ordinary
+                if ((opened.getOrNull() == f.account.link) != expected || ("requestdl" in f.account.calls) != expected)
+                    errors += "$route $post $leaf"
+                assertEquals(if (route == "card") listOf("createusenetdownload") else emptyList(), f.account.writes)
+                if (opened.isSuccess) assertEquals(route == "tap", f.renewal?.tappedArticle)
+            }
+        }
+        val suffix = ".S02E07.1080p.BluRay.x264-TEAM"
+        val office = "The.Office.US$suffix"
+        for (member in listOf("the.office", "office.us", "theoffice", "tlo", "la.oficina"))
+            check(office, "$member$suffix.mkv", true)
+        check("Money.Heist$suffix", "La.Casa.de.Papel.S02E07.mkv", true)
+        check("The.Last.of.Us$suffix", "tlou.s02e07.mkv", true)
+        check("The.Handmaids.Tale$suffix", "handmaids.tale.s02e07.mkv", true)
+        check("Better.Call.Saul$suffix", "bettercallsaul.s02e07.mkv", true)
+        check("Show.S02E07.mkv", "random.mkv", false, true)
+        check("Show.S02E07.1080p.mkv", "alt.S02E07.720p.mkv", false, true)
+        check("Show$suffix", "alt.uk.S02E07.mkv", false, true)
+        check("Show$suffix", "alt.2006.S02E07.mkv", false, true)
+        check("Show.2020$suffix", "alt.2006.S02E07.mkv", false)
+        check("Show.2020$suffix", "alt.2020.2024.S02E07.mkv", true)
+        check("Show.2020$suffix", "alt.S02E07.mkv", true)
+        check(office, "the.office.uk.S02E07.mkv", false)
+        for (member in listOf("random.mkv", "207.mkv", "7.mkv")) check(office, member, true)
+        for (member in listOf("office.S02E08.mkv", "office.S03E07.mkv", "sample.mkv", "trailer.mkv", "8.mkv", "208.mkv"))
+            check(office, member, false)
+        for (short in listOf("Show.S02E07", "Show.S02E07.1080p", "Show S02E07 1080p")) {
+            val f = EpisodeArticleFixture()
+            f.account.listed = true
+            f.account.file.put("name", "random.mkv")
+            val row = f.source.copy(filename = short)
+            assertNull(f.choice(row))
+            kotlinx.coroutines.withContext(EpisodeArticleListing(row, f.target, 2020, tapped = true)) {
+                assertEquals(short, f.account.link, f.read())
+            }
+            assertTrue(f.account.writes.isEmpty())
+        }
+        assertTrue(errors.joinToString(), errors.isEmpty())
     }
 
     @Test fun bareArticleNumbersKeepTheirVerifiedCoordinatesInTheDeliveryPath() = runBlocking {
@@ -996,7 +1052,7 @@ class DebridPlaybackProvenanceTest {
         for (other in listOf(name, "$name.srt", "$name.Sample.mkv",
             "s02e08.mkv", "s03e07.mkv", "video.preview.mkv", "show.208.mkv", "show.307.mkv",
             "Season 3/video.mkv", "sample.mkv", "Show - 08.mkv",
-            name.replace("E07", "E08") + ".mkv", name.replace("Show", "Other") + ".mkv")) {
+            name.replace("E07", "E08") + ".mkv", name.replace("Show", "Other.UK") + ".mkv")) {
             val mismatch = EpisodeArticleFixture(name)
             mismatch.account.file.put("name", other)
             assertTrue(other, mismatch.play().isFailure)

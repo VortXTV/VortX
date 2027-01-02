@@ -454,6 +454,8 @@ data class PlayerState(
     val seekLandingMs: Long? = null,
     val unsupportedAudioTracks: Boolean = false,
     val unsupportedSubtitleTracks: Boolean = false,
+    /** A growing clock or catalogue estimate can locate a resume point, never certify the end. */
+    val durationEstimated: Boolean = false,
 )
 
 enum class EngineFallbackReason {

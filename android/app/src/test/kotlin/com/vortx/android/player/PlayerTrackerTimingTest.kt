@@ -22,6 +22,80 @@ class PlayerTrackerTimingTest {
     private val resume = PlayerState(positionMs = 850_000L, durationMs = 1_000_000L,
         startupEvidence = PlaybackStartupEvidence.AWAITING)
 
+    @Test fun aGrowingFileSavesEveryTickAndBackAndRetriesFromTheLastPresentedFrame() {
+        for (start in listOf(0L, 300_000L)) {
+            val source = movie.copy(startPositionMs = start, expectedDurationMs = 700_000L)
+            val admitted = AdmittedPlayerPosition(source)
+            val snapshots = mutableListOf<PlayerProgressSnapshot>()
+            val engine = Any()
+            var live = PlayerState(positionMs = start, durationMs = source.expectedDurationMs, durationEstimated = true,
+                seekLoad = 2L, seekRevision = 3L, seekLandingMs = start,
+                startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+            val timeline = PlayerProgressTimeline("file", PlaybackOwnerToken(), { true },
+                { p, d -> canReportPlayerProgress(source, p, d) }, { snapshots += it }, { live }).also {
+                it.episodeResume = source.openingResumeProtection()
+            }
+            timeline.resumeEpisode(live, engine) { error("the opening seek already landed") }
+            for (elapsed in 5L..40L step 5) {
+                live = live.copy(positionMs = start + elapsed * 1_000)
+                assertTrue(live.canReportLocalProgress(source))
+                timeline.local(live.positionMs, live.durationMs)
+            }
+            live = live.copy(positionMs = start + 42_000L)
+            timeline.exit(live, source, viewerExit = true)
+            assertEquals((5L..40L step 5).map { start + it * 1_000L } + (start + 42_000L),
+                snapshots.map { it.positionMs })
+            assertEquals(700_000L, snapshots.last().historyDurationMs)
+            admitted.observe(live, false, false, null, timeline.episodeResume)
+            for (cut in listOf(live.copy(hasError = true), live.copy(seekPending = true), live.copy(isBuffering = true),
+                    live.copy(startupEvidence = PlaybackStartupEvidence.AWAITING))) {
+                admitted.observe(cut.copy(positionMs = 640_000L), false, false, null)
+                assertEquals(start + 42_000L, admitted.positionMs)
+            }
+            live = live.copy(positionMs = 12_000L, seekRevision = 4L, seekLandingMs = 12_000L)
+            admitted.observe(live, false, false, null)
+            assertEquals(12_000L, admitted.positionMs)
+        }
+    }
+
+    @Test fun theMovingRatioCannotBecomeAWatchedMarkAtBackOrAnEnd() {
+        val source = movie.copy(expectedDurationMs = 0L)
+        val live = PlayerState(positionMs = 42_000L, durationMs = 42_500L, durationEstimated = true,
+            startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        val snapshots = mutableListOf<PlayerProgressSnapshot>()
+        val timeline = PlayerProgressTimeline("file", PlaybackOwnerToken(), { true },
+            { _, _ -> live.canReportLocalProgress(source) }, { snapshots += it }, { live })
+        timeline.exit(live, source, viewerExit = true)
+        assertEquals(42_000L, snapshots.single().positionMs)
+        assertEquals(0L, snapshots.single().historyDurationMs)
+        assertEquals(0.0, requireNotNull(timeline.scrobbleStopProgress(false)), 0.0)
+        assertFalse(timeline.admitsEnd(live.copy(hasEnded = true)))
+        assertFalse(live.copy(hasError = true).canOfferRecoveryNext(source, false, live.positionMs))
+        assertFalse(live.canReportLocalProgress(source.copy(isLive = true)))
+        assertFalse(live.canReportLocalProgress(source.copy(isTrailer = true)))
+    }
+
+    @Test fun theFinalPacketCanShortenAnEstimatedEndSeekWithoutCreditingTheDestination() {
+        val intent = PlaybackIntentState(viewerIntentRevision = 3)
+        val steps = ViewerEndSeek()
+        val first = PlayerState(positionMs = 300_000L, durationMs = 977_000L, durationEstimated = true,
+            seekLoad = 2L, seekRevision = 2L, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+        val press = first.copy(seekRevision = 3L, seekPending = true, seekTargetMs = 690_000L)
+        steps.issued(first, press, intent)
+        val again = press.copy(seekRevision = 4L, seekTargetMs = 700_000L)
+        steps.issued(press, again, intent)
+        val end = again.copy(durationMs = 699_988L, durationEstimated = false, seekTargetMs = 699_988L,
+            positionMs = 699_833L, hasEnded = true)
+        assertTrue(steps.reached(end, end, intent))
+        assertFalse(steps.reached(end, end.copy(seekRevision = 5), intent))
+        assertFalse(steps.reached(end, end, intent.copy(userWantsPlay = false)))
+        val timeline = PlayerProgressTimeline("file", PlaybackOwnerToken(), { true }, { _, _ -> true },
+            { error("an unlanded destination must not be credited") }, { end }).also { it.viewerEndSeek = steps }
+        assertTrue(timeline.admitsEnd(end))
+        timeline.finishRequestedEnd(end)
+        timeline.exit(end, movie, viewerExit = true)
+    }
+
     @Test fun backingOutOfAnUnstartedResumeNeverConfirmsAWatch() {
         for (startup in listOf(PlaybackStartupEvidence.AWAITING, PlaybackStartupEvidence.UNAVAILABLE))
             for (buffering in listOf(false, true)) {

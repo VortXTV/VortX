@@ -90,6 +90,7 @@ class ProviderRenewal internal constructor(
     internal val file: DebridResolver.DebridFile,
     internal val addonSelection: AddonUsenetSelection? = null,
     internal val soleArticleVideo: Boolean = false,
+    internal val tappedArticle: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     internal companion object Key : CoroutineContext.Key<ProviderRenewal>
 }
@@ -148,6 +149,7 @@ internal class ChosenEpisodeTorrent(
 /** Metadata only. This never authorizes submission or changes the selected provider. */
 internal class EpisodeArticleListing(
     val source: StreamSource, val target: com.vortx.android.model.Episode, val premiere: Int?,
+    val tapped: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<EpisodeArticleListing>
 }
@@ -162,9 +164,12 @@ internal class ChosenEpisodeUsenet private constructor(
     companion object Key : CoroutineContext.Key<ChosenEpisodeUsenet> {
         private val episodeTitle = Regex("""(?i).+[ ._-]s[0-9]{1,4}e[0-9]{1,4}[ ._-]+(?:2160|1080|720|480)p""")
 
-        internal fun articleName(row: StreamSource, expected: DebridResolver.Episode): String? {
+        private val bareEpisodeTitle = Regex("""(?i).+[ ._-]s[0-9]{1,4}e[0-9]{1,4}""")
+
+        internal fun articleName(row: StreamSource, expected: DebridResolver.Episode, tapped: Boolean = false): String? {
             fun complete(name: String) = name.substringAfterLast('.', "").lowercase() in mediaExtensions ||
-                WatchedRelease.completeEpisodeRelease(name, expected)
+                WatchedRelease.completeEpisodeRelease(name, expected) ||
+                tapped && (episodeTitle.matches(name) || bareEpisodeTitle.matches(name))
             val lines = listOfNotNull(row.title, row.description, row.quality)
                 .asSequence().flatMap { it.lineSequence() }.map(String::trim)
             // Only the selected listing can supply the name. Never guess from an NZB address.
@@ -700,14 +705,14 @@ internal class DebridResolver(
 
     private suspend fun rememberPlaying(owner: DebridOwnerToken, usenet: Boolean, hash: String,
                                         episode: Episode?, index: Int?, pattern: String?, id: Int, file: DebridFile,
-                                        soleArticleVideo: Boolean = false) {
+                                        soleArticleVideo: Boolean = false, tappedArticle: Boolean = false) {
         val context = currentCoroutineContext()
         val source = context[ProviderSource] ?: return
         val profile = source.profile ?: return
         val revision = context[ProviderCredential]?.snapshot?.revision ?: return
         if (usenet) retainAdmission(owner, revision)
         source.renewal = ProviderRenewal(owner, revision, profile, usenet, hash, episode, index, pattern, id, file,
-            if (usenet) context[AddonUsenetSelection] else context[TorrentInstallation]?.selection, soleArticleVideo)
+            if (usenet) context[AddonUsenetSelection] else context[TorrentInstallation]?.selection, soleArticleVideo, tappedArticle)
     }
 
     /** Active playback only. The caller owns the live viewer, online and playback-control checks.
@@ -2016,7 +2021,9 @@ internal class DebridResolver(
                         it.source.usenetKnownHash == knownHash && (pressed == null || pressed.source === it.source)
                 }
                 val named = pressed?.name ?: if (single && listing != null && episode != null)
-                    ChosenEpisodeUsenet.articleName(listing.source, episode) else null
+                    ChosenEpisodeUsenet.articleName(listing.source, episode, listing.tapped) else null
+                // A source-list tap is distinct from the grant to submit a card's posting.
+                val tapped = pressed == null && named != null && listing?.tapped == true
                 val pick = if (pressed != null && !single) {
                     selectExistingMember(files, pressed.name, null, episode).takeIf { it in main }
                         ?: throw DebridException.NoMatchingFile
@@ -2030,7 +2037,7 @@ internal class DebridResolver(
                 if (named != null) {
                     val posted = pressed?.source ?: requireNotNull(listing).source
                     if (episode == null || !WatchedRelease.matchesArticleVideo(named, pick, episode, single,
-                            listing?.premiere, listing?.target?.title, posted.videoSize) ||
+                            listing?.premiere, listing?.target?.title, posted.videoSize, tapped = tapped) ||
                         pressed?.isSupplement(pick.shortName) == true ||
                         single && selectExistingMember(files, pick.shortName, null, episode) != pick)
                         throw DebridException.NoMatchingFile
@@ -2040,7 +2047,8 @@ internal class DebridResolver(
                 requestForOwner(owner) { usenetRequestDl(base, apiKey, id, pick.id) }
                     .also {
                         if (named != null && !validExistingLink(it, pick.shortName, episode, single)) throw DebridException.NoMatchingFile
-                        rememberPlaying(owner, true, hash, episode, fileIdx, fileMustInclude, id, pick, main.singleOrNull() == pick)
+                        rememberPlaying(owner, true, hash, episode, fileIdx, fileMustInclude, id, pick,
+                            main.singleOrNull() == pick, tappedArticle = tapped)
                         wait?.onUpdate(TorBoxUsenetWait.Update.Ready)
                     }
             }

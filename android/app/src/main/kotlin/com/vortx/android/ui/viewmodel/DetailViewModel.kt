@@ -6188,7 +6188,7 @@ class DetailViewModel(
                                 val detail = (_meta.value as? UiState.Success)?.data
                                     ?.takeIf { it.episodeForResolve(episode.id) == episode }
                                 val listing = com.vortx.android.debrid.EpisodeArticleListing(source, episode,
-                                    SourceTitleMatch.year(detail?.releaseInfo))
+                                    SourceTitleMatch.year(detail?.releaseInfo), tapped = explicitPick)
                                 kotlinx.coroutines.withContext(listing) { resolve() }
                             } else resolve()
                         }
@@ -6500,7 +6500,7 @@ class DetailViewModel(
         }
         // A team-only hint can reorder eligible rows. Only a witnessed edition can set
         // a quality floor or permit an automatic language fallback.
-        val prior = watched?.takeIf { it.editionKey != null || it.format != null || it.dialogue != null }
+        val prior = watched?.takeIf { it.editionKey != null || it.format != null || it.dialogue != null || it.nextCount != null }
         val priorEdition = prior?.takeIf { it.editionKey != null }
         val saved = if (upNext != null) null else lastStreamStore.load(id, type)?.takeIf { saved ->
             saved.releaseKey != null && saved.sameVideo(target.episode?.id ?: id) &&

@@ -1,6 +1,7 @@
 package com.vortx.android.home
 
 import com.vortx.android.foryou.ForYouGenre
+import com.vortx.android.iptv.episodeCalendarHints
 import com.vortx.android.model.DiscoverFacts
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
@@ -166,6 +167,7 @@ data class GroupPreview internal constructor(
                 !meta.isNull("genres") && tags == null || (tags?.length() ?: 0) > 32) return GroupPreview(null, null, true)
             var allowed: Set<String>? = null
             var blocked = emptySet<String>()
+            val calendar = meta.episodeCalendarHints()
             val sources = listOf(meta) + hintKeys.mapNotNull(meta::optJSONObject)
             val extra = if (tags == null) emptySet() else {
                 val labels = List(tags.length()) { i ->
@@ -195,6 +197,7 @@ data class GroupPreview internal constructor(
             }
             for (source in sources) for (field in source.keys()) {
                 if (field.length > 32 || source.isNull(field)) continue
+                if (source === calendar && field == "hasScheduledVideos") continue
                 val value = source.opt(field)
                 when (val name = fieldName(field)) {
                     in ratingLinks -> addRating(value)

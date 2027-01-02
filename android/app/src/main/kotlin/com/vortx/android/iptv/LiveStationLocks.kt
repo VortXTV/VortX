@@ -21,8 +21,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Preserve provider evidence before event and sports types fall back to the film enum. */
-internal fun JSONObject.liveEvidence(): Boolean {
-    fun JSONObject.flagged() = optBoolean("isLive") || optBoolean("live") || optBoolean("hasScheduledVideos") ||
+internal fun JSONObject.liveEvidence(): Boolean = liveEvidence(null)
+internal fun JSONObject.liveTitleEvidence(): Boolean = liveEvidence(episodeCalendarHints())
+
+private fun JSONObject.liveEvidence(calendar: JSONObject?): Boolean {
+    fun JSONObject.flagged() = optBoolean("isLive") || optBoolean("live") ||
+        this !== calendar && optBoolean("hasScheduledVideos") ||
         optBoolean("isScheduled") || optBoolean("scheduled") || optBoolean("is_live") ||
         optBoolean("is_scheduled") || optBoolean("has_scheduled_videos")
     return LiveTypes.contains(optString("type").trim()) || flagged() ||
@@ -212,7 +216,7 @@ internal data class LiveLockRules(
 
     fun allowsMetadata(source: String, meta: JSONObject): Boolean {
         val access = bySource[source] ?: return !unavailable
-        return !access.incomplete && !meta.liveEvidence() && liveIdentity(meta.optString("id")) !in access.ids &&
+        return !access.incomplete && !meta.liveTitleEvidence() && liveIdentity(meta.optString("id")) !in access.ids &&
             meta.liveAliases().none(access.ids::contains)
     }
 

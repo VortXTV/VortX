@@ -46,7 +46,7 @@ class SparseScrubPlaybackTest {
         val second = byteArrayOf(4)
         mount(898_000).save(220_000, first) { true }
         mount(902_000).save(280_000, second) { true }
-        mount(903_000).save(250_001, byteArrayOf(5)) { true }
+        mount(1_051_000).save(250_001, byteArrayOf(5)) { true }
         val disk = mount(shield.duration)
         assertArrayEquals(first, disk.read(190_000, shield, 1, density))
         assertNull(disk.read(189_999, shield, 1, density))

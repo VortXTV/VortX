@@ -15,6 +15,9 @@ import com.vortx.android.config.RemoteConfigDefaults
 import com.vortx.android.moat.MoatConsent
 import com.vortx.android.net.VortXEdgeAuth
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -27,6 +30,56 @@ import java.util.UUID
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.sqrt
+
+internal fun previewWindowSeconds(isSeries: Boolean): Int = if (isSeries) 150 else 300
+
+internal class PreviewMetadata(val status: Int, val bytes: ByteArray? = null) {
+    val missing: Boolean get() = status == 404
+}
+
+/** Probe only the signed metadata index. Only a full wave of 404s allows another probe.
+ * Keep the exact playback key for publication and uploads, whichever index supplied the bytes. */
+internal suspend fun nearestPreviewMetadata(
+    request: TrickplayPublication.Request, exact: String, active: () -> Boolean,
+    fetch: suspend (String) -> PreviewMetadata,
+): ByteArray? {
+    val ref = request.source.identity
+    val imdb = ref.imdb ?: return null
+    val center = request.durationBucket
+    fun at(seconds: Int) = CommunityTrickplay.contentKey(imdb, ref.season, ref.episode, seconds.toDouble())
+    if (!active() || ref.tmdb != null || center !in 10..604_800 || at(center) != exact) return null
+    val direct = fetch(exact)
+    if (!active()) return null
+    if (!direct.missing) return if (direct.status == 200) direct.bytes else null
+
+    val steps = buildList {
+        for (delta in 10..previewWindowSeconds(ref.isSeries) step 10) {
+            if (center > delta) add(center - delta)
+            if (center <= 604_800 - delta) add(center + delta)
+        }
+    }
+    for (wave in steps.chunked(6)) {
+        if (!active()) return null
+        val replies = coroutineScope {
+            wave.map { seconds ->
+                async {
+                    if (!active()) return@async PreviewMetadata(0)
+                    try {
+                        fetch(requireNotNull(at(seconds)))
+                    } catch (_: IOException) {
+                        PreviewMetadata(0)
+                    }
+                }
+            }.awaitAll()
+        }
+        // awaitAll preserves input order, including when the more distant hit finished first.
+        if (!active()) return null
+        // An unrelated failure must not discard a hit already fetched by this wave.
+        replies.firstOrNull { it.status == 200 }?.let { return it.bytes }
+        if (replies.any { !it.missing }) return null
+    }
+    return null
+}
 
 /** Cancels active trickplay network I/O by disconnecting every request registered to this work item. */
 internal class CommunityTrickplayRequestControl(private val allowed: () -> Boolean = { true }) {
@@ -225,7 +278,9 @@ object CommunityTrickplay {
         }
     }
 
-    private fun download(url: URL, limit: Int, control: CommunityTrickplayRequestControl): ByteArray? {
+    private fun download(
+        url: URL, limit: Int, control: CommunityTrickplayRequestControl, onStatus: (Int) -> Unit = {},
+    ): ByteArray? {
         if (!control.isActive()) return null
         val connection = url.openConnection() as HttpURLConnection
         try {
@@ -237,7 +292,10 @@ object CommunityTrickplay {
             control.register(connection)
             if (!control.isActive()) return null
             VortXEdgeAuth.sign(connection)
-            if (!control.isActive() || connection.responseCode != 200 || !control.isActive()) return null
+            if (!control.isActive()) return null
+            val status = connection.responseCode
+            onStatus(status)
+            if (status != 200 || !control.isActive()) return null
             return connection.inputStream.use {
                 TrickplayDownloadInput.read(it, limit, connection.contentLengthLong, control::isActive)
             }
@@ -250,13 +308,17 @@ object CommunityTrickplay {
     /** No redirect, interval guess, unrelated host or unindexed image can supply a scrub. */
     internal suspend fun fetch(
         key: String,
+        request: TrickplayPublication.Request,
         requestControl: CommunityTrickplayRequestControl,
     ): Sheet? = withContext(Dispatchers.IO) {
         if (!requestControl.isActive() || !key.matches(Regex("[0-9a-f]{40}")) ||
             RemoteConfig.current().trickplayEndpoint.trimEnd('/') != BASE_URL) return@withContext null
         try {
-            val bytes = download(URL("$BASE_URL/tp/$key"), MAX_METADATA_BYTES, requestControl)
-                ?: return@withContext null
+            val bytes = nearestPreviewMetadata(request, key, requestControl::isActive) { candidate ->
+                var status = 0
+                val body = download(URL("$BASE_URL/tp/$candidate"), MAX_METADATA_BYTES, requestControl) { status = it }
+                PreviewMetadata(status, body)
+            } ?: return@withContext null
             val meta = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: return@withContext null
             val sprite = previewAsset(meta.optString("sprite"), sprite = true) ?: return@withContext null
             val vtt = previewAsset(meta.optString("vtt"), sprite = false) ?: return@withContext null

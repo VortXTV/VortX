@@ -19,6 +19,31 @@ import org.junit.Test
 
 /** Calls the actual production correlation primitive. Authored, UNRUN; no native playback claim. */
 class MpvMetadataLoadIdentityTest {
+    @Test fun pendingSeekNeedsFinalBytesOnThatExactEntryAndRevisionAndCannotProvePlayback() {
+        val input = MpvMetadataLoadIdentity().apply {
+            begin(1); commandReturned(1, 41L); started(41L); loaded()
+        }
+        val facts = mapOf("file-size" to "32165106", "stream-pos" to "32165101",
+            "file-format" to "matroska,webm", "duration" to "699.988560",
+            "demuxer-cache-time" to "699.988560", "demuxer-cache-state" to """{"eof":true}""")
+        fun measure(revision: Long = 2, sample: Map<String, String> = facts) =
+            input.pendingSeekDuration(1L, revision, { 41L }, sample::get)
+        assertNull(measure())
+        input.seek(2L)
+        assertNull(measure(3))
+        assertNull(measure(sample = facts - "file-size"))
+        assertNull(measure(sample = facts + ("file-format" to "hls")))
+        assertNull(measure(sample = facts + ("stream-pos" to "16000000")))
+        assertNull(measure(sample = facts + ("demuxer-cache-time" to "300")))
+        assertNull(measure(sample = facts - "demuxer-cache-state"))
+        assertEquals(699_988L, measure())
+        assertFalse(input.readToEnd(1L, 2L))
+        var entry = 41L
+        assertNull(input.pendingSeekDuration(1L, 2L, { entry++ }, facts::get))
+        input.settledSeek(1L, 2L)
+        assertNull(measure())
+    }
+
     @Test fun headerlessFinalPacketNeedsDemuxerEofAndMatchingClockOnThisInput() {
         fun proof(offset: Long, eof: Boolean, ahead: String = "699.988560", swap: Boolean = false): Boolean {
             val gate = MpvMetadataLoadIdentity().apply {

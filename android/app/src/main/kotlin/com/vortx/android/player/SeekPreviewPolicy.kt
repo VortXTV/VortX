@@ -2,6 +2,7 @@ package com.vortx.android.player
 
 import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.trickplay.LocalTrickplayFrameCache
+import com.vortx.android.trickplay.previewWindowSeconds
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -78,15 +79,16 @@ internal class PreviewTimeline(
     private val key: PlayerPlaybackSessionKey, private val engine: Any, private val viewer: Any,
     private val load: Long, val durationMs: Long,
 ) {
-    private fun seconds(ms: Long) = ms / 1_000L + if (ms % 1_000L >= 500L) 1L else 0L
+    private val toleranceMs = previewWindowSeconds(key.playable.mediaRef?.isSeries == true) * 1_000L
 
     fun ownsClock(nextLoad: Long, measured: Long): Boolean =
-        load == nextLoad && measured > 0L && abs(seconds(measured) - seconds(durationMs)) <= 2L
+        load == nextLoad && durationMs > 0L && measured > 0L && abs(measured - durationMs) <= toleranceMs
 
     fun follow(
         source: PlayerPlaybackSessionKey, renderer: Any, owner: Any, nextLoad: Long, measured: Long,
     ): PreviewTimeline = if (viewer === owner && key.ownsPlaybackReceipt(source, engine === renderer) &&
-        ownsClock(nextLoad, measured)) this else PreviewTimeline(source, renderer, owner, nextLoad, measured)
+        (ownsClock(nextLoad, measured) || nextLoad == load && measured == 0L)) this
+        else PreviewTimeline(source, renderer, owner, nextLoad, measured)
 }
 
 internal data class CaptureStamp(val load: Long, val revision: Long, val duration: Long, val position: Long) {

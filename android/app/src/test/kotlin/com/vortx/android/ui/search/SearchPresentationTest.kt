@@ -91,5 +91,35 @@ class SearchPresentationTest {
         assertEquals(items, searchResultSections(items).exactTitleFirst("fr").flatMap { it.items })
     }
 
+    @Test fun seriesLeadsItsAdaptationsWithoutMovingSpecificFilmsOrDroppingEditions() {
+        val show = "Demon Slayer: Kimetsu no Yaiba"
+        val castle = "$show Infinity Castle"
+        val train = "$show - The Movie: Mugen Train"
+        val movie = SearchResultSectionKind.MOVIES
+        val series = SearchResultSectionKind.SERIES
+        fun first(query: String, films: List<String> = listOf(castle, train),
+                  shows: List<String> = listOf(show, "Demon Slayer: Pillar Training")): SearchResultSectionKind? {
+            val items = films.mapIndexed { i, name -> MetaItem("m$i", MediaType.MOVIE, name) } +
+                shows.mapIndexed { i, name -> MetaItem("s$i", MediaType.SERIES, name) }
+            val sorted = searchResultSections(items).exactTitleFirst(query)
+            assertEquals(items.map { it.id }.sorted(), sorted.flatMap { it.items }.map { it.id }.sorted())
+            return sorted.firstOrNull()?.kind
+        }
+        for (query in listOf("demon slayer", "demon sl", "kimetsu no yaiba", "demon slayer anime",
+            "demon slayer series", "DéMON ＳＬＡＹＥＲ")) assertEquals(query, series, first(query))
+        for (query in listOf("demon slayer mugen train", train.lowercase(), castle, " ", "anime", "series"))
+            assertEquals(query, movie, first(query))
+        assertEquals(series, first("demon slayer", List(16) { "$show Film $it" }))
+        assertEquals(series, first("demon", shows = listOf("One", "Two", show)))
+        assertEquals(movie, first("demon", shows = listOf("One", "Two", "Three", show)))
+        assertEquals(movie, first("spider", listOf("Spider-Man: No Way Home", "Spider Man"), listOf("Spider-Man")))
+        assertEquals(movie, first("avengers", listOf("Avengers: Endgame"), listOf("Avengers Assemble")))
+        assertEquals(movie, first("dune", listOf("Dune: Part Two", "Dune"), listOf("Dune")))
+        assertEquals(movie, first("a series", listOf("A Series"), listOf("Show")))
+        assertEquals(movie, first("knigh", listOf("Knights at Sea"), listOf("Knight")))
+        assertEquals(series, first("show anime", listOf("Film"), listOf("Show")))
+        assertEquals(movie, first("show anime", listOf("Film"), emptyList()))
+    }
+
     private fun item(id: String, type: MediaType) = MetaItem(id = id, type = type, name = id)
 }

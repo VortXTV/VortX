@@ -236,6 +236,55 @@ class LiveStationLocksTest {
         assertFalse(rules.protectsSource(movies))
     }
 
+    @Test fun onlyAnImdbSeriesCalendarCanRemainVisibleBesideAStationLock() {
+        val calendar = """ "behaviorHints":{"defaultVideoId":null,"hasScheduledVideos":true} """
+        fun title(id: String = "tt9335498", type: String = "series", flags: String = calendar) =
+            """{"id":"$id","type":"$type","name":"Demon Slayer",$flags}"""
+        fun detail(raw: String) = requireNotNull(EngineState.parseMetaDetail(
+            """{"metaItems":[{"content":{"type":"Ready","content":$raw}}]}"""))
+        fun visible(raw: String): Boolean {
+            val item = EngineState.parseLibrary("""{"catalog":[$raw]}""").single()
+            val meta = detail(raw)
+            return !item.liveEvidence && !meta.liveEvidence && rules.allowsGeneral(item) && rules.allowsGeneral(meta)
+        }
+        for (id in listOf("tt123456", "tt9335498", "tt1234567890")) assertTrue(visible(title(id)))
+        for (id in listOf("tt12", "tt12345", "tt12345678901", "tt123456x", "tt１２３４５６", "channel:1"))
+            assertFalse(visible(title(id)))
+        assertFalse(visible(title(type = "movie")))
+        for (flag in listOf("live", "isLive", "is_live", "scheduled", "isScheduled", "is_scheduled",
+            "hasScheduledVideos", "has_scheduled_videos")) {
+            assertFalse(visible(title(flags = """"$flag":true,$calendar""")))
+            if (flag != "hasScheduledVideos") assertFalse(visible(title(
+                flags = """"behaviorHints":{"$flag":true,"hasScheduledVideos":true}""")))
+        }
+        for (key in listOf("defaultVideoId", "featuredVideoId", "default_video_id", "featured_video_id"))
+            assertFalse(visible(title(flags = """"behaviorHints":{"$key":"station","hasScheduledVideos":true}""")))
+        assertFalse(visible(title(flags = """"_id":"different",$calendar""")))
+        val saved = nativeSavedLibraryItem(org.json.JSONObject(title()).put("kind", "standard"))
+        val history = org.json.JSONObject(title()).put("metaId", saved.id).put("offsetMs", 20).put("durationMs", 50)
+        history.remove("id")
+        val resumed = nativeContinueWatchingItem(history, listOf(saved))
+        assertEquals(listOf(saved, resumed), rules.generalItems(listOf(saved, resumed)))
+        assertFalse(LiveLockRules(unavailable = true).allowsGeneral(saved))
+        val alias = org.json.JSONObject(title()).put("videoId", private.id)
+        assertFalse(rules.allowsMetadata(source, alias))
+        val library = title().replace(""""id"""", """"_id"""")
+        assertTrue(rules.allowsGeneral(EngineState.parseLibrary("""{"catalog":[$library]}""").single()))
+        val current = EngineState.parseContinueWatching(
+            """{"items":[${library.dropLast(1)},"state":{"timeOffset":20000,"duration":50000}}]}""").single()
+        assertTrue(rules.allowsGeneral(current))
+        val episode = """{"id":"tt9335498:1:1","season":1,"episode":1,"title":"Pilot"}"""
+        val normal = title().dropLast(1) + ""","videos":[$episode]}"""
+        assertTrue(visible(normal))
+        val child = title().dropLast(1) + ""","videos":[${title()}]}"""
+        assertTrue(detail(child).liveEvidence)
+        assertFalse(rules.allowsGeneral(detail(child)))
+        val streams = EngineState.parseStreamGroups("""{"streams":[{"content":{"type":"Ready","content":[
+            ${title().dropLast(1)},"url":"https://a.invalid/stream"}]}}]}""")
+        assertTrue(streams.single().streams.single().liveEvidence)
+        assertTrue(rules.generalStreams(streams).isEmpty())
+    }
+
     @Test fun lateMixedRowsCannotTurnLiveFlagsOrScheduledChannelsIntoFilms() {
         for (field in listOf("is_live", "is_scheduled", "has_scheduled_videos")) {
             val raw = org.json.JSONObject().put(field, true)

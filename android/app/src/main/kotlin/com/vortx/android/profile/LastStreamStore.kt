@@ -13,6 +13,7 @@ import com.vortx.android.engine.EpisodeAudioText
 import com.vortx.android.engine.WatchedRelease
 import com.vortx.android.engine.directPlaybackUrl
 import com.vortx.android.engine.WatchedRelease.Companion.UpNextEdition
+import com.vortx.android.model.Episode
 import com.vortx.android.model.MediaRef
 import com.vortx.android.player.playbackAudioLanguage
 import com.vortx.android.player.warm.EpisodeLinkQuery
@@ -94,6 +95,10 @@ internal class LastStreamStore(
         val copyFamily: String? = null,
         val copyName: String? = null,
         val cardFormat: CardFormat? = null,
+        val nextCount: String? = null,
+        val countTeam: String? = null,
+        val countMember: String? = null,
+        val countVideo: String? = null,
     ) {
         // A record from before the format was saved can borrow it only from
         // a current row that independently reproduces its full-edition digest.
@@ -208,6 +213,36 @@ internal class LastStreamStore(
         internal val directEpisodeFile get() = mediaType == MediaType.SERIES && installation != null &&
             fileKey != null && videoKey != null && !source.isTorrent && source.infoHash == null && debridService == null
 
+        // Store neither the filename nor the URL. Advance the number at save
+        // time and bind it to the actual installation, folder, team and format.
+        internal fun countKey(row: StreamSource, next: Episode? = null): String? {
+            val ref = mediaRef?.takeIf { it.isSeries && mediaType == MediaType.SERIES } ?: return null
+            val season = ref.season ?: return null
+            val episode = ref.episode ?: return null
+            if (season < 1 || episode <= 0 || installation == null || videoKey == null || source.addon != row.addon ||
+                source.bingeGroup != row.bingeGroup || debridService != null || source.isTorrent) return null
+            val count = WatchedRelease.installedCount(row, ref.title ?: return null) ?: return null
+            val compact = count.compactFor(next?.season ?: season, next?.episode ?: episode)
+            if (next == null && !compact && (season == 1 || (count.season == null || count.season == 1 ||
+                count.season == season) && count.number < episode + 10)) return null
+            val url = row.url?.toHttpUrlOrNull() ?: return null
+            val tags = StreamRanking.episodeFile(row)
+            val number = if (compact) "compact" else (count.number + if (next == null) 1 else 0).toString()
+            // Older receipts used the literal folder. Keep it only for the exact resume.
+            val route = if (next == null && nextCount != null && countMember == null) null else WatchedRelease.countRoute(row)
+            return digest("episode-count-v1", installation, videoKey, row.addon, row.bingeGroup, count.title,
+                count.credit, count.season?.toString(), number, route?.host ?: url.host,
+                route?.folder ?: url.encodedPath.substringBeforeLast('/'),
+                tags.height?.toString(), tags.grade?.toString(), tags.team, WatchedRelease.aliasService(row) ?: return null)
+        }
+
+        internal fun matchesCountTeam(row: StreamSource) = countTeam != null &&
+            WatchedRelease.endingTeam(row.filename)?.let { digest(it) } == countTeam
+
+        internal fun followsCount(row: StreamSource, next: Episode) = nextCount != null && episodeMember != null &&
+            countKey(row, next) == nextCount && (countMember == null || countMember != countMemberFor(row)) &&
+            (countVideo == null || countVideo != countVideoFor(row))
+
         // A fresh, complete listing may change its age, headings, badge or CDN.
         // This evidence is for a new Continue Watching press, never a link repair.
         internal fun samePresentedMember(row: StreamSource) = samePresentedMember(row, duplicateBadge = false)
@@ -220,6 +255,8 @@ internal class LastStreamStore(
             val before = StreamRanking.episodeSizeBytes(source)
             val after = StreamRanking.episodeSizeBytes(row)
             if (before != null && after != null && kotlin.math.abs(before - after) > before / 50) return false
+            if (nextCount != null && (countKey(row) != nextCount || countMember != null &&
+                countMember != countMemberFor(row))) return false
             val key = episodeKeyFor(row, video, ref.season ?: return false, ref.episode ?: return false, duplicateBadge) ?: return false
             if (episodeMember != null) return key == episodeMember
             // Older installs saved the full row digest. Replay it with the stored
@@ -244,7 +281,7 @@ internal class LastStreamStore(
             if (hasMovieEvidence && movieMember != null)
                 return movieMember == movieKeyFor(row, legacy = movieAddress == null)
             val ref = mediaRef?.takeIf { mediaType == MediaType.SERIES && it.isSeries } ?: return false
-            if (episodeMember == null || WatchedRelease.cacheRank(row) > WatchedRelease.cacheRank(source)) return false
+            if (nextCount != null || episodeMember == null || WatchedRelease.cacheRank(row) > WatchedRelease.cacheRank(source)) return false
             return episodeMember == episodeKeyFor(row, videoKey ?: return false, ref.season ?: return false,
                 ref.episode ?: return false)
         }
@@ -574,7 +611,12 @@ internal class LastStreamStore(
         val movie = if (mediaType == MediaType.MOVIE && installation != null && video != null &&
             ref == null && !playable.isTorrent && !playable.communityJsTransport && playable.headers.isEmpty() &&
             (playable.url == source.url || source.isUsenet)) saved.movieKeyFor(source) else null
+        val nextCount = member?.let { saved.countKey(source) }
         write(saved.copy(episodeMember = member, movieMember = movie, torrentMember = torrent ?: indexed,
+            nextCount = nextCount,
+            countMember = nextCount?.let { countMemberFor(source) },
+            countVideo = nextCount?.let { countVideoFor(source) },
+            countTeam = member?.let { WatchedRelease.endingTeam(source.filename) }?.let { digest(it) },
             copyFamily = if (movie != null || member != null) copyFamilyFor(source) else null,
             cardFormat = if (movie != null || member != null) cardFormatFor(source) else null,
             copyName = if ((movie != null || member != null) && !source.isUsenet) digest(source.filename) else null,
@@ -775,6 +817,10 @@ internal class LastStreamStore(
         record.movieContainer?.let { put("movieContainer", it) }
         record.torrentMember?.let { put("torrentMember", it) }
         record.editionKey?.let { put("editionKey", it) }
+        record.nextCount?.let { put("nextCount", it) }
+        record.countTeam?.let { put("countTeam", it) }
+        record.countMember?.let { put("countMember", it) }
+        record.countVideo?.let { put("countVideo", it) }
         record.format?.let { format ->
             put("format", JSONObject().apply {
                 put("series", format.series)
@@ -887,6 +933,10 @@ internal class LastStreamStore(
             movieContainer = json.optStringOrNull("movieContainer")?.takeIf { it in mediaExtensions },
             torrentMember = json.digestOrNull("torrentMember"),
             editionKey = json.digestOrNull("editionKey"),
+            nextCount = json.digestOrNull("nextCount"),
+            countTeam = json.digestOrNull("countTeam"),
+            countMember = json.digestOrNull("countMember"),
+            countVideo = json.digestOrNull("countVideo"),
             format = json.optJSONObject("format")?.let {
                 UpNextFormat(requireNotNull(it.digestOrNull("series")), it.digestOrNull("family"),
                     it.digestOrNull("country"), it.digestOrNull("service"), it.optIntOrNull("height"),
@@ -943,6 +993,9 @@ internal class LastStreamStore(
                 row.usenetKnownHash, row.fileMustInclude, row.isTorrent.toString())
             return digest(*evidence.toTypedArray())
         }
+
+        private fun countMemberFor(row: StreamSource) = WatchedRelease.countRoute(row)?.let { digest(it.member) }
+        private fun countVideoFor(row: StreamSource) = row.videoHash?.takeIf { it.isNotBlank() }?.let { digest(it.lowercase()) }
 
         private fun digest(vararg fields: String?): String {
             val framed = fields.joinToString("") { value -> value?.let { "${it.length}:$it" } ?: "-:" }
@@ -1295,14 +1348,15 @@ internal class LastStreamStore(
             if (row.requestHeaders.isNotEmpty() || row.externalUrl != null || row.ytId != null || row.infoHash != null ||
                 row.fileIdx != null || row.fileMustInclude != null || row.usenetServers.isNotEmpty() ||
                 !row.isUsenet && row.usenetUrls.isNotEmpty() || (row.videoSize ?: 1) <= 0) return null
-            val member = WatchedRelease.resumeName(row, season, number) ?: return null
+            val memberService = WatchedRelease.resumeName(row, season, number)?.service
+                ?: if (countKey(row) != null) WatchedRelease.aliasService(row) ?: return null else return null
             val file = row.filename ?: return null
             val stem = if (file.movieExtension() == null) file else file.substringBeforeLast('.')
             val kind = episodeContainerFor(row)
             if (stem.movieExtension() != null || kind == "m3u8" || kind == "mpd" ||
                 episodeContainer != null && kind != null && episodeContainer != kind) return null
             val previous = WatchedRelease.aliasService(source) ?: return null
-            val service = if (duplicateBadge) previous else member.service
+            val service = if (duplicateBadge) previous else memberService
             if (service.isNotEmpty() && previous.isNotEmpty() && service != previous) return null
             val links = (listOfNotNull(row.url) + row.usenetUrls).map { url ->
                 WatchedRelease.episodeDelivery(url) ?: return null

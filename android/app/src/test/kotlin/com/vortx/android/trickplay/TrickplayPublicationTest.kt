@@ -222,7 +222,7 @@ class TrickplayPublicationTest {
         assertTrue(source.contains("admission.lookup.result.complete(resolved)"))
         assertTrue(source.contains("publication.publish(expected.request, expected.key, sheet)"))
         val fetch = source.substringAfter("fun beginCommunityPreview(").substringBefore("internal suspend fun loadPreviewAt(")
-        assertTrue(fetch.contains("CommunityTrickplay.fetch(expected.key, control)"))
+        assertTrue(fetch.contains("CommunityTrickplay.fetch(expected.key, expected.request, control)"))
         assertTrue(fetch.contains("if (readControl !== control || !control.isActive()) return@withState"))
         assertFalse(source.substringAfter("internal suspend fun loadPreviewAt(").contains("CommunityTrickplay.fetch("))
         assertTrue(source.contains("publication.isCurrent(expected)"))
