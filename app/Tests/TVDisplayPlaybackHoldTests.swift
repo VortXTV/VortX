@@ -305,11 +305,16 @@ private extension Notification.Name {
     pending.lastPaused = true
     pending.player?.pause()
     pending.play() // bridge has not yet acknowledged .playing
-    pending.holdForDisplaySwitch { true }
+    // Keep the display unsettled until the asynchronous bridge pause arrives.
+    // Otherwise the real 30 ms poll can release the hold between observations.
+    let screen = DisplayManager()
+    screen.isDisplayModeSwitchInProgress = true
+    pending.holdForDisplaySwitch { !screen.isDisplayModeSwitchInProgress }
     precondition(pending.displayHold.requestedPause == false, "pending Play must beat the previous paused receipt")
     pending.receiveBridgePause(false)
     for _ in 0..<100 where pending.player?.timeControlStatus == .playing { try! await Task.sleep(for: .milliseconds(5)) }
     precondition(pending.player?.timeControlStatus == .paused)
+    screen.isDisplayModeSwitchInProgress = false
     pending.displayHold.tick(elapsed: 1)
     precondition(pending.player?.timeControlStatus == .playing)
     pending.receiveBridgePause(false) // explicit command is now acknowledged
