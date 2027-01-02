@@ -748,6 +748,43 @@ enum AppleCWSelectionTests {
             let overall = marked("[SubGroup] Example S2 - 14 [1080p].mkv")
             check(inSeasonTwo([third, second]) == second && inSeasonTwo([third]) == nil, "episode 3 of the named season is not the next one")
             check(inSeasonTwo([overall]) == overall && inSeasonTwo([overall, second]) == second, "a number over all seasons still counts")
+            // The watched file had numbers of its own. The add-on's file with exactly the wanted episode still opens, last.
+            func following(_ watched: String, _ from: (Int, Int), _ to: (Int, Int), _ names: [String]) -> String? {
+                let old = previousEntry
+                defer { previousEntry = old }
+                (previousEntry.season, previousEntry.episode) = from
+                watchedFile(watched, size: 4_000_000_000)
+                return lookup.select(in: group(lookup.transport, names.map(marked)), card: previous,
+                                     target: .init(id: noOffset.id, seconds: nil, episode: .init(id: noOffset.id, season: to.0, episode: to.1)),
+                                     saved: previousEntry, watched: nil, prepared: nil, pin: nil, cached: [],
+                                     title: .init(title: "Example", season: to.0, episode: to.1), threshold: 0, floor: 1080,
+                                     continuing: numbered)?.behaviorHints?.filename
+            }
+            let web = ".1080p.WEB-DL.H264-"
+            for (label, from, to, right, own) in [
+                ("S08E20", (7, 1), (7, 2), "S07E02", "S08E21"), ("S01E143", (7, 1), (7, 2), "S07E02", "S01E144"),
+                ("S01E13", (2, 1), (2, 2), "S02E02", "S01E14"), ("S01E24", (2, 12), (3, 1), "S03E01", "S01E25"),
+                ("S2004E05", (2, 5), (2, 6), "S02E06", "S2004E06"), ("S01E13", (0, 1), (0, 2), "S00E02", "S01E14"),
+                ("S01E04", (1, 5), (1, 6), "S01E06", "S01E05")
+            ] {
+                let watched = "Example." + label + web + "TeamOne.mkv"
+                for team in ["TeamOne", "TeamTwo"] {
+                    let plain = "Example." + right + web + team + ".mkv", counted = "Example." + own + web + team + ".mkv"
+                    check(following(watched, from, to, [plain]) == plain, "only \(right) of \(team) is there after \(label)")
+                    check(following(watched, from, to, [plain, counted]) == counted, "the numbers of \(label) go on first")
+                }
+                let wrong = "Example.S0\(to.0)E0\(to.1 + 1)" + web + "TeamOne.mkv"
+                check(following(watched, from, to, [wrong]) == nil, "the episode after the wanted one stays out after \(label)")
+            }
+            // A bare number says less than the exact label. "112" is season 1, episode 12 and counts nothing over all seasons.
+            let exact = "Example.S02E02" + web + "TeamTwo.mkv"
+            for loose in ["Example.102" + web + "TeamThree.mkv", "Example.E13" + web + "TeamThree.mkv"] {
+                check(following("Example.S02E01" + web + "TeamOne.mkv", (2, 1), (2, 2), [loose, exact]) == exact, loose + " comes after the exact label")
+            }
+            let fourth = "[TeamTwo] Example - 04 (1080p).mkv", first = "Example.S02E01" + web + "TeamTwo.mkv"
+            check(following("Example.103" + web + "TeamOne.mkv", (1, 3), (1, 4), [fourth]) == fourth, "103 is season 1, episode 3")
+            check(following("example.112" + web + "TeamOne.mkv", (1, 12), (2, 1), ["example.113" + web + "TeamOne.mkv", first]) == first,
+                  "113 does not open season 2")
             // A new season can start its numbers again in a folder of its own.
             func afterwards(_ season: Int, _ episode: Int, _ last: (season: Int, number: Int), _ rows: [CoreStream]) -> CoreStream? {
                 let old = previousEntry
