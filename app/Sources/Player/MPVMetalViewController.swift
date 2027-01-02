@@ -7167,13 +7167,21 @@ final class MPVMetalViewController: PlatformViewController {
         reportPreviewAudio(status >= 0 ? .retrySidecar : .sidecarRejected)
     }
 
+    /// A preview is muted the moment it runs dry, when the engine can be busy for seconds.
+    /// Home must not wait for it. The engine takes these requests in order, so a later unmute still wins.
+    private func mutePreviewSoon() {
+        guard let handle = mpv else { return }
+        var on: Int32 = 1 // MPV_FORMAT_FLAG is a 4-byte C int; the call copies it
+        mpv_set_property_async(handle, 0, "mute", MPV_FORMAT_FLAG, &on)
+    }
+
     /// Mute / unmute the live audio output (mpv `mute`) without disturbing the `volume` level.
     func setMuted(_ muted: Bool) {
         guard muted || !startMuted || previewAudio else { return }
         if startMuted {
             previewSound.requestSound(!muted && previewVolumeReady)
             if previewSound.requested { activatePreviewSound(); return }
-            setFlag("mute", true)
+            mutePreviewSoon()
             return
         }
         #if os(macOS)
