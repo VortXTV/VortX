@@ -775,6 +775,45 @@ class LastStreamStoreAccountOwnerTest {
         }
     }
 
+    @Test fun aShortPackMemberCanReproduceOnlyItsInstalledReleaseWithANewSeederCount() {
+        LastStreamStore.activateAccount("account-a")
+        val base = "https://addon.invalid/manifest.json"
+        val address = "https://media.invalid/pack/S01E02.mkv"
+        val descriptor = JSONObject().put("transportUrl", base)
+        val origin = SourcePinOrigin.installed(profile, listOf(descriptor)).getValue(base)
+        fun group(row: StreamSource) = StreamGroup("Same", listOf(row), base, origin)
+        fun listing(count: String): StreamSource {
+            val text = "The Office (US) S01 1080p BluRay x265-GRP\nS01E02.mkv\n$count 💾 680 MB"
+            return StreamSource("$address#1080p$text", "Same", "1080p", description = text,
+                filename = "S01E02.mkv", videoSize = 712_048_432L, url = address, nativePlaybackToken = "issued",
+                bingeGroup = "pack", sourceInstallation = SourceInstallation())
+        }
+        val old = listing("👤 12")
+        val mounted = Playable(address, "The Office", watchPartyVideoId = "tt0001:1:2",
+            mediaRef = MediaRef(true, "tt0001", season = 1, episode = 2))
+        store().saveReady("tt0001", MediaType.SERIES, mounted, old, null, null, "mount", listOf(group(old)))
+        LastStreamStore.resetOwnerForTest()
+        LastStreamStore.activateAccount("account-a")
+        val saved = requireNotNull(store().load("tt0001", MediaType.SERIES))
+        assertNull(saved.fileKey)
+        assertNull(saved.source.filename)
+        assertTrue(saved.url.isEmpty())
+        val fresh = listing("👤 15")
+        assertFalse(saved.matches(fresh))
+        assertTrue(saved.sameFile(fresh))
+        assertTrue(saved.copy(copyName = null).sameFile(fresh))
+        assertSame(fresh, currentRememberedSource(listOf(group(fresh)), saved, profile))
+        assertNull(currentRememberedSource(listOf(group(fresh)), saved, "different-profile"))
+        assertFalse(saved.copy(installation = null).sameFile(fresh))
+        assertFalse(saved.copy(mediaType = MediaType.MOVIE).sameFile(fresh))
+        for (bad in listOf(listing("👤 15 E03"), listing("👤 15 GB"), fresh.copy(id = "other" + fresh.id),
+            fresh.copy(url = "$address?file=other.mkv"), fresh.copy(filename = "S01E03.mkv"),
+            fresh.copy(sourceInstallation = null), fresh.copy(nativePlaybackToken = null),
+            fresh.copy(videoSize = 123L), fresh.copy(bingeGroup = "other"), fresh.copy(title = "Other S01"),
+            fresh.copy(requestHeaders = mapOf("X-Test" to "one")), fresh.copy(liveEvidence = true)))
+            assertFalse(saved.sameFile(bad))
+    }
+
     @Test fun onlyLiveInstalledCopiesOfTheSameEpisodeCanIgnoreASeederCount() {
         LastStreamStore.activateAccount("account-a")
         val base = "https://addon.invalid/manifest.json"
