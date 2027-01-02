@@ -129,7 +129,7 @@ import { resolveBackendTrailer, userTrailerLang } from "../lib/trailer";
 import { trailerYouTubeID } from "../lib/trailerPlayback";
 import { hashFor, navigate, parseRoute, replaceRoute, type Route } from "../lib/router";
 import { detailLinkOf, linkLanding, playFromWords, type DetailLink } from "./detailLink";
-import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, expiredEpisodeLink, noteEpisodeNumbers, openingEpisodeCopies, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
+import { admittedGroups, allowAutomaticPlayback, bingePick, coldPick, coldSource, episodeBonus, episodeSiblings, episodeSource, expiredEpisodeLink, measuredFileLabel, noteEpisodeNumbers, openingEpisodeCopies, peerEpisodeSource, preloadEpisodeFile, reanchor, sourceAnchor,
   type ColdSource, type WatchedSource } from "../lib/bingePick";
 import { upNextCard, upNextSettings, type UpNext } from "../lib/upNext";
 import { networkOffline, watchOffline } from "../lib/networkUse";
@@ -1097,8 +1097,13 @@ function matchingResumeFile(owner: DetailState, groups: StreamGroup[], key: stri
   return preferredFile(groups, key, episode, row => {
     // An exact file can have an absent or understated resolution label.
     // Its decoded height is a floor for substitute files only.
-    if (isTorrent(row) || !watchFile(owner, row) || !eligible.some(group => group.streams.includes(row)) ||
-        !resumeSource(row, episode, snapshot, meta?.name)) return false;
+    if (isTorrent(row) || !watchFile(owner, row) || !eligible.some(group => group.streams.includes(row))) return false;
+    if (!resumeSource(row, episode, snapshot, meta?.name)) {
+      // preferredFile already compared the whole saved digest, including
+      // installation, filename and byte count. No substitute uses this label.
+      const label = !named && measuredFileLabel(row, episode, meta?.name);
+      return !!label && resumeSource(row, label, snapshot, meta?.name);
+    }
     // Even a stable file key cannot overrule a fresh claim of another file.
     if (!named) return true;
     const claimed = meta && directRelease(row, episode, meta.name, meta.releaseInfo, "resume");
@@ -1133,6 +1138,8 @@ function watchPick(groups: RankedGroup[], snapshot: ReleaseSnapshot, resume: boo
     const matched = matchingResumeFile(owner, owner.groups, key, owner.openEpisode, eligible, snapshot);
     if (matched) return matched;
   }
+  if (resume === "home" && owner) eligible = eligible.map(group => ({ ...group,
+    streams: group.streams.filter(row => resumeSource(row, owner.openEpisode, snapshot, owner.meta?.name)) }));
   if (evidence || owner?.type === "movie" || (owner?.openEpisode && owner.meta?.releaseInfo)) eligible = eligible.map(group => ({ ...group,
     streams: group.streams.filter(row => {
       // For Up Next the next file will have a different name. An absent
@@ -1661,9 +1668,8 @@ function retryConnection(offline: boolean): void {
 
 function homeResumePick(page: DetailState, retried = false) {
   const snapshot = releases();
-  const eligible = playableGroups(filteredGroups(), snapshot).map(group => ({ ...group,
-    streams: group.streams.filter(row => resumeSource(row, page.openEpisode, snapshot, page.meta?.name)) }));
-  return watchPick(eligible, snapshot, "home", retried);
+  if (page !== state) return;
+  return watchPick(playableGroups(filteredGroups(), snapshot), snapshot, "home", retried);
 }
 
 const soleTimeout = (groups: readonly StreamGroup[]) =>
@@ -5859,17 +5865,22 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     continueSource: owner && meta && !privatePlayback && !liveProgramme && !scheduledSource && groupsAtPlay ? url => {
       const row = byUrl.get(url);
       if (!row || row.url !== url || !current() || token !== currentPlayToken() || owner.meta !== meta ||
-          owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !ordinaryResume(owner) ||
-          !resumeSource(row, episode ?? null, releases(), meta.name)) return;
+          owner.groups !== groupsAtPlay || !owner.listingCurrent?.() || !ordinaryResume(owner)) return;
+      const picture = frame?.row === row && !frame.hls && frame.current() ? frame : undefined;
+      const snapshot = releases();
+      const counted = !resumeSource(row, episode ?? null, snapshot, meta.name);
+      if (counted) {
+        const label = picture && measuredFileLabel(row, episode ?? null, meta.name);
+        if (!label || !resumeSource(row, label, snapshot, meta.name)) return;
+      }
       const repair = repairs.get(url)?.repair;
       if (repair?.measuredOnly && !repair.rememberable) return;
       const renewed = repair?.confirmed(row);
       const key = renewed ?? playedFile(groupsAtPlay, row, episode ?? null, Date.now(), "resume", meta.name);
       const base = groupsAtPlay.find(group => group.streams.includes(renewed ? repairs.get(url)?.selected ?? stream : row))?.transportUrl;
-      const picture = frame?.row === row && !frame.hls && frame.current() ? frame : undefined;
       if (!key || !base) return;
       const language = heard?.row === row ? heard.language() : undefined;
-      const release = resumeRelease(row, episode ?? null, meta.name, meta.releaseInfo, language);
+      const release = counted ? undefined : resumeRelease(row, episode ?? null, meta.name, meta.releaseInfo, language);
       const stated = !release && !language ? resumeAudio(row) : undefined;
       const declared = resolutionOf(row);
       return rememberProvider(key, base, release,

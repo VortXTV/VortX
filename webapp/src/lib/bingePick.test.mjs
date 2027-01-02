@@ -2775,6 +2775,47 @@ function advanceChoice(first, rows, { from = chapter(1), next = chapter(2), titl
   return episodeSiblings(filtered.map(g=>group(g.transportUrl,...g.streams)),source,next,0,[],EMPTY_RELEASES,"",original);
 }
 
+test("a watched team keeps its own count ahead of a catalogue collision, including depth and audio after the codec", () => {
+  const g = "a|1080p|web|en", show = "Naruto Shippuden";
+  const make = (filename, bingeGroup = g) => ({ name:"[TB+] 1080p", url:"https://cdn.invalid/play/" +
+    [...filename + bingeGroup].reduce((hash,c) => (hash*31 + c.charCodeAt(0)) >>> 0,123456789),
+    behaviorHints:{ filename, bingeGroup, videoSize:711482194 } });
+  const from = chapter(1,7), next = chapter(2,7), failures = [];
+  noteEpisodeNumbers("tt7",[from,next],[from,next]);
+  for (const tail of ["1080p.WEBRip.AV1.10bit.Opus.2.0-TeamOne.mkv", "1080p.BluRay.x265.10bit.AAC.2.0-TeamOne.mkv",
+    "1080p.WEB-DL.AAC2.0.H.264-TeamOne.mkv", "1080p.AV1.Opus.mkv", "1080p.WEBRip.HEVC.FLAC.2.0.mkv"]) {
+    for (const [shape,n] of [[i=>"Naruto.Shippuden."+i+".",143],
+      [i=>"Naruto.Shippuden."+i+(i%2 ? ".Dawn." : ".The.Long.Night."),143],
+      [i=>"Naruto.Shippuden.S07E"+i+".",143], [i=>"Naruto.Shippuden.S08E"+i+".",20],
+      [i=>"Naruto.Shippuden.E"+i+".",143], [i=>"Naruto Shippuden - "+i+" - ",143]]) {
+      const watched = make(shape(n)+tail), want = make(shape(n+1)+tail);
+      const otherCount = make(shape(n+1)+"1080p.WEB-DL.H.264-Other.mkv");
+      const otherLabel = make("Naruto.Shippuden.S07E02.1080p.WEB-DL.H.264-Other.mkv");
+      const third = make("Naruto.Shippuden.S07E02.1080p.BluRay.x265.10bit.Opus.5.1-Third.mkv");
+      const sameTeam = make("Naruto.Shippuden.S07E02."+tail);
+      for (const rows of [[otherCount,otherLabel,third,watched,want],[sameTeam,watched,want]]) {
+        const actual = advanceChoice(watched,rows,{title:show,from,next});
+        if (actual[0] !== want) failures.push([shape(n),tail,rows.length,actual[0]?.behaviorHints.filename]);
+      }
+    }
+  }
+
+  assert.deepEqual(failures,[]);
+});
+
+test("compact HDTV chapters and day-first dates keep catalogue coordinates", () => {
+  for (const [title,from,next,first,wrong,right] of [
+    ["Example",chapter(1),chapter(2),"101","103","102"],
+    ["Example",chapter(12),chapter(1,2),"112","202","201"],
+    ["Late Show",chapter(40,10),chapter(41,10),"05 12 2024","04 12 2024","12 12 2024"],
+  ]) {
+    noteEpisodeNumbers("tt7",[from,next],[from,next]);
+    const row = tag => chapterFile(1, title === "Example" ? "example."+tag+".hdtv-team.mkv" : "Late Show "+tag+" 1080p.mkv");
+    const selected = row(right);
+    assert.deepEqual(advanceChoice(row(first),[row(wrong),selected],{title,from,next}),[selected]);
+  }
+});
+
 test("the watched file identifies a running count for the adjacent episode", () => {
   const g = "a|1080p|web|en", other = "a|1080p|bluray|en", show = "Naruto Shippuden";
   const make = (filename, bingeGroup = g) => ({ name:"[TB+] 1080p", url:"https://cdn.invalid/play/" +

@@ -1103,16 +1103,22 @@ export function noteEpisodeNumbers(series: string, rows: readonly Video[], video
   });
 }
 
+// A running number may precede the episode's title. Stop at technical
+// labels, measurements and film markers rather than counting their digits.
+const titledChapter = /^(.+?)\.(?:s(\d{1,3})e|e)?(\d{1,4})(?=(?:\.(?!(?:bits?|fps|[kmgt]i?b|kbps|khz|hz|aac|hevc|avc|dolby|atmos|movie|film)\.)\p{L}+){1,12}\.\d{3,4}[pi]\b)/iu;
+
 function chapterClaims(text: string) {
   const explicit = /^(?:(.*?)[ ._-]+)?(?:s(?:eason)?[ ._-]*(\d{1,3})[ ._-]*e(?:p(?:isode)?)?[ ._-]*|(\d{1,3})x|ep?)(\d{1,5})(?:v\d+)?(?![a-z0-9])/i.exec(text);
   // A bare chapter is evidence in a file name or a description of this show.
   // A badge, folder, audio layout or encoder version is not another chapter.
-  const dated = explicit ? null : datedChapter.exec(text);
+  const dated = explicit ? null : datedChapter.exec(text) ??
+    /^(.*?)[ ._-]+(\d\d) (\d\d) ((?:19|20)\d{2})(?= \d{3,4}[pi]\b)/i.exec(text);
+  if (dated?.[2].length === 2) [dated[2], dated[4]] = [dated[4], dated[2]];
   const dashed = explicit || dated ? null : dashedChapter.exec(text);
-  const tagged = /^(?:(.*?)[ ._\-[\]]+)?(?:(?:s(\d{1,3})|cap)[ ._-]+)?(\d{1,4})(?:v\d+|of\d+)?(?=[ ._\-[\]()]+(?:\d{3,4}[pi]|4k|uhd|web|blu[ ._-]?ray|[hx]26[45]|hevc|mp4|m4v|mkv|webm|avi|mov)(?![a-z0-9]))/i;
+  const tagged = /^(?:(.*?)[ ._\-[\]]+)?(?:(?:s(\d{1,3})|cap)[ ._-]+)?(\d{1,4})(?:v\d+|of\d+)?(?=[ ._\-[\]()]+(?:\d{3,4}[pi]|4k|uhd|web|hdtv|blu[ ._-]?ray|[hx]26[45]|hevc|mp4|m4v|mkv|webm|avi|mov)(?![a-z0-9]))/i;
   const numbered = /^(?:(.*?)[ ._-]+)?(?:folge|part)[ ._-]+(\d{1,4})(?![a-z0-9])/i;
   const leading = /^(\d{1,4})(?:v\d+)?[ ._]+-[ ._]+/i;
-  const match = explicit ?? dated ?? dashed ?? numbered.exec(text) ?? leading.exec(text) ?? tagged.exec(text);
+  const match = explicit ?? dated ?? dashed ?? numbered.exec(text) ?? leading.exec(text) ?? titledChapter.exec(text) ?? tagged.exec(text);
   return { match, explicit, dated, dashed };
 }
 
@@ -1195,7 +1201,8 @@ function fileCount(row: Stream, title: string) {
   const file = row.behaviorHints?.filename;
   if (typeof file !== "string" || file.length > 1024 || file.includes("/") || !mediaSuffix.test(file)) return;
   const stem = file.replace(mediaSuffix, "");
-  const match = /^(.+?)[ ._-]+(?:s(\d{1,3})e|e(?:p(?:isode)?)?[ ._-]*)?(\d{1,4})(?=$|[ ._()[\]-]+(?:\d{3,4}[pi]|[48]k|web|blu[ ._-]?ray|av1|[hx]26[45])\b| - \p{L})/iu.exec(stem);
+  const match = titledChapter.exec(stem) ??
+    /^(.+?)[ ._-]+(?:s(\d{1,3})e|e(?:p(?:isode)?)?[ ._-]*)?(\d{1,4})(?=$|[ ._()[\]-]+(?:\d{3,4}[pi]|[48]k|web|blu[ ._-]?ray|av1|[hx]26[45])\b| - \p{L})/iu.exec(stem);
   const leading = match ? undefined : /^(\d{1,4})(?: - (.+))?$/.exec(stem.replace(/ +[[(]\d{3,4}p\b.*$/i,""));
   if (!match && !leading) return;
   const prefix = match ? match[1] : leading?.[2];
@@ -1204,6 +1211,20 @@ function fileCount(row: Stream, title: string) {
   if (!number || (name && name !== title) || (number >= 1900 && number <= 2099) ||
       [240,360,480,540,576,720,1080,1440,2160,4320].includes(number)) return;
   return { number, season:match?.[2] ? +match[2] : undefined, named:!!name };
+}
+
+// Only a decoded picture or a full saved-file match can establish that
+// the chosen file used its own count. This is never a new source choice.
+export function measuredFileLabel(row: Stream, episode: Video | null, title?: string) {
+  if (!episode?.season || episode.season < 2 || !episode.episode || !title || row.infoHash || row.fileIdx !== undefined) return;
+  const inventory = catalogue.get(episode), hints = row.behaviorHints;
+  if (!inventory || !hints?.videoSize || typeof hints.bingeGroup !== "string" || !hints.bingeGroup.trim() ||
+      typeof hints.filename !== "string" ||
+      !directPath(row, episode, title)?.endsWith("/" + hints.filename)) return;
+  const count = fileCount(row, seriesName(title));
+  if (!count?.named || count.number < episode.episode + 10 || count.season === 0 ||
+      (inventory.numbers.size && inventory.numbers.get(count.number) !== episode)) return;
+  return { ...episode, season: count.season ?? episode.season, episode: count.number };
 }
 
 function countedEpisodes(stream: Stream, from: Video, next: Video, title: string, series?: string) {
@@ -2374,10 +2395,12 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     const preferred = sameStyle && !current.team && !sameUpload ? false : sameUpload && !current.team ? current.named?.ending === candidate.named?.ending :
       preferredCut(current, candidate);
     const inferred = next.season! > 1 && candidate.named?.ordinal !== undefined && !candidate.named.seasonal;
-    // A proved running number loses to the same team's explicit chapter,
-    // never to a different team solely for using another numbering scheme.
+    // A watched release using its own count can also contain the
+    // catalogue's label for a different chapter. Prefer the proved step.
+    const continued = checked !== next && counted?.from !== from &&
+      (!inferred || catalogue.get(next)?.running !== checked.episode);
     const service = current.service || current.resolver?.provider;
-    const priority = Number(preferred) * 64 - Number(inferred) * 32 + Number(!!(sameRelease || changedLanguage)) * 32 +
+    const priority = Number(continued) * 64 + Number(preferred) * 64 - Number(inferred) * 32 + Number(!!(sameRelease || changedLanguage)) * 32 +
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +
       Number((candidate.service || candidate.resolver?.provider) === service) * (sameTeam && service ? 16 : 2) + Number(candidate.tier === current.tier) -
       Number(candidate.unusual) * 16 - (yearOnly ? 20 : short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);

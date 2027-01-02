@@ -5,6 +5,38 @@ import { deferred } from "./auth-adoption.fixtures.mjs";
 import { FakeEvent, keydown } from "./fixtures/fakeDom.mjs";
 import { tick, movie, series, media, setup, paired, better, rememberPlay, refreshFile, namedRow } from "./continuePlayback.fixtures.mjs";
 
+for (const tag of ["S08E20","S07E143","S01E143","E143"]) {
+  test("Home remembers the exact measured member with its own episode count " + tag, async t => {
+    const meta = { ...series, name: "Naruto Shippuden", videos: [1,2,3].map(episode =>
+      ({ id:"tt72:7:" + episode, season:7, episode })) };
+    const file = number => namedRow(true, 1, "Naruto.Shippuden." + number);
+    const watched = file(tag), id = meta.videos[0].id;
+    const owner = await setup(t, meta, id);
+    owner.streams = [watched];
+    await owner.click();
+    assert.equal(owner.plays.length, 0, "a lone unfamiliar label cannot start a new choice");
+    await owner.detail.handleDetailClick(owner.host.querySelector('[data-action="toggle-sources"]'));
+    await owner.detail.handleDetailClick(owner.host.querySelector('[data-action="play-stream"]'));
+    const { options, url } = owner.plays[0];
+    assert.equal(options.continueSource(url), undefined);
+    options.continuity.measured(1280,720);
+    options.onSourceOutcome(url, { kind:"played", width:1280, height:720 }, { language:"en", current:()=>true });
+    const source = options.continueSource(url);
+    assert.ok(source);
+    owner.store.recordProgress(options.item, 43, 120, options.continuity.current, source);
+    const back = await setup(t, meta, id, false, null, null, owner.local);
+    back.streams = [file("S07E01"), file("S08E21"), watched];
+    await back.click();
+    assert.equal(back.plays[0]?.url, watched.url);
+    assert.equal(back.plays[0]?.options.startSeconds, 43);
+    assert.equal(back.plays[0]?.options.item.resumeId, id);
+    const changed = await setup(t, meta, id, false, null, null, owner.local);
+    changed.streams = [{ ...watched, behaviorHints:{ ...watched.behaviorHints, videoSize:7777 } }, file("S08E21")];
+    await changed.click();
+    assert.equal(changed.plays.length, 0);
+  });
+}
+
 async function savedLookup(t, kind, other = [], initial) {
   const meta = kind === "movie" ? movie : series;
   const f = await rememberPlay(t, meta, initial ?? namedRow(meta === series, 1), "en");
