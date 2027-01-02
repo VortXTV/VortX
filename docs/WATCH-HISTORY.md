@@ -1,6 +1,6 @@
 # Move watch history between devices
 
-This guide covers the Beta 4 preview. The history file contains the titles, dates and progress for one profile. You can use it without a Trakt or Simkl account.
+This guide covers Beta 5. The history file contains the titles, dates and progress for one profile. You can use it without a Trakt or Simkl account.
 
 ## Find Watch history
 

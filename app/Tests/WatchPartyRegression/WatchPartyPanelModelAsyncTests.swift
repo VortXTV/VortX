@@ -573,15 +573,18 @@ struct WatchPartyPanelModelAsyncTestRunner {
             ("0.5.8", "310", true, true), ("0.5.8", "311", true, true),
             ("0.5.8", "311", false, false), ("0.5.8", "310", false, false),
             ("0.5.8", "313", true, true), ("0.5.8", "313", false, false),
-            ("0.5.8", "0313", true, false), ("0.5.8", "314", true, false),
-            ("0.5.8", "312", true, false), ("0.5.8", "309", true, false),
-            ("0.5.8", "0311", true, false), ("0.5.9", "311", true, false),
+            ("0.5.8", "312", true, true), ("0.5.8", "314", true, true),
+            ("0.5.9", "314", true, true), ("0.5.9", "314", false, false),
             ("0.5.8", "304", true, false), ("0.5.8", "305", true, false),
-            ("0.5.8", "306", true, false), ("0.5.8", "308", true, false),
-            ("0.5.9", "307", true, false), ("0.5.8", "0307", true, false)
+            ("0.5.8", "306", true, false), ("0.5.8", "308", true, true),
+            ("0.5.9", "307", true, true), ("0.5.8", "309", true, true),
+            ("1.0", "999", true, true), ("1.0", "999999", true, true),
+            ("1.0", "1000000", true, false), ("0.5.8", "0314", true, false),
+            ("0.5.8", "314x", true, false), ("0.5.8", "+314", true, false),
+            ("0.5.8", "", true, false), ("0.5.8", " 314", true, false)
         ] {
             try asyncRequire(WatchPartyClientSession.supportsBeta(version: version, build: build, enabled: enabled) == expected,
-                             "only the verified beta may consult readiness")
+                             "only supported client builds with the switch enabled may consult readiness")
         }
         try asyncRequire(!fixture.model.isAvailable && http.availabilityRequests == 0,
                          "constructing the model does not read the network")

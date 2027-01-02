@@ -4,6 +4,42 @@ Notable VortX changes, newest first, for Apple TV, iPhone, iPad, Mac and Android
 
 What is planned next is in [ROADMAP.md](ROADMAP.md). To request a feature or report a bug, start a [GitHub Discussion](https://github.com/VortXTV/VortX/discussions) or [open an issue](https://github.com/VortXTV/VortX/issues).
 
+## 0.5.8 Beta 5 (Build 314)
+
+[Download the Apple and Android packages](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.5) · [Full release notes](docs/releases/0.5.8-beta.5.md) · [Known issues on Discord](https://discord.com/channels/1349583288917950494/1582443026368827573)
+
+Beta 4 was never released. Everything planned for it is in this beta. Android remains a technical preview.
+
+### New
+
+- **Save an audio delay for your speakers.** Set it once for a Bluetooth speaker or soundbar, for this profile or for all profiles. Apple and Android.
+- **Browse while watching.** Look through episodes, change seasons or find the next film in a collection without leaving the video.
+- **Pick a source from Continue Watching.** If no release fits any more, Apple devices offer you the source list.
+- **Let Home move on by itself on Apple TV.** Trending titles, new releases and what you’re watching take turns every 20 seconds.
+- **Arrange Home.** Move, hide or pin rows and group catalogues into folders.
+- **Take your history with you.** Export it as CSV or JSON, or preview an import before anything changes.
+- **Save data.** Pause automatic trailers always or only on metered connections. Seek previews and the next episode carry on.
+
+### Changed
+
+- **Next starts at the beginning. Picking an episode resumes it.**
+- **Title pages stay readable during a trailer.** Only Home and Discover fade.
+- **AetherEngine plays Dolby Vision first** on Apple devices if the player is on Auto and your screen supports it. A player you chose yourself stays.
+- **Trailer sound, matching the frame rate, the player clock, captions after a rewind and suggestions at the end** start switched on where supported. A setting you changed yourself stays as it is.
+- **Time it by ear** is now called **Sync a spoken line**.
+
+### Fixed
+
+- **Next keeps your release**, also when its language label is missing or its link has changed.
+- **Next understands other ways of counting**, such as episode 144 for Season 7, Episode 2.
+- **The end of an episode leads to the next one**, also after Skip Credits or a jump of your own.
+- **Search can put a series before the films made from it.**
+- **Dolby Vision in AVPlayer** stays on while seek previews are made.
+- **Account sync leaves playback alone.** It could stop an episode or lose the prepared next one.
+- **A link that dies in the middle** is replaced and playback goes on where it stopped.
+- **Continue Watching opens the episode you left**, at the place where you stopped.
+- **Trailers** could stop after about a minute, freeze or lose their sound.
+
 ## 0.5.8 Beta 3 (Build 307)
 
 [Download the Apple and Android packages](https://github.com/VortXTV/VortX/releases/tag/v0.5.8-beta.3) · [Full release notes](docs/releases/0.5.8-beta.3.md) · [Known issues on Discord](https://discord.com/channels/1349583288917950494/1582443026368827573)

@@ -187,7 +187,9 @@ final class WatchPartyClientSession {
     }()
 
     static func supportsBeta(version: String?, build: String?, enabled: Bool) -> Bool {
-        enabled && version == "0.5.8" && (build == "307" || build == "310" || build == "311" || build == "313")
+        guard enabled, let build, (3...6).contains(build.utf8.count),
+              let number = Int(build), number >= 307 else { return false }
+        return String(number) == build
     }
 
     /// The same ephemeral, no-redirect transport as room requests, without account headers.

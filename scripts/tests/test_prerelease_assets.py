@@ -20,7 +20,8 @@ import prerelease_assets as assets
 import verify_prerelease_build as verify
 
 TAG = "v0.5.8-beta.3"
-LATEST = "v0.5.8-beta.4"
+BETA4 = "v0.5.8-beta.4"
+LATEST = "v0.5.8-beta.5"
 SOURCE = "1" * 40
 RID = 717
 REPO = {"id": 111, "full_name": "VortXTV/VortX"}
@@ -57,6 +58,13 @@ def hosted_steps(lane):
 
 
 class Admission(unittest.TestCase):
+    def test_beta5_notes_fit_the_installed_updater(self):
+        # Leave space for the other releases in Beta 3's 512 KiB list response.
+        body = (ROOT / "docs/releases/0.5.8-beta.5.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(body), 46_000)
+        self.assertIn(assets.MARKER, body)
+        self.assertEqual(assets.release_build({"body": body}), "314")
+
     def test_only_future_canonical_beta_tags(self):
         for tag in [TAG, "v0.5.9-beta.1", "v1.0.0-beta.1"]:
             self.assertEqual(assets.version(tag), tag[1:].split("-")[0])
@@ -76,17 +84,25 @@ class Admission(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 assets.validate_release(release(**changes), RID, TAG, SOURCE)
 
-    def test_only_exact_beta4_can_stage_before_publication(self):
-        row = release(tag_name=LATEST, draft=True, published_at=None, body=assets.MARKER + "\n<!-- vortx-build: 313 -->")
+    def test_only_exact_beta5_can_stage_before_publication(self):
+        row = release(tag_name=LATEST, draft=True, published_at=None, body=assets.MARKER + "\n<!-- vortx-build: 314 -->")
         assets.validate_release(row, RID, LATEST, SOURCE, staging=True)
         with self.assertRaises(ValueError):
             assets.validate_release(row, RID, LATEST, SOURCE)
         for change in ({"tag_name": TAG}, {"published_at": "today"}, {"immutable": True}, {"draft": False},
-                       {"body": row["body"].replace("313", "307")}, {"prerelease": False}, {"target_commitish": "main"}):
+                       {"body": row["body"].replace("314", "313")}, {"prerelease": False}, {"target_commitish": "main"}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 assets.validate_release({**row, **change}, RID, LATEST, SOURCE, staging=True)
         with self.assertRaises(ValueError):
             assets.validate_release({**row, "tag_name": TAG}, RID, TAG, SOURCE, staging=True)
+        frozen = release(tag_name=BETA4, body=row["body"].replace("314", "313"))
+        assets.validate_release(frozen, RID, BETA4, SOURCE)
+        with self.assertRaises(ValueError):
+            assets.validate_release({**frozen, "body": row["body"]}, RID, BETA4, SOURCE)
+        with self.assertRaises(ValueError):
+            assets.validate_release({**frozen, "draft": True, "published_at": None}, RID, BETA4, SOURCE, staging=True)
+        with self.assertRaisesRegex(ValueError, "only the reviewed current beta"):
+            verify.source_contract(BETA4, SOURCE)
 
     def test_update_marker_cannot_advertise_a_different_build(self):
         self.assertEqual(assets.release_build(release()), "307")
@@ -147,7 +163,7 @@ def current_jni_contents(source, engine, *, replace_removal=False, tag=TAG, repl
     accepted = "reports/native-sync-host/host-jni-accepted.json"
     proof = json.loads(contents[accepted])
     names = proof["realJniCaseNames"][suite]
-    extra = sorted(d.BETA058_4_MUTATION_CASES) if tag == LATEST else []
+    extra = sorted(d.BETA058_4_MUTATION_CASES) if tag in (BETA4, LATEST) else []
     if replace_import:
         extra[extra.index("offlineTraktPreviewRechecksOwnerAndDoesNotReplayHistory")] = "another import"
     for index, name in enumerate([*extra, *sorted(d.BETA058_2_MUTATION_CASES),
@@ -167,25 +183,50 @@ class IncrementalEvidence(unittest.TestCase):
     def test_incremental_pin_and_roster_do_not_change_direct_releases(self):
         d = verify.direct
         self.assertEqual(verify.CURRENT, LATEST)
+        self.assertEqual(assets.STAGED_TAG, LATEST)
         self.assertEqual(verify.ENGINE, d.receipt_engine(LATEST))
-        self.assertEqual(d.jni_tables(LATEST)[2:], (130, 75))
+        self.assertEqual(d.receipt_engine(BETA4), verify.ENGINE)
+        self.assertEqual(d.jni_tables(BETA4)[2:], (130, 75))
+        self.assertEqual(d.jni_tables(LATEST), d.jni_tables(BETA4))
         self.assertNotEqual(verify.ENGINE, d.expected_engine(verify.BASELINE))
         self.assertEqual(d.jni_tables(verify.BASELINE)[2:], (119, 64))
         self.assertEqual(d.jni_tables(TAG)[2:], (120, 65))
         self.assertEqual(d.aether_resolutions(TAG), d.aether_resolutions(verify.BASELINE))
-        with self.assertRaises(ValueError):
-            d.expected_engine(TAG)
-        with self.assertRaises(ValueError):
-            d.receipt_engine("v0.5.8-beta.5")
+        for tag in (TAG, BETA4, LATEST):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                d.expected_engine(tag)
+        for tag in (LATEST + "-candidate.1", "v0.5.8-beta.6"):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                d.receipt_engine(tag)
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                verify.reviewed_tag(tag)
 
-    def test_beta4_requires_new_history_cases_even_after_xml_is_rehashed(self):
+    def test_beta4_and_beta5_require_history_cases_even_after_xml_is_rehashed(self):
         d = verify.direct
-        proof = current_jni_contents(SOURCE, verify.ENGINE, tag=LATEST)
-        row = d.protected_android_gate(proof, LATEST, SOURCE)
-        self.assertEqual((row["executed"], row["realJniCases"]), (130, 75))
-        for change in (dict(replace_import=True), dict(replace_removal=True)):
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                d.protected_android_gate(current_jni_contents(SOURCE, verify.ENGINE, tag=LATEST, **change), LATEST, SOURCE)
+        for tag in (BETA4, LATEST):
+            proof = current_jni_contents(SOURCE, verify.ENGINE, tag=tag)
+            row = d.protected_android_gate(proof, tag, SOURCE)
+            self.assertEqual((row["executed"], row["realJniCases"]), (130, 75))
+            for change in (dict(replace_import=True), dict(replace_removal=True)):
+                with self.subTest(tag=tag, change=change), self.assertRaises(ValueError):
+                    d.protected_android_gate(current_jni_contents(SOURCE, verify.ENGINE, tag=tag, **change), tag, SOURCE)
+
+    def test_android_regression_counts_are_bound_to_the_exact_tag(self):
+        d = verify.direct
+        stamp = "2026-12-15T01:11:00Z"
+        step = {"started_at": stamp, "completed_at": stamp}
+        suites = d.BETA058_ANDROID_SUITES
+        with tempfile.TemporaryDirectory() as temp:
+            log = Path(temp) / "job.log"
+            for tag, other, total in ((BETA4, LATEST, 488), (LATEST, BETA4, 505)):
+                counts = [1] * (len(suites) - 1) + [total - len(suites) + 1]
+                rows = [f"{stamp} Verified protected Android regression: {suite} ({n} cases); XML SHA256 {'d' * 64}"
+                        for suite, n in zip(suites, counts)]
+                rows.append(f"{stamp} Verified protected Android account setup and release regressions: {total} cases")
+                log.write_text("\n".join(rows) + "\n")
+                self.assertEqual(d.android_regression_proof(log, step, tag)["cases"], total)
+                with self.assertRaisesRegex(ValueError, "regression roster differs"):
+                    d.android_regression_proof(log, step, other)
 
     def test_same_size_substitution_and_old_proofs_do_not_admit_release(self):
         d = verify.direct
@@ -206,9 +247,14 @@ class IncrementalEvidence(unittest.TestCase):
     def test_development_inputs_and_frozen_beta_receipts_have_exact_revisions(self):
         project = (ROOT / "app/project.yml").read_text()
         gradle = (ROOT / "android/app/build.gradle.kts").read_text()
-        self.assertEqual(verify.source_build(LATEST, project, gradle), "313")
+        self.assertEqual(verify.source_build(LATEST, project, gradle), "314")
+        old_project = project.replace('CURRENT_PROJECT_VERSION: "314"', 'CURRENT_PROJECT_VERSION: "313"')
+        old_gradle = gradle.replace("versionCode = 314", "versionCode = 313")
+        self.assertEqual(verify.source_build(BETA4, old_project, old_gradle), "313")
         with self.assertRaises(ValueError):
-            verify.source_build(LATEST, project.replace('"313"', '"308"'), gradle.replace("313", "308"))
+            verify.source_build(LATEST, old_project, old_gradle)
+        with self.assertRaises(ValueError):
+            verify.source_build(BETA4, project, gradle)
         # The published tag keeps its original proof. Pin the development inputs independently.
         historical = verify.direct.receipt_engine(TAG)
         self.assertEqual(historical, "fcd724faaa237604e6309a83b09c471b0d847dc8")
@@ -262,10 +308,12 @@ class Frameworks(unittest.TestCase):
             verify.apple_build_log(steps, log, TAG)
             history = ["Portable watch history round trips, escaping, limits, owner-free export and merge fields passed",
                        "PASS history import is scoped, repeatable, preserves newer progress and survives reopening"]
-            with self.assertRaises(ValueError):
-                verify.apple_build_log(steps, log, LATEST)
+            for tag in (BETA4, LATEST):
+                with self.subTest(tag=tag), self.assertRaises(ValueError):
+                    verify.apple_build_log(steps, log, tag)
             log.write_text(valid + "".join("2026-12-15T01:11:00Z " + m + "\n" for m in history))
-            verify.apple_build_log(steps, log, LATEST)
+            for tag in (BETA4, LATEST):
+                verify.apple_build_log(steps, log, tag)
             for marker in markers[-2:]:
                 for replacement in ["", marker.replace("30", "0").replace(": OK", ": FAILED"), marker + "\n2026-12-15T01:11:00Z " + marker]:
                     log.write_text(valid.replace(marker, replacement))
@@ -516,7 +564,8 @@ class Workflow(unittest.TestCase):
             self.assertIn("environment: engine-ci", workflow)
             start = "  attach-release:" if lane == "apple" else "- name: Create or append to the draft release"
             condition = workflow.split(start)[1].split("    concurrency:" if lane == "apple" else "        env:")[0]
-            self.assertIn("github.ref != 'refs/tags/v0.5.8-beta.4' && inputs.release_tag != 'v0.5.8-beta.4'", condition)
+            for tag in (BETA4, LATEST):
+                self.assertIn(f"github.ref != 'refs/tags/{tag}' && inputs.release_tag != '{tag}'", condition)
             self.assertIn("VortX prerelease {0}", workflow)
             self.assertIn("verify_prerelease_build.py dispatch " + lane, workflow)
             self.assertLess(workflow.index("verify_prerelease_build.py dispatch " + lane),
@@ -615,16 +664,23 @@ class Attach(unittest.TestCase):
              patch.object(assets, "readback", side_effect=options.get("readback", self.readback)):
             assets.attach(payload, directory)
 
+    def test_frozen_beta4_cannot_receive_new_attachments(self):
+        payload, directory = self.stage("apple")
+        payload.update(tag=BETA4, build="313")
+        with self.assertRaisesRegex(ValueError, "Beta 4 attachments are frozen"):
+            self.attach(payload, directory)
+        self.assertEqual(self.writes, [])
+
     def test_draft_requires_authenticated_reads_before_publication_and_cannot_be_replaced(self):
         def staged(payload):
             return {**self.state(payload), "tag_name": LATEST, "published_at": None, "draft": True,
-                    "body": assets.MARKER + "\n<!-- vortx-build: 313 -->"}
+                    "body": assets.MARKER + "\n<!-- vortx-build: 314 -->"}
         def read(asset, file):
             self.assertEqual(asset["name"], file.name)
             self.assertEqual(self.remote[file.name], file.read_bytes())
         for lane in ("apple", "android"):
             payload, directory = self.stage(lane)
-            payload.update(tag=LATEST, build="313")
+            payload.update(tag=LATEST, build="314")
             with patch.object(assets, "draft_readback", side_effect=read) as inspect:
                 self.attach(payload, directory, current=staged)
                 self.assertEqual(inspect.call_count, len(payload["files"]) + 2)

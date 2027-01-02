@@ -53,8 +53,8 @@ internal object WatchPartyBeta {
     const val ROOT = "https://api.vortx.tv/v1/watch-parties-beta2"
     private val BUILD = com.vortx.android.BuildConfig.VERSION_CODE
 
-    fun allowed(version: String, build: Int, feature: (String, Boolean) -> Boolean): Boolean =
-        version == "0.5.8" && (build == 307 || build == 310 || build == 311 || build == 313) && feature("watchPartyBeta2", true)
+    fun allowed(@Suppress("UNUSED_PARAMETER") version: String, build: Int, feature: (String, Boolean) -> Boolean): Boolean =
+        build in 307..999999 && feature("watchPartyBeta2", true)
 
     fun http(path: String): Request.Builder = Request.Builder().url("$ROOT$path")
         .header("X-VortX-Party-Build", BUILD.toString())

@@ -65,6 +65,7 @@ TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
 CURRENT_PACKAGES = AETHER_7_85
 BETA3_REF = "refs/tags/v0.5.8-beta.3"
 BETA4_REF = "refs/tags/v0.5.8-beta.4"
+BETA5_REF = "refs/tags/v0.5.8-beta.5"
 BETA3_RECOVERY = BETA3_REF + "-candidate.1"
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
@@ -85,6 +86,7 @@ PACKAGES_BY_REF = {
     "refs/tags/v0.5.8-beta.2-candidate.6": AETHER_7_82,
     BETA3_REF: AETHER_7_82,
     BETA4_REF: AETHER_7_85,
+    BETA5_REF: AETHER_7_85,
     BETA3_RECOVERY: AETHER_7_82,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
@@ -158,6 +160,8 @@ def checked_release_tag(ref):
     tag = os.environ.get("RELEASE_TAG", "")
     supplied = "refs/tags/" + tag
     require(not tag or BETA3_RECOVERY not in (ref, supplied), "Apple recovery is artifact-only")
+    if tag and BETA5_REF in (ref, supplied):
+        require(ref == supplied, "Beta 5 release tag does not match the build ref")
     if tag and BETA4_REF in (ref, supplied):
         require(ref == supplied, "Beta 4 release tag does not match the build ref")
     if tag and BETA3_REF in (ref, supplied):

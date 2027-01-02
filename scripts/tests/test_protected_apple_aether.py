@@ -2,7 +2,7 @@
 
 0.5.8 Beta 1 and Beta 2 candidate.1 retain the AetherEngine 7.53.0 graph.
 Beta 2 candidates .2 to .6 and Beta 3 retain their 7.82.0 graph.
-Beta 4 and its packaging checks select 7.85.0.
+Betas 4 and 5 and their packaging checks select 7.85.0.
 
 Synthetic SwiftPM locks and checkouts only; no xcodebuild, network or GitHub context.
 """
@@ -43,6 +43,7 @@ BETA2_782 = ("refs/tags/v0.5.8-beta.2-candidate.2",
 BETA3 = "refs/tags/v0.5.8-beta.3"
 BETA3_RECOVERY = BETA3 + "-candidate.1"
 BETA4 = "refs/tags/v0.5.8-beta.4"
+BETA5 = "refs/tags/v0.5.8-beta.5"
 REFS_782 = (*BETA2_782, BETA3, BETA3_RECOVERY)
 # Earlier candidates retain their own maps even when the hosted checker moves to a new build.
 BETA1_PRIOR = ("refs/tags/v0.5.8-beta.1-candidate.1", "refs/tags/v0.5.8-beta.1-candidate.2")
@@ -51,11 +52,12 @@ PRIOR = (*BETA1_PRIOR, BETA2_PRIOR)
 # Unreviewed refs that must fail closed in every gate.
 UNREVIEWED = ("refs/tags/v0.5.8-beta.1-candidate.4", "refs/tags/v0.5.8-beta.2-candidate.7",
               "refs/tags/v0.5.8-beta.2", "refs/tags/v0.5.8-beta.3-candidate.2",
-              "refs/tags/v0.5.8-beta.03", "refs/tags/v0.5.8-beta.30", BETA4 + "-candidate.1", "refs/tags/v0.5.8-beta.5")
+              "refs/tags/v0.5.8-beta.03", "refs/tags/v0.5.8-beta.30", BETA4 + "-candidate.1",
+              BETA5 + "-candidate.1", "refs/tags/v0.5.8-beta.6")
 HISTORICAL = ("refs/tags/v0.5.6-beta.12-candidate.3", "refs/tags/v0.5.6-beta.13-candidate.1",
               "refs/tags/v0.5.6-beta.14-candidate.2", "refs/tags/v0.5.6-beta.15-candidate.6",
               "refs/tags/v0.5.7")
-PROTECTED_REFS = (*HISTORICAL, *PRIOR, CANDIDATE, *REFS_782, BETA4)
+PROTECTED_REFS = (*HISTORICAL, *PRIOR, CANDIDATE, *REFS_782, BETA4, BETA5)
 UPSTREAM = "https://github.com/superuser404notfound/"
 # The two pins the published refs, 0.5.6 Beta 12 through 0.5.7, check in the release build.
 REVIEWED_PINS = {
@@ -366,15 +368,21 @@ class Frozen782Resolution(ResolutionCase):
         with self.assertRaisesRegex(ValueError, "AetherEngine"):
             self.resolve(BETA3, list(GRAPH_PINS.values()))
 
-    def test_beta4_tag_requires_exact_785_and_consistent_optional_receipt(self):
-        for linked in (False, True):
-            pins = {k: pin for k, pin in SELECTED_PINS.items() if linked or k != "libtruehd"}
-            row = self.resolve(BETA4, list(pins.values()))
-            self.assertEqual(row["packages"], receipt_packages(pins))
-            self.assertIn((row["packages"], row["traitGatedPackages"]), CHECKER.aether_resolutions("v0.5.8-beta.4"))
-        with self.assertRaises(ValueError):
-            self.resolve(BETA4, list(PINS_782.values()))
-        for ref, tag in ((BETA4, "v0.5.8-beta.3"), (BETA2, "v0.5.8-beta.4")):
+    def test_beta4_and_beta5_require_exact_785_and_consistent_optional_receipt(self):
+        for ref in (BETA4, BETA5):
+            tag = ref.removeprefix("refs/tags/")
+            for pinned in (False, True):
+                pins = {k: pin for k, pin in SELECTED_PINS.items() if pinned or k != "libtruehd"}
+                row = self.resolve(ref, list(pins.values()))
+                self.assertEqual(row["packages"], receipt_packages(pins))
+                self.assertIn((row["packages"], row["traitGatedPackages"]), CHECKER.aether_resolutions(tag))
+            with self.assertRaises(ValueError):
+                self.resolve(ref, list(PINS_782.values()))
+            with mock.patch.dict(os.environ, RELEASE_TAG=tag):
+                self.assertEqual(VERIFIER.checked_release_tag(ref), tag)
+        for ref, tag in ((BETA4, "v0.5.8-beta.3"), (BETA2, "v0.5.8-beta.4"),
+                         (BETA5, "v0.5.8-beta.4"), (BETA4, "v0.5.8-beta.5"),
+                         (BETA5, "v0.5.8-beta.6"), (BETA2, "v0.5.8-beta.5")):
             with mock.patch.dict(os.environ, RELEASE_TAG=tag), self.assertRaises(ValueError):
                 VERIFIER.checked_release_tag(ref)
 
@@ -509,7 +517,7 @@ class TraitGatedPackages(ResolutionCase):
             for key, (name, location, version, revision) in packages.items():
                 with self.subTest(ref=ref, package=name):
                     if key in VERIFIER.TRAIT_GATED:
-                        if ref in (*REFS_782, BETA4):
+                        if ref in (*REFS_782, BETA4, BETA5):
                             self.assertEqual((name, location, version, revision), PINS_782[key])
                         else:
                             self.assertEqual((version, revision), (None, None))
@@ -991,7 +999,7 @@ class SourceTreeContracts(unittest.TestCase):
         self.assertEqual(VERIFIER.CURRENT_PACKAGES, SELECTED_PINS)
         self.assertIs(VERIFIER.CURRENT_PACKAGES, VERIFIER.AETHER_7_85)
         self.assertEqual(VERIFIER.AETHER_7_82, PINS_782)
-        self.assertEqual([ref for ref, pins in VERIFIER.PACKAGES_BY_REF.items() if pins == SELECTED_PINS], [BETA4])
+        self.assertEqual([ref for ref, pins in VERIFIER.PACKAGES_BY_REF.items() if pins == SELECTED_PINS], [BETA4, BETA5])
         for ref, packages in VERIFIER.PACKAGES_BY_REF.items():
             with self.subTest(ref=ref):
                 self.assertEqual(packages is VERIFIER.AETHER_7_82, ref in REFS_782)

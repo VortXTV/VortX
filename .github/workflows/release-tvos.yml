@@ -1969,6 +1969,7 @@ jobs:
     if: >-
       always() && !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.prerelease_id &&
       github.ref != 'refs/tags/v0.5.8-beta.4' && inputs.release_tag != 'v0.5.8-beta.4' &&
+      github.ref != 'refs/tags/v0.5.8-beta.5' && inputs.release_tag != 'v0.5.8-beta.5' &&
       github.ref != 'refs/tags/v0.5.6-beta.13' && inputs.release_tag != 'v0.5.6-beta.13' &&
       !startsWith(github.ref, 'refs/tags/v0.5.6-beta.13-candidate.') &&
       !startsWith(inputs.release_tag, 'v0.5.6-beta.13-candidate.') &&
