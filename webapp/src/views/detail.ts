@@ -5106,6 +5106,9 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
   const episodeID = episode?.id ?? meta?.id;
   const releaseContext = () => JSON.stringify([meta?.id, meta?.type, episode?.id, episode?.season, episode?.episode]);
   const originalContext = releaseContext();
+  const replayFromListing = (choice === "best" || choice === "viewer") &&
+    owner?.playedFromListing?.row === stream && owner.playedFromListing.receipt === member() &&
+    owner.playedFromListing.context === originalContext;
   // Renewed addresses share the original file's recovery budget. They cannot
   // spend a sibling's allowance or renew again on a failed opening.
   type Repair = NonNullable<ReturnType<typeof directFileRecovery>>;
@@ -5121,7 +5124,8 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
       if (!eligible(selected)) return;
       const repair = directFileRecovery({
         selected, groups: groupsAtPlay, episode: episode ?? null, title: meta.name,
-        refreshOpening: episodeChain && episodeStart === "next" && !refreshed,
+        refreshOpening: (episodeChain && episodeStart === "next" && !refreshed) ||
+          (replayFromListing && selected === stream),
         current: () => current() && token === currentPlayToken() && owner.meta === meta && !!repairListing(selected) && siblingsCurrent() &&
           sameEpisode() && releaseContext() === originalContext && settingsMatch() && retry?.permitsRetry() === true &&
           (!stillDeclared || stillDeclared(address)),
@@ -5525,9 +5529,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     badSourceAutoRetry: () => current() && siblingsCurrent() && retry?.permitsRetry() === true,
     viewerSelectedSource: choice === "viewer",
     sourceFacts, usenetRecovery: recovery, directRecovery,
-    replayFromListing: !!directRecovery && (choice === "best" || choice === "viewer") &&
-      owner?.playedFromListing?.row === stream && owner.playedFromListing.receipt === member() &&
-      owner.playedFromListing.context === originalContext,
+    replayFromListing: !!directRecovery && replayFromListing,
     ...((episodeChain || copies) && { recoveryForEpisode: (url: string) => repairs.get(url)?.repair }),
     receiverEligible: owner && meta && !kids && !privatePlayback ? url => {
       const row = byUrl.get(url);

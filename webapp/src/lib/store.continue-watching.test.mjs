@@ -15,12 +15,14 @@ registerHooks({
 });
 
 const values = new Map();
-globalThis.localStorage = {
+const storage = (values) => ({
   getItem: (key) => (values.has(key) ? values.get(key) : null),
   setItem: (key, value) => values.set(key, String(value)),
   removeItem: (key) => values.delete(key),
   clear: () => values.clear(),
-};
+});
+globalThis.localStorage = storage(values);
+globalThis.sessionStorage = storage(new Map());
 globalThis.document = {
   documentElement: {
     dataset: {},

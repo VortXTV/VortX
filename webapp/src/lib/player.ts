@@ -2774,13 +2774,19 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
       asking = false;
       if (finished || chain || holding) return;
     }
-    // Browsers often hide an expired link behind a generic format error. A
-    // known file may ask its own add-on once instead of replaying that URL.
-    const replay = failed && !playedHeight && !chain && !networkReturn && sessionIndex === 0 &&
-      sessionOptions.replayFromListing && direct && !direct.measuredOnly && direct.opening?.(url) &&
+    // Chrome can report both an expired URL and a short outage as a format
+    // error. Try the installed copies and the first delayed read before
+    // refreshing a previously played file unless the status is explicit.
+    const transient = timedOut || transientFileFailure(video.error);
+    const replay = failed && !playedHeight && !chain && sessionIndex === 0 &&
+      sessionOptions.replayFromListing && direct?.refreshOpening && !direct.measuredOnly && direct.opening?.(url) &&
       sameDelivery(true) && !!video.error && [2, 4].includes(video.error.code) &&
-      (/\b(?:401|403|404|410)\b/i.test(video.error.message?.slice(0, 1024) ?? "") ||
-        (video.error.code === 4 && /^(?:MEDIA_ELEMENT_ERROR:\s*Format error\.?)?$/i.test(video.error.message?.trim() ?? "")));
+      ((!networkReturn && /\b(?:401|403|404|410)\b/i.test(video.error.message?.slice(0, 1024) ?? "")) ||
+        (networkReturn?.opening && networkReturn.delay === 5000 && transient));
+    if (replay && !networkReturn && canRepair(true)) {
+      admitCopies(true);
+      if (chain) return choose(loading);
+    }
     if (failed && direct && !replay) {
       const message = video.error?.message?.slice(0, 1024) ?? "";
       const denied = fileAccessDenied(video.error);
@@ -2799,7 +2805,6 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
     // Before the first picture, try an admitted sibling immediately. Then
     // retry temporary failures together after 1.5s, 5s and 10s.
     // A failed initial range request must keep the requested resume position.
-    const transient = timedOut || transientFileFailure(video.error);
     if (!replay && (failed || timedOut) && !networkReturn && !playedHeight && transient && direct?.opening?.(url) && allowed() &&
         canRepair(true) && !direct.expired()) {
       const offset = viewerTime ?? pendingStart() ?? sessionStartSeconds ?? (at > 0 && Number.isFinite(at) ? at : position ?? 0);
@@ -2809,7 +2814,7 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
         networkReturn = { delay: 0, duration, spot: offset, opening: true };
       } else return choose(loading, { url, file: direct, at: Date.now() + 1500, offset, opening: true });
     }
-    if ((failed || timedOut) && networkReturn && direct && !rearmed && !renewRefused) {
+    if (!replay && (failed || timedOut) && networkReturn && direct && !rearmed && !renewRefused) {
       const offset = pendingStart() ?? position;
       // The first decoded picture ends the opening. A later outage uses
       // the running clock and gets its own waits, even in the first 15s.
@@ -2918,6 +2923,8 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
           (chain && !episodeDirect(target, sessionFallbacks[0], sessionOptions)) ||
           (sessionOptions.privatePlayback && !privateDirect(target, sessionOptions))) {
         if (replay && !target && allowed()) {
+          if (networkReturn?.opening && transient &&
+              reconnect({ url, file: direct, at: retryAt, offset, opening: true }, 10000)) return true;
           finished = true;
           offerFileRetry(host, signal, item.type === "movie" ? "movie" : "episode", () => {
             if (!finished || pending || signal.aborted || !owns() || deferred() || episodeAdvance === "requested" ||
@@ -2953,13 +2960,15 @@ function wireFileRecovery(host: HTMLElement, video: HTMLVideoElement, owns: () =
         sessionFallbacks.splice(++sessionIndex, 0, target);
       } else if (!reopen) sessionIndex = sessionFallbacks.push(target) - 1;
       const outage = failed && !!playedHeight && readFailure && offset > 0;
-      return replaceSource(host, failed ? "decode" : "stall", offset, true, outage ? { delay: 5000, duration, spot: requested } : undefined);
+      return replaceSource(host, failed ? "decode" : "stall", offset, true,
+        replay || outage ? { delay: 5000, duration, spot: requested, opening: !!replay } : undefined);
     };
     pending = true;
     movingSeconds = 0;
     rearmed = false;
     try {
-      use(await recovery.next(floor, signal, mounted));
+      use(replay && direct.refreshOpening ? await direct.refreshOpening(url, floor, signal, mounted) :
+        await recovery.next(floor, signal, mounted));
     }
     catch { use(null); }
     finally { pending = false; }
