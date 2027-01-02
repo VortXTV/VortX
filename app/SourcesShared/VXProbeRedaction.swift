@@ -203,8 +203,12 @@ enum VXProbeRedaction {
         var out: [Rule] = []
         // Player load messages, including their copies in retained heartbeats.
         // Keep the transport and timing without exposing a provider's private domain.
-        if let r = compile(#"(?:\bhost=|\bsrc=|(?:^|\[(?:player|trailer)\] |(?:player|trailer): )loaded )((?!<host:|-($|\s))\S+)"#) {
+        if let r = compile(#"(?:\bhost=|\bsrc=|(?:^|\[(?:player|trailer)\] |(?:player|trailer): )(?:loaded|ready) )((?!<host:|-($|\s))\S+)"#) {
             out.append(Rule(tag: "host", regex: r, group: 1))
+        }
+        // Scoped preference names can carry the account even without a value.
+        if let r = compile(#"\baccount\.([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})"#) {
+            out.append(Rule(tag: "account", regex: r, group: 1))
         }
         // user:password@host in any URL.
         //
@@ -316,6 +320,9 @@ enum VXProbeRedaction {
         var text = bound(normalized)
         // Exports re-scrub retained lines from earlier builds. The account can
         // be a short plain identifier and the value can contain nested keys.
+        if let key = text.range(of: "key=vortx.mediaServers.") {
+            text = String(text[..<key.lowerBound]) + "key=vortx.mediaServers"
+        }
         if let key = text.range(of: "key=vortx.sync.") {
             let field = text[key.upperBound...]
             let safeKey = field == "dirtySettings" || field.hasPrefix("dirtySettings.")

@@ -386,9 +386,11 @@ enum SettingsChangeLog {
             guard state.watching else { return }
             let current = snapshot()
             for (key, value) in current where state.last[key] != value {
-                // Sync bookkeeping keys include an account suffix and can carry
+                // Sync and media server keys include an account suffix and can carry
                 // a whole dictionary. Never pass either to the diagnostic sinks.
-                if key.hasPrefix("vortx.sync.") {
+                if key.hasPrefix("vortx.mediaServers.") {
+                    DiagnosticsLog.log("settings", "key=vortx.mediaServers")
+                } else if key.hasPrefix("vortx.sync.") {
                     DiagnosticsLog.log("settings", key.hasPrefix("vortx.sync.dirtySettings.")
                         ? "key=vortx.sync.dirtySettings" : "key=vortx.sync")
                 } else {
