@@ -292,7 +292,7 @@ interface DetailState {
   link: { videoId: string; startSeconds: number | null; from: DetailLink } | null;
   // The next episode's sources, found ahead of time at the player's ask (never a link opened), and a lookup still
   // out. Used once, by moving on to that episode, while fresh (see nextEpisodeTiming).
-  prepared: { episodeId: string; groups: StreamGroup[]; at: number; request: DetailLookup;
+  prepared: { episodeId: string; groups: StreamGroup[]; at: number; checkedAt?: number; request: DetailLookup;
     confirmed?: { transport: string; current: () => boolean } } | null;
   preparing: { episodeId: string; promise: Promise<StreamGroup[] | null>; request: DetailLookup } | null;
   // The next episode did not start on its own because no source was as good as the one watched: its sources are
@@ -6018,6 +6018,17 @@ function sourceFactsOf(chain: readonly string[], byUrl: ReadonlyMap<string, Stre
   return facts;
 }
 
+// A temporary failure or an explicit empty listing cannot disprove an
+// earlier usable file. Keep all other providers' latest evidence.
+function retainEpisodeReply(first: StreamGroup[], latest: StreamGroup[], source: WatchedSource) {
+  const own = (group: StreamGroup) => source.installedAt(group.transportUrl);
+  const before = first.filter(own), after = latest.filter(own);
+  if (before.length !== 1 || after.length !== 1 || before[0].incompleteIdentity || after[0].incompleteIdentity ||
+      !before[0].streams.length || after[0].streams.length ||
+      (!temporaryListing(after[0]) && after[0].issue !== "No sources")) return;
+  return latest.map(group => group === after[0] ? before[0] : group);
+}
+
 /** Find `next`'s sources ahead of time, at the player's ask: the add-ons' stream lists only, never a link opened
  *  or anything added to a debrid account. Skipped while a fresh result or a lookup for it is in hand; a lookup that
  *  finds nothing is kept for no one, so the next ask tries again. Nothing on screen changes. */
@@ -6030,12 +6041,19 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
   if (ready?.episodeId === next.id && preparedFresh(ready.at, Date.now()) &&
       (ready.request.current() || ready.confirmed?.current())) {
     const prior = watched();
-    // Renew only when this installation's matching release expired and no
-    // equally suitable row remains. Other providers cannot trigger a lookup.
-    if (!prior || !ready.groups.some(group => prior.installedAt(group.transportUrl) &&
-        group.streams.some(row => row.behaviorHints?.bingeGroup === prior.release && expiredEpisodeLink(row, next))) ||
-        nextStream(ready.groups, prior, next)) return;
-    owner.prepared = null;
+    if (!prior) return;
+    const top = nextStream(ready.groups, prior, next);
+    if (top) {
+      // A later preparation can find the watched team. Keep the playable
+      // alternate available while that lookup is out.
+      if (Date.now() - (ready.checkedAt ?? ready.at) < 20_000 ||
+          (prior.member ?? prior.labelledTransfer)?.(top, next, undefined, "advance")?.sameTeam !== false) return;
+      ready.checkedAt = Date.now();
+    } else {
+      if (!ready.groups.some(group => prior.installedAt(group.transportUrl) &&
+          group.streams.some(row => row.behaviorHints?.bingeGroup === prior.release && expiredEpisodeLink(row, next)))) return;
+      owner.prepared = null;
+    }
     refind = true;
   }
   const from = owner.openEpisode;
@@ -6058,6 +6076,16 @@ function prepareNextEpisode(owner: DetailState, next: Video, current: () => bool
     if (state !== owner || owner.preparing?.promise !== lookup) return null;
     owner.preparing = null;
     if (!current() || !request.current() || nextEpisode(from) !== next) return null;
+    if (refind && ready && owner.prepared === ready && groups) {
+      const source = watched();
+      const retained = source && ready.request.current() && preparedFresh(ready.at, Date.now()) &&
+        retainEpisodeReply(ready.groups, groups, source);
+      if (retained && nextStream(retained, source, next)) {
+        owner.prepared = { ...ready, groups: retained, request };
+        return retained;
+      }
+      owner.prepared = null;
+    }
     // A joined lookup is the incoming episode's ordinary read, even if empty. Only
     // background preparation discards an empty reply so a later ask can try again.
     if (groups && (owner.openEpisode === next || groups.some(group => group.streams.length > 0))) {
@@ -6189,11 +6217,26 @@ async function playNextPick(owner: DetailState, watched: (() => WatchedSource | 
   if (!top && !refound && !expired() && ((anchor && anchor.tier !== "peer") || cold?.() || emptyNativePicker) &&
       episode && allowAutomaticPlayback() &&
       owner.listingCurrent?.() && owner.sourcesCurrent?.()) {
+    const first = cold?.() && { groups: owner.groups, current: owner.listingCurrent };
     if (!await loadStreams(owner.type, episode.id, current, watched ?? undefined, true)) return;
     if (!current() || owner.openEpisode !== episode || !owner.listingCurrent?.() || !owner.sourcesCurrent?.()) return;
     refound = true;
     anchor = watched?.() ?? null;
     top = nextStream(owner.groups, anchor, episode);
+    const prior = !top && first && first.current() && cold?.();
+    if (prior && first) {
+      const retained = retainEpisodeReply(first.groups, owner.groups, prior.minimum);
+      if (retained) {
+        const { preferredQuality, sourceOrder, preferKeywords } = getSettings();
+        const pick = (groups: StreamGroup[]) => coldPick(groups, continuityGroups(groups), prior,
+          preferredQuality, sourceOrder, releases(), preferKeywords);
+        const row = pick(first.groups);
+        if (row && pick(retained) === row) {
+          owner.groups = retained;
+          return playStream(row, "cold", prior.minimum, undefined, undefined, position);
+        }
+      }
+    }
     // A fast provider outage can affect both the preload and the refresh.
     // Give the witnessed installation one delayed chance. A timeout already
     // spent a full request window and should return control immediately.

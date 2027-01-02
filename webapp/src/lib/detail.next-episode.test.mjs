@@ -2592,6 +2592,36 @@ test("a prepared release plays immediately while a different per-file tag needs 
   }
 });
 
+test("a silent re-list keeps a verified first file at EOF while its evidence is current", async () => {
+  for (const mode of ["Request timed out", "HTTP 429", "No sources", "HTTP 403", "Invalid sources",
+    "first incomplete", "second incomplete", "expired", "track changed", "account", "filter", "duplicate"]) {
+    const from = episodeLink(1, "a", "first", "English"), next = episodeLink(2, "b", "next");
+    const first = addon("a", next), fresh = deferred();
+    if (mode === "first incomplete") first.incompleteIdentity = true;
+    if (mode === "expired") next.url += "?e=1";
+    const f = fixture(id => id.endsWith(":1") ? [addon("a", from)] : f.refreshes.length ? fresh.promise : [first]);
+    try {
+      await watchEpisode(newHost(), 1);
+      firstFrame(f, 0, 3840, 2160);
+      const start = f.played[0].options;
+      let current = true;
+      start.onMainEnglish(from.url, { width:3840, height:2160, current:() => current });
+      start.onPrepareNextEpisode(); await flush();
+      start.onNextEpisode("eof"); await flush();
+      if (mode === "track changed") current = false;
+      if (mode === "account") f.account++;
+      if (mode === "filter") globalThis.detailSettings.hideWords = "crossing";
+      const issue = /^(HTTP |Request |No |Invalid )/.test(mode) ? mode : "Request timed out";
+      const latest = { ...addon("a"), issue, incompleteIdentity: mode === "second incomplete" };
+      fresh.resolve(mode === "duplicate" ? [latest, addon("b", { ...next })] : [latest]);
+      await flush();
+      const usable = ["Request timed out", "HTTP 429", "No sources"].includes(mode);
+      assert.equal(f.played[1]?.url, usable ? next.url : undefined, mode);
+      assert.equal(f.calls("tt7:1:2"), 2, mode);
+    } finally { globalThis.detailSettings = {}; closeDetail(); }
+  }
+});
+
 test("a cold per-file candidate cannot outrank a strict refreshed match or start on an explicit press", async () => {
   for (const mode of ["strict", "press", "stale", "account", "audio", "filter", "language only", "failure", "resize",
     "changed row", "changed file", "hidden identities", "retired checks", "inventory only", "track changed"]) {
@@ -2991,6 +3021,42 @@ function releaseMember(n, tag = "", { label = "[RD+] 4K", team = "-Crew", path =
   return { name: label, url: `https://media.invalid/${path}/${filename}`,
     behaviorHints: { filename, bingeGroup: release, videoSize: 3_000_000_000 } };
 }
+
+test("a later preparation can replace an older alternate with the watched team", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (const mode of ["other release", "same release", "incomplete", "team", "empty", "timeout", "pending"]) {
+    const from = releaseMember(1), good = releaseMember(2);
+    const spare = releaseMember(2, "", { team:"-Other", release:mode === "other release" ? "other" : "edition" });
+    const first = addon("a", mode === "team" ? good : spare), fresh = deferred();
+    if (mode === "incomplete") first.incompleteIdentity = true;
+    const id = "tt7:1:2";
+    const f = fixture(key => key !== id ? [addon("a", from)] : f.calls(id) === 1 ? [first] : fresh.promise);
+    try {
+      await watchEpisode(newHost(), 1);
+      const start = episodeFrame(f);
+      start.onPrepareNextEpisode(); await flush();
+      now += 19_000;
+      start.onPrepareNextEpisode(); await flush();
+      assert.equal(f.calls(id), 1, mode);
+      now += 41_000;
+      start.onPrepareNextEpisode(); start.onPrepareNextEpisode(); await flush();
+      const reads = mode === "team" ? 1 : 2;
+      assert.equal(f.calls(id), reads, mode);
+      const silent = mode === "timeout" || mode === "empty";
+      if (mode === "pending") start.onNextEpisode();
+      fresh.resolve(silent ? [{ ...addon("a"), issue:mode === "empty" ? "No sources" : "Request timed out" }]
+        : [addon("a", spare, good)]);
+      await flush();
+      if (mode !== "pending") {
+        start.onPrepareNextEpisode(); await flush();
+        start.onNextEpisode(); await flush();
+      }
+      assert.equal(f.played[1]?.url, silent || mode === "pending" ? spare.url : good.url, mode);
+      assert.equal(f.calls(id), reads, mode);
+    } finally { closeDetail(); }
+  }
+});
 
 function episodeFrame(f, index = 0, language = "", current = () => true) {
   const { options, url } = f.played[index];
