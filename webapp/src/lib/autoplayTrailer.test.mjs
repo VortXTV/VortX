@@ -512,7 +512,8 @@ test("live TV identifiers and scheduled rows never resolve to a movie or series 
   t.after(() => { globalThis.fetch = original; });
   for (const overrides of [
     { type: "tv", id: "42" }, { type: "live", id: "42" }, { type: "series", live: true },
-    { type: "movie", isLive: true }, { type: "series", behaviorHints: { hasScheduledVideos: true } },
+    { type: "movie", isLive: true }, { type: "series", id: "channel:42", behaviorHints: { hasScheduledVideos: true } },
+    { type: "series", behaviorHints: { hasScheduledVideos: true, featuredVideoId: "channel:42" } },
     { type: "movie", behaviorHints: { isLive: true } },
   ]) {
     const item = { ...movie, trailerStreams: [{ ytId: first.key, title: "Official Trailer" }], ...overrides };
@@ -520,6 +521,8 @@ test("live TV identifiers and scheduled rows never resolve to a movie or series 
       assert.equal(await autoplayTrailerUrl(item, settings, new AbortController().signal), null, JSON.stringify(overrides));
     }
   }
+  const calendar = { ...movie, type: "series", behaviorHints: { hasScheduledVideos: true } };
+  assert.match(await autoplayTrailerUrl(calendar, prefs, new AbortController().signal), /tt1234567.*type=tv/);
   assert.deepEqual(calls, []);
 });
 

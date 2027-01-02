@@ -328,6 +328,27 @@ test("a missing explicit profile selection, non-main profile and incomplete adul
   }
 });
 
+test("a channel lock admits only the bare IMDb series calendar and still blocks explicit schedules", async () => {
+  await show();
+  press("locks"); press("list-lock", 0); press("apply-list"); press("list-confirm");
+  const schedule = { hasScheduledVideos: true };
+  const series = { id:"tt9335498", type:"series", name:"Demon Slayer", behaviorHints:schedule };
+  const blocked = [
+    ...["tt12345", "tt12345678901", "tt1234567:1:2", "tmdb:1234567", "tt12345x"].map(id => ({ id })),
+    ...["movie", "tv", "channel"].map(type => ({ type })),
+    ...["defaultVideoId", "featuredVideoId"].map(key => ({ behaviorHints:{ ...schedule, [key]:"special" } })),
+    ...["isLive", "live", "scheduled", "isScheduled", "is_live", "is_scheduled", "has_scheduled_videos"].flatMap(key =>
+      [{ [key]:true }, { behaviorHints:{ ...schedule, [key]:true } }]),
+    { hasScheduledVideos:true }, { behaviorHints:{ hasScheduledVideos:"yes" } },
+  ];
+  const metas = [series, ...blocked.map((flags, i) => ({ ...series, name:"Blocked " + i, ...flags }))];
+  globalThis.fetch = async () => Response.json({ metas });
+  const results = await catalogPages({ addon, def:{ id:"mixed", type:"series" } }).read(() => true);
+  assert.deepEqual(results.map(c => c.name), [series.name]);
+  const { isSchedule } = await import("./series.ts");
+  for (const item of metas) assert.equal(isSchedule(item), item !== series, item.name);
+});
+
 test("an unverified schedule arriving as a movie cannot leak via a poster, preview or direct playback", async () => {
   await show();
   press("locks"); press("list-lock", 0); press("apply-list"); press("list-confirm");

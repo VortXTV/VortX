@@ -739,6 +739,45 @@ test("Live title search narrows visible saved and in-progress cards from the fir
   assert.equal(find("#search-suggest").hidden, true);
 });
 
+test("Live title search moves the IMDb series ahead of sixteen films in the grid, suggestions and the next keystroke", async t => {
+  const original = globalThis.fetch, reply = Promise.withResolvers();
+  t.after(restoreSearchStorage());
+  t.after(() => { reply.resolve(); globalThis.fetch = original; });
+  const name = "Demon Slayer: Kimetsu no Yaiba";
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    requests.push([hostname, pathname]);
+    if (hostname === "bravo.invalid") {
+      await reply.promise;
+      return Response.json({ metas:[{ type:"series", id:"tt9335498", name, behaviorHints:{ hasScheduledVideos:true } }] });
+    }
+    return Response.json({ metas:hostname !== "alpha.invalid" ? [] : Array.from({length:16}, (_, i) =>
+      ({ type:"movie", id:"film" + i, name:name + (i ? " – Movie " + i : " Infinity Castle") })) });
+  };
+  const { input, invoke } = deferredSearch(t);
+  typeTitle(input, "demon slayer");
+  invoke(220);
+  await tick();
+  const grid = find("#search-grid"), first = grid.querySelector("a.poster");
+  assert.equal(grid.querySelectorAll("a.poster").length, 16);
+  first.focus();
+  reply.resolve();
+  await tick();
+  assert.equal(grid.querySelector(".poster-name").textContent, name);
+  assert.equal(grid.querySelectorAll("a.poster").length, 17);
+  assert.equal(document.activeElement, first);
+  assert.equal(find("#search-suggest").querySelector(".suggest-name").textContent, name);
+  assert.equal(typeTitle(input, "demon slayer ki")[0], name);
+  assert.equal(requests.length, 3);
+  arrange();
+  const custom = deferredSearch(t);
+  typeTitle(custom.input, "demon slayer");
+  custom.invoke(220);
+  await tick();
+  assert.equal(find("#search-grid").querySelector(".poster-name").textContent, name + " Infinity Castle");
+  assert.equal(find("#search-suggest").querySelector(".suggest-name").textContent, name + " Infinity Castle");
+});
+
 test("Live title search keeps exact and prefix matches ahead of loose ones when From arrives from a later page", async t => {
   const original = globalThis.fetch;
   t.after(restoreSearchStorage());
