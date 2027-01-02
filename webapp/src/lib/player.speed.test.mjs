@@ -856,10 +856,11 @@ async function frameFixture(t) {
     return el;
   };
   let current = true, clear = true;
-  const play = async ({ live = false, url = "https://media.invalid/movie.mp4", owned = true, preview, duration = 3600 } = {}) => {
+  const play = async ({ live = false, url = "https://media.invalid/movie.mp4", owned = true, preview, duration = 3600,
+    item = { id: "movie", type: "movie", name: "Movie" } } = {}) => {
     current = clear = true;
     await ui.player.play(url, "Movie", {
-      item: { id: "movie", type: "movie", name: "Movie" }, live,
+      item, live,
       momentSource: () => owned ? { identity: "item", current: () => current, preview } : null,
       receiverEligible: () => owned && current && clear,
       continuity: { current: () => true, automatic: () => true, minimumHeight: null, minimumFloor: 0,
@@ -925,22 +926,28 @@ test("closing the real player preserves an exact local preview through personal 
   assert.deepEqual(ui.drawn, [first]);
 });
 
-test("a mounted file keeps its atlas across duration corrections without a new capture or drift", async t => {
-  const ui = await frameFixture(t);
-  const video = await ui.play();
-  video.dispatchEvent(new FakeEvent("timeupdate"));
-  video.pause();
-  const seek = ui.find("#pl-seek"), frame = ui.find("#pl-frame");
-  frame.getContext = () => ({ drawImage() {} });
-  seek.getBoundingClientRect = () => ({ left: 0, width: video.duration });
-  for (const duration of [3600, 3601.5, 3602.4, 3602.5]) {
-    video.duration = duration;
-    video.dispatchEvent(new FakeEvent("durationchange"));
-    seek.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, clientX: 72 }));
-    assert.equal(frame.hidden, duration === 3602.5, "duration " + duration);
-  }
-  assert.deepEqual(ui.drawn, [video]);
-});
+for (const type of ["movie", "series"]) for (const direction of [-1, 1]) {
+  test(`a mounted file keeps its atlas across duration corrections without a new capture or drift · ${type} ${direction}`, async t => {
+    const ui = await frameFixture(t);
+    const item = type === "series" ? { type, id: "tt1111111", name: "Show", resumeId: "tt1111111:1:2" }
+      : { type, id: "tt1111111", name: "Movie" };
+    const video = await ui.play({ item });
+    video.dispatchEvent(new FakeEvent("timeupdate"));
+    video.pause();
+    const seek = ui.find("#pl-seek"), frame = ui.find("#pl-frame");
+    frame.getContext = () => ({ drawImage() {} });
+    seek.getBoundingClientRect = () => ({ left: 0, width: video.duration });
+    // The window stays anchored to the original duration, even on successive corrections.
+    const limit = type === "movie" ? 300 : 150;
+    for (const delta of [0, 1.5, 2.4, 2.5, limit - 1, limit, limit + 0.01]) {
+      video.duration = 3600 + direction * delta;
+      video.dispatchEvent(new FakeEvent("durationchange"));
+      seek.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, clientX: 72 }));
+      assert.equal(frame.hidden, delta > limit, "duration " + video.duration);
+    }
+    assert.deepEqual(ui.drawn, [video]);
+  });
+}
 
 test("losing the row's clear transport withdraws a cached thumbnail even when the bookmark is still current", async t => {
   const ui = await frameFixture(t);
