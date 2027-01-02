@@ -65,11 +65,16 @@ struct CoreCWItem: Decodable, Identifiable, Sendable {
             }
         }
 
-        /// Film catalogues raise the schedule hint on every series, finished ones too.
-        /// Alone on an IMDb series it is an episode calendar, never a channel.
+        /// Film and anime catalogues raise the schedule hint on every series, finished ones too.
+        /// Alone on a series it is an episode calendar, never a channel.
         func marksLive(type: String, id: String) -> Bool {
-            marked && !(onlySchedule && type == "series" && id.hasPrefix("tt") && (8...12).contains(id.utf8.count)
-                && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) })
+            marked && !(onlySchedule && type == "series" && Self.canHaveEpisodeCalendar(id))
+        }
+
+        /// A catalogue names its series as it likes. Only an id that says it is a station stays one.
+        static func canHaveEpisodeCalendar(_ id: String) -> Bool {
+            guard let space = id.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).first else { return false }
+            return !["channel", "channels", "tv", "live", "iptv", "station", "epg", "event"].contains(String(space))
         }
     }
 
@@ -753,11 +758,11 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     }
     var hasScheduledVideos: ScheduleFlag?
     var snakeLiveFlag: PreviewFact<Bool>?
-    /// Film catalogues raise the schedule hint on every series, finished ones too. Alone on an
-    /// IMDb series it is an episode calendar. The title page still checks each listed episode.
+    /// Film and anime catalogues raise the schedule hint on every series, finished ones too. Alone on
+    /// a series it is an episode calendar. The title page still checks each listed episode.
     private var isEpisodeCalendar: Bool {
         type == "series" && behaviorHints?.defaultVideoId == nil && behaviorHints?.featuredVideoId == nil &&
-            id.hasPrefix("tt") && (8...12).contains(id.utf8.count) && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) }
+            CoreCWItem.LiveFlag.canHaveEpisodeCalendar(id)
     }
     var indicatesLive: Bool {
         hasScheduledVideos?.value == true || (behaviorHints?.hasScheduledVideos == true && !isEpisodeCalendar) ||
@@ -2349,13 +2354,14 @@ struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     func marksLiveTitle(type: String, id: String, videos: [CoreVideo]?) -> Bool {
         guard hasScheduledVideos == true, !explicitLive else { return explicitLive }
         guard type == "series", featuredVideoId == nil, defaultVideoId == nil,
-              id.hasPrefix("tt"), (8...12).contains(id.utf8.count),
-              id.utf8.dropFirst(2).allSatisfy({ (48...57).contains($0) }),
-              let videos, !videos.isEmpty else { return true }
+              CoreCWItem.LiveFlag.canHaveEpisodeCalendar(id), let videos, !videos.isEmpty else { return true }
+        let isIMDb = id.hasPrefix("tt") && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) }
         return !videos.allSatisfy { video in
             guard let season = video.season, season >= 0, let episode = video.episode, episode > 0,
                   video.advisoryScope.allows(id) || video.releaseScope.allows(id) else { return false }
-            return video.id == "\(id):\(season):\(episode)"
+            // An anime catalogue counts without seasons, and others list their episodes under the IMDb number.
+            return video.id == "\(id):\(season):\(episode)" || (!isIMDb && (video.id == "\(id):\(episode)"
+                || (video.id.hasPrefix("tt") && video.id.hasSuffix(":\(season):\(episode)"))))
         }
     }
 

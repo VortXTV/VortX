@@ -336,11 +336,16 @@ enum LiveGuideRenderingTests {
                     !hit.indicatesLive && ![hit].excludingUnboundLive(.init(policy: nil)).isEmpty]
         }
         let calendar = #""behaviorHints":{"defaultVideoId":null,"hasScheduledVideos":true}"#
-        guard shown("tt9335498", "series", calendar) == [true, true, true] else {
+        guard ["tt9335498", "kitsu:41370", "tmdb:85937", "tvdb:348545", "mal:38000", "show_12"].allSatisfy({
+            shown($0, "series", calendar) == [true, true, true]
+        }) else {
             print("FAIL a channel lock hides ordinary shows")
             exit(1)
         }
-        for (id, type, marks) in [("tt9335498", "movie", calendar), ("channel:1", "series", calendar), ("tt12", "series", calendar),
+        for (id, type, marks) in [("tt9335498", "movie", calendar), ("channel:1", "series", calendar), ("iptv:one:2", "series", calendar),
+                                  ("TV-7", "series", calendar), ("kitsu:41370", "tv", calendar), ("", "series", calendar),
+                                  ("kitsu:41370", "series", #""hasScheduledVideos":true"#),
+                                  ("kitsu:41370", "series", #""behaviorHints":{"hasScheduledVideos":true,"scheduled":true}"#),
                                   ("tt9335498", "series", #""hasScheduledVideos":true"#),
                                   ("tt9335498", "series", #""behaviorHints":{"hasScheduledVideos":true,"isLive":true}"#),
                                   ("tt9335498", "series", #""behaviorHints":{"hasScheduledVideos":true,"featuredVideoId":"now"}"#),
@@ -610,6 +615,14 @@ enum LiveGuideRenderingTests {
         ])]))
         check(LiveStationPrivacy.permitsTrailer(series) && LivePreviewEvidence.decode(Data(inventory.utf8))?.marked == false,
               "episode calendars keep their trailer and artwork")
+        func isCalendar(_ id: String, _ video: String) -> Bool {
+            LivePreviewEvidence.decode(Data(inventory.replacingOccurrences(of: #""id":"tt1234567:1:1""#, with: #""id":"\#(video)""#)
+                .replacingOccurrences(of: #""id":"tt1234567""#, with: #""id":"\#(id)""#).utf8))?.marked == false
+        }
+        check([("kitsu:41370", "kitsu:41370:1"), ("tmdb:85937", "tmdb:85937:1:1"), ("tmdb:85937", "tt9335498:1:1")]
+            .allSatisfy(isCalendar), "a show from any catalogue opens with its episodes")
+        check(![("kitsu:41370", "news-at-nine"), ("channel:1", "channel:1:1:1"), ("tt1234567", "tt7654321:1:1"),
+                ("tmdb:85937", "tt9335498:1:2")].contains(where: isCalendar), "a programme list stays Live")
         check(!restricted.permitsMetadata(series, from: base) && restricted.permitsMetadata(series, from: other),
               "a locked episode alias still withholds the matching provider's series")
         let art = [
