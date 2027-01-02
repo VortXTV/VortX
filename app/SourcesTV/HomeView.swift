@@ -1971,7 +1971,7 @@ struct CoreContinueWatchingRow: View {
                     || TraktAuth.storedSessionID == traktSessionID else { return }
             guard ownsRememberedRequest() else { return }
             guard AppleCWCard.permitsPlaybackURL(resolvedURL), refreshed || !entry.canRenew,
-                  AppleCWCard.permitsMediaLocation(resolvedURL, season: entry.season, episode: entry.episode) else {
+                  entry.fits(resolvedURL) else {
                 resolveResume(item)
                 return
             }

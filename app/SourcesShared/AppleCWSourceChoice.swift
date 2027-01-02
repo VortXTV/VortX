@@ -79,6 +79,8 @@ struct AppleCWSourceChoice: Sendable {
     private let watchedInOtherLanguage: Bool
     /// A copy takes over a file that is already on the screen, so it may not turn into something else there.
     private var isCopy = false
+    /// The played film is gone from its add-on. Nobody picks the next file by hand, so its name has to say the same film.
+    var provesFilm = false
     /// The watched file names the language that is heard, or says that it has several. A copy that does so too then
     /// goes before any other. Otherwise a label with several languages is no reason to prefer a file.
     private var keepsNamedLanguage = false
@@ -99,7 +101,8 @@ struct AppleCWSourceChoice: Sendable {
         watchedFile = saved?.sourceRow?.filename
         sameFile = resumes ? saved?.sourceRow?.filename?.lowercased() : nil
         size = saved?.sourceRow?.videoSize ?? 0
-        count = .init(episode: episode, saved: saved, watchedName: saved?.sourceRow?.filename, resumes: resumes)
+        count = .init(episode: episode, saved: saved, watchedName: saved?.sourceRow?.filename, resumes: resumes,
+                      show: watched.titles.first)
         namedLikeClip = watched.titles.contains {
             $0.range(of: CWInstalledSource.clipWords, options: .regularExpression) != nil
         }
@@ -529,9 +532,12 @@ struct AppleCWSourceChoice: Sendable {
     }
 
     private func read(_ row: CoreStream) -> Standing {
-        guard AppleCWCard.acceptsMedia(row, episode: episode) else { return .wrong }
-        guard let episode else { return isCopy ? standing(ofFilm: row) : .sure }
-        if !namedLikeClip, isClip(row) { return .wrong }
+        guard count.accepts(row) else { return .wrong }
+        guard let episode else { return isCopy || provesFilm ? standing(ofFilm: row) : .sure }
+        if !namedLikeClip, isClip(row) || isFilm(row) { return .wrong }
+        if dropsPartOfName(row) { return .wrong }
+        // Its own numbers prove the episode only for the same show. "Other Example S01E144" counts another one.
+        if count.isOwnLabel(row) { return namesShow(row) ? .sure : .wrong }
         guard count.continues(row, offersOwnNumber: { false },
                               startsSeason: { CWInstalledSource.isFiled($0, underSeason: $1) }) else { return .wrong }
         // "Example - 02" from the team that writes "Example S2 - 01" belongs to the first season.
@@ -539,8 +545,32 @@ struct AppleCWSourceChoice: Sendable {
         if !filed, count.dropsSeason(row), isTeam(row) { return .wrong }
         if isCopy, !namesShow(row), ProfileStore.activeIsKids() || watchedSpellsShow { return .wrong }
         return !filed && (count.dropsSeason(row) || count.leavesSeasonOpen(row)) || count.isInOtherSeason(row)
-            || count.isUnclear(row) || count.isGuess(row) || !namesShow(row) ? .unsure : .sure
+            || count.isUnclear(row) || count.isGuess(row) || !namesShow(row)
+            || count.breaksOwnLabel(row) && isTeam(row) ? .unsure : .sure
     }
+
+    /// The film of a show is no episode of it.
+    private func isFilm(_ row: CoreStream) -> Bool {
+        guard let name = row.behaviorHints?.filename, CWInstalledSource.label(name) == nil,
+              CWInstalledSource.runningNumber(name) == nil, CWInstalledSource.plainNumber(name, of: show) == nil,
+              CWPlayedRelease.seriesWords(in: name) == nil else { return false }
+        let film = #"(?i)(?<![a-z0-9])(?:the[ ._-]+movie|movie|film)(?![a-z0-9])"#
+        return name.range(of: film, options: .regularExpression) != nil
+            && !watched.titles.contains { $0.range(of: film, options: .regularExpression) != nil }
+    }
+
+    /// The watched file spelled the whole name of the show and this one only a part of it: "Example - 144" after
+    /// "Example Chronicles - 143" is the earlier show.
+    private func dropsPartOfName(_ row: CoreStream) -> Bool {
+        guard let show, let own = CWInstalledSource.numberedLead(row.behaviorHints?.filename), !own.isEmpty,
+              let before = CWInstalledSource.numberedLead(watchedFile) else { return false }
+        let title = Self.titleWords(show)
+        return own.isStrictSubset(of: before) && title.isSubset(of: before) && !title.isSubset(of: own)
+    }
+
+    /// By which season and number a chosen row has to be checked after the choice. See `EpisodeCount.reading`.
+    func reading(of row: CoreStream) -> AppleCWSeriesEpisode? { count.reading(of: row) }
+    func accepts(_ row: CoreStream) -> Bool { count.accepts(row) }
 }
 
 extension AppleCWSourceChoice {

@@ -91,8 +91,82 @@ enum AppleCWSourceChoiceTests {
             episodes(check)
             opening(check)
             names(check)
+            numbers(check)
             copies(check)
         }
+    }
+
+    /// Files that count a show in their own way, over all seasons or with other seasons than the catalogue. The watched
+    /// file shows which way, and the next one follows it. Any other number is another episode.
+    private static func numbers(_ check: (Bool, String) -> Void) {
+        func plays(_ show: String, _ watched: String, _ names: [String], _ want: String?, from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2)) {
+            func choice(_ season: Int, _ episode: Int, resumes: Bool) -> AppleCWSourceChoice {
+                var saved = LastStreamStore.Entry(videoId: "tt1:\(from.0):\(from.1)", url: "https://old.invalid/file.mkv", title: show, season: from.0,
+                                                  episode: from.1, name: show, type: "series", bingeGroup: "g", savedAt: Date())
+                saved.sourceRow = .init(name: "[RD+] 1080p", description: nil, filename: watched, bingeGroup: "g", videoHash: nil, videoSize: nil)
+                let played = saved.replayRow(url: URL(string: "https://watched.invalid/")!).map(StreamRanking.episodeFile)
+                return AppleCWSourceChoice(
+                    episode: .init(id: "tt1:\(season):\(episode)", season: season, episode: episode), resumes: resumes, saved: saved,
+                    watched: .init(release: "g", language: "en", team: played?.teamKey, grade: played?.grade?.rawValue, titles: [show, "Some Title"]),
+                    remembers: true, floor: 1080, pin: nil)
+            }
+            func answer(_ choice: AppleCWSourceChoice, _ names: [String]) -> String? {
+                var choice = choice
+                return pick(&choice, from: .init(groups: [list("A", names.map { file($0, group: "g") })], waits: false))?.behaviorHints?.filename
+            }
+            let next = answer(choice(to.0, to.1, resumes: false), names)
+            check(next == want, "after \(watched) of \(names): \(next ?? "nothing")")
+            let same = answer(choice(from.0, from.1, resumes: true), names + [watched])
+            check(same == watched, "back to \(watched): \(same ?? "nothing")")
+            let now = choice(from.0, from.1, resumes: true), own = file(watched, group: "g")
+            check(now.reading(of: own).map { AppleCWCard.acceptsMedia(own, episode: $0) } == true, "its own numbers open \(watched)")
+        }
+        func follows(_ shape: (Int) -> String, _ number: Int = 143, show: String = "Example Chronicles", from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2)) {
+            let old = shape(number), next = shape(number + 1), others = [shape(number + 2), shape(number - 1)]
+            plays(show, old, others + [old, next], next, from: from, to: to)
+            plays(show, old, others, nil, from: from, to: to)
+        }
+        let tails = ["1080p.WEBRip.AV1.10bit.Opus.2.0-TeamOne.mkv", "1080p.BluRay.x265.10bit.AAC.2.0-TeamOne.mkv", "1080p.AV1.Opus.mkv"]
+        for tail in tails {
+            for shape in ["Example.Chronicles.#.", "Example.Chronicles.E#.", "Example.Chronicles.S07E#.", "Example.Chronicles.S01E#.",
+                          "Example Chronicles - # - ", "Example Chronicles Ep # ", "Example Chronicles Episode # ", "# - Example Chronicles "] {
+                follows { shape.replacingOccurrences(of: "#", with: String($0)) + tail }
+                follows({ shape.replacingOccurrences(of: "#", with: String($0)) + tail }, 142, from: (6, 31), to: (7, 1))
+            }
+            follows({ "Example.Chronicles.S08E\($0)." + tail }, 20)
+            follows({ "Example.Chronicles.S08E\($0)." + tail }, 20, from: (6, 31), to: (7, 1))
+            follows({ "Example.Chronicles.S01E\($0)." + tail }, 58, from: (2, 1), to: (2, 2))
+            let want = "Example.Chronicles.144.The.Long.Night." + tail
+            plays("Example Chronicles", "Example.Chronicles.143.Dawn." + tail,
+                  ["Example.Chronicles.S07E02.1080p.WEB-DL.H.264-Other.mkv", "Example.Chronicles.144.The.Long.Night.1080p.WEB-DL.H.264-Other.mkv", want], want)
+        }
+        follows { "[TeamOne]_Example_Chronicles_\($0)_[1080p].mkv" }
+        follows { "\($0).mkv" }
+        follows { "[TeamOne] Exmple Chronikles - \($0) [1080p].mkv" }
+        // The team goes back to the catalogue's numbers, or only another team has the episode.
+        let right = "Example.Chronicles.S07E02.1080p.WEB-DL.H.264-Other.mkv"
+        for watched in ["Example.Chronicles.143.1080p.AV1-TeamOne.mkv", "Example.Chronicles.S01E143.1080p.AV1-TeamOne.mkv", "Example.Chronicles.S08E20.1080p.AV1-TeamOne.mkv"] {
+            plays("Example Chronicles", watched, [right], right)
+        }
+        let old = "[TeamOne] Example Chronicles - 143 (1080p).mkv"
+        for other in ["[TeamOne] Example - 144 (1080p).mkv", "Another.Example.Chronicles.Story.S01E144.1080p.AV1-TeamOne.mkv", "Example.Chronicles.The.Movie.2007.1080p.BluRay.AV1-TeamOne.mkv"] {
+            plays("Example Chronicles", old, [other], nil)
+        }
+        plays("Example Chronicles", "Example.Chronicles.S07E01.1080p.AV1-TeamOne.mkv", ["Example.Chronicles.S01E144.1080p.AV1-TeamOne.mkv"], nil)
+        // Shows with a number in their name, dates and the short form of season and episode.
+        for show in ["24", "The 100", "9-1-1", "Babylon 5", "1923", "Space 1999", "Beverly Hills 90210", "Room 104", "11.22.63", "Zone 720"] {
+            let dotted = show.replacingOccurrences(of: " ", with: ".").replacingOccurrences(of: "-", with: ".")
+            for shape in ["\(dotted).S01E0#.1080p.WEB-DL.H264-TeamOne.mkv", "[TeamOne] \(show) - 0# (1080p).mkv", "\(dotted).0#.1080p.WEB-DL.H264-TeamOne.mkv"] {
+                func name(_ number: Int) -> String { shape.replacingOccurrences(of: "#", with: String(number)) }
+                plays(show, name(1), [name(3), name(2)], name(2), from: (1, 1), to: (1, 2))
+            }
+        }
+        for (before, after) in [("2024.12.05", "2024.12.06"), ("2024.12.05", "2024.12.12"), ("05.12.2024", "12.12.2024")] {
+            plays("Example", "Example.\(before).1080p.WEB.h264-TeamOne.mkv", ["Example.\(after).1080p.WEB.h264-TeamOne.mkv"],
+                  "Example.\(after).1080p.WEB.h264-TeamOne.mkv", from: (10, 40), to: (10, 41))
+        }
+        plays("Example", "example.101.1080p.hdtv-team.mkv", ["example.103.1080p.hdtv-team.mkv", "example.102.1080p.hdtv-team.mkv"], "example.102.1080p.hdtv-team.mkv", from: (1, 1), to: (1, 2))
+        plays("Example", "example.112.1080p.hdtv-team.mkv", ["example.202.1080p.hdtv-team.mkv", "example.201.1080p.hdtv-team.mkv"], "example.201.1080p.hdtv-team.mkv", from: (1, 12), to: (2, 1))
     }
 
     /// A link died while the file played. What its own add-on still lists goes on, never a smaller picture or a download.
