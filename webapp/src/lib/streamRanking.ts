@@ -1159,12 +1159,16 @@ export function additionalEpisode(text: string): boolean {
 function afterTitle(tail: string, episode: Video): string {
   if (!/^[ ._]*-[ ._]*\d/.test(tail)) return tail;
   const title = catalogueWords(episode.title ?? "");
-  if (!/^\d.*\p{L}/u.test(title)) return tail;
+  // One or two digits alone could be the second episode. "1984" or "24 Hours" cannot.
+  if (!/^\d/.test(title) || /^\d{1,2}$/.test(title)) return tail;
   const match = new RegExp("^[ ._]*-[ ._]*" + title.split(" ").join("[ ._-]+"), "iu").exec(tail);
   if (!match) return tail;
   const rest = tail.slice(match[0].length);
-  // A bare range or a longer, different title is not this catalogue title.
-  return !rest || /^[ ._[(]+(?:\d{3,4}[pi]|[48]k|web|blu[ ._-]?ray|hdtv|hevc|[hx]\.?26[45]|mp4|mkv|m4v|webm|avi|mov)\b/i.test(rest) ? rest : tail;
+  if (!rest) return rest;
+  // A release tag can end a title but cannot hide a second number ("24 Hours.BD - 05").
+  const tag = /^[ ._[(]+(?:\d{3,4}[pi]|[48]k|web(?:dl|rip)?|[hs]dtv|dvd(?:rip)?|bd(?:rip)?|remux|blu[ ._-]?ray|hevc|[hx]\.?26[45]|mp4|mkv|m4v|webm|avi|mov)\b/i.exec(rest);
+  if (!tag || /^[ ._+-]+\d{1,3}(?:$|[ ._-]+(?:mkv|mp4|m4v|webm|avi|mov)\b)/i.test(rest.slice(tag[0].length))) return tail;
+  return rest;
 }
 
 // Independently of the audio marker, reject a different episode in the listing
