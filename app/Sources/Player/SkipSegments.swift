@@ -17,8 +17,8 @@ struct SkipSegment: Equatable, Identifiable {
 
     func contains(_ position: Double) -> Bool { position >= start && position < end }
 
-    func endsEpisode(duration: Double) -> Bool {
-        kind == .credits && !manualOnly && duration.isFinite && duration > 60
+    func endsEpisode(duration: Double, automatic: Bool = true) -> Bool {
+        kind == .credits && (!automatic || !manualOnly) && duration.isFinite && duration > 60
             && start.isFinite && start >= 0 && start < duration && end > start
             && end.isFinite && abs(duration - end) <= 10
     }

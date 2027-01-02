@@ -12422,19 +12422,33 @@ struct PlayerScreen: View {
     // Skip Credits can point past the last video sample. Use the existing episode handoff
     // instead of asking the decoder to open a stream for a fraction of the last second.
     private func advancePastClosingCredits(_ segment: SkipSegment, automatic: Bool) -> Bool {
-        guard segment.endsEpisode(duration: duration), segment.contains(currentTime),
-              allowsWholeEpisodeChoices, !sleepAtEpisodeEnd, !playbackDeadlineClock.isPaused,
+        guard segment.endsEpisode(duration: duration, automatic: automatic), segment.contains(currentTime),
+              isEpisodePlaybackContext, !playbackExited, allowsWholeEpisodeChoices,
+              !sleepAtEpisodeEnd, !playbackDeadlineClock.isPaused,
               !skipTimingPending, !skipTimeline.holdsAdvance(at: currentTime), !upNextSuppressed,
               watchPartyScenePhase == .active, episodeEndAutoplay, !showPlaybackProblem,
               subtitleTiming.earTool == nil, let owner = coordinator.player?.activeLoadToken,
               callbackBelongsToCommittedMedia(owner), assetSanityAttempt.isAccepted(owner: owner),
-              automaticHistoryDuration(owner: owner) != nil, !holdsSeekProgress(owner),
-              let target = automaticEpisodeRoute.target, target != curMeta?.videoId,
+              let historyDuration = automaticHistoryDuration(owner: owner), !holdsSeekProgress(owner),
+              let m = curMeta, let target = automaticEpisodeRoute.target, target != m.videoId,
               episodeHasAired(target) else { return false }
-        if !automatic && !automaticEpisodeRoute.skipsEpisodes {
-            return requestManualEpisodeNavigation(.next)
+        let manual = !automatic && !automaticEpisodeRoute.skipsEpisodes
+        // Skipping the final credits replaces EOF. Complete the outgoing session before
+        // a prompt, failed lookup or next load can take ownership of the player.
+        guard completedEpisodeLoad != owner else { return true }
+        completedEpisodeLoad = owner
+        if !markedWatched {
+            markedWatched = true
+            core.markPlaybackWatched(m, target: playbackMutationTarget, sessionToken: playbackSessionID,
+                                     allowEngineWrite: engineWritesOpen)
         }
-        _ = advanceToAiredEpisode(target)
+        ScrobbleCoordinator.shared.playbackStopped(m, position: historyDuration, duration: historyDuration,
+                                                   sessionToken: playbackSessionID)
+        if manual {
+            _ = requestManualEpisodeNavigation(.next)
+        } else {
+            _ = advanceToAiredEpisode(target)
+        }
         return true
     }
 
@@ -20753,6 +20767,8 @@ struct PlayerScreen: View {
 
     private func admittedProgressPosition(_ requested: Double, owner: PlayerLoadToken?) -> Double? {
         if holdsSeekProgress(owner) { return nil }
+        // A prompt or a rejected handoff can still flush the pre-credits position.
+        if let owner, completedEpisodeLoad == owner, markedWatched { return nil }
         guard isAetherEngineActive || (owner != nil && owner == aetherProgressOwner) else { return requested }
         guard isAetherEngineActive else { return nil }
         return coordinator.player?.admittedProgressPosition(requested, owner: owner)
