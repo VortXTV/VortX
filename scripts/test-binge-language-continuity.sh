@@ -16,6 +16,9 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-
 {
   sed '/^\/\/ MARK: - Episode source owner/,$d' app/SourcesShared/EpisodePreparationSelection.swift
   sed -n '/^struct DebridFile: /,/^}/p' app/SourcesShared/DebridResolver.swift
+  echo 'enum CWInstalledSource {'
+  sed -n '/^    private static let labels = /p; /^    static func label(/,/^    }/p; /^    private static func readLabel(/,/^    }/p' app/SourcesShared/AppleCWSourceResolver.swift
+  echo '}'
   echo 'enum AppleCWCard {'
   sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func withoutCodes(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' app/SourcesShared/AppleCWStart.swift
   echo '}'

@@ -112,6 +112,17 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
     var leftPlayback = false, loadFailed = false, switchingEpisode = false, hasStartedPlaying = true
     var hasUncommittedIssuedMedia = false, avToMPVHandoffBlocked = false
     var pendingAdvance: Int?, supersededAdvance: Int?, avToMPVHandoff: Int?
+    struct EpisodeChoice { let audioLanguage: String? }
+    struct AudioHold {
+        private(set) var loads: [PlayerLoadToken] = []
+        mutating func begin(_ player: (any PlayerEngine)?, loadToken: PlayerLoadToken) {
+            loads.append(loadToken)
+        }
+    }
+    var incomingPickWasExplicit: Bool?
+    var currentPickWasExplicit = false
+    var incomingEpisodeChoice: EpisodeChoice?
+    var incomingAudioHold = AudioHold()
     var sourceHint: String?, curHint: String?
     let url = URL(string: "https://example.invalid/play.m3u8")!
     var curURL: URL?
@@ -243,11 +254,22 @@ private struct PlayerLoadToken: Equatable { let id = UUID() }
         stop.action()
         check("a stale stop can never become a start", player.control.starts == 1)
         player.control.state.didStart(possible: false, active: true, generation: generation)
+        menu.pendingAdvance = 1
+        menu.incomingEpisodeChoice = .init(audioLanguage: "en")
         menu.issue(torrent, accepted: false)
+        check("a refused load never holds the outgoing audio", menu.incomingAudioHold.loads.isEmpty)
+        menu.incomingPickWasExplicit = true
         check("a refused switch preserves PiP on the outgoing item", player.control.state.isActive)
         menu.issue(URL(string: "https://other.example.invalid:1234/" + route)!, accepted: true)
         check("a similar path away from the streaming server remains native", player.control.state.isActive)
+        check("an explicit pick does not wait for automatic audio", menu.incomingAudioHold.loads.isEmpty)
+        menu.incomingPickWasExplicit = false
         menu.issue(torrent, accepted: true)
+        check("the accepted episode alone owns the audio hold",
+              menu.incomingAudioHold.loads.count == 1 && menu.incomingAudioHold.loads.first == player.activeLoadToken)
+        menu.pendingAdvance = nil
+        menu.incomingEpisodeChoice = nil
+        menu.incomingPickWasExplicit = nil
         check("an accepted remote torrent retires PiP before the title is published",
               menu.curURL == menu.url && player.pipController == nil)
         player.reconcileTVPictureInPicture()

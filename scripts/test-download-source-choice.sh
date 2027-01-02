@@ -18,6 +18,9 @@ batch=app/SourcesiOS/iOSBatchDownloadCoordinator.swift
   echo 'enum DebridResolve {'
   sed -n '/^    private static func fileComponents(/,/^    }/p; /^    static func episodeMatches(/,/^    }/p' "$shared/DebridResolver.swift"
   echo '}'
+  echo 'enum CWInstalledSource {'
+  sed -n '/^    private static let labels = /p; /^    static func label(/,/^    }/p; /^    private static func readLabel(/,/^    }/p' "$shared"/AppleCWSourceResolver.swift
+  echo '}'
   echo 'enum AppleCWCard {'
   sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func withoutCodes(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' "$shared/AppleCWStart.swift"
   echo '}'
