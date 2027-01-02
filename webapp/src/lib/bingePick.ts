@@ -2197,6 +2197,21 @@ function alternateRoute(row: Stream, member: EpisodeMember) {
   return match && match[1] + (match[2] ?? "");
 }
 
+// A measured installation may change its media host. Keep resolver
+// accounts and services bound, and never move a forwarding endpoint.
+function sameDownloadRoute(first: Stream, a: EpisodeMember, row: Stream, b: EpisodeMember) {
+  if (!a.namedFile || !b.namedFile || a.playlist || b.playlist || a.mislabelled || b.mislabelled ||
+      [a,b].some(m => /^\/api\/v1\/proxy\//i.test(m.path)) ||
+      a.returned !== b.returned || a.service !== b.service || a.tier !== b.tier ||
+      a.resolver?.provider !== b.resolver?.provider) return false;
+  const directory = (m: EpisodeMember) => m.path.slice(0, -m.file.length);
+  const direct = (m: EpisodeMember) => !m.resolver && !m.returned &&
+    ((!m.delivery && !actionPath.test(directory(m))) || m.path.startsWith("/api/v1/debrid/playback/"));
+  if (direct(a) && direct(b)) return !a.delivery || !b.delivery || directory(a) !== directory(b);
+  const scope = alternateRoute(first, a);
+  return !!scope && directory(a) !== directory(b) && scope === alternateRoute(row, b);
+}
+
 // Badge variation cannot authorize a different endpoint or a peer job.
 function sameServiceRoute(row: Stream, a: EpisodeMember, b: EpisodeMember, grade: number, nextGrade: number) {
   if (!a.mislabelled && !b.mislabelled && a.service === b.service && a.tier === b.tier &&
@@ -2246,7 +2261,7 @@ function sameDelivery(a: EpisodeMember, b: EpisodeMember, fixed: boolean, grade:
     return provider(a) && provider(b) && !(a.service && b.service && a.service !== b.service);
   }
   if (sameRoute) return true;
-  if (sameStore && fixed && grade === nextGrade && a.team && a.team === b.team &&
+  if (sameStore && fixed && grade === nextGrade && a.team && b.team &&
       a.label && a.label === b.label && a.named && b.named && a.named.explicit === b.named.explicit) return true;
   if (fixed && a.linked && b.linked && a.team && a.team === b.team && a.label && a.label === b.label &&
       grade && grade === nextGrade && a.named?.series === b.named?.series && a.returned === b.returned) return true;
@@ -2348,6 +2363,24 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     // A season label or a pack title alone cannot identify the next file.
     if (use === "advance" && counted && sameRelease && checked === next && !chapterClaims(candidate.file).match) return;
     const moved = candidate.origin !== current.origin;
+    // A different team within one pack is a last resort. The complete
+    // series must prove both dash numbers, or the new file must state
+    // the requested local season and episode. Never infer this from a hash.
+    const dashReserve = measured && use === "advance" && proven && allowDifferent && sameRelease &&
+      !!current.team && !!candidate.team && current.team !== candidate.team &&
+      current.named?.ordinal !== undefined && current.named.ordinal === catalogue.get(from)?.running &&
+      candidate.named?.ordinal !== undefined && candidate.named.series === current.named.series &&
+      (candidate.named.ordinal === catalogue.get(next)?.running || (candidate.named.seasonal && candidate.named.local)) &&
+      !!current.label && current.label === candidate.label && current.tier === "cached" && candidate.tier === "cached" &&
+      current.service === candidate.service && current.returned === candidate.returned &&
+      [current,candidate].every(m => !m.marked && !m.download && !m.proxy && !m.headers && !m.endpoint && !m.mislabelled &&
+        !m.playlist && m.publicHost && resolutionOf({ name:m.file }) === m.label) &&
+      !supplemental(row, candidate.file, next) && (verifiedSource ??= uniqueReply(groups, minimum)(stream));
+    const pack = dashReserve && !moved && /^(?:torrentio|comet\|(torbox|realdebrid))\|([a-f0-9]{40})$/i.exec(group);
+    const samePack = !!pack && [current,candidate].every(m => m.path.split("/")[pack[1] ? 3 : 4] === pack[2]) &&
+      (pack[1] ? current.returned === "comet" && current.service === resolverServices.get(pack[1].toLowerCase()) &&
+        current.path.split("/")[1] === candidate.path.split("/")[1] :
+        !!current.resolver?.provider && current.resolver.provider === current.service && sameDownloadRoute(stream, current, row, candidate));
     // CDN names can change within the same service or installation. Only
     // the returned media is used, never headers or a new proxy destination.
     const sameStore = measured && use === "advance" && sameRelease && current.publicHost && candidate.publicHost &&
@@ -2355,14 +2388,17 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       ((candidate.returned === current.returned && (current.returned === "ad" || current.returned === "pm" ||
         (current.returned === "tb" && [current.origin, candidate.origin].every(origin => origin.endsWith(".tb-cdn.io"))))) ||
        [current.origin, candidate.origin].every(origin => /^https:\/\/[a-z0-9-]+\.download\.real-debrid\.com$/.test(origin)) ||
-       (moved && current.namedFile && candidate.namedFile && !current.returned && !candidate.returned &&
-        ![current, candidate].some(member => /^\/api\/v1\/proxy\//i.test(member.path)) &&
-        !current.resolver && !candidate.resolver && !current.playlist && !candidate.playlist &&
-        current.delivery?.slice(current.origin.length) === candidate.delivery?.slice(candidate.origin.length) &&
-        !!current.team && current.team === candidate.team &&
-        current.named?.series === candidate.named?.series && grade === episodeGrade(row, candidate.file) &&
-        groups.some(group => minimum.installedAt(group.transportUrl) && /^https:\/\/[^/]+\//i.test(group.transportUrl)) &&
-        (verifiedSource ??= uniqueReply(groups, minimum)(stream))));
+       (moved && proven && !!current.team && (current.team === candidate.team || dashReserve) && current.named?.series === candidate.named?.series &&
+        grade === episodeGrade(row, candidate.file) && (allowDifferent || candidate.languages.has(language)) &&
+        sameDownloadRoute(stream, current, row, candidate) && (verifiedSource ??= uniqueReply(groups, minimum)(stream))));
+    // Ordinary dash names can also carry a resolver account. An equal
+    // display name cannot authorize an unrelated endpoint after a host change.
+    // The list can still offer a second direct copy under a different badge when
+    // both plain files explicitly name the season and episode. sameDelivery checks the paths.
+    if (moved && current.service && candidate.service && current.service !== candidate.service &&
+        ![current, candidate].every(m => m.named?.explicit && m.named.seasonal && !m.delivery && !m.resolver && !m.returned)) return;
+    if (moved && !sameStore && [current,candidate].every(m => m.resolver || m.returned === "comet" ||
+        m.path.startsWith("/streaming_provider/") || m.path.startsWith("/stremio/torz/"))) return;
     if (checked !== next && (!candidate.publicHost ||
         (!sameStore && (moved || candidate.delivery !== current.delivery)) ||
         candidate.tier !== current.tier || candidate.service !== current.service ||
@@ -2418,7 +2454,8 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
           sourceTypeOf(row) !== sourceTypeOf(stream) || (isWebReady(stream) && !isWebReady(row)) ||
           sameMedia(row) || supplemental(row, candidate.file, next) ||
           !(verifiedSource ??= uniqueReply(groups, minimum)(stream))) return;
-    } else if (!sameDelivery(current, candidate, sameRelease, grade, nextGrade, verifiedRoute, sameStore)) return;
+    } else if (!sameDelivery(current, candidate, sameRelease, grade, nextGrade, verifiedRoute,
+        sameStore && (current.team === candidate.team || dashReserve))) return;
     if (labelledOnly) {
       // The ordinary labelled rule stays strict for retry and recovery. A
       // measured, named title can also account for its own picture label.
@@ -2462,7 +2499,7 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
     if (changedLanguage && (current.label !== candidate.label || current.tier !== candidate.tier ||
         current.service !== candidate.service || current.origin !== candidate.origin)) return;
     const sameTeam = !!current.team && candidate.team === current.team;
-    if (!alternate && current.team && candidate.team && !sameTeam && (namespace || !sameRelease || !candidate.named ||
+    if (!alternate && current.team && candidate.team && !sameTeam && ((namespace && !samePack) || !sameRelease || !candidate.named ||
         !candidate.label || episodeGrade(row, candidate.file) < grade ||
         (current.tier === "cached" && candidate.tier !== "cached"))) return;
     // A different main language is a last resort only on this same release.
@@ -2517,7 +2554,8 @@ export function episodeSource(groups: readonly StreamGroup[], stream: Stream, pr
       Number(action === "retry" && row.url !== stream.url) * 16 + matching * 4 + Number(transfer && current.delivery === candidate.delivery) +
       Number((candidate.service || candidate.resolver?.provider) === service) * (sameTeam && service ? 16 : 2) + Number(candidate.tier === current.tier) -
       Number(candidate.unusual) * 16 - (yearOnly ? 20 : short ? 128 : 0) - (supplement ? 256 : 0) + dayPreference(current.named, candidate.named);
-    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named && checked === next, transfer: transfer || lastProxy || checked !== next || !!(moved && sameStore), alternate, sameTeam: current.team && candidate.team ? sameTeam : undefined, audio };
+    return { priority, route: candidate.route, opaque: action !== "retry" && !candidate.named && checked === next, transfer: transfer || lastProxy || checked !== next || !!(moved && sameStore) || dashReserve,
+      alternate: alternate || dashReserve, sameTeam: current.team && candidate.team ? sameTeam : undefined, audio };
   } };
 }
 

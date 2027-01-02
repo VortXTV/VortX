@@ -2895,8 +2895,14 @@ test("resolver coordinates follow the catalogue while a measured file keeps its 
       assert.deepEqual(pick([reserve], {}, action), [reserve], String(index));
       assert.deepEqual(pick([reserve, right], {}, action), [right], String(index));
     }
+    const moved = { ...right, url:right.url.replace("cdn.invalid", "elsewhere.invalid") };
+    assert.deepEqual(pick([moved]), [moved], "same installation and team " + index);
+    assert.deepEqual(pick([moved], {}, "drawer"), [moved], "drawer " + index);
+    for (const original of [[fixtureGroup([moved],"other")],[{ ...fixtureGroup([moved]), incompleteIdentity:true }]])
+      assert.deepEqual(advanceChoice(first,[moved],{ from,next,original }),[]);
     for (const wrong of [first, make("145", 2), make("143", 2), { ...right, url:first.url },
-      { ...right, url:right.url.replace("cdn.invalid", "elsewhere.invalid") },
+      { ...moved, name:"[RD+] 1080p" }, { ...moved, url:moved.url.replace("https://", "https://user@") },
+      { ...moved, behaviorHints:{ ...moved.behaviorHints, proxyHeaders:{ request:{ Referer:"https://cdn.invalid/" } } } },
       JSON.parse(JSON.stringify(right).replaceAll("Harbour", "Rival")),
       { ...right, behaviorHints:{ ...right.behaviorHints, filename:first.behaviorHints.filename } },
       { ...reserve, name:"Uncached 1080p" }, { ...reserve, infoHash:"c".repeat(40), fileIdx:1 },
@@ -2904,6 +2910,14 @@ test("resolver coordinates follow the catalogue while a measured file keeps its 
       make("S07E03", 2, 2, { release:"backup" }), make("S08E02", 2, 2, { release:"backup" }),
       make("S07E02", 2, 2, { release:"backup", tail:"FRENCH.WEB-DL.AV1-Other" })])
       assert.deepEqual(pick([wrong]), [], String(index));
+    if (index <= 3) {
+      const changed = moved.url.replace(/encodedkey|config/,"different");
+      assert.deepEqual(pick([{ ...moved, url:changed }]),[], "other resolver account " + index);
+    }
+    if (index === 0 || index >= 4) {
+      const replay = make("144", 2, 2, { selector:1 });
+      assert.deepEqual(pick([{ ...replay, url:replay.url.replace("cdn.invalid","elsewhere.invalid") }]),[]);
+    }
     if (index >= 1 && index <= 3) assert.deepEqual(pick([make("144", 2, 3)]), []);
     if (index >= 4) assert.deepEqual(pick([make("144", 2, 2, { selector:1 })]), []);
     assert.deepEqual(pick([reserve], { hideWords:"bluray" }), []);
@@ -2980,9 +2994,42 @@ test("a changed download host keeps a measured team within its service or instal
   }
   assert.deepEqual(pick(first,right),[right]);
   assert.deepEqual(pick(first,right,base,"https://other.invalid/manifest.json"),[]);
-  assert.deepEqual(pick(first,right,"a","a"),[]);
+  assert.deepEqual(pick(first,right,"a","a"),[right]);
+  assert.deepEqual(pick(first,right,"",""),[]);
   const headers = item => ({ ...item, behaviorHints:{ ...item.behaviorHints, proxyHeaders:{ request:{ Referer:"https://owner.invalid/" } } } });
   assert.deepEqual(pick(headers(first),headers(right)),[]);
+});
+
+test("an alternate dash team needs the exact pack and catalogue position, and waits behind the watched team", () => {
+  const { from, next } = runningSeason();
+  const member = n => "[SubsPlease] Harbour - " + n + " (1080p).mkv";
+  for (const [name,group,route] of [
+    ["[RD+] Torrentio", "torrentio|" + packHash, n => "torrentio.strem.fun/resolve/realdebrid/key/" + packHash + "/null/" + n],
+    ["[RD⚡] Comet", "comet|realdebrid|" + packHash, n => "comet.invalid/key/playback/" + packHash + "/0/" + n + "/7/" + (n - 143)],
+    ["[AD+]", "x|1080p|web", n => "ab" + n + "c.debrid.it/dl/Synthetic" + n],
+    ["[PM+]", "x|1080p|web", n => "cdn" + n + ".energycdn.com/dl/Synthetic" + n + "/999/0/code.01"],
+  ]) {
+    const make = (n, filename) => ({ name:name + " 1080p", description:filename,
+      url:"https://" + route(n) + "/" + encodeURIComponent(filename),
+      behaviorHints:{ filename, bingeGroup:group, videoSize:711482194 + n } });
+    const first = make(145,member(145)), right = make(146,member(146));
+    const select = (rows, settings = {}) => advanceChoice(first,rows,{ from,next,settings });
+    for (const file of ["[Kametsu] Harbour - 146 (BD 1080p HEVC FLAC).mkv","[Judas] Harbour S7 - 03 (1080p).mkv"]) {
+      const other = make(146,file);
+      assert.deepEqual(select([other]),[other],name);
+      assert.deepEqual(select([make(146,file.replace("146","147").replace("03","04"))]),[],name);
+      assert.deepEqual(select([other],{preferredAudioOnly:true}),[],name);
+      assert.deepEqual(select([{ ...other,name:"[TB+] 1080p" }]),[],name);
+      assert.deepEqual(select([{ ...other,behaviorHints:{ ...other.behaviorHints,bingeGroup:"unrelated" } }]),[],name);
+      if (group.includes(packHash)) {
+        assert.deepEqual(select([{ ...other,url:other.url.replace(packHash,"d".repeat(40)) }]),[]);
+        const moved = { ...right,url:right.url.replace(/^https:\/\/[^/]+/,"https://fresh.invalid") };
+        assert.deepEqual(select([moved]),[moved]);
+        assert.deepEqual(select([{ ...moved,name:"[TB+] 1080p" }]),[]);
+        assert.deepEqual(select([{ ...moved,url:moved.url.replace("/key/","/different/") }]),[]);
+      } else assert.deepEqual(select([other,right]),[right]);
+    }
+  }
 });
 
 test("two Torrentio cache services can list one pack member without masking a replay", () => {
