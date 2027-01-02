@@ -1154,6 +1154,19 @@ export function additionalEpisode(text: string): boolean {
   return !/^(?:[.,]\d+)?[ \t-]*(?:[kmgt]i?b(?:ps|\/s)?|bits?|fps|hz|seeders?|peers?)\b/i.test(rest);
 }
 
+// A title can begin with a number: "S02E03 - 24 Hours". When the catalogue
+// prints that very title, its number is not a second episode.
+function afterTitle(tail: string, episode: Video): string {
+  if (!/^[ ._]*-[ ._]*\d/.test(tail)) return tail;
+  const title = catalogueWords(episode.title ?? "");
+  if (!/^\d.*\p{L}/u.test(title)) return tail;
+  const match = new RegExp("^[ ._]*-[ ._]*" + title.split(" ").join("[ ._-]+"), "iu").exec(tail);
+  if (!match) return tail;
+  const rest = tail.slice(match[0].length);
+  // A bare range or a longer, different title is not this catalogue title.
+  return !rest || /^[ ._[(]+(?:\d{3,4}[pi]|[48]k|web|blu[ ._-]?ray|hdtv|hevc|[hx]\.?26[45]|mp4|mkv|m4v|webm|avi|mov)\b/i.test(rest) ? rest : tail;
+}
+
 // Independently of the audio marker, reject a different episode in the listing
 // or URL. A separately verified pack is handled by exactAudioMember instead.
 export function conflictingEpisode(text: string, episode: Video, allowTitle = false): boolean {
@@ -1166,7 +1179,7 @@ export function conflictingEpisode(text: string, episode: Video, allowTitle = fa
         /^ep(?:isode)?[ ._-]+(?:(?:2160|1440|1080|720|576|540|480|360|240)[pi]|[48]k)(?![a-z0-9])/i.test(text.slice(claim.index)) &&
         !/[\r\n/]/.test(text.slice(titleStart, claim.index))) continue;
     if (allowTitle && season) titleStart = claim.index! + claim[0].length;
-    const tail = text.slice(claim.index! + claim[0].length);
+    const tail = afterTitle(text.slice(claim.index! + claim[0].length), episode);
     if ((season && +season !== episode.season) || +claim[3] !== episode.episode ||
         /^(?:e\d|[ ._]*(?:[-+&]|to)[ ._]*(?:e|\d))/i.test(tail) || additionalEpisode(tail)) return true;
   }

@@ -3803,6 +3803,83 @@ function resolverCopy(n, route, badge, team = "Crew") {
   return {...chapterFile(n,file,directory+"/"+file), name:(badge ? "["+badge+"+] " : "")+"1080p English"};
 }
 
+function aggregatorCopy(n, resolver) {
+  const hash = String(n).repeat(40);
+  const file = chapterName(n);
+  const routes = {
+    torrentio:"resolve/realdebrid/fixture/"+hash+"/null/0",
+    torz:"stremio/torz/fixture/_/strem/tt7:1:"+n+"/rd/"+hash+"/0",
+    store:"stremio/store/fixture/_/strem", link:"v0/store/link/fixture",
+    fusion:"streaming_provider/fixture/playback/realdebrid/"+hash+"/1/"+n,
+    comet:"fixture/playback/"+hash+"/0/0/1/"+n,
+  };
+  return { ...chapterFile(n,file), name:"[RD+] 1080p English",
+    url:"https://"+resolver+".invalid/"+routes[resolver]+"/"+file,
+    behaviorHints:{ filename:file, bingeGroup:"edition", videoSize:711482194+n } };
+}
+
+test("a measured team follows a different resolver inside its original installation", () => {
+  const routes = ["torrentio","torz","store","link","fusion","comet"];
+  for (const before of routes) for (const after of routes) {
+    if (before === after) continue;
+    const first = aggregatorCopy(1,before), right = aggregatorCopy(2,after);
+    const other = JSON.parse(JSON.stringify(aggregatorCopy(2,before)).replaceAll("Crew","Another"));
+    assert.equal(advanceChoice(first,[other,right])[0],right,before+" to "+after);
+    assert.deepEqual(advanceChoice(first,[{ ...right,url:right.url.replace("E02","E03") }]),[]);
+    assert.deepEqual(advanceChoice(first,[right],{ original:[fixtureGroup([right],"foreign")] }),[]);
+    assert.deepEqual(advanceChoice(first,[right],{ original:[{ ...fixtureGroup([right]), incompleteIdentity:true }] }),[]);
+  }
+});
+
+test("a resolver switch checks the route, cache service, picture and member", () => {
+  const start = aggregatorCopy(1,"comet");
+  const torz = aggregatorCopy(2,"torz"), torrent = aggregatorCopy(2,"torrentio");
+  const replace = (row,part,text) => ({ ...row,url:row.url.replace(part,text) });
+  const replay = replace(torz,"2".repeat(40),"1".repeat(40));
+  const first = aggregatorCopy(1,"torrentio");
+  assert.deepEqual(advanceChoice(first,[replay]),[]);
+  const different = replace(replay,"/0/Harbour","/1/Harbour");
+  assert.deepEqual(advanceChoice(first,[different]),[different]);
+  for (const row of [replace(torz,"/rd/","/tb/"),replace(torz,"tt7:1:2","tt7:1:3"),
+    replace(torrent,"/realdebrid/","/unknown/"),replace(torrent,"/null/","/invalid/"),
+    { ...torrent,name:"[AD+] 1080p" },{ ...torrent,description:"Uncached" },
+    { ...torrent,behaviorHints:{ ...torrent.behaviorHints,proxyHeaders:{ request:{ Referer:"https://first.invalid/" } } } },
+    JSON.parse(JSON.stringify(torz).replaceAll("WEB-DL.","")),JSON.parse(JSON.stringify(torz).replaceAll("1080p","720p"))])
+    assert.deepEqual(advanceChoice(start,[row]),[],row.url);
+});
+
+test("only a confirmed second service may use another resolver key, including ungraded releases", () => {
+  const first = resolverCopy(1,"realdebrid","RD");
+  const other = resolverCopy(2,"alldebrid","AD");
+  const key = row => ({ ...row,url:row.url.replace("/fixture/","/second/") });
+  const ungraded = row => JSON.parse(JSON.stringify(row).replaceAll("WEB-DL.",""));
+  const same = resolverCopy(2,"realdebrid","RD");
+  const ready = key(other);
+  assert.deepEqual(advanceChoice(first,[ready]),[ready]);
+  assert.deepEqual(advanceChoice(first,[ready,same]),[same,ready]);
+  assert.deepEqual(advanceChoice(first,[ready],{ original:[fixtureGroup([ready],"foreign")] }),[]);
+  const plain = ungraded(ready);
+  assert.deepEqual(advanceChoice(ungraded(first),[plain]),[plain]);
+  for (const bad of [key(same),{ ...same,url:same.url.replace("2".repeat(40),"1".repeat(40)) },plain,
+    { ...ready,name:"1080p English" },{ ...ready,name:"[RD+] 1080p English" },{ ...ready,description:"Not cached" }])
+    assert.deepEqual(advanceChoice(first,[bad]),[],bad.name);
+});
+
+test("a number belongs to the complete catalogue title after the requested episode", () => {
+  const from = chapter(3,2), next = { ...chapter(4,2),title:"24 Hours" };
+  const member = (n,title) => chapterFile(n,"Harbour.S02E0"+n+" - "+title+".mkv");
+  const first = member(3,"Previous");
+  const pick = (row,video=next) => advanceChoice(first,[row],{ from,next:video });
+  for (const title of ["24 Hours","24.Hours"]) {
+    const right = member(4,title);
+    assert.deepEqual(pick(right),[right]);
+    assert.deepEqual(pick(right,chapter(4,2)),[]);
+  }
+  for (const bad of [member(5,"24 Hours"),member(4,"24 Hours - 05"),member(4,"24 Hours E05"),
+    member(4,"24 Hours Later"),member(4,"24 Minutes")]) assert.deepEqual(pick(bad),[]);
+  assert.deepEqual(pick(member(4,"05"),{ ...next,title:"05" }),[]);
+});
+
 test("an established resolver keeps the verified team when its badge is missing or changes", () => {
   for (const route of ["realdebrid","store","key"]) for (const action of ["next","drawer"]) {
     const first = resolverCopy(1,route,"RD");
