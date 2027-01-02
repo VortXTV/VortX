@@ -738,13 +738,17 @@ struct CWInstalledSource: Sendable {
 
     /// The watched copy followed the catalogue. A file marked only "E07" or "- 07" cannot
     /// stand in for episode six just because the title, encode and team all fit.
-    static func agreesWithCatalogue(_ name: String?, show: String, season: Int, episode: Int) -> Bool {
+    static func agreesWithCatalogue(_ name: String?, following previous: String?, show: String,
+                                    season: Int, episode: Int) -> Bool {
         guard let name, !namesEpisode(name) else { return true } // The chooser checks explicit labels.
         guard let number = runningNumber(name) ?? looseNumber(name)?.number ?? plainNumber(name, of: show)
         else { return true } // Dates and named parts have their own checks.
         if let mark = seasonMark(name), mark != season { return false }
         guard number == episode || (number == season * 100 + episode && plainNumber(name, of: show) != nil) else { return false }
-        let words = nameWords(name), title = nameWords(show)
+        let words = nameWords(name), title = nameWords(show), old = previous.map(nameWords) ?? []
+        // Spelled like the running file up to the episode: "Example 2 - 06" goes on after "Example 2 - 05".
+        if let place = zip(old, words).enumerated().first(where: { $0.element.0 != $0.element.1 })?.offset,
+           count(old[place]) != nil, count(words[place]) == number { return true }
         guard !title.isEmpty, words.starts(with: title), let next = words.dropFirst(title.count).first else { return true }
         // "Example 2 - 06" and "Example OVA - 06" belong to different runs of Example.
         if ["ova", "ona", "oad", "special", "specials", "movie"].contains(next), season != 0 { return false }

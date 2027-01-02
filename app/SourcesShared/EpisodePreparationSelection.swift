@@ -2340,8 +2340,8 @@ extension WatchedRelease {
                   let label = chooser.reading(of: row), permitsOffer(row, url: url, target: target, fileEpisode: label.episode),
                   !StreamRanking.isEpisodeSupplement(row, watched: current.behaviorHints?.videoSize ?? 0, episodeTitle: episodeTitle),
                   let member = Self.memberLeaf(row),
-                  target.followsFileCount || CWInstalledSource.agreesWithCatalogue(row.behaviorHints?.filename, show: target.title,
-                                                                                     season: target.season, episode: target.episode),
+                  target.followsFileCount || CWInstalledSource.agreesWithCatalogue(row.behaviorHints?.filename, following: watchedName,
+                                                                                     show: target.title, season: target.season, episode: target.episode),
                   (!target.crossesGap && Self.carriesNumber(row.behaviorHints?.filename, of: target.title, following: watchedName))
                     || Self.confirmsEpisode(row, season: target.season, episode: target.episode)
             else { return false }

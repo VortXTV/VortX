@@ -307,6 +307,13 @@ import Foundation
                 let right = name(label)
                 await play(usual, [name("- 18"), right], right, panel: panel, from: (2, 5), to: (2, 6))
             }
+            // A release can spell the show its own way, as in "Example 2 - 05". The next file of that spelling follows.
+            for (running, next, later) in [("2 - 05", "2 - 06", "2 - 07"), ("Special - 05", "Special - 06", "Special - 07"),
+                                           ("- 05 - 100 Days", "- 06 - 100 Days", "- 07 - 100 Days")] {
+                await play(name(running), [name(later), name(next)], name(next), panel: panel, from: (2, 5), to: (2, 6))
+                await play(name(running), [name(later)], nil, panel: panel, from: (2, 5), to: (2, 6))
+            }
+            await play(name("- 05"), [name("2 - 06")], nil, panel: panel, from: (1, 5), to: (1, 6))
             let old = "Example.Chronicles.S02E03.1080p.WEB-TeamOne.mkv"
             let other = "Example.Chronicles.S02E04.1080p.WEB-TeamTwo.mkv"
             let daily = "Example.Chronicles.2024.12.06.1080p.WEB-TeamOne.mkv"
