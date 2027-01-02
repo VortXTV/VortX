@@ -736,11 +736,22 @@ struct HomeView: View {
             && interestsPresentation == nil && !reduceMotion
     }
 
-    /// What Home moves on to by itself: what this viewer is watching, the recommendations and the catalogues.
+    /// What Home moves on to by itself: what this viewer is watching, what is trending and what is new. Without such
+    /// a catalogue on Home, the recommendations and the other catalogues take their place.
     private func reelTitles() -> [[FocusedHero]] {
         let pool = homeSurpriseCandidates()
-        return [localHeroHistory.map(\.focusedHero).filter { $0.allowsUltraHD == true },
-                pool.recommendations.compactMap(\.reelHero), pool.catalogs.compactMap(\.reelHero)]
+        let watching = localHeroHistory.map(\.focusedHero).filter { $0.allowsUltraHD == true }
+        // The pool has passed every filter. A row only tells what kind of titles it holds.
+        let allowed = Set(pool.catalogs.map { $0.type + ":" + $0.id })
+        func titles(_ kind: HomeReel.Kind) -> [FocusedHero] {
+            visibleHomeRows.filter { row in
+                let catalog = row.id.split(separator: "|").last.map(String.init) ?? ""
+                return HomeReel.kind(title: row.title, catalog: catalog, localized: AddonTerms.localize) == kind
+            }.flatMap(\.items).map(HomeSurpriseItem.init).filter { allowed.contains($0.type + ":" + $0.id) }.compactMap(\.reelHero)
+        }
+        let trending = titles(.trending), new = titles(.new)
+        if !trending.isEmpty || !new.isEmpty { return [watching, trending, new] }
+        return [watching, pool.recommendations.compactMap(\.reelHero), pool.catalogs.compactMap(\.reelHero)]
     }
 
     /// Render one reorderable Home section. Each case is the section's ORIGINAL view, unchanged, moved behind

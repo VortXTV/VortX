@@ -3,6 +3,7 @@ import Foundation
 struct FocusedHero: Equatable {
     let id: String
     var type = "movie"
+    var art = ""
 }
 
 /// One Home page with its own clock. Nothing here waits in real time.
@@ -174,6 +175,14 @@ struct FocusedHero: Equatable {
         await page.wait(120)
         precondition(page.log == ["b"], "without titles the page stays as it is")
 
+        let moved = ReelPage([["a"], ["b"]])
+        moved.reel.setActive(true)
+        await moved.play()
+        let ready = moved.prepared[0]
+        moved.lists = [[.init(id: "z")], [.init(id: ready, art: "new")]]
+        moved.reel.trailerEnded(.finished)
+        precondition(moved.title == .init(id: ready, art: "new"), "the title as the lists have it now, not as it was looked up")
+
         let night = ReelPage([(0..<9).map(String.init)])
         night.reel.setActive(true)
         for _ in 0..<50 {
@@ -191,7 +200,20 @@ struct FocusedHero: Equatable {
         print("PASS current titles only, empty lists and an hour without the remote")
     }
 
+    @MainActor static func kinds() {
+        func kind(_ title: String, _ catalog: String = "x") -> HomeReel.Kind? { HomeReel.kind(title: title, catalog: catalog) }
+        for name in ["Trending Movies", "Popular - Shows", "TMDB: Trending this week", "Hot right now"] {
+            precondition(kind(name) == .trending, name)
+        }
+        for name in ["New Movies", "Latest Shows", "Recently added", "Now Playing", "NEW on TV"] { precondition(kind(name) == .new, name) }
+        for name in ["Featured Movies", "Top Rated", "Newsroom", "Hotel shows", "Popularis"] { precondition(kind(name) == nil, name) }
+        precondition(kind("Populaires", "top") == .trending && kind("Nouveautés", "year") == .new, "the id of the built-in lists")
+        precondition(HomeReel.kind(title: "Tendances films", catalog: "x", localized: { $0 == "Trending" ? "Tendances" : $0 }) == .trending)
+        print("PASS trending and new lists by name")
+    }
+
     @MainActor static func main() async {
+        kinds()
         await pictures()
         await trailers()
         await misses()

@@ -353,6 +353,9 @@ extension CoreCWItem {
     /// Home moved on to the displayed title by itself. Any card takes that over.
     @Published private(set) var showsReel = false
 
+    /// The title on the page while no card holds it: Home's own first pick, or the one Home moved on to.
+    var unheldHero: FocusedHero? { showsReel || showsSeed ? hero : nil }
+
     private func retireReel() {
         if showsReel { showsReel = false }
     }

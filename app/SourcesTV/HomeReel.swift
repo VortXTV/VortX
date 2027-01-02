@@ -18,7 +18,7 @@ import UIKit
     /// Nobody has touched the remote for this long, so the screen saver of the system may have the screen.
     static let rest: Duration = .seconds(60 * 60)
 
-    /// One list for each kind of title: Continue Watching, the catalogues and the recommendations.
+    /// One list for each kind of title: Continue Watching, what is trending and what is new.
     var titles: () -> [[FocusedHero]] = { [] }
     var shown: () -> FocusedHero? = { nil }
     var show: (FocusedHero) -> Void = { _ in }
@@ -149,13 +149,26 @@ import UIKit
     /// A title that was hidden, removed or belongs to another viewer since it was chosen is not shown.
     private func take() -> FocusedHero? {
         let lists = titles()
-        let ready = next?.hero
+        let ready = next.map { key($0.hero) }
         next = nil
         searched = false
-        if let ready, key(ready) != shown().map(key), lists.contains(where: { $0.contains { key($0) == key(ready) } }) {
-            return ready
-        }
+        // As the lists have it now: its progress or its art may have changed meanwhile.
+        if let ready, ready != shown().map(key), let hero = lists.joined().first(where: { key($0) == ready }) { return hero }
         return pick(from: lists)
+    }
+
+    enum Kind { case trending, new }
+
+    /// What a catalogue holds, from the words on its row or the id the add-on gave it. The built-in catalogue calls
+    /// its popular titles "top" and its new ones "year".
+    static func kind(title: String, catalog: String, localized: (String) -> String = { $0 }) -> Kind? {
+        func words(_ text: String) -> [String] { text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }
+        let found = Set(words(title) + words(catalog))
+        func names(_ terms: [String]) -> Bool {
+            terms.contains { term in [term, localized(term)].contains { !words($0).isEmpty && found.isSuperset(of: words($0)) } }
+        }
+        if names(["New", "Latest", "Recent", "Recently", "Now Playing"]) || catalog == "year" { return .new }
+        return names(["Trending", "Popular", "Hot"]) || catalog == "top" ? .trending : nil
     }
 
     /// One title of each list in turn, in no fixed order, and none twice before all have had their turn.
@@ -253,7 +266,7 @@ struct HomeReelHost: ViewModifier {
     }
 }
 
-/// With the page faded, Select opens the title on the screen and not the card that still holds the remote.
+/// With the page faded, Select opens the title on the screen and not the card or button that still holds the remote.
 struct HomeReelSelect: ViewModifier {
     @ObservedObject var focus: FocusedItemModel
     let open: (FocusedHero) -> Void
@@ -264,8 +277,8 @@ struct HomeReelSelect: ViewModifier {
     func body(content: Content) -> some View {
         content
             .highPriorityGesture(TapGesture().onEnded {
-                if focus.showsReel, let hero = focus.hero { open(hero) }
-            }, including: faded && focus.showsReel ? .gesture : .subviews)
+                if let hero = focus.unheldHero { open(hero) }
+            }, including: faded && focus.unheldHero != nil ? .gesture : .subviews)
             .task(id: receded) {
                 if !receded { do { try await Task.sleep(for: .milliseconds(700)) } catch { return } }
                 faded = receded
