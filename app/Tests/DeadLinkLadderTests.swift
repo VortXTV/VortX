@@ -214,6 +214,7 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
     func recoverTrailer(at: Double) {}; func warmUpTorrent() {}; func scheduleLiveStreamReconnect(reason: String) {}
     func recoverCurrentNativeDebridLink(reason: String) -> Bool { false }; func safeFailureClass(_ s: String) -> String { s }
     func presentTerminalLoadFailure() { loadFailed = true; ended = loadErrorMsg }
+    var noAetherInputAtDeadline = false
     func demoteAetherToMPV(reason: String) -> Bool {
         guard aether else { return false }
         aether = false; _ = open(curURL!); return true
@@ -491,6 +492,14 @@ enum EpisodicAssetSanityPolicy { static func decodedFloor(width: Int, height: In
             let r = playing(answers: [nil], alive: [a]); r.hasStartedPlaying = false; r.firstFrameRenderedAt = nil; r.watchedFile = nil; r.aether = true
             r.handleStartTimeout(); await settle(r)
             check(r.hasStartedPlaying && r.opened == ["A.mkv"], "the other engine still gets its turn: \(r.opened) \(r.ended ?? "")")
+        }
+        // At a real timeout Auto already used its chance to get bytes.
+        do {
+            let p = playing(answers: [nil], copies: [b], alive: [a, b])
+            p.hasStartedPlaying = false; p.firstFrameRenderedAt = nil; p.watchedFile = nil
+            p.aether = true; p.noAetherInputAtDeadline = true
+            p.handleStartTimeout(); await settle(p)
+            check(p.hasStartedPlaying && p.opened == ["B.mkv"], "skip the silent URL after refresh: \(p.opened)")
         }
         // A picked source that only starts slowly gets its extra time, also after the question.
         do {

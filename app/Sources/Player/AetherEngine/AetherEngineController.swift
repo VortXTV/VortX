@@ -211,6 +211,24 @@ final class AetherEngineController: NSObject, PlayerEngine {
     /// engine's clock can sit on a resume or seek target before any frame, and the chrome treats a settled
     /// position above zero as "playback started", which retires its no-frame watchdogs.
     private var hasFirstFrame = false
+    private var openingRemoteVOD = false
+
+    /// Only consulted at the full start deadline. A probe can be blocked
+    /// before the SDK has a route or even a byte counter. A known track,
+    /// buffer or completed load still deserves the normal decoder fallback.
+    var waitingForInitialMedia: Bool {
+        guard openingRemoteVOD, !hasFirstFrame, ownsMount(mount), terminalMount != mount,
+              let player, player.videoRoute == "none", !player.canSeek,
+              player.duration == 0, player.bufferedPosition == 0,
+              let readings = player.playbackReadings else { return false }
+        for key in ["inputBytes", "sourceBytes", "cachedBytes", "contiguousBuffer"] {
+            if let value = readings[key] as? NSNumber, value.doubleValue > 0 { return false }
+        }
+        // rangeConfirmed also describes the reset SDR state before the first byte.
+        return readings["container"] == nil && readings["videoCodec"] == nil && readings["pixels"] == nil &&
+            readings["audioID"] == nil
+    }
+
     private var lastSeekable: Bool?
     /// One-shot: the next load mounts paused (the surface was asked to start paused).
     var holdsNextLoadPaused = false
@@ -481,6 +499,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         player?.cancelLoad()
         replaceSidecarFile(with: nil); externalRecords.removeAll()
         activeLoadToken = token
+        openingRemoteVOD = false
         refillVOD = !live && cache != nil
         viewerPaused = !autoplay
         needsMotionAfterRefill = false
@@ -544,8 +563,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
                                          disc: cache.disc, dolbyVision: cache.dolbyVision, dualDisk: cache.dualDisk)
         }
         VXProbeState.shared.setPlayer(state: "buffering", pos: 0, dur: 0, source: "-", engine: "aether", buffering: false)
+        openingRemoteVOD = !live && (url.scheme == "https" || url.scheme == "http")
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
             guard let self, ownsMount(generation), terminalMount != generation else { return }
+            openingRemoteVOD = false
             guard let error else {
                 emitSeekability()
                 if ownsMount(generation) { self.player?.setRate(speed) }

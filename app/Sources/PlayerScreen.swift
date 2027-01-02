@@ -9026,6 +9026,15 @@ struct PlayerScreen: View {
         }
     }
 
+    private var noAetherInputAtDeadline: Bool {
+        #if VORTX_AETHER_ENGINE
+        automaticAether && !hasStartedPlaying && firstFrameRenderedAt == nil &&
+            (coordinator.player as? AetherEngineController)?.waitingForInitialMedia == true
+        #else
+        false
+        #endif
+    }
+
     /// The 30s start-watchdog fired without playback beginning. Decide between EXTEND (bytes still
     /// arriving on a slow big source), WARM (a cold torrent), HONOR (retry an explicit pick in place), or
     /// HOP (the auto path), preserving every existing recovery path:
@@ -9107,9 +9116,10 @@ struct PlayerScreen: View {
         // that exact file once before retrying an explicit source or hopping an automatic pick.
         if retryBufferedInputIfNeeded(owner: coordinator.player?.activeLoadToken) { return }
         if recoverCurrentNativeDebridLink(reason: "start timeout") { return }
-        // AetherEngine never started this source: give the same source to libmpv before any retry or hop.
+        // Renew the link first. With no media to decode at the deadline,
+        // changing players on that same address only repeats the wait.
         if refreshMountedSource("start timeout") { return }
-        if demoteAetherToMPV(reason: "start timeout") { return }
+        if !noAetherInputAtDeadline, demoteAetherToMPV(reason: "start timeout") { return }
         // Honor an explicit user pick: retry the SAME source in place (a longer grace) instead of hopping
         // to a different, possibly lower-quality, source. Once the grace is spent, surface a clear error
         // that points at the source list, not a silent quality drop.

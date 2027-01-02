@@ -97,8 +97,9 @@ enum SubtitleFileFetcher {
                           keepsPlayingInBackground: keepsPlayingInBackground))
         isPaused = !autoplay
         loadCompletions.append(completion)
-        completion(nil)
+        if !holdOpen { completion(nil) }
     }
+    var holdOpen = false
     func cancelLoad() { nextDelay = nil }
     func play() { plays += 1; isPaused = false }
     func pause() { isPaused = true }
@@ -331,6 +332,40 @@ enum SubtitleFileFetcher {
     }
     static func main() async {
         await testRefill()
+        do {
+            let bridge = FakeAetherBridge()
+            bridge.holdOpen = true
+            bridge.duration = 0; bridge.canSeek = false; bridge.videoRoute = "none"
+            bridge.playbackReadings = ["rangeConfirmed": true]
+            AetherEngineLoader.next = bridge
+            let controller = AetherEngineController()
+            func open(_ url: URL, live: Bool = false) {
+                controller.loadFile(url, headers: nil, live: live, audioSidecar: nil, reusing: nil)
+            }
+            open(source)
+            check(controller.waitingForInitialMedia, "an unanswered remote probe has no media at deadline")
+            for key in ["inputBytes", "sourceBytes", "cachedBytes", "contiguousBuffer", "container", "videoCodec", "pixels", "audioID"] {
+                bridge.playbackReadings = [key: 1]
+                check(!controller.waitingForInitialMedia, "media evidence rescues decoder fallback: " + key)
+            }
+            bridge.playbackReadings = [:]
+            bridge.videoRoute = "software"
+            check(!controller.waitingForInitialMedia, "a selected decoder may still fall back")
+            bridge.videoRoute = "none"
+            open(source)
+            bridge.loadCompletions.first?(nil)
+            check(controller.waitingForInitialMedia, "previous callback cannot settle the current load")
+            bridge.loadCompletions.last?(nil)
+            check(!controller.waitingForInitialMedia, "a completed open is not an unresponsive address")
+            open(source, live: true)
+            check(!controller.waitingForInitialMedia, "live playback unchanged")
+            open(URL(fileURLWithPath: "/synthetic.mkv"))
+            check(!controller.waitingForInitialMedia, "local playback unchanged")
+            open(source)
+            bridge.onFirstFrame?()
+            check(!controller.waitingForInitialMedia, "never leave a source with a rendered frame")
+            controller.stop()
+        }
         do {
             let (controller, fake) = fresh(), delegate = Delegate()
             controller.playDelegate = delegate
