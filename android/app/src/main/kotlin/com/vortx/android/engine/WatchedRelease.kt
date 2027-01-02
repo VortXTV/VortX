@@ -2723,7 +2723,7 @@ internal class WatchedRelease private constructor(
 
         // An installed direct file can teach its own count when it was actually
         // played. Only a matching receipt can apply that count to another row.
-        internal fun installedCount(row: StreamSource, catalogue: String): FileCount? {
+        internal fun installedCount(row: StreamSource, catalogue: String, season: Int, episode: Int): FileCount? {
             val name = row.filename ?: return null
             val count = name.fileCount(catalogue) ?: return null
             val link = episodeDelivery(row.url ?: return null) ?: return null
@@ -2733,12 +2733,15 @@ internal class WatchedRelease private constructor(
                 row.fileIdx != null || row.fileMustInclude != null || row.externalUrl != null || row.ytId != null ||
                 row.bingeGroup.isNullOrBlank() || !row.countedGroup() || row.member() != name || link.query != null ||
                 link.pathSegments.last().let { it != name && !opaqueId.matches(it) } ||
-                !link.episodeLinkAgrees(count.coordinate.season, count.coordinate.episode) ||
+                !(if (link.pathSegments.last() == name) link.episodeAddressAgrees(season, episode, count.coordinate)
+                    else link.episodeLinkAgrees(count.coordinate.season, count.coordinate.episode)) ||
                 name.junkMember() || supplement(row, "") || name.clipMember(null, "", count.title) ||
                 listOfNotNull(row.title, row.description, row.quality).any { text ->
                     text.lineSequence().any { line ->
                         val label = line.displayLabel(name)
-                        label != name && !label.listingFact(name) && SourceTitleMatch.normalized(label) != count.title
+                        label != name && !label.listingFact(name) && (episodeFileClaim(label, count.coordinate) == false ||
+                            "$label.mkv".fileCount(catalogue)?.let { it.number != count.number } == true ||
+                            seriesPrefix(label)?.let { !it.sameSeries(count.title) } == true)
                     }
                 }) return null
             return count
@@ -3758,6 +3761,9 @@ internal class WatchedRelease private constructor(
             }
             val seasonYear = seasonYear(detail, episode.season)
             private val series = SourceTitleMatch.normalized(detail.name)
+            internal val presentedDirectRow get() = if (presentedFile == null) null else
+                witnessRows?.singleOrNull()?.takeIf { it.filename == presentedFile && it.url != null &&
+                    !it.isTorrent && !it.isUsenet && !it.isMediaServer && !it.communityJsTransport && it.vortxProvider == null }
             internal fun presentedFileFor(label: String) = presentedFile?.takeUnless {
                 SourceTitleMatch.normalized(label) == series
             }

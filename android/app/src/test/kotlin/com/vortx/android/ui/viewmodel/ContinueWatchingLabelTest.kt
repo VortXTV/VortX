@@ -282,6 +282,63 @@ class ContinueWatchingLabelTest {
         verify("Example.Chronicles.112.1080p.hdtv-team.mkv", ep(1, 12), ep(2, 1), compact = true)
     }
 
+    @Test fun aNamedInstalledEpisodeCanRenewItsTicketButNotItsMemberOrCatalogueTarget() {
+        val from = Episode("tt0001:7:1", "Episode 1", 7, 1)
+        val next = Episode("tt0001:7:2", "Episode 2", 7, 2)
+        val detail = show("Example Chronicles").copy(videos = listOf(from, next))
+        for (provider in listOf("direct", "Comet", "MediaFusion", "Torrentio")) {
+            fun file(n: Int, episode: Int, ticket: String, index: Int = n): StreamSource {
+                val name = "Example.Chronicles.E$n.1080p.WEB-DL.AV1-Team.mkv"
+                val hash = "a".repeat(40)
+                val url = when (provider) {
+                    "Comet" -> "comet.invalid/$ticket/playback/$hash/0/$index/7/$episode"
+                    "MediaFusion" -> "fusion.invalid/streaming_provider/$ticket/playback/torbox/$hash/7/$episode"
+                    "Torrentio" -> "torrentio.strem.fun/resolve/torbox/$ticket/$hash/null/$index"
+                    else -> "$ticket.invalid/play/$ticket"
+                }
+                return row(name).copy(title = "[TB+] $provider 1080p", nativePlaybackToken = ticket,
+                    description = "📄 $name\n💾 678 MB", videoSize = 710_000_000, bingeGroup = "addon|1080p",
+                    url = "https://$url/$name")
+            }
+            val watched = file(143, 1, "old")
+            val player = Playable(watched.url!!, detail.name, watchPartyVideoId = from.id,
+                mediaRef = MediaRef(true, detail.id, season = 7, episode = 1, title = detail.name))
+            store().saveReady(detail.id, detail.type, player, watched, null, null, "mounted", listOf(group(watched)))
+            LastStreamStore.resetOwnerForTest()
+            LastStreamStore.activateAccount("viewer")
+            val saved = requireNotNull(store().load(detail.id, detail.type))
+            val fresh = file(143, 1, "fresh")
+            val groups = listOf(group(fresh))
+            assertEquals(provider, fresh, currentRememberedSource(groups, saved, profile))
+            assertNotNull(provider, resumeLabels(detail, from, saved, fresh, groups, profile))
+            assertNull(currentRememberedSource(groups, saved, "another"))
+            assertFalse(saved.samePresentedMember(file(144, 2, "other")))
+            assertFalse(saved.samePresentedMember(fresh.copy(title = "[RD+] 1080p")))
+            assertFalse(saved.samePresentedMember(fresh.copy(description = "Example Chronicles 145 1080p")))
+            assertFalse(saved.samePresentedMember(fresh.copy(url = fresh.url + "?episode=3")))
+            val good = file(144, 2, "again")
+            fun follows(row: StreamSource): Boolean {
+                val check = upNextLabels(detail, next, saved, listOf(group(row)), profile)
+                return continueWatchingSources(null, row, listOf(row), 1080, next, episodeCheck = check).isNotEmpty()
+            }
+            assertTrue(provider, follows(good))
+            assertFalse(follows(file(145, 2, "wrong")))
+            assertFalse(follows(good.copy(description = "Example Chronicles 145 1080p")))
+            if (provider == "Comet" || provider == "MediaFusion") assertFalse(follows(file(144, 3, "wrong")))
+            if (provider == "Torrentio" || provider == "Comet") {
+                assertFalse(saved.samePresentedMember(file(143, 1, "fresh", 144)))
+                val repeated = file(144, 2, "again", 143)
+                assertFalse(follows(repeated))
+                assertFalse(follows(repeated.copy(url = repeated.url!!.replace("/143/", "/0143/"))))
+            }
+        }
+    }
+
+    @Test fun aStandaloneFilmCannotSubstituteForAnEpisodeOfTheSeries() {
+        check(row("Example.The.Movie.2007.1080p.BluRay.AV1-Team.mkv"), show("Example"), false)
+        check(row("Example.Movie.Club.S01E06.1080p.WEB-Team.mkv"), show("Example Movie Club"), true)
+    }
+
     @Test fun aSavedPackProofNamesOneFileAndAllowsOnlyItsDistinctNeighbour() {
         val from = Episode("tt0001:7:1", "Episode 1", 7, 1)
         val to = Episode("tt0001:7:2", "Episode 2", 7, 2)
@@ -1117,6 +1174,35 @@ class ContinueWatchingLabelTest {
         assertSame(unknown, choose(french, unknown))
         assertSame(french, choose(french))
         assertNull(choose(french, strict = true))
+    }
+
+    @Test fun aSavedDirectEpisodeCannotChangeItsMemberAfterTheListingWasAccepted() {
+        val detail = show("Fargo", "2014")
+        for (numbered in listOf(true, false)) {
+            val file = if (numbered) "Fargo.S01E05.1080p.WEB-DL.x265-FLUX.mkv" else "Fargo.005.1080p.AV1-Team.mkv"
+            val old = row(file).copy(title = "[TB+] 1080p", videoSize = 1_400_000_000L)
+            val saved = remembered(detail, old)
+            assertEquals(file, numbered, saved.episodeMember != null)
+            val fresh = if (numbered) old.copy(id = "next", nativePlaybackToken = "fresh",
+                url = link(file).replace("media.invalid", "fresh.invalid")) else old
+            val groups = listOf(group(fresh))
+            assertSame(fresh, currentRememberedSource(groups, saved, profile))
+            val check = if (saved.episodeMember != null)
+                resumeLabels(detail, previous, saved, fresh, groups, profile)
+            else sameFileResumeLabels(detail, previous, saved, fresh, groups, profile)
+            val start = ContinueWatchingStart(previous, 120_000, check?.forSource(fresh))
+            val current = Playable(fresh.url!!, fresh.title, watchPartyVideoId = previous.id)
+            fun accepts(play: Playable) = start.acceptsPlayback(play, detail.id, profile, 1080)
+            assertTrue(file, accepts(current))
+            assertTrue(file, accepts(current.copy(url = link(file), title = detail.name)))
+            assertTrue(file, accepts(current.copy(transportUrl = link(file))))
+            for (wrong in listOf("unknown.mkv", file.removeSuffix(".mkv") + "-NewTeam.mkv", "Fargo.S01E06.mkv")) {
+                assertFalse(wrong, accepts(current.copy(url = link(wrong))))
+                assertFalse(wrong, accepts(current.copy(transportUrl = link(wrong))))
+                assertFalse(wrong, accepts(current.copy(title = wrong)))
+                assertFalse(wrong, accepts(current.copy(url = link(file) + "?file=$file&file=$wrong")))
+            }
+        }
     }
 
     @Test fun aRenewedEpisodeStillRejectsNewContradictoryDisplayAndResolvedClaims() {

@@ -17,6 +17,7 @@ import com.vortx.android.model.StreamSource
 import com.vortx.android.sources.SourcePinOrigin
 import com.vortx.android.sync.RevisionContext
 import com.vortx.android.ui.viewmodel.continueWatchingSources
+import com.vortx.android.ui.viewmodel.countedTorrentResume
 import com.vortx.android.ui.viewmodel.currentRememberedSource
 import com.vortx.android.ui.viewmodel.indexedTorBoxResume
 import org.json.JSONObject
@@ -65,6 +66,51 @@ class LastStreamDebridMemberTest {
         LastStreamStore.resetOwnerForTest()
         LastStreamStore.activateAccount("account")
         return requireNotNull(store.load("tt0001", type))
+    }
+
+    @Test fun aSavedTorrentOrdinalNeedsTheOriginalMemberAndAnUnbrokenCatalogue() {
+        val videos = listOf(32, 21, 18, 17, 24, 30, 2).flatMapIndexed { index, last ->
+            (1..last).map { n -> Episode("tt0001:${index + 1}:$n", "Episode $n", index + 1, n) }
+        }
+        val detail = MetaDetail("tt0001", MediaType.SERIES, "Harbor", videos = videos)
+        val selected = videos[142]
+        for (service in DebridService.entries) for (name in listOf("143.mkv", "Harbor.E143.1080p.mkv")) {
+            val old = row(name = name)
+            val saved = save(old, selected) {
+                it.copy(service = service, torrentId = 101.takeIf { service == DebridService.TOR_BOX },
+                    fileId = 32.takeIf { service == DebridService.TOR_BOX })
+            }
+            val current = old.copy(id = "new", nativePlaybackToken = "fresh",
+                sourceInstallation = SourceInstallation()).withDeclaredIndex(0)
+            val groups = listOf(group(current))
+            assertTrue(currentRememberedSource(groups, saved, profile) === current)
+            assertNull(currentRememberedSource(groups, saved, "other"))
+            assertNull(currentRememberedSource(groups + groups, saved, profile))
+            val proof = saved.countedTorrentResume(current, detail, selected)
+            if (service == DebridService.PREMIUMIZE) {
+                assertNull(proof)
+                continue
+            }
+            assertTrue("$service / $name", proof?.source === current)
+            assertTrue(continueWatchingSources(current, null, emptyList(), 1080, selected, saved.infoHash,
+                requireRemembered = true).singleOrNull() === current)
+            assertNull(saved.countedTorrentResume(current, detail, videos.last()))
+            assertNull(saved.countedTorrentResume(current, detail.copy(videos = videos.drop(1)), selected))
+            assertNull(saved.countedTorrentResume(current, detail.copy(videos = videos.drop(1) + videos[1]), selected))
+            assertNull(saved.countedTorrentResume(current.copy(filename = "144.mkv"), detail, selected))
+            assertNull(saved.countedTorrentResume(current.copy(infoHash = "c".repeat(40)), detail, selected))
+            assertNull(saved.countedTorrentResume(current.copy(fileIdx = 1).withDeclaredIndex(1), detail, selected))
+            assertNull(saved.copy(torrentMember = null).countedTorrentResume(current, detail, selected))
+            if (service == DebridService.TOR_BOX) {
+                assertNull(saved.copy(torrentId = null).countedTorrentResume(current, detail, selected))
+                assertNull(saved.copy(fileId = null).countedTorrentResume(current, detail, selected))
+            }
+        }
+        for (name in listOf("144.mkv", "142.mkv", "Other.E143.mkv", "Harbor.S07E02.mkv", "Harbor.143.1080p.mkv",
+            "Harbor.2021.E143.mkv", "Harbor.Movie.mkv", "Harbor.E143.Trailer.mkv", "unknown.mkv")) {
+            val listed = row(name = name)
+            assertNull(name, save(listed, selected).countedTorrentResume(listed, detail, selected))
+        }
     }
 
     @Test fun anInstalledEpisodeOrMovieSurvivesReissuedRowsAndChangedDisplayText() {

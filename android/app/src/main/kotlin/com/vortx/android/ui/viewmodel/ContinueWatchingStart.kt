@@ -1,5 +1,6 @@
 package com.vortx.android.ui.viewmodel
 
+import com.vortx.android.debrid.DebridResolver
 import com.vortx.android.engine.SourceTitleMatch
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.engine.WatchedRelease
@@ -18,6 +19,7 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.playbackAudioLanguage
 import com.vortx.android.player.warm.NextVideoBuffer
+import com.vortx.android.player.warm.episodeFileClaim
 import com.vortx.android.player.warm.episodeLabelAgrees
 import com.vortx.android.player.warm.episodePathLabels
 import com.vortx.android.player.warm.episodeQuery
@@ -198,7 +200,30 @@ private fun Episode?.acceptsLink(url: String?, floor: Int?, check: EpisodeLabelC
     return true
 }
 
+// A refreshed listing may move the delivery. A resolver cannot silently replace
+// the selected member with an unrelated filename lacking episode or team tags.
+private fun StreamSource.keepsPresentedFile(playable: Playable): Boolean {
+    val file = filename ?: return false
+    fun matches(leaf: String) = leaf == file || file.substringAfterLast('.', "").lowercase() !in mediaExtensions &&
+        leaf.substringAfterLast('.', "").lowercase() in mediaExtensions && leaf.substringBeforeLast('.') == file
+    if (playable.title != title && playable.title.lineSequence().any { line ->
+            val leaf = line.trim().substringAfterLast('/').substringAfterLast('\\')
+            leaf.substringAfterLast('.', "").lowercase() in mediaExtensions && !matches(leaf)
+        }) return false
+    for (address in listOfNotNull(playable.url, playable.transportUrl)) {
+        if (address == url) continue
+        val link = address.toHttpUrlOrNull() ?: return false
+        if (!matches(link.pathSegments.last())) return false
+        for (i in 0 until link.querySize) {
+            if (link.queryParameterName(i).lowercase() in namedFileFields &&
+                !matches(link.queryParameterValue(i).orEmpty().substringAfterLast('/'))) return false
+        }
+    }
+    return true
+}
+
 internal fun ContinueWatchingStart.acceptsPlayback(playable: Playable, id: String, profile: String, floor: Int?): Boolean {
+    if (episodeCheck?.presentedDirectRow?.keepsPresentedFile(playable) == false) return false
     episodeCheck?.countedRow?.let { row ->
         val leaf = playable.title.trim().substringAfterLast('/')
         if (row.url != playable.url || playable.transportUrl?.let { it != row.url } == true ||
@@ -309,7 +334,7 @@ internal fun sameFileResumeLabels(
     detail: MetaDetail, episode: Episode, saved: LastStreamStore.Record, row: StreamSource,
     groups: List<StreamGroup>, profile: String,
 ): EpisodeLabelCheck? {
-    val name = row.filename?.takeUnless { it.isBlank() || episodeLabelAgrees(it, episode.season, episode.episode) } ?: return null
+    val name = row.filename?.takeUnless { it.isBlank() } ?: return null
     val link = row.url?.toHttpUrlOrNull() ?: return null
     val ref = saved.mediaRef ?: return null
     if (!ref.isSeries || ref.season != episode.season || ref.episode != episode.episode ||
@@ -328,7 +353,7 @@ internal fun sameFileResumeLabels(
         row.description != saved.source.description || row.quality != saved.source.quality))
         return null
     return EpisodeLabelCheck(detail, episode, witnessRows = setOf(row), priorSeason = episode.season,
-        presentedFile = name, countedRow = row)
+        presentedFile = name, countedRow = row.takeUnless { episodeLabelAgrees(name, episode.season, episode.episode) })
 }
 
 /** A refreshed member is still the saved file. Its new labels and resolved link
@@ -351,7 +376,7 @@ internal fun resumeFileLabels(detail: MetaDetail, episode: Episode, saved: LastS
         remembered = saved::rememberedSeries, witnessRows = setOf(row),
         priorSeason = episode.season, presentedFile = row.filename,
         countedRow = row.takeIf { saved.nextCount != null && saved.samePresentedMember(it) })
-    else EpisodeLabelCheck(detail, episode, presentedFile = row.filename)
+    else EpisodeLabelCheck(detail, episode, witnessRows = setOf(row), presentedFile = row.filename)
     // The same file may carry a translated heading already seen at playback.
     // New display claims must stand on their own, even on an opaque delivery.
     val old = saved.source
@@ -385,6 +410,7 @@ private fun String.contradictsEpisode(
     return label != title && resumedSupplement.containsMatchIn(claim.removeSuffix(" $title"))
 }
 
+private val standaloneFilm = Regex("""(?:^| )(?:movie|film)(?: |$)""")
 private val resumedSupplement = Regex("""(?:^| )(?:recaps?|extras?|bonus|promos?)(?: |$)""")
 private val plainHeading = Regex("""[\p{L}\p{M}]+(?: [\p{L}\p{M}]+){1,12}(?: [0-9]{1,4})?""")
 
@@ -419,11 +445,15 @@ internal fun continueWatchingSources(
             it.infoHash.equals(rememberedDebridHash, ignoreCase = true)
         val check = episodeCheck?.forSource(it)
         if (check?.permitsCaption(it) == false || !episode.acceptsLabel(it.filename, floor, check)) return@filter false
+        val file = it.filename
+        if (!requireRemembered && episode != null && file != null &&
+            standaloneFilm.containsMatchIn(SourceTitleMatch.normalized(file)) &&
+            episodeFileClaim(file, DebridResolver.Episode(episode.season, episode.episode)) == null) return@filter false
         val member = check?.provenMember(it)
         // A plain numbered file can supply a missing region on a matching
         // season heading, without granting the broader display-title exception.
         val numbered = member ?: check?.numberedMember(it)
-        val exact = if (requireRemembered) check?.countedRow?.filename else null
+        val exact = check?.countedRow?.filename
         val description = if (exact == null) it.description else it.description?.lineSequence()?.joinToString("\n") { line ->
             if (line == "📄 $exact" || line == "📂 $exact") exact else line
         }

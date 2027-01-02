@@ -13,6 +13,7 @@ import com.vortx.android.home.currentContinueWatchingPosition
 import com.vortx.android.debrid.ChosenEpisodeUsenet
 import com.vortx.android.debrid.ChosenEpisodeTorrent
 import com.vortx.android.debrid.CloudLibraryComparison
+import com.vortx.android.debrid.CountedTorrentResume
 import com.vortx.android.debrid.IndexedTorBoxResume
 import com.vortx.android.debrid.LibrarySourceCheck
 import com.vortx.android.debrid.cloudLibraryFile
@@ -117,6 +118,7 @@ import com.vortx.android.player.PlaybackAudioIntent
 import com.vortx.android.player.playbackAudioLanguage
 import com.vortx.android.player.PlayerSourceSwitchResolution
 import com.vortx.android.player.warm.EpisodeRedirectConflicts
+import com.vortx.android.player.warm.episodeFileClaim
 import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.warm.PreparedTransportPolicy
 import com.vortx.android.player.warm.SourceWarmer
@@ -1064,6 +1066,38 @@ internal fun nativeDebridResumeRef(
         url = winner.ref.url,
         savedAtMs = savedAtMs,
     )
+}
+
+/** A saved, named torrent may use a running ordinal. Bind it to the exact
+ * installed member and a complete catalogue prefix before the read-only lookup. */
+internal fun LastStreamStore.Record.countedTorrentResume(
+    row: StreamSource, detail: MetaDetail, target: Episode,
+): CountedTorrentResume? {
+    val name = row.filename ?: return null
+    val service = debridService ?: return null
+    val episode = target.debridEpisodeForResolve() ?: return null
+    if (service == DebridService.PREMIUMIZE || mediaType != MediaType.SERIES || detail.type != mediaType ||
+        detail.id != mediaId || detail.automaticEpisode(target.id) != target || target.season < 1 ||
+        mediaRef?.isSeries != true || mediaRef.season != target.season || mediaRef.episode != target.episode ||
+        installation == null || videoKey == null || !sameVideo(target.id) || torrentMember == null ||
+        fileKey == null || fileIdx == null || row.indexedTorrentEvidence != fileIdx || row.fileIdx != fileIdx ||
+        !source.isTorrent || !row.isTorrent || !sameFile(row) || episodeFileClaim(name, episode) != null ||
+        source.title != row.title || source.description != row.description || source.quality != row.quality ||
+        service == DebridService.TOR_BOX && ((torrentId ?: 0) <= 0 || (fileId ?: -1) < 0)) return null
+    val count = with(WatchedRelease) { name.fileCount(detail.name) } ?: return null
+    if (count.season != null || count.compact || count.qualifier != null) return null
+    val prefix = detail.videos.filter { it.season in 1 until target.season ||
+        it.season == target.season && it.episode <= target.episode }
+    if (count.number != prefix.size || prefix.any { !it.hasExplicitSeason || !it.hasExplicitEpisode ||
+            it.shuffleBlocked || it.queueBlocked } || prefix.distinctBy { it.id }.size != prefix.size) return null
+    val seasons = prefix.groupBy { it.season }
+    if (seasons.size != target.season || seasons.values.any { rows ->
+            rows.map { it.episode }.sorted() != (1..rows.size).toList()
+        }) return null
+    val labels = WatchedRelease.Companion.EpisodeLabelCheck(detail, target, presentedFile = name, countedRow = row)
+    if (!labels.permitsCaption(row) || !listOfNotNull(row.title, row.description, row.quality).all { labels.agrees(it) })
+        return null
+    return CountedTorrentResume(row, service, episode, torrentId, fileId)
 }
 
 /** An index-only pack row can reopen a file only under its recorded account transfer and file IDs. */
@@ -4503,6 +4537,7 @@ class DetailViewModel(
         continueWatching: ContinueWatchingStart? = null,
         rememberedService: DebridService? = null,
         indexedResume: IndexedTorBoxResume? = null,
+        countedResume: CountedTorrentResume? = null,
         heldUpNext: TorrentRoutePlan? = null,
         continueAudio: PlaybackAudioIntent? = null,
         directRetry: Playable? = null,
@@ -4629,6 +4664,7 @@ class DetailViewModel(
                                 } else if (candidate === source && continueWatching != null && source.isTorrent &&
                                     (rememberedService != null || heldUpNext != null))
                                     resolveHeldFile(source, episode, actionOwner, rememberedService, upNextPlan = heldUpNext,
+                                        countedResume = countedResume,
                                         indexedResume = indexedResume, canDispatch = { playbackResolveFence.ownsAttempt(resolveLease) }) {
                                         canPublishPlaybackResolve(resolveLease) && preparedAdmission?.invoke() != false
                                     }
@@ -6126,7 +6162,8 @@ class DetailViewModel(
     private suspend fun resolveHeldFile(
         source: StreamSource, episode: Episode?, owner: DebridOwnerToken?, saved: DebridService? = null,
         upNextPlan: TorrentRoutePlan? = null, chosen: ChosenEpisodeTorrent? = null,
-        indexedResume: IndexedTorBoxResume? = null, canDispatch: () -> Boolean, current: () -> Boolean,
+        indexedResume: IndexedTorBoxResume? = null, countedResume: CountedTorrentResume? = null,
+        canDispatch: () -> Boolean, current: () -> Boolean,
     ): Result<Playable> {
         fun refused() = Result.failure<Playable>(IllegalStateException("This saved file is no longer available."))
         val request = sourceRequestFence.currentToken() ?: return refused()
@@ -6145,8 +6182,13 @@ class DetailViewModel(
                 chosen.target != episode || request.targetId != episode?.id || !current())) return refused()
         if (indexedResume != null && (saved != DebridService.TOR_BOX || upNextPlan != null || chosen != null ||
                 indexedResume.source !== source || request.targetId != episode?.id)) return refused()
+        if (countedResume != null && (saved != countedResume.service || upNextPlan != null || chosen != null ||
+                indexedResume != null || countedResume.source !== source || request.targetId != episode?.id)) return refused()
         val result = com.vortx.android.debrid.ExistingTorrentRequest(source, route).resolve {
             when {
+                countedResume != null -> kotlinx.coroutines.withContext(countedResume) {
+                    resolveForOwner(source, episode, owner)
+                }
                 indexedResume != null -> kotlinx.coroutines.withContext(indexedResume) {
                     resolveForOwner(source, episode, owner)
                 }
@@ -6632,6 +6674,8 @@ class DetailViewModel(
                 }?.debridService,
                 indexedResume = if (source === remembered && source !== relisted && upNext == null && target.episode != null)
                     saved?.indexedTorBoxResume(source, detail, target.episode) else null,
+                countedResume = if (!orderPrefs.isKids && source === remembered && source !== relisted &&
+                    upNext == null && target.episode != null) saved?.countedTorrentResume(source, detail, target.episode) else null,
                 heldUpNext = if (upNext != null && target.episode != null) source.heldUpNextPlan(::torrentRoutePlanForHash) else null,
                 bingeQualityFloor = floor,
                 continueAudio = continueWatchingAudioIntent(saved != null && source === remembered,
