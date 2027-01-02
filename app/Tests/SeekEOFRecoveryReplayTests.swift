@@ -51,7 +51,13 @@ struct Superseded { var pending = Pending() }
     func terminalAction(for token: Int?, kind: TerminalKind) -> TerminalAction { route }
     func retryResumeTarget(confirmedPositionOverride: Double? = nil) -> Double { confirmedPositionOverride ?? currentTime }
     func recoveryResumeTarget(confirmedPositionOverride: Double? = nil) -> Double { confirmedPositionOverride ?? currentTime }
+    /// The add-on is asked first, and a copy is looked for last. Neither has anything here.
+    var pickNeverPlayed: Bool { currentPickWasExplicit }
+    var isReplacingDeadLink = false, loadErrorSteps: [String] = []
+    func refreshMountedSource(_ reason: String, timedOut: String?) -> Bool { loadErrorSteps.append("link"); return false }
+    func awaitCopy(at position: Double?) -> Bool { loadErrorSteps.append("copy \(position ?? -1)"); return false }
     func hopToNextSource(reason: String, resumeOverride: Double?) -> Bool {
+        loadErrorSteps.append("hop")
         hops += 1; hoppedResume = resumeOverride
         return alternateAvailable
     }
@@ -67,6 +73,8 @@ struct Superseded { var pending = Pending() }
 }
 @MainActor final class TVChrome: ChromeFixture {
     var bingePrefetchArm: String? = "next"
+    var trailerStopsEarly = false, quietCloses = 0
+    func finishUnplayableTrailer() { quietCloses += 1 }
     var disarmedOwners: [PlayerLoadToken?] {
         (coordinator.player as? MPVMetalViewController)?.disarmedOwners ?? []
     }
@@ -197,6 +205,7 @@ struct Superseded { var pending = Pending() }
         let none = SharedChrome(); none.currentPickWasExplicit = false; none.alternateAvailable = false
         _ = none.handleExhaustedSeekEOFRecovery(timeoutFailure, loadToken: 2)
         check(none.hops == 1 && none.overlays == 1, "missing alternate ends on choice instead of reopening failed region")
+        check(none.loadErrorSteps == ["link", "hop", "copy 2499.0"], "the add-on, a proven copy, then the closest one: \(none.loadErrorSteps)")
 
         // Settled progress, not elapsed buffering/paused time, earns a later independent retry.
         var healthy = restored(1, 2, 200)
@@ -309,12 +318,19 @@ struct Superseded { var pending = Pending() }
         let live = SharedChrome(); live.effectivelyLive = true; seed(live, position: 2498.579)
         check(!live.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && live.overlays == 0,
               "live EOF semantics remain unchanged")
-        let trailer = TVChrome(); trailer.isTrailer = true; seed(trailer, position: 2498.579)
+        let trailer = TVChrome(); trailer.isTrailer = true; trailer.isCurrentLiveStream = true; seed(trailer, position: 2498.579)
         check(trailer.rejectPrematureEOFIfNeeded(loadToken: 2, seekEOF: repeated) && trailer.overlays == 1
                 && trailer.hops == 0 && trailer.ordinaryMidPlayCalls == 0 && trailer.resumeSeconds == 2498.579
                 && trailer.loadErrorMsg == "Trailer unavailable.",
               "TV trailer with an exhausted seek stops once and retains its retry point")
+        for started in [true, false] {
+            let cut = TVChrome(); cut.isTrailer = true; cut.trailerStopsEarly = true; cut.hasStartedPlaying = started
+            check(cut.handleExhaustedSeekEOFRecovery(timeoutFailure, loadToken: 2) && cut.quietCloses == (started ? 1 : 0)
+                    && cut.overlays == (started ? 0 : 1) && cut.loadErrorMsg.isEmpty == started,
+                  "a seek past the only minute there is closes quietly, and one that never showed a picture does not")
+        }
         let sharedTrailer = SharedChrome(); sharedTrailer.isTrailer = true
+        sharedTrailer.effectivelyLive = true  // A trailer without a duration still owns terminal recovery.
         check(sharedTrailer.handleExhaustedSeekEOFRecovery(timeoutFailure, loadToken: 2)
                 && sharedTrailer.overlays == 1 && sharedTrailer.hops == 0
                 && sharedTrailer.midPlayFailureResume == 2499 && sharedTrailer.loadErrorMsg == "Trailer unavailable.",

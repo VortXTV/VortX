@@ -56,8 +56,11 @@ private enum BingeHandoffWiringTests {
             "retryResumeTarget falls back to the issued episode's start, not the launch resume"
         )
         expect(
-            player.contains("requestedResume: es.resume")
-                && player.contains("let requestedResume: Double"),
+            player.contains("resumeEpisode: episodeStart.resumesPending(videoId)")
+                && player.contains("savedResume: es.resume,")
+                && player.contains("resumeOverride: incoming.requestedResume, debridRef: es.debridRef")
+                && player.contains("nudgeResume(to: resume, retryOwner: priorPending == nil ? nil : issuedToken)")
+                && player.contains("var requestedResume: Double { resumeEpisode ? savedResume : 0 }"),
             "an advance records its own requested start"
         )
         let commit = region(player, from: "private func commitPendingAdvanceOnFirstFrame(", to: "/// FOREGROUND RECONCILE")
@@ -142,9 +145,12 @@ private enum BingeHandoffWiringTests {
                "the first open audio output marks the handoff's audio")
 
         let eof = region(player, from: "} else if canNextEpisode, !skipEditActive {", to: "} else if hasNext, !skipEditActive {")
-        expect(precedes(eof, "let nextID = automaticEpisodeRoute.target", "BingeHandoff.recorder.armAtEOF()")
-               && precedes(eof, "} else {\n                    BingeHandoff.recorder.armAtEOF()", "goToEpisode(nextID, autoAdvance: true)"),
-               "an end-of-episode auto-advance arms the handoff summary")
+        let advance = region(player, from: "private func advanceToAiredEpisode(", to: "\n    }\n")
+        expect(precedes(eof, "let nextID = automaticEpisodeRoute.target", "advanceToAiredEpisode(nextID)")
+               && precedes(advance, "presentStillWatching(pendingNext: nextID)", "return false")
+               && precedes(advance, "return false", "BingeHandoff.recorder.armAtEOF()")
+               && precedes(advance, "BingeHandoff.recorder.armAtEOF()", "goToEpisode(nextID, autoAdvance: true)"),
+               "an end-of-episode auto-advance arms the handoff summary after the still-watching prompt")
         let bind = region(player, from: "if let issuedToken, pendingAdvance != nil {", to: "return issuedToken")
         expect(bind.contains("BingeHandoff.recorder.bind(owner: issuedToken, transport: opensFinalTransport ? .final : .addon)"),
                "an issued advance load binds the handoff with the transport it opened")
@@ -164,7 +170,112 @@ private enum BingeHandoffWiringTests {
                    && preparer.components(separatedBy: "receipt.logFields").count == 3,
                "iOS and macOS log the receipt of the prepare warm, the rewarm and the near-credits refresh")
         let tv = source(root, "app/SourcesTV/TVPlayerView.swift")
+        let phoneCard = region(player, from: "private func playDisplayedNextEpisode()", to: "private func automaticReleaseDate(")
+        expect(phoneCard.contains("if route.skipsEpisodes { goToEpisode(id, autoAdvance: true) }")
+               && phoneCard.contains("else { requestManualEpisodeNavigation(.next) }"),
+               "the phone and Mac Up Next card uses Next even when skipping episodes")
+        expect(player.contains("selected: ep.id == curMeta?.videoId) { goToEpisode(ep.id) }"),
+               "the phone and Mac episode row is a pick")
+        expect(tv.contains("isSelected: ep.id == curMeta?.videoId) {\n                    play(episode: ep)\n"),
+               "the TV episode row is a pick")
+        expect(tv.contains("return play(episode: allEpisodes[next], origin: .automatic)"),
+               "TV boundary advance uses the automatic route")
         for (name, view) in [("iOS and macOS", player), ("tvOS", tv)] {
+            let card = region(view, from: "case .episode(let target):", to: "case .title(let destination):")
+            let pick = name == "tvOS" ? "play(episode: video)" : "goToEpisode(target)"
+            expect(card.contains("closePlayerBrowser()\n            \(pick)\n"),
+                   "\(name) browser episode card is a pick")
+            let seen = region(view, from: "if pendingAdvance == nil, assetSanityDeferredStartToken == loadToken,",
+                              to: "let firstStart = firstFrameCover.revealedMedia")
+            expect(seen.contains("assetSanityAttempt.isAccepted(owner: loadToken) {")
+                   && seen.contains("coordinator.player?.activeLoadToken == loadToken, playbackMutationTarget.stillOwnsCurrentContext(core: core),")
+                   && seen.contains("let id = curMeta?.videoId, !episodeStart.resumesOnNext(id) {\n                episodeStart.firstFrame(id)\n            }"),
+                   "\(name) records a visit on an accepted first frame for the active viewer")
+            let stay = region(view, from: "private func keepMountedEpisode(", to: "private func resumePendingPick(")
+            expect(stay.contains("!hasUncommittedIssuedMedia, !loadFailed")
+                   && stay.contains("owner == committedLoadToken")
+                   && precedes(stay, "invalidateEpisodeResolution()", "pendingAdvance = nil")
+                   && stay.contains("if completedEpisodeLoad == owner, endedEpisodeLoad == owner")
+                   && stay.contains("retryLoad(replayingEpisode: true)"),
+                   "\(name) keeps a live pick, cancels an unissued change and reloads a finished episode")
+            if name == "tvOS" {
+                let tick = region(view, from: "// Attribution gate (binge-desync fix): this ~20s", to: "// ~60s in")
+                expect(precedes(tick, "admittedProgressPosition(d, owner: event.loadToken) != nil", "core.reportProgress("),
+                       "periodic saves cannot undo Skip Credits while Next is still loading")
+                let scrub = region(view, from: "private func commitScrub()", to: "private func commitScrubIfNeeded()")
+                expect(precedes(scrub, "completedEpisodeLoad == owner && markedWatched", "core.reportProgress("),
+                       "a scrub at the end cannot undo a completed episode")
+            } else {
+                let seek = region(view, from: "private func reportSeek(", to: "lastReported = target")
+                expect(precedes(seek, "completedEpisodeLoad == owner, markedWatched", "onSeek(target"),
+                       "a seek at the end cannot undo a completed episode")
+            }
+            let reload = region(view, from: "private func retryLoad(", to: "startLoadTimeout()")
+            expect(reload.contains("replayingEpisode ? 0 :")
+                   && precedes(reload, "pendingAdvance?.url = replacementURL", "playbackSessionID = UUID().uuidString"),
+                   "\(name) gives a replay a new session only after the player takes the file")
+            let route = region(view, from: name == "tvOS" ? "private func play(episode v:" : "private func goToEpisode(",
+                               to: "private func commitPendingAdvanceOnFirstFrame(")
+            expect(route.contains("keepMountedEpisode(")
+                   && route.contains("sourceMeta")
+                   && route.contains("expectSelectedEpisode(from: sourceMeta")
+                   && route.contains("currentVideoID: sourceMeta")
+                   && route.contains("currentURL: curURL, targetURL:"),
+                   "\(name) verifies the outgoing pick against the issued file while the old label is visible")
+            let jump = region(view, from: "private func handleDeferredResumeUserSeek(", to: "trackerAttempt.cancel()")
+            expect(precedes(jump, "(coordinator.player as? MPVMetalViewController)?.hasOpenFile != false,", "completedEpisodeLoad = nil"),
+                   "\(name) forgets an ended episode only while its file is still open")
+            let close = name == "tvOS" ? "withAnimation { showOptions = false }" : "withAnimation { panel = nil }"
+            let target = name == "tvOS" ? "v.id" : "videoId"
+            expect(precedes(stay, close, "clearPendingManualEpisodeNavigation(reason: \"keeping current episode\")"),
+                   "\(name) closes the list when the running episode is picked")
+            expect(route.contains("let sourceMeta = opening?.issued == true && opening?.meta.videoId != \(target)")
+                   && !route.contains("!advancesEpisode && opening?.issued == true"),
+                   "\(name) compares a pick of any other episode with the file that is opening")
+            expect(route.contains("held.") && precedes(route, "held.", "restoreSupersededAdvance()"),
+                   "\(name) gives an opening file back when its episode is picked again")
+            if name == "tvOS" {
+                expect(stay.contains("hasStartedPlaying || pendingAdvance == nil"),
+                       "tvOS keeps the running episode while its own file is still opening")
+                let startClock = region(view, from: "private func beginEpisodeSearchClock()", to: "private var isReplacingDeadLink:")
+                let beforeClock = region(route, from: "private func play(episode v:", to: "beginEpisodeSearchClock()")
+                expect(beforeClock.contains("keepMountedEpisode(v.id) { return true }")
+                       && !beforeClock.contains("playbackDeadlineClock.setPaused(false")
+                       && precedes(startClock, "pauseBeforePick = playbackDeadlineClock.isPaused", "playbackDeadlineClock.setPaused(false"),
+                       "tvOS keeps the viewer's pause when the running episode is picked")
+                expect(route.contains("(openingRetry != nil && curURL != u) || EpisodePlaybackIdentity.canIssueEpisodeSwitch("),
+                       "tvOS opens the next copy of an episode when its first copy is dead")
+            } else {
+                expect(route.contains("episodeResolveGeneration == nil, !loadFailed, !hasStartedPlaying,"),
+                       "\(name) keeps the running episode while its own file is still opening")
+            }
+            let declinedStart = region(view, from: "guard ownsRelease,", to: "episode advance declined reason=")
+            let busy = name == "tvOS" ? "pending.meta.videoId != v.id" : "activeID != videoId"
+            expect(precedes(declinedStart, busy, "episodeStart = previousStart")
+                   && precedes(declinedStart, "episodeStart = previousStart", "return false"),
+                   "\(name) rolls back only for a different live request so Retry remembers the refused start")
+            let manual = region(view, from: "private func chooseManualEpisodeSource(", to: "private func episodeEndPreview(")
+            expect(precedes(declinedStart, busy, "if !ownsRelease, advancesEpisode,")
+                   && declinedStart.contains("resolutionBudget.origin == .manual")
+                   && precedes(declinedStart, "return chooseManualEpisodeSource(", "failedEpisodeResolution")
+                   && manual.contains("allowsWholeEpisodeChoices") && manual.contains("episodeHasAired(")
+                   && manual.contains("callbackBelongsToCommittedMedia(owner)") && manual.contains("ticket.manualSourceIndex(")
+                   && manual.contains("ticket.sourceRequest(") && manual.contains("request.admits(")
+                   && precedes(manual, "chooseEpisodeSources?(request) == true", "leavePlayback()")
+                   && !manual.contains("presentTerminalLoadFailure()"),
+                   "\(name) a manual episode without a known release can leave only for its accepted source page")
+            if name != "tvOS" {
+                let unavailable = region(route, from: "resolverRoute != nil else", to: "loadFailed = false")
+                expect(unavailable.contains("!playbackExited, advancesEpisode, !autoAdvance, requestedOrigin == .manual")
+                       && unavailable.contains("episodeResolutionTargetVideoID == nil")
+                       && unavailable.contains("return chooseManualEpisodeSource(videoId)"),
+                       "Missing metadata resolver offers the selected episode only on a manual request")
+            }
+            let repick = region(view, from: "private func resumePendingPick(", to: "pendingAdvance?.resumeEpisode = true")
+            expect(repick.contains("resumingPendingPick: true")
+                   && view.contains("(!pending.issued || resumingPendingPick)")
+                   && (name == "tvOS" || view.contains("resumingPendingPick: resumingPendingPick")),
+                   "\(name) forwards the audio hint when moving an opening file to its saved position")
             let issue = region(view, from: "private func loadIntoPlayer(", to: "return issuedToken")
             let accepted = region(issue, from: "if let issuedToken, pendingAdvance != nil {", to: "} else if let issuedToken {")
             expect(accepted.contains("pendingAdvance?.loadToken = issuedToken")

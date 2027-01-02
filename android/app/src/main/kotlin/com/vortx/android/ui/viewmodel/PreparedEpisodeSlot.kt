@@ -6,7 +6,10 @@ import com.vortx.android.engine.BingeCandidates
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.debrid.DebridOwnerToken
 import com.vortx.android.sources.SourceRequestFence
+import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
+import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
@@ -20,7 +23,6 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.produceIn
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -72,14 +74,27 @@ internal class PreparedPlaybackLease(private val resource: AutoCloseable) : Auto
     }
 }
 
+/** The watched installation may have finished while unrelated sources are still arriving. */
+internal fun StreamLoadUpdate.completeEpisodeReply(target: Episode, installation: SourceInstallation?): Boolean {
+    if (installation == null || sourcePublicationId.isNullOrBlank() || selectionOnly || timedOut || manualMovieRowsOnly ||
+        groups.none { group -> group.streams.any { it.sourceInstallation === installation } }) return false
+    val receipt = settledEpisodeSources[installation]
+    return if (receipt == null) terminal && selectionReady && loaded == total
+        else receipt.id == target.id && receipt.season == target.season && receipt.episode == target.episode
+}
+
 internal class PreparedEpisode(
     val episodeId: String,
     val source: StreamSource,
     playable: Playable,
     val preparation: SourcePreparation,
     private val remaining: ReceiveChannel<StreamLoadUpdate>? = null,
+    val completePublication: String? = null,
+    val verifiedDeliveries: List<StreamSource> = emptyList(),
+    watchedSeries: String? = null,
 ) : AutoCloseable {
     val hasPendingSources get() = remaining != null
+    fun stopBackgroundSources() { remaining?.cancel() }
 
     /** Continue the same lookup after host acceptance. Retiring the foreground also retires the producer. */
     suspend fun followSources(current: () -> Boolean, publish: (StreamLoadUpdate) -> Unit) {
@@ -97,7 +112,9 @@ internal class PreparedEpisode(
     }
 
     val playable = playable.copy(playbackLease = playable.playbackLease?.let(::PreparedPlaybackLease))
-    val nextVideo = NextVideoSlot(episodeId, this.playable, source.videoSize)
+    val nextVideo = NextVideoSlot(episodeId, this.playable, source.videoSize, preparation.groups.singleOrNull { group ->
+        source.sourceInstallation != null && group.streams.any { it === source }
+    }?.base, watchedSeries = watchedSeries)
     private var closed = false
     override fun close() {
         synchronized(this) { if (closed) return; closed = true }
@@ -110,7 +127,7 @@ internal class PreparedEpisode(
 /** Both automatic and manual hosts consume the same prepared value through the acknowledged handoff. */
 internal fun preparedEpisodeHandoff(
     prepared: PreparedEpisode,
-    playable: Playable = prepared.playable,
+    playable: Playable = prepared.playable.copy(startPositionMs = 0L),
     commitGate: PlayerSourceSwitchCommitGate,
     isCurrent: () -> Boolean,
     install: (List<StreamGroup>) -> Unit,
@@ -118,7 +135,7 @@ internal fun preparedEpisodeHandoff(
     onPublished: () -> Unit = {},
 ): PlayerSourceSwitchResolution {
     var adoption: com.vortx.android.data.SourcePreparationAdoption? = null
-    return PlayerSourceSwitchResolution(playable.copy(startPositionMs = 0L), prepared.source, commitGate,
+    return PlayerSourceSwitchResolution(playable, prepared.source, commitGate,
         commitAuthorityIsCurrent = { isCurrent() && prepared.preparation.isCurrent() },
         commitAccepted = {
             adoption = checkNotNull(prepared.preparation.adopt()) { "Prepared episode expired" }
@@ -139,6 +156,8 @@ internal class PreparedEpisodeSlot<C : Any>(
     private val isAuthorityCurrent: (C) -> Boolean,
     private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val freshnessMs: Long = FRESHNESS_MS,
+    // Include device sleep in selection age. Final URL timestamps keep their engine clock.
+    private val selectionNowMs: () -> Long = nowMs,
     private val warmTorrent: suspend (Playable) -> Boolean =
         com.vortx.android.engine.StreamingServerTransport::warmPreparedTorrent,
     /** The user agent of the engine that would open a final URL, or null to never probe (no such engine, switch off). */
@@ -149,30 +168,27 @@ internal class PreparedEpisodeSlot<C : Any>(
 ) {
     data class Ticket<C>(val generation: Long, val capture: C) {
         val publication = CompletableDeferred<Unit>()
-        val advanceRequested = CompletableDeferred<Unit>()
-        fun requestAdvance() { advanceRequested.complete(Unit) }
     }
 
     /** The view owns the lookup because the preload task retires as soon as the host can claim it. */
     class Advance(val scope: CoroutineScope, val matches: (StreamLoadUpdate) -> Boolean)
 
-    private suspend fun awaitSelection(ticket: Ticket<C>, replies: ReceiveChannel<StreamLoadUpdate>,
-        advance: Advance): StreamLoadUpdate? {
-        var requested = false
-        var latest: StreamLoadUpdate? = null
-        while (true) {
-            val open = select {
-                if (!requested) ticket.advanceRequested.onAwait { requested = true; true }
-                replies.onReceiveCatching { result ->
-                    result.exceptionOrNull()?.let { throw it }
-                    latest = result.getOrNull()
-                    result.isSuccess
-                }
-            }
-            if (!open) return null
-            // The matching group may already be waiting when the viewer presses Next.
-            latest?.takeIf { it.selectionReady || requested && advance.matches(it) }?.let { return it }
+    /** A per-file group can change only after the full batch, with a live decoder check at resolution. */
+    class CompleteChoice(
+        val choose: (List<StreamGroup>) -> List<StreamSource>,
+        val verifiedReply: ((StreamLoadUpdate) -> Boolean)? = null,
+        val accepts: (StreamSource, Playable) -> Boolean,
+    )
+
+    private suspend fun awaitSelection(preparation: SourcePreparation, replies: ReceiveChannel<StreamLoadUpdate>,
+        advance: Advance, ready: (StreamLoadUpdate) -> Boolean): StreamLoadUpdate? {
+        for (update in replies) {
+            // One installation can settle before the rest of the picker. An exact direct match
+            // is enough to stage the opening, even when the viewer hasn't pressed Next yet.
+            if (ready(update) || update.sourcePublicationId != null &&
+                update.sourcePublicationId == preparation.sourcePublicationId && advance.matches(update)) return update
         }
+        return null
     }
 
     @Synchronized fun pendingTicket(): Ticket<C>? =
@@ -211,13 +227,15 @@ internal class PreparedEpisodeSlot<C : Any>(
 
     @Synchronized fun accepts(ticket: Ticket<C>): Boolean =
         active === ticket && isAuthorityCurrent(ticket.capture) &&
-            (readyAt?.let { nowMs() - it < freshnessMs } != false)
+            (readyAt?.let { selectionNowMs() - it in 0L until freshnessMs } != false)
 
     @Synchronized fun pauseVideoRead() {
+        ready?.stopBackgroundSources()
         ready?.nextVideo?.pauseLoading()
     }
 
     @Synchronized fun stopVideo() {
+        ready?.stopBackgroundSources()
         ready?.nextVideo?.close()
     }
 
@@ -226,8 +244,8 @@ internal class PreparedEpisodeSlot<C : Any>(
         val at = readyAt ?: return
         if (ready?.episodeId != episodeId ||
             !NextEpisodePreloadPolicy.isTransportRewarmEligible(positionMs, durationMs)) return
-        val age = nowMs() - at
-        if (age < 0 || age >= freshnessMs - (durationMs - positionMs) - 15_000L) invalidate()
+        val age = selectionNowMs() - at
+        if (age < 0 || age >= freshnessMs - (durationMs - positionMs) - NextEpisodePreloadPolicy.ADVANCE_MARGIN_MS) invalidate()
     }
 
     @Synchronized fun hasReady(episodeId: String): Boolean {
@@ -256,7 +274,8 @@ internal class PreparedEpisodeSlot<C : Any>(
     @Synchronized fun peekSettled(episodeId: String, holdMs: Long): Peek? {
         if (!hasReady(episodeId) || !readyTransportSettled) return null
         val at = readyAt ?: return null
-        if (nowMs() - at + holdMs.coerceAtLeast(0L) >= freshnessMs) return null
+        val age = selectionNowMs() - at
+        if (age < 0 || age >= freshnessMs - holdMs.coerceAtLeast(0L)) return null
         return Peek(requireNotNull(ready), readyTransport)
     }
 
@@ -329,6 +348,8 @@ internal class PreparedEpisodeSlot<C : Any>(
         admitResolved: (Playable) -> Boolean = { true },
         alternates: (List<StreamGroup>) -> List<StreamSource> = { emptyList() },
         advance: Advance? = null,
+        completeChoice: CompleteChoice? = null,
+        watchedSeriesFor: (PlaybackContext?) -> String? = { null },
     ): Boolean {
         var remaining: ReceiveChannel<StreamLoadUpdate>? = null
         var produced: PreparedEpisode? = null
@@ -338,12 +359,16 @@ internal class PreparedEpisodeSlot<C : Any>(
                 if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
                 val selected = withTimeoutOrNull(selectionTimeoutMs.coerceIn(0L, timeoutMs)) {
                     val updates = preparation.updates()
-                    if (advance == null) updates.firstOrNull { it.selectionReady }
+                    // An ordinary same-group match still wins early. If it misses, keep this lookup
+                    // alive until it can prove a single file against the entire raw publication.
+                    fun ready(update: StreamLoadUpdate) = update.selectionReady &&
+                        (completeChoice == null || update.terminal || choose(update.groups) != null)
+                    if (advance == null) updates.firstOrNull { ready(it) }
                     else {
                         // Each receipt is a complete snapshot. Keep only the latest during host handoff.
                         val replies = updates.buffer(Channel.CONFLATED).produceIn(advance.scope)
                         remaining = replies
-                        awaitSelection(ticket, replies, advance)
+                        awaitSelection(preparation, replies, advance, ::ready)
                     }
                 } ?: return@withTimeoutOrNull false
                 if (selected.selectionReady) {
@@ -351,24 +376,42 @@ internal class PreparedEpisodeSlot<C : Any>(
                     remaining = null
                 }
                 if (!accepts(ticket) || !preparation.isCurrent()) return@withTimeoutOrNull false
-                val pick = choose(preparation.groups) ?: return@withTimeoutOrNull false
-                val candidates = BingeCandidates.ordered(pick, alternates(preparation.groups))
-                val (source, resolved) = BingeCandidates.firstPlayable(candidates, { candidate, result ->
-                    candidate.isTorrent && result.getOrNull()?.let { !admitResolved(it) } != false
-                }) { candidate ->
+                val groups = preparation.groups
+                val ordinary = choose(groups)
+                val complete = completeChoice?.takeIf {
+                    ordinary == null && !selected.selectionOnly && !selected.timedOut && selected.sourcePublicationId != null &&
+                        selected.sourcePublicationId == preparation.sourcePublicationId && selected.groups == groups &&
+                        (it.verifiedReply?.invoke(selected) ?: (selected.terminal && selected.selectionReady && selected.loaded == selected.total))
+                }
+                suspend fun resolve(candidate: StreamSource): Result<Playable> =
                     if (!accepts(ticket) || !preparation.isCurrent()) Result.failure(CancellationException("Preparation expired"))
                     else preparation.resolve(candidate)
-                } ?: return@withTimeoutOrNull false
+                val verified = complete?.choose?.invoke(groups).orEmpty().take(BingeCandidates.LIMIT)
+                val picked = when {
+                    complete != null -> BingeCandidates.firstVerified(verified, { row, video ->
+                        admitResolved(video) && complete.accepts(row, video)
+                    }, ::resolve)
+                    ordinary != null -> BingeCandidates.firstPlayable(BingeCandidates.ordered(ordinary, alternates(groups)),
+                        { candidate, result -> candidate.isTorrent && result.getOrNull()?.let { !admitResolved(it) } != false },
+                        ::resolve)
+                    else -> null
+                }
+                val (source, resolved) = picked ?: return@withTimeoutOrNull false
                 val playable = resolved.getOrNull() ?: return@withTimeoutOrNull false
-                val value = PreparedEpisode(episodeId, source, playable, preparation, remaining).also { produced = it }
+                val value = PreparedEpisode(episodeId, source, playable, preparation, remaining,
+                    selected.sourcePublicationId.takeIf { complete != null }, verified,
+                    watchedSeriesFor(playable.playbackContext)).also { produced = it }
                 currentCoroutineContext().ensureActive()
                 if (!accepts(ticket) || !preparation.isCurrent() || !admitResolved(playable)) return@withTimeoutOrNull false
+                if (complete != null && (selected.sourcePublicationId != preparation.sourcePublicationId ||
+                        source !in complete.choose(preparation.groups) || !complete.accepts(source, playable)))
+                    return@withTimeoutOrNull false
                 if (playable.isTorrent && !warmTorrent(playable)) return@withTimeoutOrNull false
                 currentCoroutineContext().ensureActive()
                 synchronized(this@PreparedEpisodeSlot) {
                     if (!accepts(ticket) || !preparation.isCurrent() || playable.url.isBlank()) false else {
                         ready = value
-                        readyAt = nowMs()
+                        readyAt = selectionNowMs()
                         readyTransport = null
                         readyTransportSettled = false
                         true
@@ -430,7 +473,7 @@ internal class PreparedEpisodeSlot<C : Any>(
 
     companion object {
         /** A prepared value is never consumed when older than this (Apple `preparedValueMaxAge`). */
-        const val FRESHNESS_MS = 30L * 60_000L
+        const val FRESHNESS_MS = NextEpisodePreloadPolicy.SELECTION_FRESHNESS_MS
         private const val TRANSPORT_PROBE_BYTES = 1 shl 20
         private const val TRANSPORT_PROBE_TIMEOUT_MS = 8_000
     }

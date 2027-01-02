@@ -42,10 +42,22 @@ class ExoPlayerEngineStatePolicyTest {
         assertFalse(error.hasEnded)
         assertFalse(error.isBuffering)
 
-        val ended = error.withPlaybackStatus(buffering = true, ended = true)
+        val ended = freshPlayerStateForLoad().withPlaybackStatus(buffering = true, ended = true)
         assertTrue(ended.hasEnded)
         assertFalse(ended.hasError)
         assertFalse(ended.isBuffering)
+    }
+
+    @Test
+    fun `late Media3 callbacks cannot buffer or finish an already failed item`() {
+        val failed = PlayerState(positionMs = 8_000L, isBuffering = true).withPlaybackError()
+        for (buffering in listOf(false, true)) for (ended in listOf(false, true)) {
+            assertEquals(failed, failed.withPlaybackStatus(buffering, ended))
+        }
+        val next = freshPlayerStateForLoad().withPlaybackStatus(buffering = true, ended = false)
+        assertTrue(next.isBuffering)
+        assertFalse(next.hasError)
+        assertFalse(next.hasEnded)
     }
 
     @Test

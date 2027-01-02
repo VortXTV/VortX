@@ -196,7 +196,12 @@ private func checkMemory(_ failures: inout Failures) {
     failures.check("memory", "per profile key", SourceQuickFilterMemory.storageKey(alice),
                    "vortx.streams.savedQuickFilters." + alice.uuidString)
     failures.check("memory", "no profile key", SourceQuickFilterMemory.storageKey(nil), "vortx.streams.savedQuickFilters.default")
-    failures.check("memory", "off by default", SourceQuickFilterMemory.isEnabled(defaults: defaults), false)
+    failures.check("memory", "on by default", SourceQuickFilterMemory.isEnabled(defaults: defaults), true)
+    SourceQuickFilterMemory.remember(pills, profile: alice, defaults: defaults)
+    failures.check("memory", "fresh profile remembers only chips", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), pills.pills)
+    SourceQuickFilterMemory.forgetAll(defaults: defaults)
+    defaults.set(false, forKey: SourceQuickFilterMemory.enabledKey)
+    failures.check("memory", "explicit off", SourceQuickFilterMemory.isEnabled(defaults: defaults), false)
     SourceQuickFilterMemory.remember(pills, profile: alice, defaults: defaults)
     failures.check("memory", "off writes nothing", saved().isEmpty, true)
     failures.check("memory", "off restores nothing", SourceQuickFilterMemory.restored(profile: alice, defaults: defaults), Selection())

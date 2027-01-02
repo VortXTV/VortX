@@ -14,6 +14,7 @@ function full(start, text = source) {
   if (depth) throw Error('unbalanced production declaration');
   return text.slice(first, end) + '\n';
 }
+const profileOrder = fs.readFileSync(process.argv[2] + '/app/SourcesShared/ProfileAddonPreferences.swift', 'utf8');
 // Unrelated CoreCWItem lifecycle helpers and CoreVideo's global EPG formatter are
 // not dependencies of this picker. No replacement behavior or mock parser is used.
 process.stdout.write('import Foundation\n' +
@@ -24,6 +25,11 @@ process.stdout.write('import Foundation\n' +
   full('struct CoreResourceRequest: Decodable, Sendable {') + full('struct CoreResourcePath: Decodable, Sendable {') +
   full('enum CoreLoadable<T: Decodable>: Decodable {') +
   full('extension CoreLoadable: Sendable where T: Sendable {') + full('struct CoreMetaSelection: Decodable, Sendable {') +
+  full('extension CoreResourcePath: Equatable {') + full('extension Array where Element == CoreVideo {') +
+  'enum ProfileAddonPreferencesPolicy {\n' + full('    static func identity(', profileOrder) +
+  full('    static func unique(', profileOrder) + full('    static func sorted<T>(', profileOrder) + '}\n' +
+  'extension CoreMetaDetails {\n' + full('    private static func agreeOnYear(') +
+  full('    private static func consistentEpisodes(') + '}\n' +
   full('struct CoreMetaDetails: Decodable, Sendable {') + full('struct CoreMetaEntry: Decodable, Sendable {') +
   prefix('struct CoreMetaItem: Decodable, Sendable {', '    /// A title ID is not a version of its metadata.',
     full('    struct Credit: Equatable, Sendable {') + full('    private struct CreditRows: Decodable, Equatable, Sendable {') +
@@ -35,6 +41,16 @@ process.stdout.write('import Foundation\n' +
   prefix('struct CoreCWItem: Decodable, Identifiable, Sendable {', '    /// 0…1 watch progress') +
   full('struct CoreLibState: Decodable, Sendable {') +
   prefix('struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {', '    /// The `released` string parsed as a `Date`'));
+// Exercise a projected episode list through the real ordering and Up Next rules.
+const cw = name => fs.readFileSync(process.argv[2] + '/app/SourcesShared/' + name + '.swift', 'utf8');
+const card = cw('AppleCWStart');
+process.stdout.write(
+  'enum EpisodePlaybackIdentity {\n' + full('    struct EpisodeNumbers:') + full('    static func provenEpisodeNumbers(') +
+  full('    static func isEpisodicContext(') + full('    static func appleCWSeriesInventory(') + '}\n' +
+  'enum WatchedRelease {\n' + full('    static func isSuccessor(', cw('EpisodePreparationSelection')) + '}\n' +
+  card.slice(card.indexOf('struct AppleCWCard:'), card.indexOf('    /// Both remembered labels')) +
+  full('    static func isMovieVideo(', card) + full('    private func agrees(', card) +
+  full('    func target(in rows:', card) + '}\n');
 // Compile the actual owner closure verbatim. The facade context below is controlled test state;
 // enqueue/session execution stays outside this fixture and is checked by the source contract.
 const facade = fs.readFileSync(process.argv[2] + '/app/SourcesShared/VortxNativeCoreFacade.swift', 'utf8');
@@ -43,18 +59,13 @@ const projectionStart = facade.indexOf('            let previous = values[field]
 const projectionEnd = facade.indexOf('            return enqueue(field, initial: project(loading))', projectionStart);
 if (loadStart < 0 || projectionStart < 0 || projectionEnd <= projectionStart) throw Error('actual metadata owner projection missing');
 process.stdout.write(`
-// Inert peripherals only: no addon preference lookup, navigation inventory validation, or stream decoding proof.
+// Inert peripherals only: no addon preference lookup or stream decoding proof.
 enum ProfileStore {
     static func activeDisabledAddons() -> Set<String> { [] }
     static func activeAddonOrder(accountOrder: [String]) -> [String] { accountOrder }
 }
-enum ProfileAddonPreferencesPolicy { static func identity(_ value: String) -> String { value } }
 enum VortXSyncManager { static let appliedAddonOrder: [String] = [] }
 struct CoreStream: Decodable, Sendable {}
-enum EpisodePlaybackIdentity {
-    enum Authority { case launch }
-    static func appleCWSeriesInventory(from videos: [CoreVideo], authority: Authority) -> [CoreVideo]? { videos }
-}
 final class MetaProjectionOwnerFixture: @unchecked Sendable {
     let lock = NSRecursiveLock()
     var values: [String: VortxJSON] = [:]

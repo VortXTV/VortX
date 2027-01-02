@@ -118,7 +118,8 @@ enum SubtitleOriginalReason: String, Hashable, Sendable {
         switch self {
         case .none: SubtitleTimingContract.ST_ORIGINAL
         case .settingOff: SubtitleTimingContract.ST_ORIGINAL_OFF
-        case .noReference, .notEligible: SubtitleTimingContract.ST_ORIGINAL_NOREF
+        case .noReference: SubtitleTimingContract.ST_ORIGINAL_NOREF
+        case .notEligible: SubtitleTimingContract.ST_ORIGINAL_INELIGIBLE
         case .playerCannot: SubtitleTimingContract.ST_ORIGINAL_PLAYER
         case .engineUnavailable: SubtitleTimingContract.ST_ORIGINAL_UNCHECKED
         case .restoreFailed: SubtitleTimingContract.ST_RESTORE_FAILED

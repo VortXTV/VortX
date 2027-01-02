@@ -188,7 +188,25 @@ struct PinnedHTTPClientFunctionalProofTests {
         let hugeB = try! hugeFramer.consume(Data("bc".utf8), endOfStream: false)
         let hugeBody = (hugeA + hugeB).compactMap { event -> Data? in if case let .body(bytes) = event { return bytes }; return nil }
         expect(hugeBody.reduce(Data(), +) == Data("abc".utf8), "huge declared chunk forwards tiny available pieces")
-        expect(hugeFramer.bufferedByteCount == 0, "huge declared chunk retains no unbounded pending body")
+        expect(hugeFramer.bufferedRange == 0..<0, "large chunks release consumed storage as well as visible bytes")
+
+        // An empty Data slice can still retain every preceding video packet.
+        // Exercise both a long ranged response and a split chunk terminator.
+        let block = Data(repeating: 7, count: 64 * 1024)
+        var movie = StreamFramer(method: "GET", limits: .init())
+        _ = try! movie.consume(Data("HTTP/1.1 206 Partial Content\r\nContent-Length: \(block.count * 128)\r\n\r\n".utf8), endOfStream: false)
+        for i in 0..<128 {
+            let events = try! movie.consume(block, endOfStream: i == 127)
+            guard case let .body(bytes)? = events.first else { fatalError("lost video bytes") }
+            expect(bytes == block && movie.bufferedRange == 0..<0, "forwarded packets have no retained prefix")
+        }
+        expect(movie.isComplete, "long response finishes at its declared length")
+        var splitEnd = StreamFramer(method: "GET", limits: .init())
+        _ = try! splitEnd.consume(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n".utf8), endOfStream: false)
+        _ = try! splitEnd.consume(block + Data([13]), endOfStream: false)
+        expect(splitEnd.bufferedRange == 0..<1, "only the partial terminator survives the network read")
+        _ = try! splitEnd.consume(Data("\n0\r\n\r\n".utf8), endOfStream: true)
+        expect(splitEnd.isComplete && splitEnd.bufferedRange == 0..<0, "partial terminator remains valid")
         var streamCap = PinnedHTTPClient.Limits(); streamCap.maximumStreamBytes = 3
         var fixedOverCap = StreamFramer(method: "GET", limits: streamCap)
         expectFailure({ _ = try fixedOverCap.consume(Data("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n".utf8), endOfStream: false) }, .responseTooLarge, "declared fixed stream length is rejected before payload")

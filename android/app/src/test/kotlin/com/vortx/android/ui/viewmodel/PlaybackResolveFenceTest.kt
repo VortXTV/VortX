@@ -2,6 +2,12 @@ package com.vortx.android.ui.viewmodel
 
 import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.model.Playable
+import com.vortx.android.engine.NativeSourceSelection
+import com.vortx.android.engine.VortxAccountScope
+import com.vortx.android.engine.VortxNativeOwner
+import com.vortx.android.model.SourceInstallation
+import com.vortx.android.model.StreamSource
+import com.vortx.android.model.StreamGroup
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +21,165 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackResolveFenceTest {
+    @Test fun readyCanRepeatOnlyAnExpiredLiveSelectionAndOnlyOnce() {
+        var admitted = true
+        var provider = true
+        var selection = true
+        var attempts = 0
+        val ready = Playback.Ready(Playable("https://media.example.org/2.mkv", "Show",
+            providerAdmission = { provider }, selectionAdmission = { selection })) { admitted }
+        ready.repeatSelection = { attempts++; true }
+        assertFalse(ready.refreshIfExpired(ready))
+        selection = false
+        assertFalse(ready.refreshIfExpired(Playback.Idle))
+        assertFalse(ready.refreshIfExpired(ready.copy()))
+        admitted = false
+        assertFalse(ready.refreshIfExpired(ready))
+        admitted = true
+        provider = false
+        assertFalse(ready.refreshIfExpired(ready))
+        assertEquals(0, attempts)
+        provider = true
+        assertTrue(ready.refreshIfExpired(ready))
+        assertFalse(ready.refreshIfExpired(ready))
+        assertEquals(1, attempts)
+        assertFalse(ready.isAdmitted())
+    }
+
+    @Test fun reloadOnlyForANewSourceGenerationOfThisExactViewerAndMount() {
+        val session = Any()
+        val owner = VortxNativeOwner(VortxAccountScope("fixture", "adult"), "adult", 7)
+        fun proof(snapshot: VortxNativeOwner, account: Any = session) = NativeSourceSelection(account, snapshot)
+        val before = proof(owner)
+        val changed = owner.copy(selectionRevision = 1)
+        assertTrue(changedSourceSelection(before, proof(changed)))
+        assertTrue(changedSourceSelection(before, proof(changed.copy(installationRevision = 1))))
+        assertFalse(changedSourceSelection(before, proof(owner.copy(editRevision = 1))))
+        assertFalse(changedSourceSelection(proof(changed), proof(changed)))
+        assertFalse(changedSourceSelection(before, proof(changed, Any())))
+        assertFalse(changedSourceSelection(before, proof(changed.copy(profileID = "kids"))))
+        assertFalse(changedSourceSelection(before, proof(changed.copy(revision = 9))))
+        assertFalse(changedSourceSelection(before, null))
+        assertFalse(changedSourceSelection(null, proof(changed)))
+    }
+
+    @Test fun aDirectFileCanRebindWithoutAnActivePoolButAnExpiredPoolRowCannot() {
+        val bridge = SourceIndexPublicationBridge { false }
+        val request = SourceRequestFence("profile").begin("profile", "episode")
+        val direct = StreamSource("row", "Fixture", "Show S01E02", url = "https://media.example.org/2.mkv",
+            sourceInstallation = SourceInstallation(), nativePlaybackToken = "first", filename = "Show.S01E02.mkv")
+        val refreshed = direct.copy(nativePlaybackToken = "fresh")
+        val pool = direct.copy(id = "pool", url = "https://pool.example.org/2.mkv", nativePlaybackToken = "pool")
+        val rows = listOf(StreamGroup("Fixture", listOf(refreshed), "fixture"),
+            StreamGroup("Pool", listOf(pool), com.vortx.android.singularity.SourceIndexClient.GROUP_ID))
+        bridge.accept(request, "active", rows)
+        assertTrue(bridge.isRevoked(request))
+        assertTrue(refreshed === bridge.rebound(request, direct, rows))
+        assertNull(bridge.rebound(request, pool, rows))
+        assertNull(bridge.rebound(request, direct, emptyList()))
+        bridge.accept(request, "next", emptyList())
+        assertNull(bridge.rebound(request, direct, rows))
+    }
+
+    @Test fun refreshedChoiceNeedsTheSameUniqueVisibleInstallationFileAndTransportWithoutANewGrant() {
+        val old = StreamSource("row", "Fixture", "Show S01E02", url = "https://media.example.org/2.mkv",
+            sourceInstallation = SourceInstallation(), nativePlaybackToken = "first", filename = "Show.S01E02.mkv")
+        val fresh = old.copy(nativePlaybackToken = "fresh")
+        fun rows(vararg picks: StreamSource) = listOf(StreamGroup("Fixture", picks.toList(), "fixture"))
+        assertTrue(fresh === old.reboundDirectSelection(rows(fresh), rows(fresh)))
+        assertNull(old.reboundDirectSelection(emptyList(), rows(fresh)))
+        assertNull(old.reboundDirectSelection(rows(fresh), rows(fresh, fresh)))
+        assertNull(old.reboundDirectSelection(rows(fresh), rows(fresh, fresh.copy(url = "https://media.example.org/3.mkv"))))
+        for (other in listOf(fresh.copy(sourceInstallation = SourceInstallation()), fresh.copy(nativePlaybackToken = null),
+            fresh.copy(filename = "Show.S01E03.mkv"), fresh.copy(quality = "720p"), fresh.copy(bingeGroup = "other"),
+            fresh.copy(url = "https://media.example.org/3.mkv"), fresh.copy(fileIdx = 1))) {
+            assertNull(old.reboundDirectSelection(rows(other), rows(other)))
+        }
+        for (unsafe in listOf(old.copy(isTorrent = true), old.copy(url = null, nzbUrl = "fixture"),
+            old.copy(url = "https://127.0.0.1/2.mkv"), old.copy(url = "https://viewer@media.example.org/2.mkv"),
+            old.copy(sourceInstallation = null), old.copy(liveEvidence = true),
+            old.copy(isMediaServer = true), old.copy(requestHeaders = mapOf("Referer" to "fixture")),
+            old.copy(communityJsTransport = true))) {
+            assertFalse(unsafe.canRepeatDirectSelection())
+        }
+    }
+
+    @Test fun aLateBadgeCannotInvalidateAContinueChoiceBeforeHandoff() = runBlocking {
+        val selected = "a".repeat(40)
+        val unrelated = "b".repeat(40)
+        val request = SourceRequestFence("viewer").begin("viewer", "episode")
+        val fence = PlaybackResolveFence()
+        for (hit in listOf(selected, unrelated)) {
+            val raw = listOf(StreamGroup("Fixture", listOf(selected, unrelated).map {
+                StreamSource(it, "Fixture", "[AD+] Show S01E02", isTorrent = true, infoHash = it)
+            }))
+            var published = raw
+            val state = MutableStateFlow<Playback>(Playback.Resolving)
+            val resolving = kotlinx.coroutines.Job()
+            val failed = fence.begin(request) { published === raw }
+            fence.holdContinueRows(request, resolving)
+            val probe = launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                val decorated = com.vortx.android.sources.markAccountConfirmedCache(raw, setOf(hit), 9L)
+                fence.awaitContinueHandoff(request, state)
+                published = decorated
+            }
+            assertTrue(fence.accepts(failed))
+            state.value = Playback.Failed("First copy failed")
+            fence.finish(failed)
+            kotlinx.coroutines.yield()
+            assertTrue(probe.isActive)
+            state.value = Playback.Resolving
+            val lease = fence.begin(request) { published === raw }
+            assertTrue(fence.accepts(lease))
+            val ready = Playback.Ready(Playable("https://media.example.org/2.mkv", "Show"),
+                admission = lease.readyAdmission({ it === request }, { true }))
+            state.value = ready
+            fence.finish(lease)
+            resolving.complete()
+            kotlinx.coroutines.yield()
+            assertTrue(ready.isAdmitted())
+            assertTrue(probe.isActive)
+            state.value = Playback.Idle
+            kotlinx.coroutines.withTimeout(2000) { probe.join() }
+            assertEquals(9L, published.single().streams.single { it.infoHash == hit }.accountConfirmedCacheRevision)
+        }
+    }
+
+    @Test fun failedContinueAndOtherRequestsDoNotHoldBadges() = runBlocking {
+        val sources = SourceRequestFence("viewer")
+        val request = sources.begin("viewer", "episode")
+        val other = sources.begin("viewer", "next")
+        val fence = PlaybackResolveFence()
+        val state = MutableStateFlow<Playback>(Playback.Resolving)
+        kotlinx.coroutines.withTimeout(2000) {
+            for (cancelled in listOf(true, false)) {
+                val resolving = kotlinx.coroutines.Job()
+                fence.holdContinueRows(request, resolving)
+                fence.awaitContinueHandoff(other, state)
+                state.value = Playback.Failed("No copy")
+                if (cancelled) resolving.cancel() else resolving.complete()
+                fence.awaitContinueHandoff(request, state)
+                state.value = Playback.Resolving
+                fence.awaitContinueHandoff(request, state)
+            }
+        }
+    }
+
+    @Test fun aProviderCanCheckTheExactAttemptWithoutReadingTheScreen() {
+        val request = SourceRequestFence("a").begin("a", "episode")
+        val fence = PlaybackResolveFence()
+        var reads = 0
+        val first = fence.begin(request) { reads++; true }
+        assertTrue(fence.ownsAttempt(first))
+        val next = fence.begin(request) { reads++; true }
+        assertFalse(fence.ownsAttempt(first))
+        fence.finish(first)
+        assertTrue(fence.ownsAttempt(next))
+        assertTrue(fence.invalidateForSourceRequest(request))
+        assertFalse(fence.ownsAttempt(next))
+        assertEquals(0, reads)
+    }
+
     @Test fun stopIsRestrictedToTheDisplayedManualWatch() {
         val source = SourceRequestFence("a").begin("a", "movie")
         val fence = PlaybackResolveFence()
@@ -300,8 +465,8 @@ class PlaybackResolveFenceTest {
             .find(body)?.range?.first ?: -1
         val launch = body.indexOf("playbackResolveJob = viewModelScope.launch")
         val publisher = detailViewModelSource()
-            .substringAfter("private fun publishPlaybackResolve(lease: PlaybackResolveFence.Lease, state: Playback, source: StreamSource? = null): Boolean")
-            .substringBefore("/// Re-find sources")
+            .substringAfter("private fun publishPlaybackResolve(lease: PlaybackResolveFence.Lease, state: Playback,", "")
+            .substringBefore("\n    }\n")
         val publicationGuard = publisher.indexOf("if (!canPublishPlaybackResolve(lease)) {")
         val publication = publisher.indexOf("_playback.value = if (state is Playback.Ready)")
         val finish = publisher.indexOf("playbackResolveFence.finish(lease)")

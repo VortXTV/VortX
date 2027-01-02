@@ -6,6 +6,7 @@ struct CWManualSourceRequest: Hashable {
     let title: String
     let owner: PlaybackMutationTarget
     let intent: HomeContinueWatchingSelection.Intent?
+    var afterAutomaticLookup = false
 
     @MainActor var isCurrent: Bool {
         let core = CoreBridge.shared, profiles = ProfileStore.shared
@@ -92,6 +93,14 @@ struct CWManualSourcePage: View {
                         timedOut = false
                         accept(core.metaDetails)
                         guard resolved == nil, request.isCurrent else { return }
+                        // Do not turn a finished or timed-out press into another 15-second
+                        // lookup. The publisher below still accepts a late matching reply.
+                        if request.afterAutomaticLookup, attempt == 0,
+                           let path = core.metaDetails?.selected?.metaPath, path.type == card.type,
+                           path.id.utf8.elementsEqual(card.id.utf8) {
+                            timedOut = true
+                            return
+                        }
                         core.loadMeta(type: "series", id: card.id)
                         do { try await Task.sleep(for: .seconds(15)) } catch { return }
                         if resolved == nil { timedOut = true }
@@ -130,8 +139,7 @@ struct CWManualSourcePage: View {
     private func accept(_ details: CoreMetaDetails?) {
         guard resolved == nil, !retired, request.isCurrent, let details,
               let target = request.card.target(in: details, core: core), let episode = target.episode,
-              let meta = details.advisoryMetadata else { return }
-        let videos = details.appleCWLaunchEpisodes(for: request.card.id)
+              let (meta, videos) = request.card.playbackContext(in: details) else { return }
         guard let video = videos.first(where: {
             $0.id == episode.id && $0.season == episode.season && $0.episode == episode.episode
         }), request.isCurrent else { return }

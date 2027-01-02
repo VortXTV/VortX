@@ -66,7 +66,9 @@ internal class MpvTerminalGate(
             val next = state.onTerminal(event)
             if (next == state) return null
             state = next
-            publish(next.hasEnded, next.hasError, false, true)
+            // REDIRECT continues this load. Publishing an empty terminal here would
+            // consume the coordinator's one verdict before the real EOF or error.
+            if (event.reason != MpvTerminalReason.REDIRECT) publish(next.hasEnded, next.hasError, false, true)
             return next
         }
     }

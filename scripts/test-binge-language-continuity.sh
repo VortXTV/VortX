@@ -9,9 +9,19 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/Tests/SeriesStickyFixtureSupport.swift \
   app/Tests/BingeLanguageContinuityTests.swift -o "$binge_test_dir/choice"
 "$binge_test_dir/choice"
+sed -n '/^@MainActor final class EpisodeAudioHold {/,/^}/p' app/SourcesShared/EpisodeAudioPlayback.swift >"$binge_test_dir/Hold.swift"
+nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library \
+  "$binge_test_dir/Hold.swift" app/Tests/EpisodeAudioHoldTests.swift -o "$binge_test_dir/hold"
+"$binge_test_dir/hold"
 {
   sed '/^\/\/ MARK: - Episode source owner/,$d' app/SourcesShared/EpisodePreparationSelection.swift
   sed -n '/^struct DebridFile: /,/^}/p' app/SourcesShared/DebridResolver.swift
+  echo 'enum CWInstalledSource {'
+  sed -n '/^    private static let labels = /p; /^    static func label(/,/^    }/p; /^    private static func readLabel(/,/^    }/p' app/SourcesShared/AppleCWSourceResolver.swift
+  echo '}'
+  echo 'enum AppleCWCard {'
+  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func withoutCodes(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' app/SourcesShared/AppleCWStart.swift
+  echo '}'
   echo 'enum DebridResolve {'
   sed -n '/^    private static func fileComponents(/,/^    }/p; /^    static func episodeMatches(/,/^    }/p' app/SourcesShared/DebridResolver.swift
   echo '}'
@@ -34,6 +44,7 @@ nice -n 15 xcrun swiftc -j 1 -num-threads 1 -whole-module-optimization -parse-as
   app/SourcesShared/NextEpisodePreparationWork.swift \
   app/SourcesShared/PreparedEpisodeRetentionPolicy.swift \
   app/SourcesShared/PreparedEpisodePickStore.swift \
+  app/SourcesShared/SourceIndexContract.swift \
   "$binge_test_dir/WatchedRelease.swift" \
   app/Tests/BingeSourceMemoryRaceContractTests.swift -o "$binge_test_dir/ranking"
 "$binge_test_dir/ranking"

@@ -9,6 +9,13 @@ player=app/Sources/Player
   echo 'import AVFoundation'
   sed -n '/^enum MPVHardwareDecodePolicy {/,/^}/p' "$player/MPVMetalViewController.swift"
   sed -n '/^enum ContentDynamicRange: String {/,/^}/p' "$player/HDRDisplayMode.swift"
+  echo '@MainActor enum FrameRateFixture {'
+  echo '    static let suite = UUID().uuidString'
+  echo '    @MainActor enum UserDefaults { static let standard = Foundation.UserDefaults(suiteName: suite)! }'
+  sed -n '/^    static let matchFrameRateKey =/,/^    static let defaultMatchFrameRate =/p' "$player/HDRDisplayMode.swift"
+  sed -n '/^    private static var matchFrameRateEnabled:/,/^    }/p' "$player/HDRDisplayMode.swift"
+  echo '    static var enabled: Bool { matchFrameRateEnabled }'
+  echo '}'
   echo 'extension MPVFixture {'
   sed -n '/^    func playbackStats(/,/^    }/p' "$player/MPVMetalViewController.swift"
   echo '}'

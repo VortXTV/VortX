@@ -55,8 +55,65 @@ fi
   printf '%s\n' '}'
 } > "$preflight_test_dir/production-methods.swift"
 xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
-  app/Sources/Player/ApplePlaybackRecoveryPolicy.swift \
+  app/Sources/Player/ApplePlaybackRecoveryPolicy.swift app/Sources/Player/TVDisplayPlaybackHold.swift \
   app/Sources/Player/MPVTrack.swift app/Sources/Player/PlayerStallPolicy.swift app/Sources/Player/AudioLanguagePolicy.swift \
   "$preflight_test_dir/production-methods.swift" app/Tests/NativeDVPreflightMethodTests.swift \
   -o "$preflight_test_dir/preflight"
 "$preflight_test_dir/preflight"
+
+emit_switch_clock() {
+  sed -n '/^    private struct SwitchState: Sendable {/,/^    private static func settleSwitchEndIfCurrent(/p' \
+    app/Sources/Player/HDRDisplayMode.swift | sed '/^[[:space:]]*#if os(tvOS)/d; /^[[:space:]]*#endif/d'
+  sed -n '/^    private static func settleSwitchEndIfCurrent(/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift | sed '1d'
+}
+
+# Run display requests, readbacks and release against a copying display manager.
+{
+  printf '%s\n' 'enum DVPlaybackPolicy {'
+  sed -n '/^    struct DisplayRequest: Equatable {/,/^    struct DisplayRequestLedger {/p' app/Sources/Player/DVPlaybackPolicy.swift
+  sed -n '/^    struct DisplayRequestLedger {/,/^    }/p' app/Sources/Player/DVPlaybackPolicy.swift | sed '1d'
+  printf '%s\n' '}'
+  sed -n '/^enum ContentDynamicRange: String {/,/^}/p' app/Sources/Player/HDRDisplayMode.swift
+  sed '/^    \/\/ PRODUCTION/,$d' app/Tests/TVDisplayOwnershipTests.swift
+  emit_switch_clock
+  printf '%s\n' '    @MainActor'
+  sed -n '/^    private static var displayRequestLedger = /,/^    static func request(/p' app/Sources/Player/HDRDisplayMode.swift
+  sed -n '/^    static func request(/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift | sed '1d'
+  printf '%s\n' '    @MainActor'
+  sed -n '/^    static func reset(in window: UIWindow?)/,/^    }/p' app/Sources/Player/HDRDisplayMode.swift
+  sed -n '/^    \/\/ PRODUCTION/,$p' app/Tests/TVDisplayOwnershipTests.swift
+} > "$preflight_test_dir/display.swift"
+xcrun swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  "$preflight_test_dir/display.swift" -o "$preflight_test_dir/display"
+"$preflight_test_dir/display"
+
+# Replay the actual renderer adapters and transport interception against
+# mutable local doubles. No UIKit surface, HDMI display or media is required.
+player=app/Sources/Player
+{
+  cat app/Tests/TVDisplayPlaybackHoldTests.swift
+  # The app may receive AVKit's Start before VortX has ever set display criteria.
+  printf '%s\n' 'private enum SwitchFixture {' '    @MainActor static var criteriaManager: DisplayManager?' \
+    '    static func note(_ text: String) {}'
+  emit_switch_clock
+  printf '%s\n' '    @MainActor'
+  sed -n '/^    static var nativeDisplaySwitchSettled: Bool {/,/^    }/p' "$player/HDRDisplayMode.swift"
+  printf '%s\n' '}'
+  for source in "$player/MPVMetalViewController.swift" "$player/AVPlayerEngine.swift" \
+                "$player/AetherEngine/AetherEngineController.swift"; do
+    sed -n '/^extension .*: TVDisplayPlaybackParticipant {/,/^}/p' "$source"
+  done
+  printf '%s\n' 'extension AVPlayerEngineController {'
+  sed -n '/^    func play() {$/,/^    }/p; /^    func pause() {$/,/^    }/p; /^    func togglePause() {$/,/^    }/p' "$player/AVPlayerEngine.swift"
+  printf '%s\n' '}' 'extension MPVMetalViewController {'
+  sed -n '/^    private func getFlag(_ name: String) -> Bool {/,/^    }/p' "$player/MPVMetalViewController.swift"
+  printf '%s\n' '    @discardableResult'
+  sed -n '/^    private func setFlag(_ name: String, _ flag: Bool) -> Bool {/,/^    }/p' "$player/MPVMetalViewController.swift"
+  printf '%s\n' '}' 'extension AetherEngineController {'
+  sed -n '/^    func play() {$/,/^    func togglePause()/p' "$player/AetherEngine/AetherEngineController.swift"
+  sed -n '/^    func togglePause()/,/^    }/p' "$player/AetherEngine/AetherEngineController.swift" | sed '1d'
+  printf '%s\n' '}'
+} | sed 's/#if os(tvOS)/#if DISPLAY_FIXTURE/g' > "$preflight_test_dir/display-playback.swift"
+xcrun swiftc -parse-as-library -swift-version 6 -strict-concurrency=complete -warnings-as-errors -D DISPLAY_FIXTURE \
+  "$player/TVDisplayPlaybackHold.swift" "$preflight_test_dir/display-playback.swift" -o "$preflight_test_dir/display-playback"
+"$preflight_test_dir/display-playback"

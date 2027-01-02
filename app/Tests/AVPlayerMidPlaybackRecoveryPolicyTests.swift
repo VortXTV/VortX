@@ -25,10 +25,12 @@ enum AVPlayerMidPlaybackRecoveryPolicyTests {
     private static let generation: UInt64 = 41
 
     static func main() {
+        minimizeStallsRequiresAProvenBufferOrRetainedMount()
         waitingProducerProgressRetainsCurrentItem()
         userPauseIsAbsoluteRetain()
         insufficientPublishedTailRetainsCurrentItem()
         terminalEvidenceStaysTerminal()
+        completedProducerDoesNotAbandonTheLastThirtyTwoSeconds()
         onlyOneReplacementIsAllowedUntilRecovery()
         producerProgressHasWatchdogIntervalMeaning()
         consumerWedgeAndSourceStarvationAreDistinct()
@@ -42,6 +44,49 @@ enum AVPlayerMidPlaybackRecoveryPolicyTests {
         exit(failures == 0 ? 0 : 1)
     }
 
+    private static func minimizeStallsRequiresAProvenBufferOrRetainedMount() {
+        var wait = AVPlayerBufferedWait()
+        func poll(_ now: Double, _ ahead: Double = 5, at position: Double = 77, rate: Double = 1,
+                  empty: Bool = false, window: ClosedRange<Double>? = nil,
+                  item: UInt64 = generation) -> AVPlayerBufferedWait.Action {
+            wait.poll(generation: item, position: position, now: now, rate: rate,
+                      loadedAhead: ahead, bufferEmpty: empty, healthyWindow: window)
+        }
+        check("no wait before an eligible first frame", poll(8) == .none)
+        wait.begin(generation: generation, position: 77, now: 100)
+        check("brief waits stay with AVFoundation", poll(105.999) == .none)
+        wait.begin(generation: generation, position: 77, now: 105)
+        check("buffering reason chatter preserves the original observation", poll(106) == .resume)
+        check("no repeated rate commands while frozen", poll(111) == .observe)
+        check("no item replacement while a resume is settling", poll(111.99, window: 30...130) == .observe)
+        check("twelve-second wait with a retained tail can use the normal recovery",
+              poll(112, window: 30...130) == .requestReplacement)
+        wait.end()
+        check("pause or seek clears the early recovery window", poll(113) == .none)
+        wait.begin(generation: generation, position: 77, now: 115)
+        check("a brief transport flip cannot re-arm immediate playback", poll(121) == .observe)
+        check("a position change retires old evidence", poll(127, at: 78, window: 30...130) == .none)
+        check("returning to the baseline is not new evidence", poll(128) == .none)
+        wait.begin(generation: generation, position: 77, now: 150)
+        check("stale generations cannot resume a new item", poll(156, item: 42) == .none)
+        wait.begin(generation: generation, position: 77, now: 200)
+        check("clock movement is required before another immediate play", poll(206) == .observe)
+        wait.begin(generation: 42, position: 77, now: 300)
+        check("a missing contiguous range never authorizes immediate play", poll(306, .nan, item: 42) == .observe)
+        check("empty means empty even with a stale loaded range", poll(306, empty: true, item: 42) == .observe)
+        check("real wall-clock cushion accounts for playback speed", poll(306, 5, rate: 2, item: 42) == .observe)
+        check("invalid speed fails closed", poll(306, rate: .infinity, item: 42) == .none)
+        wait.begin(generation: 42, position: 77, now: 400)
+        check("no proactive replacement before the wedge threshold",
+              poll(411.999, 0, window: 30...130, item: 42) == .observe)
+        check("an evicted playhead cannot be restored", poll(412, 0, window: 78...130, item: 42) == .observe)
+        check("a starving producer is left intact", poll(412, 0, window: 30...86.9, item: 42) == .observe)
+        check("raw and remote streams do not get early replacements", poll(412, 0, item: 42) == .observe)
+        check("a proven mount reaches recovery while the consumer is empty",
+              poll(412, 0, window: 30...87, item: 42) == .requestReplacement)
+        check("a late foreground sample stays with the general watchdog", poll(440, item: 42) == .none)
+    }
+
     private static func evidence(
         ownershipMatches: Bool = true,
         playbackRequested: Bool = true,
@@ -52,7 +97,8 @@ enum AVPlayerMidPlaybackRecoveryPolicyTests {
         surfaceStalled: Bool = true,
         surfaceStallElapsedSeconds: TimeInterval = 0,
         publishedAheadSeconds: Double = 15,
-        terminalProof: AVPlayerMidPlaybackRecoveryPolicy.TerminalProof = .none
+        terminalProof: AVPlayerMidPlaybackRecoveryPolicy.TerminalProof = .none,
+        retained: Bool = false
     ) -> AVPlayerMidPlaybackRecoveryPolicy.Evidence {
         .init(
             generation: generation,
@@ -66,7 +112,7 @@ enum AVPlayerMidPlaybackRecoveryPolicyTests {
             surfaceStalled: surfaceStalled,
             surfaceStallElapsedSeconds: surfaceStallElapsedSeconds,
             publishedAheadSeconds: publishedAheadSeconds,
-            terminalProof: terminalProof)
+            terminalProof: terminalProof, finalizedWindowContainsPosition: retained)
     }
 
     private static func waitingProducerProgressRetainsCurrentItem() {
@@ -108,6 +154,32 @@ enum AVPlayerMidPlaybackRecoveryPolicyTests {
             AVPlayerMidPlaybackRecoveryPolicy.action(
                 evidence: evidence(publishedAheadSeconds: 9.999),
                 replacementAlreadyUsed: false) == .retain(.insufficientPublishedTail))
+    }
+
+    private static func completedProducerDoesNotAbandonTheLastThirtyTwoSeconds() {
+        typealias Policy = AVPlayerMidPlaybackRecoveryPolicy
+        var wait = AVPlayerBufferedWait()
+        wait.begin(generation: 5, position: 22.373, now: 100)
+        func probe(_ item: UInt64, _ now: Double) -> AVPlayerBufferedWait.Action {
+            wait.poll(generation: item, position: 22.373, now: now, rate: 1, loadedAhead: 0,
+                      bufferEmpty: true, healthyWindow: 0...54.464, finalized: true)
+        }
+        check("a previous item cannot consume a replacement", probe(1, 108) == .none)
+        wait.begin(generation: 5, position: 22.373, now: 100)
+        check("normal waits at the end of production are left alone", probe(5, 107.999) == .observe)
+        check("the newly rendered item can recover its retained tail", probe(5, 108) == .requestReplacement)
+        let stall = evidence(surfaceStallElapsedSeconds: 8, publishedAheadSeconds: 32.091,
+                             terminalProof: .producerEnded, retained: true)
+        check("one new item at the same position", Policy.action(evidence: stall,
+              replacementAlreadyUsed: false) == .replaceFreshItem)
+        check("the same mount cannot repeatedly replace", Policy.action(evidence: stall,
+              replacementAlreadyUsed: true) == .terminal(.producerEnded))
+        check("no replacement if the last sample has aired",
+              Policy.action(evidence: evidence(surfaceStallElapsedSeconds: 80, publishedAheadSeconds: 0,
+                  terminalProof: .producerEnded, retained: true), replacementAlreadyUsed: false) == .terminal(.producerEnded))
+        check("a paused viewer stays paused",
+              Policy.action(evidence: evidence(playbackRequested: false, surfaceStallElapsedSeconds: 30,
+                  terminalProof: .producerEnded, retained: true), replacementAlreadyUsed: false) == .retain(.userPaused))
     }
 
     private static func terminalEvidenceStaysTerminal() {

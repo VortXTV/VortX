@@ -267,6 +267,7 @@ internal fun PlayerChrome(
     onSelectAudioOutputMode: (AudioOutputMode) -> Unit,
     sessionAudioPreset: SessionAudioPresetState = SessionAudioPresetState(),
     savedSoundPreset: SavedSoundPreset? = null,
+    savedOutputDelay: SavedOutputDelay? = null,
     soundRules: SoundRules = SoundRules(),
     nightSession: NightSoundSession? = null,
     onResumeNightSchedule: () -> Unit = {},
@@ -363,9 +364,12 @@ internal fun PlayerChrome(
     jellyfinVideo: JellyfinVideoChoice? = null,
     sourceSwitching: Boolean = false,
     episodeSwitchPending: Boolean = false,
+    episodeRecoveryPending: Boolean = false,
     sourceSwitchError: String? = null,
     failedEpisode: Episode? = null,
+    onRecoveryNext: ((chooseSource: Boolean) -> Unit)? = null,
     onRetryEpisode: () -> Unit = {},
+    onFailedEpisodeSources: ((String) -> Unit)? = null,
     onSwitchSource: (StreamSource) -> Unit = {},
     onSwitchEpisode: (Episode) -> Unit = {},
     /// Secondary (dual) subtitle state. [secondarySubtitleAvailable] is mpv-only, so the control is hidden
@@ -614,7 +618,7 @@ internal fun PlayerChrome(
         if (captions) {
             TrackSelector.preferredCaption(available, effective)?.let { onSelectSubtitle(it.id) }
         } else {
-            TrackSelector.select(state.audioTracks, available, effective).audioId?.let(onSelectAudio)
+            TrackSelector.preferredAudioId(state.audioTracks, effective)?.let(onSelectAudio)
         }
     }
     fun selectManualAudioTrack(track: PlayerTrack) {
@@ -631,9 +635,8 @@ internal fun PlayerChrome(
         trackPrefs = next
         if (playable.privateSession == null) trackStore.save(next)
         val (effective, linked) = next.forTitle(playable, trackStore.matchAudioSub, state.audioTracks)
-        val subtitleId = TrackSelector.select(state.audioTracks, state.subtitleTracks.filterNot { it.id == secondarySubtitleId },
-            effective, linked).subtitleId
-        onSelectSubtitle(subtitleId?.takeIf { it >= 0 })
+        val available = state.subtitleTracks.filterNot { it.id == secondarySubtitleId }
+        onSelectSubtitle(TrackSelector.subtitlePolicyId(state.audioTracks, available, effective, linked))
     }
 
     Box(modifier = modifier.playerSheetBackKeys(page.takeIf { openSheet != ControlSheet.NONE })) {
@@ -838,11 +841,13 @@ internal fun PlayerChrome(
             }
         }
 
-        // "Time it by ear" (design S3): its own bar at the top of the picture, away from the subtitle area and
+        // Sync a spoken line at the top of the picture, away from the subtitle area and
         // outside the selection sheets, so the picture and the subtitle stay fully visible.
         SubtitleEarTimingBar(
             bar = subtitleTiming.ear.takeIf { openSheet == ControlSheet.SUBTITLE_EAR },
             emberAccent = emberAccent,
+            paused = state.isPaused,
+            onPlay = subtitleTimingTools.onEarPlay,
             onPress = subtitleTimingTools.onEarPress,
             onAnswer = subtitleTimingTools.onEarAnswer,
             onClose = stepBack,
@@ -1057,7 +1062,7 @@ internal fun PlayerChrome(
                         revealed = setOfNotNull(episodeChoices.singleOrNull { it.selected }?.episode?.id))
                 }
                 var finding by remember(visit) { mutableStateOf(false) }
-                var target by remember(visit) { mutableStateOf<EpisodeMenuTarget?>(null) }
+                var target by remember(visit, failedEpisode, sourceSwitching) { mutableStateOf<EpisodeMenuTarget?>(null) }
                 var order by remember(visit) { mutableStateOf(EpisodeOrder.ASCENDING) }
                 val orderedChoices = remember(navigation, order) {
                     val choices = episodeChoices.associateBy { it.episode }
@@ -1081,7 +1086,11 @@ internal fun PlayerChrome(
                             add(SheetOption(stringResource(R.string.player_episode_retry, failed.season, failed.episode), false,
                                 spokenLabel = stringResource(R.string.player_episode_retry_spoken, failed.season, failed.episode),
                                 detail = if (navigation.visible(failed)) failed.title.displayLabel() else hidden,
-                                dismissOnPick = false, onPick = onRetryEpisode))
+                                enabled = !sourceSwitching, dismissOnPick = false, onPick = onRetryEpisode))
+                            if (onFailedEpisodeSources != null && !sourceSwitching && playable.privateSession == null) {
+                                add(SheetOption(stringResource(R.string.episode_end_choose_source), false,
+                                    onPick = { onFailedEpisodeSources(failed.id) }))
+                            }
                         }
                         if (episodeChoices.size > 1) {
                             add(SheetOption(stringResource(R.string.episode_find), false, showChevron = true,
@@ -1474,10 +1483,12 @@ internal fun PlayerChrome(
             }
             ControlSheet.AUDIO_SETTINGS -> ControlSelectionSheet(
                 title = "Audio Settings",
+                delayOutput = savedOutputDelay?.shown?.output,
                 options = audioSyncOptions(
                     available = audioDelayAvailable,
                     facts = soundFacts,
                     delaySeconds = audioDelaySeconds,
+                    savedDelay = savedOutputDelay,
                     outputAvailable = audioOutputModeAvailable,
                     outputMode = audioOutputMode,
                     onAdjust = onAdjustAudioDelay,
@@ -2240,6 +2251,9 @@ internal fun PlayerChrome(
                 emberAccent = emberAccent,
                 isTvPlayer = isTvPlayer,
                 privateSession = playable.privateSession != null,
+                onRecoveryNext = onRecoveryNext,
+                episodeSwitchPending = episodeSwitchPending,
+                episodeRecoveryPending = episodeRecoveryPending,
                 onRetry = if (sourceOptions.ranked.size > 1) {
                     { openSheet = ControlSheet.SOURCES }
                 } else {
@@ -2317,6 +2331,12 @@ private class EpisodeMenu(
     val option: @Composable (PlayerEpisodeChoice) -> SheetOption,
 )
 
+internal enum class DelayRow {
+    EARLIER, LATER, RESET, SAVE_PERSONAL, SAVE_SHARED, FORGET_PERSONAL, FORGET_SHARED;
+
+    val adjusts get() = this == EARLIER || this == LATER
+}
+
 internal data class SheetOption(
     val label: String,
     val selected: Boolean,
@@ -2334,6 +2354,7 @@ internal data class SheetOption(
     // A guarded or asynchronous action can supply its own onPick while retaining this focus key.
     val opens: ControlSheet? = null,
     val isToggle: Boolean = false,
+    val delayRow: DelayRow? = null,
     val onPick: (() -> Unit)? = null,
 )
 
@@ -2839,6 +2860,7 @@ private fun audioSyncOptions(
     available: Boolean,
     facts: SoundPanelFacts,
     delaySeconds: Double,
+    savedDelay: SavedOutputDelay?,
     outputAvailable: Boolean,
     outputMode: AudioOutputMode,
     onAdjust: (Double) -> Unit,
@@ -2848,10 +2870,33 @@ private fun audioSyncOptions(
         val now = "Requested ${formatDelay(delaySeconds)}"
         add(SheetOption("Sync", false, enabled = false, isHeader = true))
         add(SheetOption("Player delay · ${facts.delayLabel}", false, enabled = false, isStatus = true))
-        add(SheetOption("Earlier  -0.1s", false, detail = now, dismissOnPick = false) { onAdjust(-0.1) })
-        add(SheetOption("Later  +0.1s", false, detail = now, dismissOnPick = false) { onAdjust(0.1) })
+        add(SheetOption("Earlier  -0.1s", false, detail = now, dismissOnPick = false,
+            delayRow = DelayRow.EARLIER) { onAdjust(-0.1) })
+        add(SheetOption("Later  +0.1s", false, detail = now, dismissOnPick = false,
+            delayRow = DelayRow.LATER) { onAdjust(0.1) })
         if (delaySeconds != 0.0) {
-            add(SheetOption("Reset sync", false, dismissOnPick = false) { onAdjust(-delaySeconds) })
+            add(SheetOption("Reset sync", false, dismissOnPick = false,
+                delayRow = DelayRow.RESET) { onAdjust(-delaySeconds) })
+        }
+        if (savedDelay != null) {
+            val shown = savedDelay.shown
+            val output = stringResource(if (shown.output?.key == "speaker") R.string.playback_info_speakers
+                else R.string.player_delay_bluetooth)
+            val note = stringResource(R.string.player_delay_output_detail, output)
+            for (shared in listOf(false, true)) {
+                val scope = stringResource(if (shared) R.string.player_delay_all else R.string.player_delay_mine)
+                val saved = if (shared) shown.saved.shared else shown.saved.personal
+                if (shown.saveValue(shared) != null) add(SheetOption(
+                    stringResource(R.string.player_delay_save, formatDelay(shown.seconds), scope), false,
+                    detail = note, dismissOnPick = false,
+                    delayRow = if (shared) DelayRow.SAVE_SHARED else DelayRow.SAVE_PERSONAL,
+                    onPick = { savedDelay.save(shared) }))
+                if (saved != null) add(SheetOption(
+                    stringResource(R.string.player_delay_forget, formatDelay(saved / 1000.0), scope), false,
+                    dismissOnPick = false,
+                    delayRow = if (shared) DelayRow.FORGET_SHARED else DelayRow.FORGET_PERSONAL,
+                    onPick = { savedDelay.clear(shared) }))
+            }
         }
     } else {
         add(
@@ -3138,6 +3183,7 @@ private fun ControlSelectionSheet(
     accessory: (@Composable () -> Unit)? = null,
     episodeMenu: EpisodeMenu? = null,
     sourceFilter: Boolean = false,
+    delayOutput: DelayOutput? = null,
     onDismiss: () -> Unit,
 ) {
     val isTvPlayer = LocalPlayerChromeIsTv.current
@@ -3147,8 +3193,19 @@ private fun ControlSelectionSheet(
     val restore = page?.restore?.let { if (it == ControlSheet.BROWSE) ControlSheet.EPISODES else it }
     val returning = if (restore == null) -1 else options.indexOfFirst { it.enabled && it.opens == restore }
     val firstHeader = if (returning >= 0) returning else options.indexOfFirst(SheetOption::enabled)
+    val tvDelay = isTvPlayer && options.any { it.delayRow == DelayRow.LATER }
+    val firstOptionFocus = remember(title) { FocusRequester() }
+    val laterFocus = if (tvDelay) remember(title) { FocusRequester() } else null
+    val focusedDelay = if (tvDelay) remember(title) { mutableStateOf<DelayRow?>(null) } else null
+    fun focusLater() {
+        if (laterFocus != null && !runCatching { laterFocus.requestFocus() }.getOrDefault(false)) {
+            runCatching { firstOptionFocus.requestFocus() }
+        }
+    }
     fun pick(option: SheetOption) {
         if (sheets != null && sheets.page !== page) return
+        // Save can become Forget in the same slot. Move before the list changes.
+        if (tvDelay && option.delayRow?.adjusts == false) focusLater()
         val action = option.onPick
         if (action != null) action()
         else if (sheets != null && page != null && option.opens != null) sheets.openChild(page, option.opens)
@@ -3169,8 +3226,17 @@ private fun ControlSelectionSheet(
     val errorBacking = if (options.any { it.isFailure }) {
         Modifier.background(VortXGlass.scrimColor.copy(alpha = .86f), sheetShape)
     } else Modifier
-    val firstOptionFocus = remember(title) { FocusRequester() }
-    key(episodeMenu?.target) {
+    if (tvDelay) {
+        LaunchedEffect(title, firstEnabledIndex) {
+            withFrameNanos { }
+            runCatching { firstOptionFocus.requestFocus() }
+        }
+        val rows = options.mapNotNull { it.delayRow }
+        LaunchedEffect(delayOutput, rows) {
+            val focused = focusedDelay?.value
+            if (focused != null && !focused.adjusts) focusLater()
+        }
+    } else key(episodeMenu?.target) {
         LaunchedEffect(title, firstEnabledIndex, options.size) {
             if (episodeMenu?.target != null && firstEnabledIndex >= options.size) {
                 episodeScroll?.scrollToItem(firstEnabledIndex - options.size)
@@ -3265,14 +3331,17 @@ private fun ControlSelectionSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .onFocusChanged { focused = it.isFocused }
+                        .onFocusChanged {
+                            focused = it.isFocused
+                            if (it.isFocused) focusedDelay?.value = option.delayRow
+                        }
                         .then(face)
                         .then(paging)
                         .then(
-                            if (index == firstEnabledIndex) {
-                                Modifier.focusRequester(firstOptionFocus)
-                            } else {
-                                Modifier
+                            when {
+                                index == firstEnabledIndex -> Modifier.focusRequester(firstOptionFocus)
+                                option.delayRow == DelayRow.LATER && laterFocus != null -> Modifier.focusRequester(laterFocus)
+                                else -> Modifier
                             },
                         )
                         .then(
@@ -3386,6 +3455,10 @@ private fun ControlSelectionSheet(
                 LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = sourceScroll,
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     itemsIndexed(options) { index, option -> optionRow(index, option) }
+                }
+            } else if (tvDelay) {
+                options.forEachIndexed { index, option ->
+                    key(option.delayRow ?: index) { optionRow(index, option) }
                 }
             } else {
                 options.forEachIndexed { index, option -> optionRow(index, option) }
@@ -3634,6 +3707,20 @@ private fun PlayerLevelSlider(
     }
 }
 
+@Composable
+private fun RecoveryEpisodeAction(label: String, tv: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(8.dp)
+    Text(label, color = Color.White, fontWeight = FontWeight.SemiBold,
+        modifier = modifier.vortxGlass(shape = shape,
+            fillAlpha = VortXGlass.navigationFillAlpha, shadow = VortXGlass.Shadow.disc)
+            .then(tvOverlayFocusExitModifier(tv))
+            .then(if (focused) Modifier.border(2.dp, Color.White, shape) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clickable(onClick = onClick).heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp))
+}
+
 /// The error fallback overlay: a centered message + a "Choose another source" action that returns to the
 /// ranked source list, plus a plain back. Shown when [PlayerState.hasError] is set.
 @Composable
@@ -3643,12 +3730,18 @@ private fun PlayerErrorOverlay(
     isTvPlayer: Boolean,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    onRecoveryNext: ((chooseSource: Boolean) -> Unit)?,
+    episodeSwitchPending: Boolean,
+    episodeRecoveryPending: Boolean,
     onLiveBackup: (() -> Unit)?,
     detail: String? = null,
     problem: PlaybackProblemUi? = null,
 ) {
     val recoveryFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
+    val panel = episodeRecoveryPanel(episodeSwitchPending, episodeRecoveryPending, onRecoveryNext != null)
+    val focusNext = isTvPlayer && !privateSession && panel == EpisodeRecoveryPanel.NEXT
+    val initialFocus = Modifier.focusRequester(recoveryFocus)
+    LaunchedEffect(panel, focusNext) {
         withFrameNanos { }
         runCatching { recoveryFocus.requestFocus() }
     }
@@ -3664,10 +3757,20 @@ private fun PlayerErrorOverlay(
             modifier = Modifier.padding(24.dp).verticalScroll(rememberScrollState())
                 .then(tvOverlayFocusTrapModifier(isTvPlayer)),
         ) {
-            Text("This source didn't play", style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
+            if (panel == EpisodeRecoveryPanel.SWITCHING || panel == EpisodeRecoveryPanel.RECONNECTING) {
+                CircularProgressIndicator(color = emberAccent, modifier = Modifier.size(44.dp))
+                Text(stringResource(if (panel == EpisodeRecoveryPanel.SWITCHING) R.string.player_episode_switching
+                    else R.string.episode_end_reconnecting), color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                RecoveryEpisodeAction(stringResource(R.string.episode_end_return), isTvPlayer,
+                    Modifier.focusRequester(recoveryFocus), onBack)
+                return@Column
+            }
+            Text(if (panel == EpisodeRecoveryPanel.NEXT) stringResource(R.string.episode_end_stopped) else "This source didn't play",
+                style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(
                 if (privateSession) stringResource(R.string.private_play_error)
+                else if (onRecoveryNext != null) stringResource(R.string.episode_end_recovery)
                 else detail ?: "It may be offline or unsupported. Pick another source to keep watching.",
                 style = LocalTextStyle.current.copy(shadow = VortXGlass.inkShadow),
                 color = Color.White.copy(alpha = 0.75f),
@@ -3683,7 +3786,7 @@ private fun PlayerErrorOverlay(
                     fontSize = 15.sp,
                     modifier = Modifier
                         .vortxGlassProminent(shape = RoundedCornerShape(8.dp), tint = emberAccent)
-                        .focusRequester(recoveryFocus)
+                        .then(if (focusNext) Modifier else initialFocus)
                         .then(tvOverlayFocusExitModifier(isTvPlayer))
                         .clickable(onClick = if (privateSession) onBack else onRetry)
                         .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -3703,6 +3806,13 @@ private fun PlayerErrorOverlay(
                         .then(tvOverlayFocusExitModifier(isTvPlayer))
                         .padding(horizontal = 16.dp, vertical = 10.dp),
                 )
+            }
+            if (onRecoveryNext != null && !privateSession) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    RecoveryEpisodeAction(stringResource(R.string.episode_end_play), isTvPlayer,
+                        if (focusNext) initialFocus else Modifier) { onRecoveryNext(false) }
+                    RecoveryEpisodeAction(stringResource(R.string.episode_end_next_sources), isTvPlayer) { onRecoveryNext(true) }
+                }
             }
             if (onLiveBackup != null) {
                 var backupFocused by remember { mutableStateOf(false) }
@@ -3763,6 +3873,13 @@ internal fun TransportBar(
         onDispose { replayScrub?.value = false }
     }
     var scrubValue by remember(scrubOwner) { mutableStateOf(0f) }
+    var remotePreview by remember(scrubOwner) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(remotePreview) {
+        if (remotePreview != null) {
+            kotlinx.coroutines.delay(1_500L)
+            remotePreview = null
+        }
+    }
     // On TV the scrubber's Left and Right seek, so the time label after it is reached with Down.
     val tvTimeLabelFocus = remember { FocusRequester() }
     val toggleLabel = stringResource(R.string.player_transport_toggle)
@@ -3797,8 +3914,9 @@ internal fun TransportBar(
                 }
             },
     ) {
-        if (scrubbing && duration > 0L) {
-            ScrubPicture(scrubSource, (scrubValue * duration).toLong(), Modifier.padding(start = 64.dp, bottom = 8.dp))
+        val destination = if (scrubbing) (scrubValue * duration).toLong() else remotePreview
+        if (destination != null && duration > 0L) {
+            ScrubPicture(scrubSource, destination.coerceIn(0L, duration - 1L), Modifier.padding(start = 64.dp, bottom = 8.dp))
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -3928,6 +4046,7 @@ internal fun TransportBar(
                     { direction ->
                         onInteraction()
                         val delta = if (direction < 0L) -backStepMs else seekStepMs
+                        if (scrubSource != null) remotePreview = (position + delta).coerceIn(0L, duration)
                         onSeekBy(delta)
                     }
                 } else {

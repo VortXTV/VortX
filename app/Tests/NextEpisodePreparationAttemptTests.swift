@@ -11,10 +11,12 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
     let nearCredits: Bool
     let protectedTorrentHash: String?
     let preparedRemuxGeneration: UInt64
+    let resumeOnNext: Bool
     let prepareLocalAVPlayerRemux: Bool
 
     init(episodeID: String, attemptSequence: Int, deadline: TimeInterval, nearCredits: Bool,
          protectedTorrentHash: String?, preparedRemuxGeneration: UInt64 = 0,
+         resumeOnNext: Bool = false,
          prepareLocalAVPlayerRemux: Bool = false) {
         self.episodeID = episodeID
         self.attemptSequence = attemptSequence
@@ -22,6 +24,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         self.nearCredits = nearCredits
         self.protectedTorrentHash = protectedTorrentHash
         self.preparedRemuxGeneration = preparedRemuxGeneration
+        self.resumeOnNext = resumeOnNext
         self.prepareLocalAVPlayerRemux = prepareLocalAVPlayerRemux
     }
 }
@@ -60,6 +63,8 @@ enum PlaybackInstallation {
 struct ResolvedPin: Sendable {}
 
 struct CoreVideo: Sendable {
+    var title: String? { nil }
+    func episodeSourceTitle(for seriesID: String) -> String? { title }
     let id: String
     let season: Int?
     let episode: Int?
@@ -101,6 +106,7 @@ struct CoreStream: Sendable, Equatable {
 }
 
 struct CoreStreamSourceGroup: Sendable {
+    var id = "addon"
     let streams: [CoreStream]
 }
 
@@ -142,6 +148,7 @@ struct PlayerEpisodeStream: Sendable {
     // Mirrors production: a defaulted last field, so the baseline preparer's initializer still compiles.
     var supplyingAddon: String? = nil
     var preparedAlternatives: [CoreStreamSourceGroup] = []
+    var preparedAnswer: CoreStreamSourceGroup? = nil
     var transport: PreparedTransport? = nil
 }
 
@@ -154,6 +161,20 @@ enum PreparedEpisodeRewarm: Sendable {
 struct DebridEpisode: Sendable {
     let season: Int
     let episode: Int
+}
+
+// This transport fixture never supplies an alternate-release ticket.
+@MainActor final class EpisodeSourceReceipt {
+    func considerAlternate(_ video: CoreVideo, from source: PlaybackMeta?,
+                           groups: [CoreStreamSourceGroup], providers: [EpisodeSourceProvider],
+                           choice: SeriesSourceSticky.Snapshot?, deadline: TimeInterval) async {
+        preconditionFailure("unexpected alternate in transport fixture")
+    }
+}
+
+enum EpisodeSourceCollection {
+    @TaskLocal static var preparingAlternate: EpisodeSourceReceipt?
+    @TaskLocal static var preparingFrom: (stream: CoreStream?, meta: PlaybackMeta?)?
 }
 
 struct EpisodeSourceOwner: @unchecked Sendable {
@@ -170,7 +191,9 @@ struct EpisodeSourceOwner: @unchecked Sendable {
 
     // This harness isolates transport ownership after the source policy stage.
     func automaticGroups(_ groups: [CoreStreamSourceGroup], choice: SeriesSourceSticky.Choice?,
-                         season: Int?, episode: Int?) -> [CoreStreamSourceGroup] {
+                         season: Int?, episode: Int?, episodeTitle: String? = nil,
+                         watching: CoreStream? = nil, preparingFrom origin: PlaybackMeta? = nil,
+                         checkingAudioFor title: String? = nil) -> [CoreStreamSourceGroup] {
         groups
     }
 
@@ -632,6 +655,7 @@ enum StreamRanking {
                                  pin: ResolvedPin?, sticky: StickySource, stickyAuthoritative: Bool,
                                  preserveChosenRelease: Bool, desiredAudioLanguage: String?,
                                  qualityFloor: Int? = nil, keepInstantSource: Bool = false, strictEpisode: Bool = false,
+                                 episodeTitle: String? = nil,
                                  providerPenalty: (String) -> Int, debridCachedHashes: Set<String>) -> [CoreStream] {
         groups.flatMap(\.streams)
     }

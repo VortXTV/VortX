@@ -147,10 +147,10 @@ class MpvSeam private constructor() {
     private external fun nativeRevokeReference(instance: Long, grant: Long): Boolean
 
     /** Actual loadfile result, not a later read of whichever entry is current. No retry on null. */
-    fun loadFileWithEntryID(url: String): Long? = handleGate?.withSerializedHandle(audioFilterLock, -1L) { instance ->
-        nativeLoadFileWithEntryID(instance, url)
+    fun loadFileWithEntryID(url: String, language: String?): Long? = handleGate?.withSerializedHandle(audioFilterLock, -1L) { instance ->
+        nativeLoadFileWithEntryID(instance, url, language)
     }?.takeIf { it >= 0L }
-    private external fun nativeLoadFileWithEntryID(instance: Long, url: String): Long
+    private external fun nativeLoadFileWithEntryID(instance: Long, url: String, language: String?): Long
 
     /** No arbitrary filter text: native owns the label, recipes, typed snapshot and exact rollback. */
     fun setSessionAudioPreset(preset: Int, expectedEntryID: Long): IntArray {

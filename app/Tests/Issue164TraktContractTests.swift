@@ -531,8 +531,11 @@ struct Issue164TraktContractTests {
         require(tvHome.contains("resumeSeconds: item.resumeSeconds")
                     && tvHome.contains("videoID: item.state.videoId")
                     && !tvHome.contains("traktSessionID == nil ? nil : item.resumeSeconds")
-                    && tvHome.contains("initialResumeSeconds: $0.resumeSeconds")
-                    && tvHome.contains("initialTraktSessionID: $0.traktSessionID")
+                    && tvHome.contains(".navigationDestination(item: detailTargetBinding) { target in")
+                    && tvHome.contains("initialResumeSeconds: target.resumeSeconds")
+                    && tvHome.contains("initialVideoID: target.videoID")
+                    && tvHome.contains("initialTraktSessionID: target.traktSessionID")
+                    && tvHome.contains("initialContinueWatchingIntent: target.intent")
                     && tvSharedUI.contains("else if let onDetails"),
                 "tvOS direct-resume fallback must retain both local and Trakt resume targets")
         require(tvDetail.contains("var initialResumeSeconds: Double? = nil")

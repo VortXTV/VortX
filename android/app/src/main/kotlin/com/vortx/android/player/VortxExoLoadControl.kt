@@ -41,6 +41,7 @@ class VortxExoLoadControl private constructor(
     maxBufferMs: Int,
     bufferForPlaybackMs: Int,
     bufferForPlaybackAfterRebufferMs: Int,
+    backBufferMs: Int = BACK_BUFFER_MS,
 ) : DefaultLoadControl(
     allocator,
     // (streaming, local-playback) pairs; VortX uses the same value for both, matching the builder's
@@ -55,7 +56,7 @@ class VortxExoLoadControl private constructor(
     C.LENGTH_UNSET,
     // prioritizeTimeOverSizeThresholds (streaming, local): false, so the size target is honored.
     false, false,
-    BACK_BUFFER_MS, RETAIN_BACK_BUFFER_FROM_KEYFRAME,
+    backBufferMs, RETAIN_BACK_BUFFER_FROM_KEYFRAME,
 ) {
 
     /**
@@ -75,6 +76,7 @@ class VortxExoLoadControl private constructor(
 
         // Back-buffer: keep 1.5 s of already-played media, retained from the last keyframe.
         private const val BACK_BUFFER_MS = 1_500
+        internal const val TRAILER_BACK_BUFFER_MS = 65_000
         private const val RETAIN_BACK_BUFFER_FROM_KEYFRAME = true
 
         // Allocator: 64 KiB allocation unit, trimmed on reset.
@@ -108,7 +110,7 @@ class VortxExoLoadControl private constructor(
          * superset of [create], never a behavior change until the viewer picks another profile or a sweep
          * lands. The allocator + back-buffer are unchanged.
          */
-        fun create(plan: AdaptiveBufferPlan): VortxExoLoadControl {
+        fun create(plan: AdaptiveBufferPlan, retainTrailer: Boolean = false): VortxExoLoadControl {
             val allocator = DefaultAllocator(TRIM_ON_RESET, ALLOCATION_UNIT_BYTES)
             // The plan's target is already clamped to this device's RAM budget by the planner.
             return VortxExoLoadControl(
@@ -118,6 +120,7 @@ class VortxExoLoadControl private constructor(
                 plan.maxBufferMs,
                 plan.bufferForPlaybackMs,
                 plan.bufferForPlaybackMs,
+                if (retainTrailer) TRAILER_BACK_BUFFER_MS else BACK_BUFFER_MS,
             )
         }
     }

@@ -44,6 +44,7 @@ struct TrackPreferences {
     var rejectTerms = ["commentary"]
     var hearing: TrackHearingPreference = .auto
     var originalAudio = false
+    var viewerAudioLanguages: [String]? = nil
 }
 
 @MainActor protocol PlayerEngine: AnyObject {

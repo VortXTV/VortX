@@ -51,8 +51,9 @@ extension CoreBridge {
     @MainActor private func admitNativeLegacyChange(legacyFields: [String],
         receipt: VortxNativeCoreFacade.ChangeReceipt, origin: NativeCallbackOrigin,
         recordsCoarseEvent: Bool) {
-        precondition(!recordsCoarseEvent && Set(legacyFields).isSubset(of: ["ctx", "addon_management"]),
-                     "Only explicit host add-on seeding is exercised by this fixture")
+        precondition(!recordsCoarseEvent && (legacyFields == ["library"]
+            || Set(legacyFields).isSubset(of: ["ctx", "addon_management"])),
+            "Only explicit host Library or add-on seeding is exercised by this fixture")
         publishHistoryForFixture(receipt, fields: legacyFields, origin: origin, coarse: recordsCoarseEvent)
     }
     @MainActor private func publishHistoryForFixture(_ receipt: VortxNativeCoreFacade.ChangeReceipt,

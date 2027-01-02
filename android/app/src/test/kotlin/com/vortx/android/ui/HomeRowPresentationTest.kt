@@ -80,7 +80,9 @@ class HomeRowPresentationTest {
         val catalog = a.copy(items = original, hasNextPage = true, pageGeneration = UUID.randomUUID(), engineIndex = 7)
         val defaults = rows(HomeLayout(), catalog).single() as HomeRowItem.CatalogRow
         assertSame(catalog, defaults.catalog)
-        assertNull(defaults.style)
+        // Repeat filtering keeps See All on the projected rows without changing order or poster shape.
+        assertEquals(HomeRowStyle(), defaults.style)
+        assertNull((rows(HomeLayout(hideRepeats = false), catalog).single() as HomeRowItem.CatalogRow).style)
         val latest = rows(edited(), catalog).single() as HomeRowItem.CatalogRow
         assertEquals(listOf(newer, two, sameDay, one, old, unknown, missing), latest.catalog.items)
         assertSame(two, latest.catalog.items[1])
@@ -112,7 +114,8 @@ class HomeRowPresentationTest {
         assertSame(eligible, rows(grouped, lead, eligible).catalogs().single())
         assertEquals(listOf(two, series, case), rows(grouped, lead, eligible, expanded = folder).catalogs().last().items)
         assertEquals(listOf(eligible), rows(grouped.toggleHidden(folder), lead, eligible, expanded = folder).catalogs())
-        assertSame(eligible, rows(HomeLayout(), lead, eligible).catalogs().last())
+        assertEquals(listOf(two, series, case), rows(HomeLayout(), lead, eligible).catalogs().last().items)
+        assertSame(eligible, rows(HomeLayout(hideRepeats = false), lead, eligible).catalogs().last())
         assertSame(eligible, rows(edited().togglePin(second), lead, eligible).catalogs().single())
     }
 
@@ -167,7 +170,7 @@ class HomeRowPresentationTest {
     @Test fun resetAndMalformedChoicesLeaveUnrelatedLocalSettingsAlone() {
         val base = HomeLayout().group(folder, "Films", listOf(first)).togglePin(folder).toggleReleaseSource(second)
         val style = HomeRowStyle(HomeRank.LATEST, false)
-        val changed = base.setRowStyle(first, style).copy(hideRepeats = true)
+        val changed = base.setRowStyle(first, style).copy(hideRepeats = false)
         assertEquals(base, changed.resetRowStyles())
         assertEquals(base.resetLayout(), changed.resetLayout())
         assertEquals(base, base.setRowStyle(first, style).setRowStyle(first, HomeRowStyle()))
@@ -175,7 +178,7 @@ class HomeRowPresentationTest {
         val corrupt = JSONObject(base.encode()).put("hideRepeats", "true")
             .put("rowStyles", JSONObject().put("cleartext", JSONObject().put("landscape", false))
                 .put(first, JSONObject().put("rank", "???").put("landscape", "true")))
-        assertEquals(base, HomeLayout.decode(corrupt.toString()))
+        assertEquals(base.copy(hideRepeats = false), HomeLayout.decode(corrupt.toString()))
         assertEquals(changed.rowStyles, changed.importFolders(listOf(HomeLayout.Folder(folder, "Films", listOf(first))),
             emptySet())?.rowStyles)
     }

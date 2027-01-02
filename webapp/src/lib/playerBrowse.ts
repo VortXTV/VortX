@@ -32,6 +32,12 @@ export interface PlayerBrowse {
   compatibleOnly?: boolean;
   sources: (address?: string, compatibleOnly?: boolean) => BrowseSource[];
   episodes: () => Video[];
+  /** Resolve the previous aired episode against the current listing at the time of the press. */
+  previous?: () => Video | undefined;
+  /** Only episode choices remain available while a different listing loads. */
+  changingEpisode?: () => boolean;
+  /** Reject a duplicate Next for this run without retiring the controls. */
+  acceptNextPress?: () => boolean;
   spoilerSafe?: boolean;
   watched: (episodes: Video[]) => ReadonlySet<string>;
   related: () => Promise<MetaItem[]>;
@@ -61,6 +67,42 @@ export function browseIndex(videos: Video[], current?: Video) {
 // Provider descriptions are untrusted. Only mount display text, never an address, auth header, or route ID.
 const unsafe = /[@?=\\]|(?:^|\s)\/(?=\S)|[a-z0-9.)_-]\/[\w%\/]|(?:magnet|data|file|https?|ftp):|\b(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session)(?=\b|[_0-9])|token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credential|sessionid|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}|[\x00-\x08\x0B-\x1F\x7F\u202a-\u202e\u2066-\u2069]/iu;
 const secretPrefix = /(?:^|[^\p{L}])(?:basic|bearer|password|passcode|pin|auth|user|key|code|id|login|session|(?:auth|access|refresh|api)?[-_ ]?token|username|account|authorization|cookie|api[-_ ]?key|passkey|secret|credentials?|session[-_ ]?id)\s*[:=]?\s*$/iu;
+
+// Media pairs like English/Hindi and DV/HDR10+ are labels. Suppress addresses, credentials and route
+// fragments without treating "Secret.Garden" as a secret or the add-on name "DebridAccount" as an account.
+const address = /[@?\\]|\bwww\.|(?:magnet|data|file|https?|ftp):|(?:^|&)[\w.-]+\s*=|:\/\/|%2f|%3a|[a-z0-9_-]{28,}|(?:[a-f0-9]{2}[:-]){4}/iu;
+const credential = /(?:^|[^\p{L}])(?:basic|bearer|pass(?:word|code|key)|(?:auth|access|refresh|api)?[-_ ]?token|username|authorization|cookie|api[-_ ]?key|credentials?|session[-_ ]?id)(?!\p{L})|\b(?:pin|auth|user|key|code|id|login|session|secret|account|sig(?:nature)?|expires|query)\s*[:=]/iu;
+
+function hasLocation(line: string) {
+  if (address.test(line)) return true;
+  // Bound work per token, including on a long dotted release name.
+  return line.includes("/") && line.split(/\s+/).some(word => {
+    const slash = word.indexOf("/");
+    if (slash < 0 || word === "/") return false;
+    return !slash || slash !== word.lastIndexOf("/") || /(?:\.[a-z]{2,}|localhost|:\d{1,5})$/i.test(word.slice(0, slash));
+  });
+}
+
+/** Keep the add-on's layout. Check decoded text before HTML escaping and before building spoken labels. */
+export function sourceText(stream: Stream, withFile = false) {
+  let skipNext = false;
+  function field(raw: unknown) {
+    return plainDisplayText(raw).split("\n").filter(line => {
+      if (!line.trim()) return true;
+      const skip = skipNext;
+      skipNext = secretPrefix.test(line);
+      return !skip && !skipNext && !hasLocation(line) && !credential.test(line);
+    }).join("\n").trim();
+  }
+  const [name, title, description] = [stream.name, stream.title, stream.description].map(field);
+  const label = name || title;
+  const details = new Set([title, description]);
+  details.delete(label);
+  details.delete("");
+  const text = [...details].join("\n");
+  const file = withFile && !skipNext ? sourceLines([], stream.behaviorHints?.filename)[0] : undefined;
+  return { label, description: text, file: file && file !== label && !text.split("\n").includes(file) ? file : undefined };
+}
 
 export function sourceLines(values: unknown[], filename?: string) {
   const lines = new Set<string>();

@@ -22,6 +22,7 @@ import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.MetaItem
 import com.vortx.android.profile.ProfileStore
 import com.vortx.android.ui.episodes.EpisodeChoiceSnapshot
+import com.vortx.android.ui.prefs.PosterStylePreferences
 import com.vortx.android.ui.theme.LocalReducedMotion
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.*
@@ -73,7 +74,7 @@ class PlayerBrowserDeviceTest {
                 if (showing) PlayerBrowseDrawer(
                     detail, if (movie) PlayerBrowseIndex(emptyList(), null, 0) else episodes, extras, emptyMap(),
                     null, true, tv, Color.Yellow, { admitted }, { played = it.id }, { opened = it.id },
-                    { closing = true; showing = false }, order, landscape = landscape,
+                    { closing = true; showing = false }, order, style = PosterStylePreferences.State(landscape = landscape),
                     episodeAccess = episodeAccess, filters = filters, mini = mini,
                 )
             }
@@ -346,7 +347,9 @@ class PlayerBrowserDeviceTest {
     @Test fun widePreferenceAppliesToBothMovieRowsEvenWithoutArtwork() {
         val collection = CollectionClient.MovieCollection(1, "Two movies", listOf(first, second), first.id)
         mount(tv = true, movie = true, extras = titles.copy(collection = collection), landscape = true)
+        val heading = compose.onNodeWithText("Two movies").getUnclippedBoundsInRoot()
         val part = compose.onNodeWithText(second.name).getUnclippedBoundsInRoot()
+        assertEquals(heading.left.value, part.left.value, 1f)
         assertTrue(part.right - part.left > part.bottom - part.top)
         press(Key.DirectionDown)
         val card = compose.onNodeWithText(similar.name).getUnclippedBoundsInRoot()
@@ -400,6 +403,22 @@ class PlayerBrowserDeviceTest {
         press(Key.DirectionUp)
         compose.mainClock.advanceTimeByFrame()
         compose.runOnIdle { assertTrue(closing) }
+    }
+
+    @Test fun relatedMovieShowsItsTmdbScoreOnTelevision() {
+        val movie = similar.copy(id = "tmdb:123")
+        mount(tv = true, movie = true, landscape = true,
+            extras = titles.copy(related = listOf(movie), relatedTmdb = mapOf(movie.id to 81)))
+        compose.onNodeWithContentDescription("Ratings: TMDB 81%", useUnmergedTree = true).assertIsDisplayed()
+        press(Key.DirectionUp)
+        compose.runOnIdle { assertTrue(closing); assertNull(opened) }
+    }
+
+    @Test fun relatedMovieShowsItsImdbScoreOnTouch() {
+        mount(movie = true, extras = titles.copy(related = listOf(similar.copy(imdbRating = "8.3"))))
+        compose.onNodeWithContentDescription("Ratings: IMDb 8.3", useUnmergedTree = true).assertIsDisplayed()
+        compose.onNodeWithText(similar.name).performClick()
+        compose.runOnIdle { assertEquals(similar.id, opened) }
     }
 
     @Test fun standaloneFilmHasOnlySimilarTitles() {

@@ -1,4 +1,7 @@
-import { hostedFrames } from "./hostedPreview";
+import { hostedFrames, matchesPreviewDuration } from "./hostedPreview";
+import { canonicalJSONHashSync } from "./nativeProfileEvents";
+import { onSessionAuthority } from "./vault";
+import { viewerStorageChanged } from "./viewerLocal";
 import type { PreviewSettings } from "./playbackChoices";
 import { observeOutput } from "./playerReceiver";
 import type { MomentSource } from "./savedMoments";
@@ -12,24 +15,60 @@ const grids = {
 };
 const COLS = 8, WIDTH = 160, HEIGHT = 90;
 const SLOW_CAPTURE_MS = 12, MAX_CAPTURE_MS = 96;
+const NEAREST_SECONDS = 30;
 type PreviewOptions = Partial<PreviewSettings> & {
+  viewer?: { key: string; current: () => boolean };
   allow?: (start: number, end: number, hosted: boolean) => boolean;
 };
 
+// Keep one bounded atlas in this tab. A title, duration or URL alone is never file proof.
+// The installation, edition and media path are digested once. Rotating query tokens are not retained.
+function sheetKey(source: MomentSource, viewer: string, address: URL) {
+  const target = source.preview;
+  if (!target || !target.current() || address.origin.length > 1024 || address.pathname.length > 4096 || source.identity.length > 8 ||
+      source.identity.some(part => typeof part === "string" && part.length > 8192)) return;
+  return canonicalJSONHashSync([viewer, source.identity, target.path, target.edition, address.origin, address.pathname], "seek-sheet-v1");
+}
+
+interface SavedFrames {
+  key: string; duration: number; density: string; width: number; height: number;
+  sheet: HTMLCanvasElement; times: Map<number, number>; current: () => boolean;
+}
+let saved: SavedFrames | undefined;
+function forget() {
+  if (saved) saved.sheet.width = 0;
+  saved = undefined;
+}
+if (typeof window !== "undefined") {
+  onSessionAuthority(forget);
+  for (const event of ["vortx:profile-changed", "vortx:addons-changed", "pagehide"]) window.addEventListener?.(event, forget);
+  window.addEventListener?.("storage", e => {
+    if (viewerStorageChanged(e) || e.key?.startsWith("vortx.web.addons.v1")) forget();
+  });
+}
+
 export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, source: MomentSource,
-  captureLocal = true, { density = "standard", delay = 0, allow = () => true }: PreviewOptions = {}) {
+  captureLocal = true, { density = "standard", delay = 0, viewer, allow = () => true }: PreviewOptions = {}) {
   if (density === "off") return;
   const { cells, seconds, width, height } = grids[density];
-  const times = new Map<number, number>();
+  const movie = source.preview?.movie ?? source.identity[0] === "movie";
+  const matches = (duration: number) => matchesPreviewDuration(duration, video.duration, movie);
+  let times = new Map<number, number>();
+  let originalDuration: number | undefined;
+  let restored = false;
   let sheet: HTMLCanvasElement | undefined;
   let captures = 0, spent = 0;
   let blocked = false, displayed: number | undefined;
   let hosted: ReturnType<typeof hostedFrames>;
-  let attempted = false, revision = 0;
+  let attempted = false, reopen = false, revision = 0;
   let active: number | undefined, timer: number | undefined;
   let showingHosted: { x: number; y: number } | undefined;
-  let address: string;
-  try { address = new URL(source.url).href; } catch { return; }
+  let address: string, key: string | undefined;
+  try {
+    const url = new URL(source.url);
+    address = url.href;
+    if (viewer) key = sheetKey(source, viewer.key, url);
+  } catch { return; }
 
   function conceal() {
     frame.hidden = true;
@@ -37,12 +76,16 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     if (frame.width) frame.width = 0;
     showingHosted = undefined;
   }
-  function cancel() {
+  function cancel(moving = false) {
     revision++;
     if (timer !== undefined) window.clearTimeout(timer);
     timer = undefined;
     active = undefined;
-    if (hosted && !hosted.ready()) hosted.dispose();
+    if (!moving && hosted && !hosted.ready()) {
+      // A cancelled local decode can be repeated without another download.
+      reopen ||= hosted.decodingSaved();
+      hosted.dispose();
+    }
   }
   function hide() {
     cancel();
@@ -50,38 +93,107 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
   }
   function clear() {
     hide();
+    // Release decoded pixels when the output or tab changes. A later scrub may
+    // re-decode the verified sheet, without renewing this mount's network budget.
+    if (hosted?.ready() && key) reopen = true;
     hosted?.dispose();
     hosted = undefined;
+    originalDuration = undefined;
     times.clear();
     if (sheet) sheet.width = 0;
     sheet = undefined;
   }
   function retire() { blocked = true; clear(); }
-  function local() {
-    const link = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection;
-    return !link?.saveData && !blocked && video.isConnected && !document.hidden && !video.error && !video.ended &&
-      video.src === address && video.currentSrc === address && !video.srcObject &&
+  function local(ending = false) {
+    return !blocked && video.isConnected && !document.hidden && !video.error && (ending || !video.ended) &&
+      video.src === address && video.currentSrc === address && !video.srcObject && (!source.preview || source.preview.current()) &&
       output.local() && document.pictureInPictureElement !== video &&
       Number.isFinite(video.duration) && video.duration > 0 && video.videoWidth > 0 && video.videoHeight > 0;
   }
-  const interval = () => Math.max(seconds, video.duration / cells);
+  function restore() {
+    if (restored) return;
+    restored = true;
+    originalDuration = video.duration;
+    if (!saved || !captureLocal || !key || key !== saved.key) return;
+    if (!saved.current() || saved.density !== density || saved.width !== video.videoWidth || saved.height !== video.videoHeight ||
+        !matches(saved.duration)) return forget();
+    ({ sheet, times, duration: originalDuration } = saved);
+    saved = undefined;
+  }
+  // A normal close invalidates the outgoing play token just before disposing its controls.
+  // Only verified pixels and the original viewer grant may survive. No player or URL is kept.
+  function finish() {
+    try {
+      if (sheet && times.size && key && viewer?.current() && local(true) &&
+          originalDuration && matches(originalDuration)) {
+        forget();
+        saved = { key, duration: originalDuration, density, width: video.videoWidth, height: video.videoHeight,
+          sheet, times, current: viewer.current };
+        sheet = undefined;
+        times = new Map();
+        restored = false;
+      }
+    } catch { /* Discard on any lost evidence. */ }
+    clear();
+  }
+  const sameDuration = () => originalDuration !== undefined &&
+    (originalDuration === video.duration || matches(originalDuration));
+  const allowedSample = (sample: number, target: number) => sample < video.duration &&
+    allow(Math.min(sample, target), Math.max(sample, target) + 0.001, false);
+  // The grid limits capture, not lookup. A scrub can fall just across a cell
+  // boundary or just before the first picture we saw after an earlier seek.
+  const near = (sample: number, time: number) => Math.abs(time - sample) <= NEAREST_SECONDS ||
+    (originalDuration !== undefined && time >= originalDuration && sample < originalDuration &&
+      originalDuration - sample <= NEAREST_SECONDS);
+  function nearest(time: number, cue?: { start: number; end: number }) {
+    let prior: number | undefined, next: number | undefined;
+    for (const [cell, sample] of times) {
+      if (!near(sample, time) || cue && (sample < cue.start || time < cue.end && sample >= cue.end)) continue;
+      if (sample <= time) {
+        if (prior === undefined || sample > times.get(prior)!) prior = cell;
+      } else if (next === undefined || sample < times.get(next)!) next = cell;
+    }
+    if (next !== undefined && prior !== undefined && times.get(next)! - time < time - times.get(prior)!) {
+      [prior, next] = [next, prior];
+    }
+    for (const cell of [prior, next]) {
+      if (cell !== undefined && allowedSample(times.get(cell)!, time)) return cell;
+    }
+  }
+  // Chapters can change in place without a track event or pointer movement.
+  // Recheck the displayed interval without repainting or starting a read.
+  function validateShown() {
+    if (active === undefined) return true;
+    if (!local() || !source.current()) { clear(); return false; }
+    const sample = displayed === undefined ? undefined : times.get(displayed);
+    if (active >= video.duration || (showingHosted && !hosted?.tile(active)) ||
+        (displayed !== undefined && (sample === undefined || !allowedSample(sample, active)))) {
+      hide();
+      return false;
+    }
+    return true;
+  }
+  function changeDuration() {
+    try {
+      if (sameDuration()) validateShown();
+      else clear();
+    } catch { retire(); }
+  }
+  const interval = () => Math.max(seconds, (originalDuration ?? video.duration) / cells);
   function capture() {
     try {
-      if (active !== undefined) {
-        if (!local() || !source.current()) return clear();
-        if (video.seeking || active >= video.duration) return hide();
-        // Chapters can change in place without a track event or pointer movement.
-        // Recheck the entire displayed interval without repainting or starting a read.
-        if (showingHosted && !hosted?.tile(active)) return hide();
-        if (displayed !== undefined) {
-          const sample = times.get(displayed);
-          if (sample === undefined || !allow(sample, active + 0.001, false)) return hide();
-        }
-      }
+      if (video.ended) return finish();
+      if (!validateShown()) return;
       if (!captureLocal || captures >= cells || spent >= MAX_CAPTURE_MS || blocked || video.paused || video.seeking ||
           video.readyState < 2 || !local()) return;
       const time = video.currentTime;
       if (!Number.isFinite(time) || time < 0 || time >= video.duration) return;
+      if (!restored) {
+        if (!source.current()) return;
+        restore();
+      }
+      if (originalDuration !== undefined && !sameDuration()) clear();
+      originalDuration ??= video.duration;
       const cell = Math.floor(time / interval());
       const before = times.get(cell - 1), after = times.get(cell + 1);
       if (times.has(cell) || cell >= cells || (before !== undefined && time - before < seconds) ||
@@ -103,33 +215,45 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
       spent += cost;
       if (!Number.isFinite(spent) || cost < 0 || cost >= SLOW_CAPTURE_MS) spent = MAX_CAPTURE_MS;
       times.set(cell, time);
+      if (active !== undefined && timer === undefined && near(time, active)) {
+        paint(active);
+      }
     } catch { retire(); }
   }
   function request(time: number) {
     const token = revision, duration = video.duration;
-    // Coalesce multiple pointer events in one turn before spending the only
-    // hosted attempt. A change during a read aborts it, without a second try.
+    // Coalesce pointer events before the first request. The whole sheet follows
+    // the current position through subsequent movement until the tip is hidden.
     queueMicrotask(() => {
-      if (token !== revision || attempted || !source.preview) return;
+      if (token !== revision || (attempted && !reopen) || !source.preview) return;
       try {
-        const current = () => duration === video.duration && !video.seeking && local() && source.current();
+        const current = () => matches(duration) && local() && source.current();
         if (!current() || !allow(time, time + 0.001, true)) return;
+        reopen = false;
         hosted = hostedFrames(source.preview, duration, current,
-          () => { if (token === revision) paint(time); },
-          () => { if (showingHosted) conceal(); }, time, (start, end) => allow(start, end, true));
-        attempted = !!hosted;
+          () => { if (active !== undefined && timer === undefined) paint(active); },
+          () => { if (showingHosted) conceal(); }, () => active, (start, end) => allow(start, end, true), key, () => video.duration,
+          attempted || video.seeking);
+        attempted ||= !!hosted;
       } catch { hosted?.dispose(); }
     });
   }
   function paint(time: number) {
     try {
       if (!local() || !source.current()) return clear();
-      if (video.seeking || !allow(time, time + 0.001, false)) return hide();
+      if (!allow(time, time + 0.001, false)) return hide();
+      restore();
+      if (originalDuration !== undefined && !sameDuration()) return clear();
+      originalDuration ??= video.duration;
+      let cell: number | undefined;
       if (source.preview && allow(time, time + 0.001, true)) {
         try {
-          if (!attempted) request(time);
+          if (!attempted || reopen) request(time);
           const tile = hosted?.tile(time);
-          if (tile) {
+          // A nearby local sample fills gaps. Within this cue the viewer's
+          // own picture wins, even if it arrived after the hosted sheet.
+          if (sheet && tile) cell = nearest(time, tile);
+          if (tile && cell === undefined) {
             if (showingHosted?.x === tile.x && showingHosted.y === tile.y) return;
             frame.width = WIDTH;
             frame.height = HEIGHT;
@@ -144,10 +268,8 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
         } catch { hosted?.dispose(); conceal(); }
       }
       if (!sheet) return conceal();
-      const cell = Math.floor(time / interval());
-      const sample = times.get(cell);
-      // Never borrow a future picture or cross a protected range.
-      if (sample === undefined || sample > time || time - sample > 30 || !allow(sample, time + 0.001, false)) return conceal();
+      cell ??= nearest(time);
+      if (cell === undefined) return conceal();
       if (displayed === cell) return;
       frame.width = WIDTH;
       frame.height = HEIGHT;
@@ -160,10 +282,10 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     } catch { retire(); }
   }
   function show(time: number) {
-    if (blocked || (!sheet && !source.preview)) return;
-    if (!Number.isFinite(time) || time < 0 || time >= video.duration || video.seeking) return hide();
+    if (blocked || (!captureLocal && !source.preview)) return;
+    if (!Number.isFinite(time) || time < 0 || time >= video.duration) return hide();
     if (time !== active) {
-      cancel();
+      cancel(true);
       active = time;
       if (delay) {
         conceal();
@@ -178,17 +300,27 @@ export function scrubFrames(video: HTMLVideoElement, frame: HTMLCanvasElement, s
     }
     if (timer === undefined) paint(time);
   }
-  const reset = ["emptied", "loadstart", "durationchange", "ended", "error", "enterpictureinpicture"];
+  const reset = ["emptied", "loadstart", "error", "enterpictureinpicture"];
+  const settled = () => { if (active !== undefined && timer === undefined) paint(active); };
+  video.addEventListener("ended", finish);
+  video.addEventListener("durationchange", changeDuration);
+  window.addEventListener?.("vortx:addons-changed", clear);
   for (const event of reset) video.addEventListener(event, clear);
   video.addEventListener("seeking", hide);
+  video.addEventListener("seeked", settled);
   video.addEventListener("timeupdate", capture);
   const output = pictureOutput(video, clear);
   document.addEventListener("visibilitychange", clear);
   window.addEventListener?.("pagehide", clear);
   return { show, hide, clear, retire, dispose() {
-    retire();
+    finish();
+    blocked = true;
+    video.removeEventListener("ended", finish);
+    video.removeEventListener("durationchange", changeDuration);
+    window.removeEventListener?.("vortx:addons-changed", clear);
     for (const event of reset) video.removeEventListener(event, clear);
     video.removeEventListener("seeking", hide);
+    video.removeEventListener("seeked", settled);
     video.removeEventListener("timeupdate", capture);
     output.dispose();
     document.removeEventListener("visibilitychange", clear);

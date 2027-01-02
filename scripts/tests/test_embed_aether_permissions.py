@@ -56,6 +56,11 @@ class EmbedAetherPermissionTests(unittest.TestCase):
         self.target = self.root / "target"
         self.source.mkdir()
         self.target.mkdir()
+        self.bundle = self.source / "AetherEngine_AetherEngine.bundle"
+        self.bundle.mkdir()
+        (self.bundle / "Info.plist").write_bytes(b"synthetic package plist")
+        (self.bundle / "silent-atmos.mp4").write_bytes(b"synthetic decoder primer")
+        self.resources = "VortX TV.app"
         self.outside = self.root / "outside-sentinel"
         self.outside.write_bytes(b"outside the copied framework")
         self.outside.chmod(0o444)
@@ -95,6 +100,7 @@ class EmbedAetherPermissionTests(unittest.TestCase):
     def run_embed(self, signed=False):
         env = os.environ.copy()
         env.update(TARGET_BUILD_DIR=str(self.target), FRAMEWORKS_FOLDER_PATH="Frameworks",
+                   UNLOCALIZED_RESOURCES_FOLDER_PATH=self.resources,
                    BUILT_PRODUCTS_DIR=str(self.source), CODE_SIGNING_ALLOWED="YES" if signed else "NO",
                    EXPANDED_CODE_SIGN_IDENTITY="synthetic-test-identity" if signed else "")
         if signed:
@@ -142,6 +148,36 @@ class EmbedAetherPermissionTests(unittest.TestCase):
             self.assertFalse((copied / "Modules").exists())
             self.assertFalse((copied / "Versions/A/_CodeSignature").exists())
         self.assert_source_and_outside_unchanged()
+
+    def test_embeds_the_swift_package_resources_for_apple_tv_and_ios(self):
+        self.run_embed()
+        copied = self.target / self.resources / self.bundle.name
+        self.assertEqual(snapshot(copied), snapshot(self.bundle))
+        self.assert_source_and_outside_unchanged()
+
+    def test_embeds_the_mac_package_inside_app_resources(self):
+        self.resources = "VortX.app/Contents/Resources"
+        (self.bundle / "Contents/Resources").mkdir(parents=True)
+        (self.bundle / "Info.plist").rename(self.bundle / "Contents/Info.plist")
+        (self.bundle / "silent-atmos.mp4").rename(self.bundle / "Contents/Resources/silent-atmos.mp4")
+        self.run_embed()
+        copied = self.target / self.resources / self.bundle.name
+        self.assertEqual(snapshot(copied), snapshot(self.bundle))
+
+    def test_missing_empty_or_linked_primer_fails_even_after_a_good_embed(self):
+        self.run_embed()
+        primer = self.bundle / "silent-atmos.mp4"
+        primer.unlink()
+        for kind in ("missing", "empty", "symlink"):
+            if kind == "empty":
+                primer.touch()
+            if kind == "symlink":
+                primer.unlink()
+                primer.symlink_to(self.outside)
+            with self.subTest(kind=kind):
+                with self.assertRaises(subprocess.CalledProcessError) as failed:
+                    self.run_embed()
+                self.assertIn("silent-atmos.mp4", failed.exception.stderr)
 
     def test_normalization_precedes_signing_boundary(self):
         self.run_embed(signed=True)

@@ -125,7 +125,7 @@ class PreviewPresentationTest {
     }
 
     @Test fun preserveExistingIdleBackdropForSilentAndAudiblePhoneAndTvPreviews() {
-        val lease = PreviewExpansion(Any())
+        val lease = PreviewExpansion(Any(), fadesPage = true)
         val target = lease.target(playing = true, idle = true)
         assertEquals(PreviewTarget.BACKDROP, target)
         for (gain in listOf(0f, 0.4f)) {
@@ -137,9 +137,19 @@ class PreviewPresentationTest {
         assertEquals(0f, lease.volume(PreviewTarget.INLINE, presented = true, 0.4f))
     }
 
+    @Test fun aTitlePageKeepsItsControlsWhileTheIdlePreviewGainsSound() {
+        val lease = PreviewExpansion(Any(), fadesPage = false)
+        val target = lease.target(playing = true, idle = true)
+        assertEquals(PreviewTarget.INLINE, target)
+        for (gain in listOf(0f, 0.4f)) assertEquals(gain, lease.volume(target, presented = false, gain))
+        assertEquals(0f, lease.volume(target, presented = false, Float.NaN))
+        lease.retire()
+        assertEquals(0f, lease.volume(target, presented = false, 0.4f))
+    }
+
     @Test fun onlyTheLivePlayerCanExplicitlyExpandAndTheCurrentMuteStateSurvives() {
         val owner = Any()
-        val lease = PreviewExpansion(owner)
+        val lease = PreviewExpansion(owner, fadesPage = false)
         assertFalse(lease.request(Any(), true, 0.7f))
         assertFalse(lease.request(owner, false, 0.7f))
         assertTrue(lease.request(owner, true, 0f))

@@ -62,7 +62,7 @@ test("time-label protection hugs actual text before fixed widths, leaving the ti
     assert.equal((tvLabel.match(/vortxPlayerTimeLabelProtection/g) || []).length, 2,
         "TV cycling label and its credits line keep the protection");
     assert(tvTimeline.includes("TVPlayerTimeLabel("), "TV timeline renders the cycling label leaf");
-    assert(tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                        .frame(width: sideWidth, alignment: .leading)'),
+    assert(tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                    .frame(width: sideWidth, alignment: .leading)'),
         "TV elapsed-time protection must hug text before its fixed layout width");
     assert(!tvTimeline.includes('.vortxPlayerTimeLabelProtection()\n                .frame(maxHeight: .infinity'),
         "do not paint the entire timeline or expanding preview row");

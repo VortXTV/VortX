@@ -1,10 +1,14 @@
 package com.vortx.android.engine
 
+import com.vortx.android.player.NextEpisodePreloadPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -34,12 +38,20 @@ internal fun nativePlaybackIdentityCanRecord(context: com.vortx.android.model.Pl
         (context.type != "series" || context.videoId != context.contentId)
 
 internal data class NativeProviderLeg(val request: VortxResourceRequest, val addon: VortxResourceAddon,
-                                      private val originalMovie: VortxResourceRequest? = null) {
+                                      private val originalMovie: VortxResourceRequest? = null,
+                                      var watchedEpisode: Boolean = false) {
+    val budgetMs: Long get() = if (watchedEpisode && request.resource == VortxResourceRequest.Resource.STREAM)
+        NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS else nativeProviderBudgetMs(request.resource)
     @Volatile var servedRequest = request
         private set
 
     // One settlement for this installation. Rejoin both admission queues on an empty reply,
     // sharing the original stream deadline and never retrying a timeout, failure or malformed row.
+    // Two reads may race. Only publish the movie ID of the winning response.
+    fun accept(page: VortxResourceSnapshot) {
+        if (page.request == originalMovie || page.request == request) servedRequest = page.request
+    }
+
     suspend fun read(permits: Semaphore, load: suspend (NativeProviderLeg) -> VortxResourceSnapshot): VortxResourceSnapshot {
         val original = originalMovie ?: return permits.withPermit { load(this) }
         require(request.resource == VortxResourceRequest.Resource.STREAM && request.type == "movie" &&
@@ -47,17 +59,17 @@ internal data class NativeProviderLeg(val request: VortxResourceRequest, val add
         val (started, first) = permits.withPermit { TimeSource.Monotonic.markNow() to load(this) }
         if (!first.singleEmptyStream || first.request != request ||
             first.groups.singleOrNull()?.addonId != addon.id || first.sourceUrls[addon.id] != addon.transportUrl) return first
-        val remaining = NATIVE_PROVIDER_STREAM_BUDGET_MS - started.elapsedNow().inWholeMilliseconds
+        val remaining = budgetMs - started.elapsedNow().inWholeMilliseconds
         val retry = withTimeoutOrNull(remaining) {
-            permits.withPermit { load(NativeProviderLeg(original, addon)) }
+            permits.withPermit { load(NativeProviderLeg(original, addon, watchedEpisode = watchedEpisode)) }
         } ?: return first
         require(retry.ownerId == first.ownerId && retry.request == original)
-        servedRequest = original
         return retry
     }
 }
 internal data class NativeProviderUpdate(val pages: List<VortxResourceSnapshot>, val settled: Int, val total: Int,
-    val settledByResource: Map<VortxResourceRequest.Resource, Int> = emptyMap()) {
+    val settledByResource: Map<VortxResourceRequest.Resource, Int> = emptyMap(),
+    val waitingForWatchedEpisode: Boolean = false) {
     val pending: Boolean get() = settled < total
     fun resourceSettled(resource: VortxResourceRequest.Resource, requested: Int): Boolean =
         requested == 0 || (settledByResource[resource] ?: 0) >= requested
@@ -124,6 +136,50 @@ internal class NativeProviderAdmission {
     }
 }
 
+// A slow first read may still be the one that works. Ask this installation
+// once more without cancelling the first or issuing another catalogue request.
+// Both reads go through normal admission. Only one result can enter the batch.
+private suspend fun readWatchedEpisode(
+    read: suspend () -> Result<VortxResourceSnapshot>,
+): Result<VortxResourceSnapshot> {
+    var empty: Result<VortxResourceSnapshot>? = null
+    val answer = withTimeoutOrNull(NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS) {
+        val first = async(start = CoroutineStart.UNDISPATCHED) { read() }
+        val early = withTimeoutOrNull(NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS / 2) { first.await() }
+        if (early != null) {
+            // Keep the original 50 s deadline. Give a restarting provider time to recover
+            // without retaining a network slot or replaying a refusal or an empty list.
+            var reply: Result<VortxResourceSnapshot> = early
+            for (backoff in longArrayOf(1_000L, 3_000L, 6_000L)) {
+                val group = reply.getOrNull()?.groups?.singleOrNull()
+                val transient = group?.status == "error" && (group.errorCode == "network" ||
+                    group.errorCode == "http" && group.httpStatus in 500..599) ||
+                    group?.status == "timeout" || reply.exceptionOrNull() is java.io.IOException
+                if (!transient) break
+                delay(backoff)
+                reply = read()
+            }
+            return@withTimeoutOrNull reply
+        }
+        val second = async { read() }
+        val answered = select {
+            first.onAwait { first }
+            second.onAwait { second }
+        }
+        val other = if (answered === first) second else first
+        val reply = answered.await()
+        val page = reply.getOrNull()
+        // An empty list can settle this installation, but must not cancel its other running read.
+        if (page?.singleEmptyStream == true) empty = reply
+        if (page?.groups?.singleOrNull()?.status == "ready" && !page.singleEmptyStream) {
+            other.cancel()
+            reply
+        } else other.await()
+    }
+    if (answer?.getOrNull()?.groups?.singleOrNull()?.status == "ready") return answer
+    return empty ?: answer ?: Result.failure(IllegalStateException("Watched add-on did not respond"))
+}
+
 /** Ten independent host calls at most: eight streams and two metadata, admitted in registry order by default.
  * Eight stream slots keep one or two slow add-ons from holding every later add-on's first answer behind them.
  * Queue time is NOT request time. Settlements are serialized and receipts remain in registry order. Only
@@ -143,17 +199,12 @@ internal suspend fun collectNativeProviderBatch(
     val pages = MutableList<VortxResourceSnapshot?>(legs.size) { null }
     val budget = NativeProviderResultBudget()
     val settledByResource = mutableMapOf<VortxResourceRequest.Resource, Int>()
-    // UNDISPATCHED: each leg takes its slot, or its FIFO place in its queue, on this thread before the next
-    // leg is considered, so admission follows registry order on any dispatcher instead of a race between
-    // threads (a fast later provider used to be queried ahead of the user's earlier ones). A leg starts on
-    // the caller only until its load suspends, which a native load always does.
     // A detail-only request keeps the same two active slots, but defers its next queued start
     // until the consumer has decided whether the last receipt is already usable.
     if (remainingPeerMs != null) require(legs.all { it.request.resource == VortxResourceRequest.Resource.META })
-    fun start(index: Int) = launch(start = CoroutineStart.UNDISPATCHED) {
-        val leg = legs[index]
+    suspend fun read(leg: NativeProviderLeg): Result<VortxResourceSnapshot> {
         val permits = if (leg.request.resource == VortxResourceRequest.Resource.STREAM) streams else metadata
-        val result = try { Result.success(leg.read(permits, load)) }
+        return try { Result.success(leg.read(permits, load)) }
         catch (error: CancellationException) {
             // Parent/collector retirement cancels this child too, but must not replace a Flow.first
             // abort with a new parent cancellation. An independently cancelled peer settles as failure.
@@ -162,15 +213,22 @@ internal suspend fun collectNativeProviderBatch(
         }
         catch (error: Exception) { Result.failure(error) }
         catch (error: LinkageError) { Result.failure(error) }
-        settled.send(index to result)
     }
     // Next can admit one exact stream first. Keep every receipt at its original registry
     // index and leave metadata, other streams, and the shared session limits untouched.
     val advance = advanceStream?.let { addon ->
         legs.indices.singleOrNull { i ->
             val leg = legs[i]
-            leg.addon === addon && leg.request.resource == VortxResourceRequest.Resource.STREAM && leg.request.type == "series"
+            leg.addon === addon && leg.request.resource == VortxResourceRequest.Resource.STREAM && (leg.request.type == "series" || leg.watchedEpisode && leg.request.type == "movie")
         }
+    }
+    val watched = advance?.takeIf { legs[it].watchedEpisode }
+    var waitingForWatched = watched != null
+    // Take a slot or a FIFO place before starting the next leg, even on a concurrent dispatcher.
+    fun start(index: Int) = launch(start = CoroutineStart.UNDISPATCHED) {
+        val leg = legs[index]
+        val result = if (index == watched) readWatchedEpisode { read(leg) } else read(leg)
+        settled.send(index to result)
     }
     val firstStream = if (advance == null) -1 else legs.indexOfFirst { it.request.resource == VortxResourceRequest.Resource.STREAM }
     val initial = if (remainingPeerMs == null) legs.size else minOf(2, legs.size)
@@ -195,7 +253,11 @@ internal suspend fun collectNativeProviderBatch(
             val limit = completed + if (mixed && completed > 0) MAX_ACTIVE_STREAMS else 1
             while (true) {
                 val (index, result) = reply
-                result.getOrNull()?.let { page -> pages[index] = budget.admit(page) }
+                if (index == watched) waitingForWatched = false
+                result.getOrNull()?.let { page ->
+                legs[index].accept(page)
+                pages[index] = budget.admit(page)
+            }
                 val resource = legs[index].request.resource
                 val count = (settledByResource[resource] ?: 0) + 1
                 settledByResource[resource] = count
@@ -203,7 +265,7 @@ internal suspend fun collectNativeProviderBatch(
                 if (completed >= limit || resource == VortxResourceRequest.Resource.STREAM && count == 1) break
                 reply = settled.tryReceive().getOrNull() ?: break
             }
-            onUpdate(NativeProviderUpdate(pages.filterNotNull(), completed, legs.size, settledByResource.toMap()))
+            onUpdate(NativeProviderUpdate(pages.filterNotNull(), completed, legs.size, settledByResource.toMap(), waitingForWatched))
         }
     } finally { jobs.forEach { it.cancel() }; settled.close() }
 }

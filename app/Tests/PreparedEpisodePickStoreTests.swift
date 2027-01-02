@@ -325,6 +325,27 @@ struct PreparedEpisodePickStoreTests {
             PreparedEpisodePickStore.pick(for: "tt0001", profileID: nil, defaults: defaults) == nil,
             "no active profile reads nothing"
         )
+        var signed = pick(url: "https://cdn.example.invalid/e11.mkv?token=private-ticket")
+        signed.headers = ["Authorization": "Bearer private-ticket"]
+        signed.poster = "https://art.example.invalid/?token=private-ticket"
+        signed.installation = Data(repeating: 7, count: 32).base64EncodedString()
+        PreparedEpisodePickStore.record(signed, profileID: profileA, defaults: defaults)
+        let key = PreparedEpisodePickStore.key(profileA)
+        func persistedText() -> String { String(decoding: defaults.data(forKey: key) ?? Data(), as: UTF8.self) }
+        expect(PreparedEpisodePickStore.pick(for: "tt0001", profileID: profileA, defaults: defaults) == signed,
+               "a live pick still carries its exact request for current-row verification")
+        expect(!persistedText().contains("private-ticket") && !persistedText().contains("Authorization"),
+               "a prepared request never writes the URL, artwork credentials or headers")
+        PreparedEpisodePickStore.invalidateCache { $0 == key }
+        let cold = PreparedEpisodePickStore.pick(for: "tt0001", profileID: profileA, defaults: defaults)
+        expect(cold?.videoID == signed.videoID && cold?.installation == signed.installation &&
+               cold?.url.isEmpty == true && cold?.headers == nil && cold?.matchesAddress(signed.url) == true &&
+               cold?.matchesAddress("https://cdn.example.invalid/another.mkv") == false,
+               "a cold pick can recognise a fresh reply without retaining a request")
+        expect(decide(cold) == .fallback("refresh"), "a cold pick requires renewed provider authority")
+        defaults.set(try! JSONEncoder().encode(["tt0001": signed]), forKey: key)
+        expect(PreparedEpisodePickStore.pick(for: "tt0001", profileID: profileA, defaults: defaults)?.url == ""
+               && !persistedText().contains("private-ticket"), "legacy picks are scrubbed before use")
         let replacement = pick(origin: "tt0001:2:11", next: "tt0001:2:12")
         PreparedEpisodePickStore.record(replacement, profileID: profileA, defaults: defaults)
         expect(

@@ -116,7 +116,7 @@ internal object HomeCatalogueSource {
      * A malformed option list never means an unrestricted search or a retryable catalog. */
     fun searchDefinition(manifest: JSONObject, catalog: JSONObject, required: Set<String>? = required(catalog)): SearchDefinition? {
         val type = catalog.string("type") ?: return null
-        if (type != type.trim() || catalog.string("id") == null || !manifest.allowsCatalog(type) ||
+        if (type != type.trim() || catalog.string("id") == null || !manifest.allowsCatalog(type, search = true) ||
             required == null || required.any { it != "search" }) return null
         val modern = catalog.optJSONArray("extra")
         val names = mutableSetOf<String>()
@@ -150,10 +150,13 @@ internal object HomeCatalogueSource {
 
     fun catalogAllowed(manifest: JSONObject, type: String) = manifest.allowsCatalog(type)
 
-    private fun JSONObject.allowsCatalog(type: String): Boolean {
+    private fun JSONObject.allowsCatalog(type: String, search: Boolean = false): Boolean {
         if (!allowsType(type)) return false
         if (!has("resources")) return true
         val resources = optJSONArray("resources") ?: return false
+        // Native snapshots can represent an omitted global list with []. Search still
+        // requires an explicit per-catalog search extra and obeys every nonempty restriction.
+        if (search && resources.length() == 0) return true
         return (0 until resources.length()).any { index ->
             when (val resource = resources.opt(index)) {
                 "catalog" -> true

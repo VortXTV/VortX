@@ -85,6 +85,7 @@ internal fun TvAmbientHero(
     previewFocus: TvPreviewFocus,
     modifier: Modifier = Modifier,
     trailerVisible: Boolean = true,
+    fadesPage: Boolean = false,
 ) {
     val colors = VortXTheme.colors
     val reducedMotion = rememberReducedMotion()
@@ -98,7 +99,7 @@ internal fun TvAmbientHero(
     val heroSpec: FiniteAnimationSpec<Float> =
         if (stillBackdrop) snap() else tween(VortXMotion.HERO_MS, easing = VortXMotion.easing)
 
-    val chrome = remember(previewFocus, item?.type, item?.id) { HeroTrailerChrome() }
+    val chrome = remember(previewFocus, item?.type, item?.id, fadesPage) { HeroTrailerChrome(fadesPage) }
     Box(modifier = modifier.background(colors.canvas).clipToBounds()) {
         // 1) Backdrop layer: the still art (with Ken Burns) plus the base legibility scrims, crossfaded.
         if (backdrop != VisualEffects.Backdrop.OFF) {
@@ -122,6 +123,16 @@ internal fun TvAmbientHero(
                 .padding(TvDimens.edge).previewFocus(previewFocus, item))
         }
     }
+}
+
+/** The detail backdrop shares Home's owner, dwell, audio, motion and data-use policy. */
+@Composable
+internal fun DetailTrailerLayer(item: MetaItem?, phone: Boolean, visible: () -> Boolean) {
+    if (item == null || !visible()) return
+    val effects = currentVisualEffects()
+    if (!effects.ambientMotion || effects.backdrop != VisualEffects.Backdrop.ANIMATED) return
+    val chrome = remember(item.type, item.id) { HeroTrailerChrome(fadesPage = false) }
+    HeroTrailerLayer(item, rememberReducedMotion(), chrome, phone, Modifier.fillMaxSize(), focused = visible)
 }
 
 /** Dispose the entire resolver and player while the hero is covered or its owner is changing. */
@@ -154,11 +165,11 @@ internal fun HeroTrailerLayer(
     val viewerSound = rememberSoundSettings(remember(trackStore, profile) { CaptionViewer.current(app) })
     val autoplay = settings.options
     if (!(if (phone) autoplay.phoneEnabled else settings.tvEnabled)) return
-    val network = (app as? VortXApplication)?.networkUse?.state
-    if (network?.collectAsStateWithLifecycle()?.value?.saving == true) return
+    val network = (app as? VortXApplication)?.networkUse?.state ?: return
+    if (!network.collectAsStateWithLifecycle().value.allowsAutomaticTrailers) return
     // A new owner, focus or filter gets fresh state immediately, including if a cancelled lookup returns late.
     val admitted: () -> Boolean = {
-        network?.value?.saving != true && focused() && window.isWindowFocused && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        network.value.allowsAutomaticTrailers && focused() && window.isWindowFocused && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
             PlaybackOwnerEpoch.isCurrent(epoch) && trackStore.canEditPriorities &&
             profiles.active == profile && !profiles.needsPicker &&
             RemoteConfig.isFeatureOn("trailers", RemoteConfigDefaults.FEATURE_TRAILERS)
@@ -166,7 +177,7 @@ internal fun HeroTrailerLayer(
     if (!admitted()) return
     key(trackStore, chrome, item.type, item.id, item.trailerYouTubeId, autoplay.order,
         autoplay.teasersOnly, autoplay.delay, settings.language) {
-        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, phone, admitted)
+        val trailer = rememberHeroTrailerPlayable(item, autoplay, settings.language, chrome, admitted)
         if (trailer != null) {
             TvHeroAmbientTrailer(
                 playable = trailer,

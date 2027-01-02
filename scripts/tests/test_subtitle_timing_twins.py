@@ -241,10 +241,10 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
             self.assertTrue_in("playbackMutationTarget.stillOwnsCurrentContext(core: core)", finish)
             self.assertTrue_in("!leftPlayback" if text == self.tv else "!castOwnsPlayback", finish)
             self.assertTrue_in("subtitleTiming.finishComparison(id, apply: allowed)", finish)
-        self.assertTrue_in("openEarTool(form: .remote)", self.tv, "Apple TV opens the remote form")
-        self.assertFalse_in("openEarTool(form: .touch)", self.tv)
-        self.assertTrue_in("openEarTool(form: .touch)", self.ios, "iPhone, iPad and Mac open the touch form")
-        self.assertFalse_in("openEarTool(form: .remote)", self.ios)
+        self.assertTrue_in("openEarTool(form: .remote, paused: isPaused)", self.tv)
+        self.assertFalse_in("openEarTool(form: .touch", self.tv)
+        self.assertTrue_in("openEarTool(form: .touch, paused: isPaused)", self.ios)
+        self.assertFalse_in("openEarTool(form: .remote", self.ios)
 
     def test_the_line_picker_is_a_lazy_list_inside_the_timing_page(self):
         views = read(VIEWS)
@@ -335,13 +335,67 @@ class SubtitleTimingTwinsTest(unittest.TestCase):
         self.assertGreaterEqual(start, 0, "the bar has an Apple TV form")
         self.assertGreater(end, start)
         tv = bar[start:end]
-        self.assertEqual(tv.count("T_EAR_MARK"), 1, "one Mark control on Apple TV")
+        self.assertEqual(tv.count("tool.markLabel.text"), 1, "one Mark control follows both presses")
+        self.assertTrue_in("tool.prompt.text", bar)
+        self.assertTrue_in("T_EAR_PLAY", tv)
+        self.assertTrue_in("T_EAR_SOUND", tv)
+        self.assertTrue_in("T_EAR_SUBTITLE", tv)
         for focusable in ["Button(", ".focusable(", ".focused(", "FocusState"]:
             self.assertFalse_in(focusable, tv, f"Apple TV bar uses {focusable}")
         self.assertFalse_in("T_EAR_HEAR", tv, "no touch buttons on Apple TV")
         handler = declaration(self.tv, "private func handlePress(_ type: UIPress.PressType) {")
         self.assertTrue_in("subtitleTiming.earTool", handler, "the remote's presses reach the ear bar")
         self.assertTrue_in("subtitleTiming.linePicker", self.tv)
+
+    def test_ear_bar_separates_play_from_marking_and_back(self):
+        handler = declaration(self.tv, "private func handleEarBarPress(")
+        self.assertTrue_in("viewerPlay(shareWithParty: true)", handler)
+        self.assertTrue_in("subtitleTiming.closeTool(.ear)", handler)
+        self.assertTrue_in("returnFromDialog(.ear)", handler)
+        self.assertTrue_in("subtitleTiming.earAnswer(ear.focusedAnswer)", handler)
+        self.assertTrue_in("subtitleTiming.earPress(.mark, positionMs: subtitleTimingPositionMs)", handler)
+        items = declaration(self.tv, "private var remoteAccessibilityItems:")
+        self.assertTrue_in("ear.remoteControls", items)
+        self.assertTrue_in("ear.prompt.text", items)
+        activate = declaration(self.tv, "private func remoteAccessibilityActivate(")
+        self.assertTrue_in("handleEarBarPress(.select)", activate)
+        bar = declaration(read(VIEWS), EAR_BAR)
+        self.assertTrue_in("ViewThatFits(in: .horizontal)", bar)
+        self.assertTrue_in(".disabled(marked)", bar)
+        self.assertTrue_in(".keyboardShortcut(.defaultAction)", bar)
+        self.assertTrue_in("onPlay()", bar)
+        self.assertTrue_in("onClose: backFromEarTool", self.ios)
+        play = declaration(self.ios, "private func playForEarTool(")
+        self.assertTrue_in("isPaused", play)
+        self.assertTrue_in("viewerPlay()", play)
+        self.assertFalse_in("viewerToggle", play)
+
+    def test_ear_marks_use_the_player_and_own_the_skip_window(self):
+        for player, marker in [(self.tv, "private func handleEarBarPress("), (self.ios, "private func markForEarTool(")]:
+            mark = declaration(player, marker)
+            self.assertRegex(mark, r"subtitleTiming\.earPress\(\S+, positionMs: subtitleTimingPositionMs\)")
+            skip = declaration(player, "private func updateCurrentSkip(at time: Double)")
+            countdown = skip.split("let promptAvailable =", 1)[1].split("let decision =", 1)[0]
+            self.assertTrue_in("subtitleTiming.earTool == nil", countdown)
+        self.assertTrue_in("subtitleTiming.earTool == nil", declaration(self.tv, "private var skipPillSegment:"))
+        manual = self.ios.split("if hasStartedPlaying, let seg = currentSkip,", 1)[1].split("skipPill(seg)", 1)[0]
+        self.assertTrue_in("subtitleTiming.earTool == nil", manual)
+
+    def test_ear_bar_leaves_paused_playback_reachable_and_yields_to_panels(self):
+        handler = declaration(self.tv, "private func handleEarBarPress(")
+        self.assertTrue_in("case .playPause: toggle()", handler)
+        answer = handler.split("subtitleTiming.earAnswer(ear.focusedAnswer)", 1)[1].split("} else", 1)[0]
+        self.assertTrue_in("isPaused", answer)
+        self.assertTrue_in("showControls()", answer)
+        for player in [self.ios, self.tv]:
+            failure = declaration(player, "private func presentTerminalLoadFailure()")
+            self.assertTrue_in("subtitleTiming.closeTool(.ear)", failure.split("publish:", 1)[1])
+            opening = declaration(player, "private func openPanel(")
+            self.assertTrue_in("subtitleTiming.closeTool(.ear)", opening)
+            # The player browser presents an episode panel directly instead of calling openPanel.
+            self.assertTrue_in("if listsSources, subtitleTiming.earTool != nil { subtitleTiming.closeTool(.ear) }", player)
+        end = declaration(self.tv, "private func presentUnavailableEpisodeInventory()")
+        self.assertTrue_in("openPanel(.episodes)", end)
 
     def test_own_files_are_added_on_ios_and_mac(self):
         rows = between(self.ios, IOS_LIST)

@@ -346,11 +346,12 @@ class SubtitleOffsetMemoryTest {
             "SubtitleStyle.backgrounds.forEach",
         )
         val replacement = switching.substringAfter("val replacement = resolution.playable", "")
-            .substringBefore("PlayerSourceSwitchCompletion(")
+            .substringBefore("val floor = state.episodeResume")
             .trimIndent()
         return screenRequirements.all(screen::contains) &&
             chromeRequirements.all(chrome::contains) &&
             switching.substringBefore("val replacement = resolution.playable").trimEnd().endsWith(selectionAssignment) &&
+            switching.contains("val mounted = when {") && switching.contains("playable = mounted,") &&
             replacement == """
                 .atSourceSwitchPosition(latestPositionMs, state.playable)
                 .copy(

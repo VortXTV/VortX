@@ -1,6 +1,7 @@
 package com.vortx.android.engine
 
 import com.vortx.android.iptv.liveEvidence
+import com.vortx.android.iptv.liveTitleEvidence
 import com.vortx.android.iptv.liveAliases
 import com.vortx.android.iptv.guideDigest
 import com.vortx.android.home.GroupPreview
@@ -115,7 +116,10 @@ internal object EngineState {
                     pageLoading = true
                 }
                 val content = page.readyArray("content") ?: continue
-                val displayDenied = page.optJSONObject("content")?.optBoolean("displayDenied") == true
+                val envelope = page.optJSONObject("content")
+                val displayDenied = envelope?.optBoolean("displayDenied") == true
+                val searchPageDenied = displayDenied || envelope?.optBoolean("searchDenied") == true
+                if (search && searchPageDenied) continue
                 // Live entries are already bound to a playlist by the board. General cards
                 // travel separately through Search, Discover and other presentation caches.
                 val source = if (rowType?.let(LiveTypes::contains) == true) null
@@ -127,16 +131,18 @@ internal object EngineState {
                     // Ordinary stations have no movie limits. Retain a provider veto through
                     // projection and pagination so local transfers cannot expose a denied station.
                     val live = LiveTypes.contains(raw.optString("type"))
+                    val denied = !discover && (displayDenied || !LivePublicationAccess.catalogItem(raw, live))
+                    val searchDenied = (search || homeLimits != null) &&
+                        (searchPageDenied || denied || !SearchTitleFacts.visible(raw))
+                    if (search && searchDenied) continue
                     val evidence = when {
-                        !discover && (displayDenied || !LivePublicationAccess.catalogItem(raw, live)) -> GroupPreview(null, null, true)
+                        denied -> GroupPreview(null, null, true)
                         !discover && live -> null
                         else -> GroupPreview.from(raw).withinCatalogue(limits)
                     }
-                    val item = parseMetaPreview(raw, evidence, discover, source)
+                    val item = parseMetaPreview(raw, evidence, discover, source, searchDenied = searchDenied)
                     if (search) {
-                        if (SearchTitleFacts.visible(raw)) {
-                            items += item.copy(searchFacts = SearchTitleFacts.read(raw, source, titleMap[rowId]))
-                        }
+                        items += item.copy(searchFacts = SearchTitleFacts.read(raw, source, titleMap[rowId]))
                         continue
                     }
                     if (discover) {
@@ -193,8 +199,12 @@ internal object EngineState {
                     hasLoadingPages = true
                 }
                 val ready = page.readyArray("content") ?: continue
+                if (content?.optBoolean("displayDenied") == true || content?.optBoolean("searchDenied") == true) continue
                 for (metaIndex in 0 until ready.length()) {
-                    val item = ready.optJSONObject(metaIndex)?.let(::parseMetaPreview) ?: continue
+                    val raw = ready.optJSONObject(metaIndex) ?: continue
+                    if (!LivePublicationAccess.catalogItem(raw, LiveTypes.contains(raw.optString("type"))) ||
+                        !SearchTitleFacts.visible(raw)) continue
+                    val item = parseMetaPreview(raw)
                     if (seen.add(item.type to item.id)) items += item
                 }
             }
@@ -333,7 +343,7 @@ internal object EngineState {
             val duration = state?.optDouble("duration", 0.0) ?: 0.0
             val clockedRewind = activity != null && timeOffset == 0.0 && duration.isFinite() && duration > 0 && preferredEpisode != null
             val item = MetaItem(
-                liveEvidence = obj.liveEvidence(),
+                liveEvidence = obj.liveTitleEvidence(),
                 liveAliases = obj.liveAliases(),
                 id = obj.optString("_id").ifEmpty { obj.optString("id") },
                 type = type,
@@ -611,11 +621,11 @@ internal object EngineState {
             // A series can contain both open and restricted episodes. Check the chosen row separately.
             queueBlocked = when {
                 metaObj.opt("id") !is String || metaObj.opt("type") != type.id -> true
-                type == MediaType.SERIES -> !LivePublicationAccess.permits(metaObj, onDemand = true)
+                type == MediaType.SERIES -> !LivePublicationAccess.permitsTitle(metaObj)
                 else -> !LivePublicationAccess.metadata(metaObj)
             },
             liveAliases = metaObj.liveAliases(),
-            liveEvidence = metaObj.liveEvidence() || metaObj.optJSONArray("videos")?.let { videos ->
+            liveEvidence = metaObj.liveTitleEvidence() || metaObj.optJSONArray("videos")?.let { videos ->
                 (0 until videos.length()).any { videos.optJSONObject(it)?.liveEvidence() == true }
             } == true,
             id = metaObj.optString("id"),
@@ -641,7 +651,7 @@ internal object EngineState {
             libraryItem = parseLibraryItemInfo(root.optJSONObject("libraryItem")),
             watchedVideoIds = parseWatchedVideoIds(root),
             trailerYouTubeId = youtube,
-            directTrailer = if (youtube == null) com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys) else null,
+            directTrailer = com.vortx.android.trailer.DirectTrailer.from(metaObj, type, archiveKeys.keys, youtube),
             relations = parseRelations(metaObj),
             movieVideoId = VortxResourceProjection.movieVideoId(metaObj),
             information = com.vortx.android.model.DetailInformation.selected(metaObj),
@@ -983,11 +993,13 @@ internal object EngineState {
     /// preview -- category "imdb" carries the rating in its name, category "Genres" carries each genre).
     private fun parseMetaPreview(
         obj: JSONObject, groupPreview: GroupPreview? = null, discover: Boolean = false, source: String? = null,
+        searchDenied: Boolean = false,
     ): MetaItem = MetaItem(
         groupPreview = groupPreview,
+        searchDenied = searchDenied,
         liveSource = source,
         liveAliases = obj.liveAliases(),
-        liveEvidence = obj.liveEvidence(),
+        liveEvidence = obj.liveTitleEvidence(),
         liveScheduleDisabled = LiveTypes.contains(obj.optString("type")) && LiveGuidePolicy.scheduleDisabled(obj),
         providerNumbers = listOf(obj.opt("channelNumber"), obj.opt("tvg-chno")).mapNotNull { field ->
             when (field) {
@@ -1023,7 +1035,7 @@ internal object EngineState {
     private fun parseLibraryItem(obj: JSONObject): MetaItem {
         val state = obj.optJSONObject("state")
         return MetaItem(
-            liveEvidence = obj.liveEvidence(),
+            liveEvidence = obj.liveTitleEvidence(),
             liveAliases = obj.liveAliases(),
             id = obj.optString("_id").ifEmpty { obj.optString("id") },
             type = MediaType.fromId(obj.optString("type", "movie")),
@@ -1318,6 +1330,23 @@ internal object EngineState {
             description = "Unavailable · $reason", archive = StreamSource.Archive(ordinal, member, lengths.orEmpty()))
     }
 
+    // Some add-ons append a raw release name to the media path. Quote only those characters
+    // that stop URI parsing. Preserve the original escapes, signature and add-on handle.
+    private fun playbackAddress(raw: String): String {
+        if (' ' !in raw && '[' !in raw && ']' !in raw) return raw
+        val start = when {
+            raw.startsWith("https://", ignoreCase = true) -> 8
+            raw.startsWith("http://", ignoreCase = true) -> 7
+            else -> return raw
+        }
+        val end = raw.indexOfAny(charArrayOf('?', '#'), start).takeIf { it >= 0 } ?: raw.length
+        val path = raw.indexOf('/', start)
+        if (path !in start until end) return raw
+        val quoted = raw.substring(path, end).replace(" ", "%20").replace("[", "%5B").replace("]", "%5D")
+        val result = raw.substring(0, path) + quoted + raw.substring(end)
+        return result.takeIf { runCatching { !java.net.URI(it).host.isNullOrBlank() }.getOrDefault(false) } ?: raw
+    }
+
     private fun parseStream(obj: JSONObject, addon: String, transport: String?, ordinal: Int): StreamSource {
         // Even null or malformed declarations veto all competing routes before transport decoding.
         archiveKeys.keys.firstOrNull(obj::has)?.let { return archiveSource(obj, addon, ordinal, it) }
@@ -1355,7 +1384,7 @@ internal object EngineState {
             description = description,
             quality = null,
             isTorrent = isTorrent,
-            url = url,
+            url = url?.let(::playbackAddress),
             ytId = ytId,
             infoHash = infoHash,
             fileIdx = fileIdx,

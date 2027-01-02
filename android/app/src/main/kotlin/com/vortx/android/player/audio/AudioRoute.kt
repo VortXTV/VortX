@@ -100,7 +100,10 @@ data class AudioRoute(
         }
 
         /** Android's media routing hint. Connected-device fallback and guessed channel counts stay out of the UI. */
-        internal fun reportedMediaDevice(context: Context): Pair<Int, AudioRouteKind>? {
+        internal fun reportedMediaDevice(context: Context): Pair<Int, AudioRouteKind>? =
+            reportedMediaSink(context)?.let { reportedSink(it.id, it.type, it.isSink) }
+
+        internal fun reportedMediaSink(context: Context): AudioDeviceInfo? {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
             return runCatching {
                 val manager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -108,7 +111,7 @@ data class AudioRoute(
                 val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build()
                 val device = manager.getAudioDevicesForAttributes(attributes).singleOrNull() ?: return null
-                reportedSink(device.id, device.type, device.isSink)
+                device.takeIf { reportedSink(it.id, it.type, it.isSink) != null }
             }.getOrNull()
         }
 

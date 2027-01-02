@@ -55,8 +55,11 @@ try {
   const scalar = await peer('sender', 'auto', { globalScenario: 'scalar' });
   check(scalar.accepted && !scalar.pendingPush && scalar.globalDirtyStamps['stremiox.autoSkip'] === 11,
     'wrong scalar type retains its stamp while actual accepted upload releases the receive-blocking queue');
-  const sent = await peer('sender', 'auto', { globalScenario: 'malformed' });
-  check(sent.accepted && !sent.pendingPush && sent.stamped === 1,
+  const sent = await peer('sender', 'foreground-auto', { globalScenario: 'malformed' });
+  // Historical managers lack the native edit signal. An active worker now
+  // drains that generation too, without resending any rejected preference.
+  const expectedWrites = sent.completedMerges === undefined ? 1 : 2;
+  check(sent.accepted && !sent.pendingPush && sent.stamped === expectedWrites && sent.putVersions.length === expectedWrites,
     'malformed Data, non-JSON Date, nonfinite number and wrong scalar type cannot starve actual queued native upload');
   check(malformed.every(key => sent.nativeUnsupportedSettings.includes(key) && sent.globalDirtyStamps[key] > 0
     && sent.host.globals.fields[key] === undefined), 'all malformed known globals retain dirty stamps and are omitted without null substitution');
@@ -90,7 +93,7 @@ try {
   check(newer.accepted && newer.globalDirtyStamps['vortx.player.badSourceAutoRetry'] === 21
     && newer.host.globals.fields['vortx.player.badSourceAutoRetry'].value === true,
     'a valid value edited with a newer stamp during PUT survives the preceding value acknowledgement');
-  const corrected = await peer('sender', 'auto', { globalScenario: 'correct' });
+  const corrected = await peer('sender', 'foreground-auto', { globalScenario: 'correct' });
   check(corrected.accepted && !corrected.pendingPush && Object.keys(corrected.globalDirtyStamps).join() === 'fixture.unsupported'
     && corrected.host.globals.fields['vortx.player.badSourceAutoRetry'].value === false
     && corrected.host.globals.fields['stremiox.directLinksOnly'].value === false

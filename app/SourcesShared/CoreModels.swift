@@ -46,6 +46,7 @@ struct CoreCWItem: Decodable, Identifiable, Sendable {
     /// Retain only positive evidence, never a provider's whole hint object.
     struct LiveFlag: Decodable, Equatable, Sendable {
         let marked: Bool
+        private var onlySchedule = false
         var defaultVideoId, featuredVideoId: String?
         private enum Video: String, CodingKey { case defaultVideoId, featuredVideoId }
         private enum Key: String, CodingKey, CaseIterable {
@@ -56,17 +57,26 @@ struct CoreCWItem: Decodable, Identifiable, Sendable {
                 let video = try? decoder.container(keyedBy: Video.self)
                 defaultVideoId = try? video?.decode(String.self, forKey: .defaultVideoId)
                 featuredVideoId = try? video?.decode(String.self, forKey: .featuredVideoId)
-                marked = Key.allCases.contains { (try? hints.decode(Bool.self, forKey: $0)) == true }
+                let raised = Key.allCases.filter { (try? hints.decode(Bool.self, forKey: $0)) == true }
+                marked = !raised.isEmpty
+                onlySchedule = raised == [.hasScheduledVideos] && defaultVideoId == nil && featuredVideoId == nil
             } else {
                 marked = (try? decoder.singleValueContainer().decode(Bool.self)) == true
             }
+        }
+
+        /// Film catalogues raise the schedule hint on every series, finished ones too.
+        /// Alone on an IMDb series it is an episode calendar, never a channel.
+        func marksLive(type: String, id: String) -> Bool {
+            marked && !(onlySchedule && type == "series" && id.hasPrefix("tt") && (8...12).contains(id.utf8.count)
+                && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) })
         }
     }
 
     var live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints: CoreCWItem.LiveFlag?
     var indicatesLive: Bool {
-        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints]
-            .contains { $0?.marked == true }
+        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos]
+            .contains { $0?.marked == true } || behaviorHints?.marksLive(type: type, id: id) == true
     }
 
     enum CodingKeys: String, CodingKey {
@@ -169,43 +179,6 @@ struct CoreLibState: Decodable, Sendable {
 
 // MARK: Continue-Watching exact-source resume
 
-extension LastStreamStore {
-    /// The actual presented row supplies provenance. A public-looking server or plugin address
-    /// is never replay authority. Keep its episode and release visible for a fresh selection.
-    static func recordPresented(libraryId: String, entry: Entry, profileID: UUID?, source: CoreStream?) {
-        var played = entry
-        // A present but ineligible row must veto any earlier approval for the same URL.
-        played.approvedPublicFile = source == nil ? nil : false
-        if let source, source.vortxProvider != nil || source.mediaServerPlaybackURL != nil ||
-            source.mediaServerSelectionID != nil || source.mediaServerLinkedFile == true ||
-            source.communityPlaybackGrant != nil {
-            played.url = ""
-            played.headers = nil
-            played.linkSavedAt = nil
-            played.debridService = nil
-            played.debridOrigin = nil
-            played.debridFileId = nil
-            played.debridTorrentId = nil
-            played.infoHash = nil
-        } else if let source, let file = WatchPartyCatalog.directMedia(source, episode: entry.episode != nil),
-                  file.absoluteString == entry.url {
-            played.approvedPublicFile = true
-        }
-        // Even a short pause can cross a sign-out, key replacement or add-on removal.
-        // Keep identifiers only, never capture the source row, route or credential snapshot.
-        let owner = CredentialScopeRegistry.shared.capture()
-        let revision = DebridKeys.shared.revision
-        let installation = source?.installedServiceID
-        record(libraryId: libraryId, entry: played, profileID: profileID) {
-            guard CredentialScopeRegistry.shared.isCurrent(owner), DebridKeys.shared.revision == revision else {
-                return false
-            }
-            if let installation { return InstalledDebridAccess.shared.selection(installation) != nil }
-            return true
-        }
-    }
-}
-
 extension LastStreamStore.Entry {
     @MainActor var installedServiceID: UUID? {
         guard let service = debridService.flatMap(DebridService.init(rawValue:)) else { return nil }
@@ -283,7 +256,8 @@ enum CWResume {
         // dead-ends (strictly safer than today's fallback, which already plays a possibly-STALE stored link).
         if let stored, let savedAt = entry.linkSavedAt {
             let age = Date().timeIntervalSince(savedAt)
-            if age >= 0, age < Self.freshLinkWindow {
+            if age >= 0, age < Self.freshLinkWindow,
+               EpisodePlaybackIdentity.DeliveryQuery.permitsPlaybackURL(stored, now: Date()) {
                 return (stored, true, entry.debridTorrentId, entry.debridFileId)
             }
         }
@@ -333,6 +307,25 @@ struct CoreBoardState: Decodable {
 /// the optional property above, resolves both a null value and a missing key to `nil` before calling it.
 struct CoreSearchSelected: Decodable {
     init(from _: Decoder) throws {}
+}
+
+/// A bad row in one provider's title list must not turn a whole page into an error.
+/// This tolerance belongs to search results only. Other models keep their strict decoding.
+struct CoreSearchCard: Decodable {
+    let card: CoreMeta?
+    init(from decoder: Decoder) throws {
+        let value = try? CoreMeta(from: decoder)
+        card = value.flatMap { $0.hiddenFromTitleResults || $0.name.allSatisfy(\.isWhitespace) ? nil : $0 }
+    }
+}
+
+struct CoreSearchBoard: Decodable {
+    struct Page: Decodable {
+        let request: CoreResourceRequest
+        let content: CoreLoadable<[CoreSearchCard]>?
+    }
+    let selected: CoreSearchSelected?
+    let catalogs: [[Page]]
 }
 
 struct CoreCatalogPage: Decodable {
@@ -431,6 +424,8 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     var previewMaturityRating, previewMaturity, previewParentalRating: PreviewFact<String>?
     var previewRestricted, previewIsRestricted, previewBlocked, previewIsReleased: PreviewFact<Bool>?
     var ageRestricted, isAgeRestricted, age_restricted, is_age_restricted: PreviewFact<Bool>?
+    var hiddenFromTitleResults: Bool { liveAllowance.hiddenFromSearch || excludesTitleSearch }
+
     var excludesTitleSearch: Bool {
         if behaviorHints?.excludesTitleSearch == true { return true }
         let flags = [ageRestricted, isAgeRestricted, age_restricted, is_age_restricted, previewSnakeIsScheduled]
@@ -758,8 +753,14 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     }
     var hasScheduledVideos: ScheduleFlag?
     var snakeLiveFlag: PreviewFact<Bool>?
+    /// Film catalogues raise the schedule hint on every series, finished ones too. Alone on an
+    /// IMDb series it is an episode calendar. The title page still checks each listed episode.
+    private var isEpisodeCalendar: Bool {
+        type == "series" && behaviorHints?.defaultVideoId == nil && behaviorHints?.featuredVideoId == nil &&
+            id.hasPrefix("tt") && (8...12).contains(id.utf8.count) && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) }
+    }
     var indicatesLive: Bool {
-        hasScheduledVideos?.value == true || behaviorHints?.hasScheduledVideos == true ||
+        hasScheduledVideos?.value == true || (behaviorHints?.hasScheduledVideos == true && !isEpisodeCalendar) ||
             behaviorHints?.indicatesLive == true || previewLive?.value == true ||
             previewIsLive?.value == true || snakeLiveFlag?.value == true || previewScheduled?.value == true ||
             previewIsScheduled?.value == true || previewSnakeIsScheduled?.value == true || previewSnakeSchedule?.value == true
@@ -1098,8 +1099,8 @@ struct CoreSearchSuggestion: Decodable, Identifiable {
     let releaseInfo: String?
     var live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints: CoreCWItem.LiveFlag?
     var indicatesLive: Bool {
-        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints]
-            .contains { $0?.marked == true }
+        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos]
+            .contains { $0?.marked == true } || behaviorHints?.marksLive(type: type, id: id) == true
     }
 }
 
@@ -1445,31 +1446,34 @@ struct CoreMetaDetails: Decodable, Sendable {
     var meta: CoreMetaItem? { preferredMetadata?.meta }
 
     private var preferredMetadata: (entry: CoreMetaEntry, meta: CoreMetaItem)? {
-        var ready: [(entry: CoreMetaEntry, meta: CoreMetaItem)] = []
         let disabled = ProfileStore.activeDisabledAddons()
-        for entry in metaItems where !disabled.contains(ProfileAddonPreferencesPolicy.identity(entry.request.base)) {
-            let display = entry.content?.ready
-                ?? (entry.content?.isLoading == true ? entry.retainedWhileLoading?.ready : nil)
-            if let m = display { ready.append((entry, m)) }
-        }
-        guard let first = ready.first else { return nil }
         let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
-        guard !order.isEmpty else { return first }   // no user order -> engine order, unchanged
-        var rank: [String: Int] = [:]
-        for (i, url) in order.enumerated() where rank[ProfileAddonPreferencesPolicy.identity(url)] == nil {
-            rank[ProfileAddonPreferencesPolicy.identity(url)] = i
-        }
-        // Earliest applied-order add-on wins; add-ons not in the order sort AFTER the ordered ones and keep
-        // engine order among themselves (a stable min: equal ranks fall back to the first ready seen).
-        let best = ready.min { a, b in
-            switch (rank[ProfileAddonPreferencesPolicy.identity(a.entry.request.base)], rank[ProfileAddonPreferencesPolicy.identity(b.entry.request.base)]) {
-            case let (x?, y?): return x < y
-            case (_?, nil):    return true
-            case (nil, _?):    return false
-            case (nil, nil):   return false
+        var ranks: [String: Int] = [:]
+        var best: (entry: CoreMetaEntry, meta: CoreMetaItem)?
+        var bestRank = Int.max
+        for entry in metaItems {
+            guard let display = entry.content?.ready
+                ?? (entry.content?.isLoading == true ? entry.retainedWhileLoading?.ready : nil) else { continue }
+            if order.isEmpty && disabled.isEmpty { return (entry, display) }
+            let identity = ProfileAddonPreferencesPolicy.identity(entry.request.base)
+            guard !disabled.contains(identity) else { continue }
+            if order.isEmpty { return (entry, display) }
+            // Build once, only if any enabled metadata is ready. First appearance wins
+            // both in the profile's ordering and among ties in the engine response.
+            if ranks.isEmpty {
+                for (index, base) in order.enumerated() {
+                    let key = ProfileAddonPreferencesPolicy.identity(base)
+                    if ranks[key] == nil { ranks[key] = index }
+                }
+            }
+            let rank = ranks[identity] ?? Int.max
+            if rank == 0 { return (entry, display) }
+            if best == nil || rank < bestRank {
+                best = (entry, display)
+                bestRank = rank
             }
         }
-        return best ?? first
+        return best
     }
 
     var selectedEpisodeProvider: String? { preferredMetadata?.entry.request.base }
@@ -1508,6 +1512,175 @@ struct CoreMetaDetails: Decodable, Sendable {
               videos.contains(where: { $0.id == streamID })
                 || allStreamGroups.contains(where: { $0.request.path.id == streamID }) else { return nil }
         return candidate
+    }
+
+    /// Only a resume of an already identified episode can ignore a secondary
+    /// provider's title alias. Wait for settlement, use the exact preferred row,
+    /// and never take embedded streams from a conflicting response. Up Next and
+    /// completion decisions still require the stricter all-provider proof below.
+    func appleCWResumeMeta(for requestedID: String) -> CoreMetaItem? {
+        guard let item = advisoryMetadata, item.type == "series", item.permitsRelease,
+              item.id.utf8.elementsEqual(requestedID.utf8) else { return nil }
+        for entry in metaItems {
+            let path = entry.request.path
+            guard path.resource == "meta", path.type == "series",
+                  path.id.utf8.elementsEqual(requestedID.utf8) else { return nil }
+            switch entry.content {
+            case .ready(let other)?:
+                if other.type != "series" || !other.id.utf8.elementsEqual(requestedID.utf8) {
+                    guard metaStreams?.contains(where: { $0.request.base == entry.request.base }) != true
+                    else { return nil }
+                }
+            case .err?: continue
+            case .loading?, .none: return nil
+            }
+        }
+        return item
+    }
+
+    /// A movie needs one exact answer, not every installed add-on's. The preferred ready row names the
+    /// title, and a row for another title cannot bring its embedded streams along.
+    func appleCWMovieMeta(for requestedID: String) -> CoreMetaItem? {
+        guard let item = advisoryMetadata, item.type == "movie", item.permitsRelease,
+              item.id.utf8.elementsEqual(requestedID.utf8) else { return nil }
+        let conflicts = metaItems.contains { entry in
+            guard let other = entry.content?.ready, !other.id.utf8.elementsEqual(requestedID.utf8) else { return false }
+            return metaStreams?.contains(where: { $0.request.base == entry.request.base }) == true
+        }
+        return conflicts ? nil : item
+    }
+
+    /// Whether a later answer still describes the title a press started with. Add-ons word a movie
+    /// differently, so only its identity counts there.
+    static func isSameCWTitle(_ later: CoreMetaItem?, as started: CoreMetaItem) -> Bool {
+        guard let later, later.id.utf8.elementsEqual(started.id.utf8), later.type == started.type else { return false }
+        if started.type == "movie" {
+            return (later.behaviorHints?.defaultVideoId ?? later.id) == (started.behaviorHints?.defaultVideoId ?? started.id)
+        }
+        return later.name == started.name && later.behaviorHints?.defaultVideoId == started.behaviorHints?.defaultVideoId
+    }
+
+    /// End the wait on a conclusive miss only for the exact request. An empty bridge
+    /// slot, an older episode or a provider still loading cannot resolve this press.
+    func appleCWLookupSettled(type: String, id: String, videoID: String?) -> Bool {
+        guard let selected, selected.metaPath.resource == "meta", selected.metaPath.type == type,
+              selected.metaPath.id.utf8.elementsEqual(id.utf8), !metaItems.isEmpty else { return false }
+        if let videoID {
+            guard let stream = selected.streamPath, stream.resource == "stream", stream.type == type,
+                  stream.id.utf8.elementsEqual(videoID.utf8) else { return false }
+        } else if selected.streamPath != nil { return false }
+        return metaItems.allSatisfy { entry in
+            guard entry.request.path == selected.metaPath else { return false }
+            switch entry.content {
+            case .ready?, .err?: return true
+            case .loading?, .none: return false
+            }
+        }
+    }
+
+    enum CWPlayIntent {
+        case current
+        case resume
+        case advance(watched: Set<String>)
+    }
+
+    /// An unnumbered extra cannot invalidate a positive offset for one unique episode.
+    /// Return only that row, never a filtered list that could falsely establish a successor.
+    private static func resumeListing(_ rows: [CoreVideo], anchor: String) -> [CoreVideo] {
+        guard rows.contains(where: { $0.season == nil || $0.episode == nil }) else { return rows }
+        guard let match = rows.first(where: { $0.id.utf8.elementsEqual(anchor.utf8) }),
+              let season = match.season, season >= 0, let episode = match.episode, episode > 0,
+              rows.filter({ $0.id == anchor || ($0.season == season && $0.episode == episode) }).count == 1
+        else { return [] }
+        return [match]
+    }
+
+    /// A same-season step is conclusive. A missing step or a rollover could be a
+    /// partial provider response, including after a run of already watched episodes.
+    private static func needsNextListing(_ rows: [CoreVideo], anchor: String, watched: Set<String>) -> Bool {
+        let ordered = rows.orderedBySeasonEpisode
+        guard let index = ordered.firstIndex(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) else { return true }
+        var previous = ordered[index]
+        for next in ordered.dropFirst(index + 1) {
+            guard next.season == previous.season, let number = next.episode, number > 0,
+                  previous.episode == number - 1 else { return true }
+            if !watched.contains(next.id) { return false }
+            previous = next
+        }
+        return true
+    }
+
+    /// A press can use the current preferred listing before unrelated lower-ranked
+    /// metadata settles. This is a navigation decision only, never a completion proof.
+    func appleCWPlayEpisodes(for requestedID: String, anchor: String, intent: CWPlayIntent = .current) -> [CoreVideo] {
+        guard !anchor.isEmpty, let preferred = advisoryMetadata, preferred.type == "series", preferred.permitsRelease,
+              preferred.id.utf8.elementsEqual(requestedID.utf8), let path = selected?.metaPath else { return [] }
+        let primary = preferred.videos ?? []
+        if case .resume = intent, appleCWResumeMeta(for: requestedID) != nil,
+           primary.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) {
+            return Self.resumeListing(primary, anchor: anchor)
+        }
+        let needsListing: Bool
+        if case let .advance(watched) = intent {
+            needsListing = Self.needsNextListing(primary, anchor: anchor, watched: watched)
+        } else {
+            needsListing = primary.isEmpty
+        }
+        func agrees(_ a: CoreVideo, _ b: CoreVideo) -> Bool {
+            a.id.utf8.elementsEqual(b.id.utf8) && a.season == b.season && a.episode == b.episode
+                && a.released == b.released && a.permitsCWPlayback(in: requestedID) == b.permitsCWPlayback(in: requestedID)
+        }
+        let disabled = ProfileStore.activeDisabledAddons()
+        let order = ProfileStore.activeAddonOrder(accountOrder: VortXSyncManager.appliedAddonOrder)
+        let ranked = ProfileAddonPreferencesPolicy.sorted(metaItems, order: order, key: { $0.request.base })
+        var reachedPreferred = false
+        var supplemental: [CoreVideo]?
+        for entry in ranked {
+            guard entry.request.path == path, entry.request.path.id.utf8.elementsEqual(requestedID.utf8) else { return [] }
+            let base = entry.request.base
+            if !disabled.isEmpty && disabled.contains(ProfileAddonPreferencesPolicy.identity(base)) { continue }
+            guard case let .ready(item)? = entry.content else {
+                if case .err? = entry.content { continue }
+                // A pending higher-ranked response can still change the selected title.
+                guard reachedPreferred, !needsListing,
+                      metaStreams?.contains(where: { $0.request.base == base }) != true else { return [] }
+                continue
+            }
+            if item.type != "series" || !item.id.utf8.elementsEqual(requestedID.utf8) || item.indicatesLive {
+                guard reachedPreferred, metaStreams?.contains(where: { $0.request.base == base }) != true else { return [] }
+                continue
+            }
+            if !reachedPreferred {
+                reachedPreferred = true
+                continue
+            }
+            // A donor must provide a whole listing, never a union of partial timelines.
+            guard needsListing, let rows = item.videos, !rows.isEmpty else { continue }
+            guard item.permitsRelease, Self.agreeOnYear(preferred.releaseInfo, item.releaseInfo),
+                  Self.consistentEpisodes(rows, title: requestedID, preferred: preferred, donor: item),
+                  !rows.contains(where: \.indicatesLive) else { return [] }
+            // Keep specials, future rows and all vetoes in order. Never copy donor artwork or text.
+            var candidates = rows.orderedBySeasonEpisode.map {
+                $0.preview(showTitle: false, showOverview: false, showArtwork: false)
+            }
+            if !primary.isEmpty {
+                guard primary.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }),
+                      Self.consistentEpisodes(primary, title: requestedID, preferred: preferred, donor: item)
+                else { return [] }
+                let positions = Dictionary(uniqueKeysWithValues: candidates.indices.map { (candidates[$0].id, $0) })
+                for original in primary {
+                    guard let index = positions[original.id], agrees(original, candidates[index]) else { return [] }
+                    candidates[index] = original
+                }
+                if primary.count == rows.count { continue }
+            }
+            if let supplemental, !supplemental.elementsEqual(candidates, by: agrees) { return [] }
+            supplemental = candidates
+        }
+        let episodes = supplemental ?? primary
+        guard reachedPreferred, episodes.contains(where: { $0.id.utf8.elementsEqual(anchor.utf8) }) else { return [] }
+        if case .resume = intent { return Self.resumeListing(episodes, anchor: anchor) }
+        return episodes
     }
 
     /// A terminal exact-title meta response for Apple refreshes. General `metaResolution` is intentionally
@@ -1743,11 +1916,7 @@ struct CoreMetaItem: Decodable, Sendable {
         init(from decoder: Decoder) { value = try? decoder.singleValueContainer().decode(Bool.self) }
     }
     private let hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos: ScheduleFlag?
-    var indicatesLive: Bool {
-        [hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos]
-            .contains { $0?.value == true } || behaviorHints?.indicatesLive == true ||
-            videos?.contains(where: \.indicatesLive) == true
-    }
+    let indicatesLive: Bool
     var scheduleDisabled: Bool { hasScheduledVideos?.value == false || behaviorHints?.hasScheduledVideos == false }
     private let castRows, actors, actor, director, directorRows, writer, writerRows: CreditRows?
     let showDetailCredits: Bool
@@ -1856,6 +2025,9 @@ struct CoreMetaItem: Decodable, Sendable {
             for i in indices { inventory?[i].withholdPreview() }
         }
         videos = inventory
+        indicatesLive = [hasScheduledVideos, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos]
+            .contains { $0?.value == true } || behaviorHints?.marksLiveTitle(type: type, id: id, videos: inventory) == true ||
+            inventory?.contains(where: \.indicatesLive) == true
         castRows = try row.decodeIfPresent(CreditRows.self, forKey: .castRows)
         actors = try row.decodeIfPresent(CreditRows.self, forKey: .actors)
         actor = try row.decodeIfPresent(CreditRows.self, forKey: .actor)
@@ -2159,8 +2331,7 @@ struct CoreMetaItem: Decodable, Sendable {
 }
 
 /// Meta-level `behaviorHints` (NOT the per-stream `CoreStreamBehaviorHints`). All fields optional so
-/// sparse add-ons decode. `hasScheduledVideos` marks a live channel whose `videos[]` is a now/next
-/// EPG schedule; `featuredVideoId` (when present) names the currently-airing program directly.
+/// sparse add-ons decode. A schedule can describe a channel guide or a series' episode calendar.
 struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     let hasScheduledVideos: Bool?
     let featuredVideoId: String?
@@ -2170,14 +2341,30 @@ struct CoreMetaBehaviorHints: Decodable, Equatable, Sendable {
     /// passing the raw tmdb id instead silently drops every imdb add-on from the plan.
     let defaultVideoId: String?
 
-    let indicatesLive: Bool
+    private let explicitLive: Bool
+    var indicatesLive: Bool { explicitLive || hasScheduledVideos == true }
+
+    /// Cinemeta sets this hint even on completed series. Only treat it as an
+    /// episode calendar when every entry identifies an episode of this series.
+    func marksLiveTitle(type: String, id: String, videos: [CoreVideo]?) -> Bool {
+        guard hasScheduledVideos == true, !explicitLive else { return explicitLive }
+        guard type == "series", featuredVideoId == nil, defaultVideoId == nil,
+              id.hasPrefix("tt"), (8...12).contains(id.utf8.count),
+              id.utf8.dropFirst(2).allSatisfy({ (48...57).contains($0) }),
+              let videos, !videos.isEmpty else { return true }
+        return !videos.allSatisfy { video in
+            guard let season = video.season, season >= 0, let episode = video.episode, episode > 0,
+                  video.advisoryScope.allows(id) || video.releaseScope.allows(id) else { return false }
+            return video.id == "\(id):\(season):\(episode)"
+        }
+    }
 
     private enum CodingKeys: String, CodingKey {
         case hasScheduledVideos, featuredVideoId, defaultVideoId, live, isLive, is_live, scheduled, isScheduled, is_scheduled, has_scheduled_videos
     }
     init(from decoder: Decoder) {
         let hints = try? decoder.container(keyedBy: CodingKeys.self)
-        indicatesLive = [CodingKeys.hasScheduledVideos, .live, .isLive, .is_live, .scheduled, .isScheduled, .is_scheduled, .has_scheduled_videos]
+        explicitLive = [CodingKeys.live, .isLive, .is_live, .scheduled, .isScheduled, .is_scheduled, .has_scheduled_videos]
             .contains { (try? hints?.decode(Bool.self, forKey: $0)) == true }
         hasScheduledVideos = try? hints?.decode(Bool.self, forKey: .hasScheduledVideos)
         featuredVideoId = try? hints?.decode(String.self, forKey: .featuredVideoId)
@@ -2261,6 +2448,7 @@ struct CoreLink: Decodable, Equatable, Sendable {
 
         private var maximum: UInt16?
         private var used: UInt16 = 0
+        private(set) var hiddenFromSearch = false
         private var playbackDenied = false
         private var recordingDenied = false
         private var multiviewDenied = false
@@ -2330,6 +2518,7 @@ struct CoreLink: Decodable, Equatable, Sendable {
             guard let other else { return }
             if let maximum = other.maximum { restrict(to: Int(maximum)) }
             used = max(used, other.used)
+            hiddenFromSearch = hiddenFromSearch || other.hiddenFromSearch
             playbackDenied = playbackDenied || other.playbackDenied
             recordingDenied = recordingDenied || other.recordingDenied
             multiviewDenied = multiviewDenied || other.multiviewDenied
@@ -2394,6 +2583,19 @@ struct CoreLink: Decodable, Equatable, Sendable {
             for key in fields.allKeys {
                 guard key.stringValue.utf8.count <= 64 else { continue }
                 let name = key.stringValue.lowercased().filter({ $0 != "_" && $0 != "-" })
+                // Fold listing decisions while reading the original nested policy once.
+                // An upcoming title may still be searchable before it is playable.
+                switch name {
+                case "visible", "isvisible", "available", "isavailable", "regionallowed", "regionavailable", "availableinregion":
+                    if (try? fields.decode(Bool.self, forKey: key)) != true { hiddenFromSearch = true }
+                case "hiddenfromsearch", "ishiddenfromsearch", "excludefromsearch", "hidden", "ishidden",
+                     "withdrawn", "iswithdrawn", "removed", "isremoved", "deleted", "private", "isprivate",
+                     "blocked", "isblocked", "restricted", "isrestricted", "geoblocked", "regionblocked",
+                     "sensitive", "issensitive", "adult", "isadult", "nsfw", "isnsfw", "spoiler", "isspoiler",
+                     "unavailable", "isunavailable", "explicit", "isexplicit", "agerestricted", "isagerestricted":
+                    if (try? fields.decode(Bool.self, forKey: key)) != false { hiddenFromSearch = true }
+                default: break
+                }
                 switch name {
                 case "rights", "permissions", "userinfo", "behaviorhints", "behaviourhints", "manifest":
                     if (try? fields.decodeNil(forKey: key)) == true { continue }
@@ -2596,6 +2798,13 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     }
     let labelScope: LabelScope
     let releaseScope: LabelScope
+
+    /// Only a label belonging to this series can explain a language or
+    /// extras keyword in the filename of a candidate episode.
+    func episodeSourceTitle(for seriesID: String) -> String? {
+        labelScope.allows(seriesID) ? title : nil
+    }
+
     /// Specials can have their own warnings even when they are not numbered for automatic skipping.
     let advisoryScope: LabelScope
     /// Additional provider aliases affect shuffle only, never labels, advisories or Next.
@@ -2841,6 +3050,11 @@ struct CoreVideo: Decodable, Identifiable, Equatable, Sendable {
     let permitsAirInventory: Bool
     let permitsRelease: Bool
     let liveAllowance: CoreLink.LiveAllowance
+
+    func permitsCWPlayback(in titleID: String) -> Bool {
+        permitsRelease && !indicatesLive && labelScope.allows(titleID) &&
+            releaseScope.allows(titleID) && advisoryScope.allows(titleID)
+    }
 
     /// A provider may explicitly say a future episode has not been released.
     /// This does not override a restriction on showing that episode at all.
@@ -3181,6 +3395,74 @@ enum EpisodePlaybackIdentity {
     struct EpisodeNumbers: Equatable {
         let season: Int
         let episode: Int
+    }
+
+    /// A rotated address can point at a different episode even when the filename is unchanged.
+    /// Short e is an episode number only with a season. Real timestamps remain deadlines.
+    enum DeliveryQuery {
+        case absent, invalid, pair(EpisodeNumbers, shortE: Bool)
+
+        init(_ fields: [URLQueryItem]) {
+            let seasons = fields.filter { ["s", "season"].contains($0.name.lowercased()) }
+            guard !seasons.isEmpty else { self = .absent; return }
+            let episodes = fields.filter {
+                let key = $0.name.lowercased()
+                return key == "episode" || (key == "e" && (Int64($0.value ?? "") ?? -1) <= 999_999)
+            }
+            guard !episodes.isEmpty else { self = .absent; return }
+            guard seasons.count == 1, episodes.count == 1,
+                  let season = Int(seasons[0].value ?? ""), (0...9999).contains(season),
+                  let episode = Int(episodes[0].value ?? ""), (1...999_999).contains(episode) else {
+                self = .invalid
+                return
+            }
+            self = .pair(EpisodeNumbers(season: season, episode: episode), shortE: episodes[0].name.lowercased() == "e")
+        }
+
+        /// A submitted debrid link can expire before its local replay window ends.
+        static func permitsPlaybackURL(_ url: URL, now: Date) -> Bool {
+            guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  ["http", "https"].contains(parts.scheme?.lowercased() ?? ""), parts.host?.isEmpty == false,
+                  parts.user == nil, parts.password == nil, parts.fragment == nil else { return false }
+            let fields = parts.queryItems ?? []
+            let coordinates = Self(fields)
+            if case .invalid = coordinates { return false }
+            // Object-store signatures give a lifetime relative to their own issue
+            // time. Never measure it from the later time playback was recorded.
+            for prefix in ["x-amz-", "x-goog-"] {
+                let lifetimes = fields.filter { $0.name.lowercased() == prefix + "expires" }
+                guard !lifetimes.isEmpty else { continue }
+                let dates = fields.filter { $0.name.lowercased() == prefix + "date" }
+                guard lifetimes.count == 1, dates.count == 1,
+                      let lifetime = Int(lifetimes[0].value ?? ""), lifetime > 0,
+                      let issued = dates[0].value, issued.utf8.count == 16 else { return false }
+                let parser = DateFormatter()
+                parser.locale = Locale(identifier: "en_US_POSIX")
+                parser.timeZone = TimeZone(secondsFromGMT: 0)
+                parser.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+                guard let start = parser.date(from: issued), parser.string(from: start) == issued,
+                      start.addingTimeInterval(TimeInterval(lifetime)) > now else { return false }
+            }
+            for key in fields where ["expires", "expire", "expiry", "exp", "e"].contains(key.name.lowercased()) {
+                guard let value = key.value, let raw = Int64(value), raw > 0 else { return false }
+                if coordinates.isEpisodeField(key) { continue }
+                guard TimeInterval(raw > 10_000_000_000 ? raw / 1000 : raw) > now.timeIntervalSince1970 else { return false }
+            }
+            return true
+        }
+
+        func isEpisodeField(_ item: URLQueryItem) -> Bool {
+            guard case .pair(_, true) = self else { return false }
+            return item.name.lowercased() == "e" && (Int64(item.value ?? "") ?? -1) <= 999_999
+        }
+
+        func matches(season: Int?, episode: Int?) -> Bool {
+            switch self {
+            case .absent: return true
+            case .invalid: return false
+            case .pair(let numbers, _): return numbers.season == season && numbers.episode == episode
+            }
+        }
     }
 
     static func provenEpisodeNumbers(season: Int?, episode: Int?) -> EpisodeNumbers? {
@@ -3622,6 +3904,8 @@ struct CoreStream: Decodable, Identifiable, Equatable, Sendable {
 
     /// Preserve only the refusal, never unknown license or authorization values.
     private(set) var blocksOfflineCopy = false
+    private(set) var hasNonProxyPlaybackRestrictions = false
+    private(set) var hasEmptyProxyHeaders = false
 
     /// VortX provenance marker: the server UUID string on a synthetic MEDIA-SERVER stream (Plex/Jellyfin/Emby),
     /// nil on every engine-decoded stream. This is the STRUCTURAL, text-independent classification hook the
@@ -3931,8 +4215,14 @@ extension CoreStream {
         let restricted: [CodingKeys] = [.headers, .requestHeaders, .proxyHeaders, .drm, .drmInfo, .license,
             .licenseUrl, .licenseURL, .drmLicenseUrl, .keySystem, .protectedContent, .encrypted, .requiresAuth,
             .auth, .token, .authorization, .cookie, .cookies, .authorizationHeader, .cookieHeader]
-        blocksOfflineCopy = restricted.contains {
-            container.contains($0) || hints?.contains($0) == true || provider?.contains($0) == true
+        hasNonProxyPlaybackRestrictions = restricted.contains {
+            container.contains($0) || ($0 != .proxyHeaders && hints?.contains($0) == true) || provider?.contains($0) == true
+        }
+        blocksOfflineCopy = hasNonProxyPlaybackRestrictions || hints?.contains(.proxyHeaders) == true
+        // The regular decoder ignores unknown keys. Only an actually empty
+        // object may count as no instructions for an episode continuation.
+        if let hints, hints.contains(.proxyHeaders) {
+            hasEmptyProxyHeaders = (try? hints.decode([String: Bool].self, forKey: .proxyHeaders))?.isEmpty == true
         }
         if container.contains(.subtitles), let url, ytId == nil, externalUrl == nil, vortxProvider == nil,
            infoHash == nil, nzbUrl == nil, nzbUrls == nil, servers == nil,

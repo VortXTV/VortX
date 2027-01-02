@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CryptoKit
 import CoreFoundation
 import os
@@ -104,6 +105,32 @@ struct VortxNativeCredentialSelectionRelay {
 }
 enum EpisodePlaybackIdentity { static func usesSeriesLifecycle(type: String) -> Bool { type == "series" } }
 
+// Only in-memory, on-demand titles participate in this isolated receive peer.
+// UI-side observers record the signal without opening any real profile stores.
+@MainActor final class RecommendationFeedback {
+    static let shared = RecommendationFeedback()
+    private var binding: String?
+    func reconcile(retaining: Set<UUID>) { if retaining.isEmpty { retire() } }
+    func install(target: PlaybackMutationTarget, binding: String) { self.binding = binding }
+    func retire() { binding = nil }
+}
+@MainActor enum ContentAdvisoryMemory {
+    static var installedProfiles = Set<UUID>()
+    static func reconcile(retaining: Set<UUID>, target: PlaybackMutationTarget) { installedProfiles = retaining }
+}
+@MainActor enum SceneCareAccess {
+    static var installedProfiles = Set<UUID>()
+    static func reconcile(retaining: Set<UUID>, state: VortxJSON, target: PlaybackMutationTarget) { installedProfiles = retaining }
+}
+enum LiveStationPrivacy { static let membership = LiveStationMembership() }
+struct LiveStationMembership: Sendable {
+    let restricted = true
+    func withholds(_ name: String) -> Bool { false }
+}
+enum LiveTypes {
+    static func contains(_ type: String) -> Bool { type != "movie" && type != "series" && !type.isEmpty }
+}
+
 final class CoreBridge: @unchecked Sendable {
     static let shared = CoreBridge()
     let nativeFacadeLock = NSLock()
@@ -115,10 +142,16 @@ final class CoreBridge: @unchecked Sendable {
     var nativeProfileBaseline: [UserProfile] = []
     var nativeFacade: VortxNativeCoreFacade? { nativeFacadeLock.withLock { nativeFacadeStorage } }
     var hasNativeSession: Bool { nativeFacade?.isAvailable == true }
-    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.registryBinding }
+    var nativeRegistryBinding: VortxNativeCoreFacade.RegistryBinding? { nativeFacade?.viewerBinding }
     var usesNativeProfileState = true
     var continueWatching: [CoreCWItem] = []
     var library: CoreLibrary?
+    let homeProfilePublished = PassthroughSubject<PlaybackMutationTarget, Never>()
+    @MainActor var searchLibrary: (owner: NativeLibraryOwner, revision: UUID)?
+    @MainActor private(set) var searchRevision: Int = 0
+    @MainActor func refreshLocalMatches() { searchRevision += 1 }
+    @MainActor var searchableLibrary: Bool { currentSearchLibrary && searchRevision > 0 }
+    let usesHomeCatalogueWindow = false
     let continueWatchingRebuildLock = NSLock()
     var continueWatchingRebuildGeneration: Int = 0
     struct PublicationToken: Equatable, Sendable { let epoch: UInt64 }
@@ -163,7 +196,13 @@ final class CoreBridge: @unchecked Sendable {
     func nativeAccountMode(profileID: UUID) -> String? { "shared" }
     func nativeCredentialSlot(profileID: UUID) -> String? { nil }
     func dispatchCtx(_ value: [String: Any]) -> Bool { fatalError("legacy add-on hydration was entered") }
-    func dispatch(action: [String: Any], field: String) { fatalError("board resources were entered") }
+    @discardableResult
+    func dispatch(action: [String: Any], field: String) -> Bool {
+        guard field == "library", let data = try? JSONSerialization.data(withJSONObject: action) else {
+            fatalError("unexpected fixture dispatch")
+        }
+        return nativeFacade?.dispatch(data: data, field: field) == true
+    }
     func catalogOrderDidChange() {}
     func rebuildBoardRows() {}
 }
@@ -265,6 +304,11 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
     let credentialAuthority = CredentialScopeRegistry.shared
     private var accountReconnectFailureCapture: CredentialScopeRegistry.Capture?
     private var backupUploadReconnectFailureCapture: CredentialScopeRegistry.Capture?
+    func refuseUploadsForFixture() {
+        backupUploadReconnectFailureCapture = credentialAuthority.capture()
+        backupUploadFailure = .authorization
+        hasPendingPush = true
+    }
     private var token: String? = "fixture-bearer"
     private var syncCompletionWaiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
     private enum NativeBackupHistory { case seen, confirmedAbsent }
@@ -304,7 +348,8 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
     func mergedNativeProviderState(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials { try nativeProviderState(capture: capture) }
     func persistMergedNativeProviders(_ providers: VortxNativeProviderCredentials, capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials { providers }
     func mirrorNativeProviderKeys(_ providers: VortxNativeProviderCredentials, original: Any?) throws -> [String: Any] { [:] }
-    private func prepareNativeLegacyMaterial(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture) async throws -> NativeLegacyPreparation {
+    private func prepareNativeLegacyMaterial(_ doc: [String: Any], capture: CredentialScopeRegistry.Capture,
+                                             sourcePlaintext: Data) async throws -> NativeLegacyPreparation {
         if failPreparation { throw VortxNativeError.invalidSnapshot }
         guard isCurrent(capture),
               Set(doc.keys).isSubset(of: ["nativeSync", "nativeHostPreferences", "nativeProviderCredentials",
@@ -313,12 +358,27 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
         // input imported at first creation. Never manufacture or reset an existing baseline.
         let material = try AppleSyncReceivePublicationPeer.legacyMaterial(document: doc)
         guard material == (try AppleSyncReceivePublicationPeer.legacyMaterial()) else { throw VortxNativeError.invalidSnapshot }
-        let archiveCapture = try VortxNativeBootstrapArchive.captureLegacyDocument(doc)
-        return NativeLegacyPreparation(material: material, archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)
+        let (archiveCapture, _, website) = try await LegacyArchiveWorker.shared.project(sourcePlaintext)
+        return NativeLegacyPreparation(website: website, material: material, archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)
     }
-    static func nativeWebsiteEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
-    static func nativeWebsiteAddonEvents(_ doc: [String: Any]) throws -> [VortxJSON] { [] }
-    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }
+    func verifyWebsiteSource() async throws {
+        let bytes = Data("{}".utf8)
+        let prepared = try await prepareNativeLegacyMaterial([:], capture: credentialAuthority.capture(), sourcePlaintext: bytes)
+        _ = try await checkedWebsiteEdits(bytes, prepared: prepared)
+        do {
+            _ = try await checkedWebsiteEdits(Data("{ }".utf8), prepared: prepared)
+            preconditionFailure("a different read cannot reuse a validated queue")
+        } catch VortxNativeError.superseded {}
+        let invalid = Data(#"{"profileEditEvents":{"schemaVersion":1,"events":[]}}"#.utf8)
+        do {
+            _ = try await checkedWebsiteEdits(invalid, prepared: nil)
+            preconditionFailure("unsupported profile queue passed validation")
+        } catch VortxNativeError.invalidSnapshot {}
+    }
+    func nativeLegacyWatchlists(_ doc: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
+        try validating()
+        return [:]
+    }
     func publishNativeWebsiteOutcome(_ value: VortxJSON, capture: CredentialScopeRegistry.Capture) throws {}
     func nativeMutationDidCommit(credentialCapture: CredentialScopeRegistry.Capture) { hasPendingPush = true }
     func rememberNativeBackup(capture: CredentialScopeRegistry.Capture) -> Bool { isCurrent(capture) }
@@ -507,6 +567,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
             "viewerAvatar": viewerProfile?.avatar ?? "", "viewerKids": viewerProfile?.isKids ?? false,
             "viewerDisabled": viewerProfile?.disabledAddons ?? [], "ownerDisabled": ProfileStore.shared.active?.disabledAddons ?? [],
             "library": core.library?.catalog.map(\.id) ?? [], "cw": core.continueWatching.map(\.id),
+            "searchableLibrary": core.searchableLibrary,
             "watchlist": watchlist.map(\.id), "watchlistAddedAt": watchlist.map(\.addedAt),
             "selection": selected.selection.items.map { ["id": $0.id, "type": $0.type, "videoId": $0.state.videoId ?? "", "offset": $0.state.timeOffset, "duration": $0.state.duration] },
             "selectionCurrent": selected.intent.isCurrent(core: core, profiles: .shared),
@@ -534,6 +595,11 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
         do {
             let command = try JSONDecoder().decode(Command.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
             let manager = VortXSyncManager(directory: URL(fileURLWithPath: command.directory), baseURL: URL(string: command.baseURL)!)
+            if command.mode == "website-source" {
+                try await manager.verifyWebsiteSource()
+                try emit(["mismatch": true, "invalid": true])
+                return
+            }
             let checkpoint = try makeCheckpoint(directory: manager.directory)
             let hostActor = command.mode.hasPrefix("upload") ? actor : "00000000-0000-4000-8000-000000000042"
             let session = try makeSession(checkpoint: checkpoint, hostActor: hostActor)
@@ -610,6 +676,10 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                         try emit(["dirty": true, "width": CatalogPreferences.shared.posterWidth.rawValue])
                         continue
                     }
+                    if instruction == "pause-uploads" {
+                        manager.refuseUploadsForFixture()
+                        try emit(["paused": true]); continue
+                    }
                     if instruction == "clear-pending" {
                         manager.hasPendingPush = false; try emit(["cleared": true]); continue
                     }
@@ -618,6 +688,45 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                         manager.lastSyncedVersion = 1; manager.hasAppliedAccountDoc = true
                         try emit(["seededHighwater": true]); continue
                     }
+                    if instruction == "edit-other-viewer" {
+                        let other = "10000000-0000-0000-0000-000000000099"
+                        var evidence: [String: Bool] = [:]
+                        for action in ["add_profile", "delete_profile"] {
+                            let epoch = facade.accountGeneration
+                            var edit: [String: VortxJSON] = ["type": .string(action), "id": .string(other)]
+                            if action == "add_profile" { edit["name"] = .string("Other viewer") }
+                            try await facade.mutateProfiles([.object(edit)], hostEdits: [],
+                                expectedProfileID: owner, expectedAccountGeneration: epoch)
+                            if action == "delete_profile" { core.nativeInstallGeneration = UUID() }
+                            await drainMainQueue()
+                            if action == "add_profile" { evidence["add_profileAccount"] = epoch != facade.accountGeneration }
+                            evidence[action + "Retired"] = !core.searchableLibrary
+                            try core.refreshProfilesForFixture()
+                            await drainMainQueue()
+                            evidence[action + "Current"] = core.searchableLibrary
+                                && core.library?.catalog.contains(where: { $0.id == "tt-receive-fixture" }) == true
+                            guard action == "add_profile" else { continue }
+                            for (from, to) in [(owner, other), (other, owner)] {
+                                let old = core.searchLibrary?.owner
+                                try await facade.mutateProfiles([.object(["type": .string("switch_profile"), "id": .string(to)])],
+                                    hostEdits: [], expectedProfileID: from, expectedAccountGeneration: facade.accountGeneration)
+                                await drainMainQueue()
+                                // Switch clears the screen after the source change was delivered.
+                                core.nativeInstallGeneration = UUID()
+                                core.library = nil
+                                core.searchLibrary = nil
+                                try core.refreshProfilesForFixture()
+                                core.loadLibrary()
+                                await drainMainQueue()
+                                let ids = core.library?.catalog.map(\.id)
+                                evidence[to == owner ? "ownerRestored" : "otherIsolated"] = core.searchableLibrary
+                                    && core.searchLibrary?.owner != old && core.searchLibrary?.owner.profile == to
+                                    && (to == owner ? ids == ["tt-receive-fixture"] : ids == [])
+                            }
+                        }
+                        try emit(evidence)
+                        continue
+                    }
                     if instruction == "stale" {
                         let selected = HomeContinueWatchingSelection.current(core: core, profiles: .shared)
                         let receipts = core.acceptedHistoryReceiptRevision
@@ -625,7 +734,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                         core.handleHistoryFields(["library", "continue_watching_preview", "ctx"])
                         CredentialScopeRegistry.shared.retire()
                         await drainMainQueue()
-                        try emit(["staleLibraryRejected": core.library == nil, "staleCWRejected": core.continueWatching.isEmpty,
+                        try emit(["staleLibraryRejected": core.library == nil && !core.searchableLibrary, "staleCWRejected": core.continueWatching.isEmpty,
                             "staleAddonsRejected": core.addons.isEmpty && core.rawAddonsByUrl.isEmpty,
                             "staleReceiptRejected": core.acceptedHistoryReceiptRevision == receipts,
                             "staleSelectionRejected": !selected.intent.isCurrent(core: core, profiles: .shared)])
@@ -691,6 +800,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                     "accountGenerationAdvanced": originalAccountGeneration != facade.accountGeneration,
                     "accountGenerationCertified": core.nativePublishedAccountGeneration == facade.accountGeneration,
                     "library": core.library?.catalog.map(\.id) ?? [], "watchlist": watchlist.map(\.id),
+                    "searchableLibrary": core.searchableLibrary,
                     "cw": core.continueWatching.map(\.id), "selection": values,
                     "selectionCurrent": selected.intent.isCurrent(core: core, profiles: .shared),
                     "stamped": manager.stamped, "version": manager.lastSyncedVersion, "hasApplied": manager.hasAppliedAccountDoc,
@@ -704,7 +814,7 @@ final class TraktNextEpisodeConsumer<Owner: Hashable & Sendable>: Sendable {}
                 CredentialScopeRegistry.shared.retire()
                 await drainMainQueue()
                 var final = result
-                final["staleLibraryRejected"] = core.library == nil
+                final["staleLibraryRejected"] = core.library == nil && !core.searchableLibrary
                 final["staleCWRejected"] = core.continueWatching.isEmpty
                 final["staleReceiptRejected"] = core.acceptedHistoryReceiptRevision == acceptedReceipt
                 final["staleSelectionRejected"] = !selected.intent.isCurrent(core: core, profiles: .shared)

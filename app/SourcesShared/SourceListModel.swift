@@ -214,6 +214,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     }
 
     deinit {
+        rankWork?.cancel()
         qualityWork?.cancel()
         quickFilterWork?.cancel()
         waitingExpiryTask?.cancel()
@@ -562,8 +563,11 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
     private var subscriptions: Set<AnyCancellable> = []
     private let trigger = PassthroughSubject<Void, Never>()
     private var qualityWork: Task<Void, Never>?
+    private var rankWork: Task<Void, Never>?
     private var generation = 0 {
         didSet {
+            rankWork?.cancel()
+            rankWork = nil
             qualityWork?.cancel()
             qualityWork = nil
         }
@@ -971,7 +975,8 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
         let comparisonTarget = comparisonOwner != nil ? PlaybackMutationTarget.capture(core: core) : nil
         let metaToken = VXProbeRedaction.identityToken(ctx.metaId.isEmpty ? nil : ctx.metaId)
 
-        Task.detached(priority: .userInitiated) { [weak owner] in
+        rankWork = Task.detached(priority: .userInitiated) { [weak owner] in
+            guard !Task.isCancelled else { return }
             // The concrete CoreBridge native route already resolves installation membership in the
             // kernel. Only a legacy route may subtract its legacy removal carrier; applying that
             // carrier again could hide an active configured instance behind a stale/case-folded key.
@@ -1017,6 +1022,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             } else {
                 orderRows = nil
             }
+            guard !Task.isCancelled else { return }
             var comparison: SourceOrderComparison.Batch?
             let (ranked, rankedBest, rankedTiers, prepareQuality) =
                 StreamRanking.capturedPresentation(assembled, preferences: workerPreferences,
@@ -1029,6 +1035,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
                         comparison = SourceOrderComparison.Batch(groups: admitted, ranked: eligible,
                             cachedHashes: cachedHashes, episode: ctx.streamId != nil)
                     } : nil)
+            guard !Task.isCancelled else { return }
             let sample = comparison
             // A duplicate across installations must never label both as the winning add-on.
             let bestOrigin = rankedBest.flatMap { SourceOrigin.current(for: $0, clicked: nil, groups: ranked) }
@@ -1060,18 +1067,22 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
             }
             let streamCount = ranked.reduce(0) { $0 + $1.streams.count }
             let deferQuality = canDeferQuality && streamCount > 1 && !rankedTiers.isEmpty
+            guard !Task.isCancelled else { return }
             let rankedResOpts = deferQuality ? [] : prepareQuality()
+            guard !Task.isCancelled else { return }
             // Preserve the provider's sequence among available rows without reviving
             // denied sources or promoting a previously failed Usenet release.
             assembled = StreamRanking.manualSourceOrder(assembled, language: ctx.sessionAudioLanguages?.first,
                                                          releases: workerPreferences.releases)
             let manualBestScore = StreamRanking.manualBestScore(preferences: workerPreferences, pin: ctx.pin,
                                                                debridCachedHashes: cachedHashes)
+            guard !Task.isCancelled else { return }
             let quickFilterIndex = SourceQuickFilterPolicy.Index(groups: ranked, previous: previousQuickFilterIndex,
                 supplied: assembled, addonOrder: addonOrder,
                 includeReportedTags: includeReportedTags, reportedTags: StreamRanking.flavorTags,
                 searchLabel: StreamRanking.qualityLabel, bestScore: manualBestScore)
             if quickFilterSearchTyped { quickFilterIndex.prepareSearch() }
+            guard !Task.isCancelled else { return }
 
             // Route only rows without their own add-on servers through the viewer’s
             // saved providers. Parsing mirrors for every result belongs off the UI thread.
@@ -1084,6 +1095,7 @@ final class SourceListModel: ObservableObject, SourceIndexLifecycleParticipant {
 
             // Freeze the weak actor reference before the nested Sendable hop;
             // MainActor.run never closes over mutable weak-capture storage.
+            guard !Task.isCancelled else { return }
             guard let publicationOwner = owner else { return }
             await MainActor.run { [publicationOwner] in
                 // Never transfer/recapture a Bridge across the worker hop. Only

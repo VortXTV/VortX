@@ -97,8 +97,9 @@ enum SubtitleFileFetcher {
                           keepsPlayingInBackground: keepsPlayingInBackground))
         isPaused = !autoplay
         loadCompletions.append(completion)
-        completion(nil)
+        if !holdOpen { completion(nil) }
     }
+    var holdOpen = false
     func cancelLoad() { nextDelay = nil }
     func play() { plays += 1; isPaused = false }
     func pause() { isPaused = true }
@@ -189,8 +190,10 @@ enum SubtitleFileFetcher {
     var properties: [String] = []
     var positions: [PlayerTimePositionEvent] = []
     var seekable: [Bool] = []
+    var buffers: [Bool] = []
     func propertyChange(propertyName: String, data: Any?, loadToken: PlayerLoadToken) {
         properties.append(propertyName)
+        if propertyName == MPVProperty.pausedForCache, let value = data as? Bool { buffers.append(value) }
         if let event = data as? PlayerTimePositionEvent { positions.append(event) }
         if propertyName == MPVProperty.seekable, let value = data as? Bool { seekable.append(value) }
     }
@@ -222,7 +225,222 @@ enum SubtitleFileFetcher {
             timeout: 2) { completion.record($0) }
         return completion
     }
+    @MainActor private final class RefillBridge: FakeAetherBridge {
+        var mounted = true
+        var permitted = true
+        var pauses = 0
+        var notifying = false
+        var reentered = false
+        let admission = OSAllocatedUnfairLock(initialState: true)
+        @objc func authoriseNextLoad(_ current: @escaping () -> Bool) { precondition(current()) }
+
+        func sample(_ position: Double, ahead: Double) {
+            currentTime = position
+            playbackReadings = ["bufferStart": position - 1, "bufferEnd": position + ahead, "contiguousBuffer": ahead]
+        }
+        func buffering(_ value: Bool) {
+            notifying = true
+            onBuffering?(value)
+            notifying = false
+        }
+        override func pause() {
+            if notifying { reentered = true }
+            pauses += 1
+            super.pause()
+            notifying = true
+            onState?(.paused, nil)
+            onTime?(currentTime + 1)
+            notifying = false
+        }
+        override func play() {
+            if notifying { reentered = true }
+            super.play()
+            notifying = true
+            onState?(.playing, nil)
+            notifying = false
+        }
+    }
+
+    private static func refillSource(hint: Bool = true) -> (AetherEngineController, RefillBridge, Delegate) {
+        let bridge = RefillBridge(), delegate = Delegate()
+        AetherEngineLoader.next = bridge
+        let controller = AetherEngineController(), admission = bridge.admission
+        controller.ownsRefillSurface = { [weak bridge] in bridge?.mounted == true }
+        controller.permitsRefill = { [weak bridge] in bridge?.permitted == true }
+        controller.playDelegate = delegate
+        controller.nextNativeMediaAdmission = { admission.withLock { $0 } }
+        if hint { controller.nextCacheHint = .init(bytes: nil, seconds: 600, disc: true, dolbyVision: false, dualDisk: true) }
+        controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
+        bridge.sample(100, ahead: 2)
+        bridge.onState?(.playing, nil); bridge.onFirstFrame?(); bridge.onTime?(100)
+        return (controller, bridge, delegate)
+    }
+
+    private static func testRefill() async {
+        // Rebuilding audio while paused can briefly make an already
+        // running bridge report a settled 0:00. Keep the real playhead.
+        for delay in [true, false] {
+            let (engine, bridge, _) = refillSource()
+            bridge.activeAudioTrackID = 1
+            engine.pause()
+            bridge.sample(190, ahead: 12)
+            bridge.onTime?(190)
+            let owner = engine.activeLoadToken
+            if delay { engine.setAudioDelay(0.15) } else { engine.setAudioTrack(2) }
+            bridge.onState?(.loading, nil)
+            bridge.sample(0, ahead: 0)
+            bridge.onState?(.paused, nil)
+            bridge.onTime?(0)
+            check(engine.admittedProgressPosition(0, owner: owner) == 190 && engine.playbackPositionSeconds == 190,
+                  "leaving after a paused sound change keeps 3:10")
+            engine.seek(by: 10)
+            check(bridge.seekRequests.last?.seconds == 200 && bridge.isPaused,
+                  "the next relative step uses the paused position")
+            bridge.sample(200, ahead: 11)
+            for _ in 0..<10 { await Task.yield() }
+            bridge.onTime?(200)
+            bridge.onState?(.loading, nil)
+            engine.seek(to: 0)
+            bridge.onState?(.loading, nil)
+            bridge.sample(0, ahead: 10)
+            for _ in 0..<10 { await Task.yield() }
+            bridge.onTime?(0)
+            check(engine.admittedProgressPosition(0, owner: owner) == 0,
+                  "an intentional seek to the start still works after a rebuild")
+            engine.stop()
+        }
+        let (cold, a, display) = refillSource()
+        let owner = cold.activeLoadToken
+        cold.seek(to: 240)
+        a.sample(240, ahead: 2)
+        let (warm, b, _) = refillSource()
+        warm.seek(to: 101); b.sample(101, ahead: 1)
+        let (stall, c, stallDisplay) = refillSource()
+        c.buffering(true)
+        try? await Task.sleep(for: .milliseconds(70))
+        check(a.pauses == 1 && a.isPaused && display.buffers == [true] && display.properties.filter { $0 == MPVProperty.pause }.count == 1,
+              "a cold landing waits as loading, with no synthetic viewer pause")
+        check(cold.admittedProgressPosition(999, owner: owner) == 240 && display.positions.last?.seconds == 240,
+              "the settled seek lands once and a reentrant pause clock cannot replace progress")
+        check(b.pauses == 0 && c.pauses == 0, "a warm seek and an active real stall leave transport alone")
+        c.buffering(false)
+        check(c.pauses == 0, "the SDK buffering callback never re-enters transport")
+        a.sample(240, ahead: 6)
+        try? await Task.sleep(for: .milliseconds(170))
+        check(a.plays == 1 && !a.isPaused && display.buffers == [true, false] && !a.reentered,
+              "six contiguous seconds release the cold seek once")
+        check(c.pauses == 1 && stallDisplay.buffers == [true] && !c.reentered,
+              "an actual stop extends one continuous loading indication after recovery")
+        stall.pause(); c.sample(100, ahead: 10)
+        c.onState?(.paused, nil)
+        try? await Task.sleep(for: .milliseconds(130))
+        check(c.plays == 0 && c.isPaused && stallDisplay.buffers == [true, false]
+              && stallDisplay.properties.filter { $0 == MPVProperty.pause }.count == 2,
+              "an explicit pause takes ownership of an already held player")
+
+        let sessions = (0..<14).map { refillSource(hint: $0 != 0) }
+        sessions[1].1.permitted = false
+        sessions[2].1.playbackReadings = [:]
+        sessions[3].1.sample(594, ahead: 1)
+        for (_, player, _) in sessions { player.buffering(true); player.buffering(false) }
+        try? await Task.sleep(for: .milliseconds(80))
+        check(sessions.prefix(4).allSatisfy { $0.1.pauses == 0 } && sessions.dropFirst(4).allSatisfy { $0.1.pauses == 1 },
+              "no wait without the direct VOD hint, solo admission, known store range or time to refill")
+        sessions[4].1.onState?(.ended, nil)
+        sessions[5].1.onState?(.failed, "synthetic")
+        sessions[6].1.admission.withLock { $0 = false }
+        let retry = sessions[7].0
+        retry.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: retry.activeLoadToken)
+        sessions[8].0.stop()
+        sessions[9].1.permitted = false
+        sessions[10].1.mounted = false
+        // The SDK can keep the same mount while rebuilding its audio path.
+        for (_, player, _) in sessions[11...] {
+            player.notifying = true
+            player.onState?(.loading, nil)
+            player.onState?(.paused, nil)
+            player.notifying = false
+        }
+        sessions[12].0.pause()
+        sessions[13].1.mounted = false
+        for (_, player, _) in sessions { player.sample(100, ahead: 8) }
+        try? await Task.sleep(for: .milliseconds(180))
+        check(sessions[4...8].allSatisfy { $0.1.plays == 0 } && sessions[10].1.plays == 0,
+              "EOF, error, revocation, same-token replacement and stop retire a hold without a late play")
+        check(sessions[9].1.plays == 1 && !sessions[9].1.isPaused,
+              "a newly shared session receives the playing intent without waiting for more packets")
+        check(sessions[11].1.plays == 1 && !sessions[11].1.isPaused && !sessions[11].1.reentered
+              && sessions[11].2.buffers == [true, false],
+              "a same-mount reload while held restores play once, outside the state callback")
+        check(sessions[12...].allSatisfy { $0.1.plays == 0 && $0.1.isPaused },
+              "a viewer pause or removal during that reload still wins")
+        withExtendedLifetime(warm) {}
+    }
     static func main() async {
+        await testRefill()
+        do {
+            let bridge = FakeAetherBridge()
+            bridge.holdOpen = true
+            bridge.duration = 0; bridge.canSeek = false; bridge.videoRoute = "none"
+            bridge.playbackReadings = ["rangeConfirmed": true]
+            AetherEngineLoader.next = bridge
+            let controller = AetherEngineController()
+            func open(_ url: URL, live: Bool = false) {
+                controller.loadFile(url, headers: nil, live: live, audioSidecar: nil, reusing: nil)
+            }
+            open(source)
+            check(controller.waitingForInitialMedia, "an unanswered remote probe has no media at deadline")
+            for key in ["inputBytes", "sourceBytes", "cachedBytes", "contiguousBuffer", "container", "videoCodec", "pixels", "audioID"] {
+                bridge.playbackReadings = [key: 1]
+                check(!controller.waitingForInitialMedia, "media evidence rescues decoder fallback: " + key)
+            }
+            bridge.playbackReadings = [:]
+            bridge.videoRoute = "software"
+            check(!controller.waitingForInitialMedia, "a selected decoder may still fall back")
+            bridge.videoRoute = "none"
+            open(source)
+            bridge.loadCompletions.first?(nil)
+            check(controller.waitingForInitialMedia, "previous callback cannot settle the current load")
+            bridge.loadCompletions.last?(nil)
+            check(!controller.waitingForInitialMedia, "a completed open is not an unresponsive address")
+            open(source, live: true)
+            check(!controller.waitingForInitialMedia, "live playback unchanged")
+            open(URL(fileURLWithPath: "/synthetic.mkv"))
+            check(!controller.waitingForInitialMedia, "local playback unchanged")
+            open(source)
+            bridge.onFirstFrame?()
+            check(!controller.waitingForInitialMedia, "never leave a source with a rendered frame")
+            controller.stop()
+        }
+        do {
+            let (controller, fake) = fresh(), delegate = Delegate()
+            controller.playDelegate = delegate
+            fake.onState?(.playing, nil)
+            fake.onTime?(59); fake.onTime?(59.25)
+            fake.onFirstFrame?(); fake.onTime?(60.25); fake.onTime?(60.25)
+            check(delegate.buffers.isEmpty, "no spinner clear from a clock before first frame or static resume position")
+            fake.onTime?(60.4); fake.onTime?(60.5); fake.onTime?(61)
+            check(delegate.buffers == [false], "advancing rendered media clears initial spinner once without a buffering edge")
+            fake.onBuffering?(true)
+            fake.onTime?(61); fake.onTime?(61)
+            fake.onState?(.paused, nil); fake.onTime?(61.2)
+            fake.onState?(.playing, nil); fake.onTime?(61.5)
+            fake.isSeeking = true; fake.onTime?(122); fake.onTime?(122.5)
+            fake.isSeeking = false; fake.onTime?(123); fake.onTime?(400)
+            check(delegate.buffers == [false, true], "real waits survive pauses, seeks and clock jumps")
+            fake.onTime?(400.25); fake.onTime?(400.5)
+            check(delegate.buffers == [false, true, false], "stale rebuffer flag ends once motion resumes")
+            fake.onBuffering?(true); fake.onTime?(401)
+            let oldTime = fake.onTime
+            controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: controller.activeLoadToken)
+            oldTime?(401.25)
+            fake.onFirstFrame?(); fake.onState?(.playing, nil); fake.onTime?(401.5)
+            check(delegate.buffers.last == true, "stale callbacks and prior samples cannot clear a replacement load")
+            fake.onTime?(402)
+            check(delegate.buffers == [false, true, false, true, false], "replacement load independently detects motion")
+            fake.onBuffering?(true); fake.onTime?(402.5); fake.onState?(.failed, nil); fake.onTime?(403)
+            check(delegate.buffers.last == true, "no inferred recovery after a terminal error")
+        }
         do {
             let (controller, fake) = fresh()
             let bytes = PlayerLocalSubtitleSource(data: Data("guarded-local-cues".utf8), permitsUse: { true })
@@ -395,6 +613,61 @@ enum SubtitleFileFetcher {
             VXProbe.enabled = false; VXProbe.records.removeAll()
         }
         do {
+            VXProbe.enabled = true
+            var seconds: UInt64 = 0
+            let trace = AetherPlaybackTrace(atLoad: true, now: { seconds * 1_000_000_000 })
+            let fake = FakeAetherBridge()
+            fake.videoRoute = "loopback"; fake.sourceVideoFormat = "dolbyVision"; fake.videoFormat = "dolbyVision"
+            fake.sourceDolbyVisionProfile = 8; fake.videoWidth = 3840; fake.videoHeight = 1744
+            fake.playbackReadings = ["presentationWidth": 3836, "presentationHeight": 1744,
+                "servesMaster": true, "rangeConfirmed": false, "perFrameHDR": true, "container": "secret.test/session"]
+            trace.samplePicture(fake)
+            check(VXProbe.records.isEmpty, "no picture readings before the first frame")
+            trace.firstFrame(route: fake.videoRoute)
+            trace.samplePicture(fake)
+            func pictures() -> [String] { VXProbe.records.filter { $0.contains("stage=picture ") } }
+            check(pictures().count == 1 && pictures()[0].contains("playlist=master source=3840×1744 presentation=3836×1744")
+                && pictures()[0].contains("input=dolbyVision dv_profile=8 renderer=dolbyVision confidence=sent")
+                && pictures()[0].contains("per_frame_hdr=true edr=unknown potential_edr=unknown"),
+                "first picture separates the source, the presentation and an unconfirmed HDR signal")
+            fake.playbackReadings["rangeConfirmed"] = true
+            seconds = 1; trace.samplePicture(fake)
+            check(pictures().count == 1, "display diagnostics do not poll the kit on every tick")
+            seconds = 2; trace.samplePicture(fake)
+            seconds = 6; trace.samplePicture(fake)
+            check(pictures().count == 2 && pictures().last?.contains("confidence=confirmed") == true,
+                "late display confirmation is recorded once")
+            fake.playbackReadings["servesMaster"] = false; fake.videoFormat = "hdr10"
+            seconds = 15; trace.samplePicture(fake)
+            check(pictures().last?.contains("playlist=media") == true && pictures().last?.contains("renderer=hdr10") == true,
+                "a playlist fallback is distinguishable from the Dolby Vision request")
+            fake.videoFormat = "secret-format"; fake.videoRoute = "secret-route"; fake.sourceVideoFormat = "secret-source"
+            fake.videoWidth = -1; fake.playbackReadings["presentationHeight"] = Int.max
+            fake.playbackReadings["perFrameHDR"] = "secret-metadata"
+            seconds = 60; trace.samplePicture(fake)
+            check(pictures().last?.contains("route=unknown playlist=unknown source=unknown presentation=unknown") == true
+                && pictures().last?.contains("per_frame_hdr=unknown") == true
+                && !VXProbe.records.joined().contains("secret"), "invalid picture readings and arbitrary bridge values never enter logs")
+            fake.videoFormat = "hlg"
+            seconds = 3600; trace.samplePicture(fake)
+            check(pictures().count == 4, "picture samples end after a fixed startup budget")
+            fake.currentTime = 120
+            fake.videoRoute = "software"
+            fake.playbackReadings = ["contiguousBuffer": 60.0, "cachedBytes": Int64(3200), "dropped": 8]
+            func buffers() -> [String] { VXProbe.records.filter { $0.contains("stage=buffer ") } }
+            trace.sampleCache(fake)
+            seconds += 59; trace.sampleCache(fake)
+            check(buffers().count == 1 && buffers()[0].contains("reason=first pos=120.00 ahead=60.00 bytes=3200 dropped=8"),
+                  "first packet snapshot precedes the next minute")
+            seconds += 1; trace.sampleCache(fake)
+            trace.sampleCache(fake, waiting: true); trace.sampleCache(fake, waiting: true)
+            seconds += 2; trace.sampleCache(fake, waiting: false); trace.sampleCache(fake, waiting: false)
+            check(buffers().count == 4 && buffers()[1].contains("reason=minute")
+                && buffers()[2].contains("reason=wait ") && buffers()[3].contains("waited_ms=2000"),
+                "one report per minute and one pair per stall")
+            VXProbe.enabled = false; VXProbe.records.removeAll()
+        }
+        do {
             let fake = ReportingBridge(); AetherEngineLoader.next = fake
             let controller = AetherEngineController()
             let token = controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: nil)
@@ -404,6 +677,7 @@ enum SubtitleFileFetcher {
             controller.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: token)
             fake.onBuffering?(true); fake.onBuffering?(false); fake.onFirstFrame?(); fake.onFirstFrame?()
             check(VXProbe.records.filter { $0.contains("stage=first-frame ") }.count == 1
+                && VXProbe.records.filter { $0.contains("stage=picture ") }.count == 1
                 && !VXProbe.records.contains { $0.contains("stage=post-land") },
                 "startup gets one first frame and cannot be counted as a post-landing stall")
             controller.seek(to: 25); controller.seekExactly(to: 25)
@@ -564,6 +838,44 @@ enum SubtitleFileFetcher {
             controller.invalidateLoadToken()
             controller.seekExactly(to: 120)
             check(fake.seekRequests.count == issued, "an exact seek without a finite target or a live load never reaches the engine")
+        }
+        do {
+            let (controller, fake) = fresh(), delegate = Delegate()
+            let owner = controller.activeLoadToken!
+            controller.playDelegate = delegate
+            fake.onFirstFrame?(); fake.onTime?(100)
+            fake.holdsSeek = true
+            controller.seekStep(to: 110)
+            controller.seekStep(to: 120)
+            controller.seekStep(to: 130)
+            controller.pause()
+            fake.onTime?(101)
+            check(fake.seekRequests.isEmpty && controller.stepPreviewTarget == 130,
+                  "successive steps move the preview before any bridge seek")
+            check(delegate.positions.last?.positionSettled == false && controller.admittedProgressPosition(130, owner: owner) == 100,
+                  "a pre-jump tick cannot confirm an unissued step")
+            try? await Task.sleep(for: .milliseconds(350))
+            check(fake.seekRequests.count == 1 && fake.seekRequests.last.map { $0.seconds == 130 && !$0.exact } == true,
+                  "a burst sends one fast seek to its final destination")
+            check(fake.isPaused && fake.plays == 0, "a pause during the burst survives the seek")
+            fake.currentTime = 129.75
+            fake.seekCompletions.removeFirst()()
+            for _ in 0..<5 { await Task.yield() }
+            check(controller.stepPreviewTarget == nil && controller.admittedProgressPosition(130, owner: owner) == 129.75,
+                  "only the actual settled landing replaces the step preview and progress")
+        }
+        do {
+            let (manual, a) = fresh(), (remote, b) = fresh(), (retry, c) = fresh(), (exited, d) = fresh()
+            manual.seekStep(to: 110); manual.seek(to: 17)
+            remote.seekStep(to: 110); remote.seekExactly(to: 33)
+            retry.seekStep(to: 110)
+            retry.loadFile(source, headers: nil, live: false, audioSidecar: nil, reusing: retry.activeLoadToken)
+            exited.seekStep(to: 110); exited.stop()
+            check(a.seekRequests.first?.seconds == 17 && b.seekRequests.first?.seconds == 33 && b.seekRequests.first?.exact == true,
+                  "scrubs and exact commands supersede a queued step immediately")
+            try? await Task.sleep(for: .milliseconds(350))
+            check(a.seekRequests.count == 1 && b.seekRequests.count == 1 && c.seekRequests.isEmpty && d.seekRequests.isEmpty,
+                  "a queued step never overrides newer commands or crosses a same-token reload or stop")
         }
         do {
             // The exact seek keeps the same settlement fence: completion alone never commits its target.
@@ -734,8 +1046,12 @@ enum SubtitleFileFetcher {
                 "dropped": 0, "bitrateMbps": 18.25, "forwardBuffer": 8.5]
             func rows() -> [String: String] { Dictionary(uniqueKeysWithValues: controller.playbackStats()) }
             check(rows().isEmpty, "info never reads an unpresented mount")
-            fake.bufferedPosition = 8.5
+            fake.bufferedPosition = 0.1
             fake.onFirstFrame?()
+            check(rows()["Buffer"] == nil, "decoded frames are not a forward buffer")
+            fake.playbackReadings["cachedBytes"] = Int64(8_000_000)
+            check(rows()["Cached"] != nil && rows()["Buffer"] == nil, "bytes survive missing packet timestamps")
+            fake.playbackReadings["contiguousBuffer"] = 8.5
             let live = rows()
             check(live["Container"] == "Matroska / WebM" && live["Video codec"] == "HEVC"
                 && live["Resolution"] == "3840×2160" && live["Frame rate"] == "23.976 fps",
@@ -743,6 +1059,12 @@ enum SubtitleFileFetcher {
             check(live["Input range"] == "Dolby Vision" && live["Renderer range"] == "HDR10"
                 && live["Video decoder"] == "VideoToolbox HEVC (HW)" && live["Display buffer"] == "P010 (x420)",
                 "a sample-buffer route can use hardware and change range before display")
+            fake.playbackReadings["rangeConfirmed"] = false
+            check(rows()["Renderer range"] == nil && rows()["Renderer request"] == "HDR10",
+                "unconfirmed Aether range is shown as a renderer request only")
+            fake.playbackReadings["rangeConfirmed"] = true
+            check(rows()["Renderer request"] == nil && rows()["Renderer range"] == "HDR10",
+                "a confirmed range replaces the tentative renderer request")
             check(live["Audio codec"] == "TrueHD" && live["Audio format"] == "8ch · 7.1 · 44.1 kHz"
                 && live["Audio pipeline"] == "TrueHD → FLAC bridge" && live["Passthrough"] == nil,
                 "track zero, native sample rate and bridge delivery remain distinct")
@@ -756,6 +1078,8 @@ enum SubtitleFileFetcher {
                   readings?.dropped == 0 && readings?.outputCount == 20 && readings?.activeTransferMbps == 14,
                   "packet telemetry never promotes the encoded bitrate to a transfer")
             fake.videoRoute = "remoteBypass"
+            fake.playbackReadings["contiguousBuffer"] = nil
+            fake.playbackReadings["cachedBytes"] = nil
             fake.bufferedPosition = 500; fake.currentTime = 8
             check(rows()["Video decoder"] == nil && rows()["Indicated bitrate"] == "18.25 Mbps"
                 && rows()["Stream bitrate"] == nil && rows()["Buffer"] == nil,
@@ -790,6 +1114,29 @@ enum SubtitleFileFetcher {
                 "a missing decoder cannot advertise a rendered track")
             controller.invalidateLoadToken()
             check(rows().isEmpty, "old engine rows retire synchronously")
+        }
+        do {
+            let (controller, fake) = fresh()
+            var offset: Double? = -0.2
+            controller.audioDelayAtOpen = { offset }
+            func open(_ expected: Double, retry: Bool = false, live: Bool = false) {
+                controller.loadFile(source, headers: nil, live: live, audioSidecar: nil,
+                                    reusing: retry ? controller.activeLoadToken : nil)
+                check(fake.requestedAudioDelaySeconds == expected && fake.requestedAudioDelays.isEmpty,
+                      "the output delay reaches the new file before the first frame without an extra seek")
+            }
+            open(-0.2)
+            offset = -0.1
+            open(-0.1, retry: true)
+            offset = nil
+            open(0, retry: true)
+            offset = 2.1
+            open(0)
+            offset = .nan
+            open(0)
+            offset = 0.3
+            open(0, live: true)
+            open(0.3)
         }
         do {
             let (controller, fake) = fresh()

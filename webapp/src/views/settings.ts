@@ -16,6 +16,7 @@ import { previewEditor } from "../lib/hostedPreview";
 import { playbackChoices, previewDelays, previewDensities } from "../lib/playbackChoices";
 import { badSourceAutoRetrySetting } from "../lib/badSourceAutoRetry";
 import { sourcePreferenceEditor } from "../lib/sourcePreferences";
+import { sourceFilterMemory } from "../lib/sourceQuickFilterMemory";
 import { exportBackup, hasWatchClockWarning, importBackup } from "../lib/store";
 import { webReleaseMemory } from "../lib/usenetReleaseMemory";
 import {
@@ -189,6 +190,7 @@ let posters: ReturnType<typeof playerPosterSetting>;
 let skipEditor: ReturnType<typeof autoSkipKindSetting> = null;
 let episodeEditor: EpisodeChoices | null = null;
 let sourceEditor: ReturnType<typeof sourcePreferenceEditor> = null;
+let filterMemory: ReturnType<typeof sourceFilterMemory> = null;
 let markEditor: ReturnType<typeof sourceMarks> = null;
 let badgePanel: ReturnType<typeof wireBadgeEditor>;
 let checkTheme: ReturnType<typeof wireThemeControls>;
@@ -297,6 +299,7 @@ export function renderSettings(target: HTMLElement, addons: Addon[] = []): void 
   sourceEditor = sourcePreferenceEditor();
   if (sourceEditor?.id !== active.id) sourceEditor = null;
   const unavailable = active.restricted || (hasNativeProfiles() && !active.nativeBinding);
+  filterMemory = unavailable ? null : sourceFilterMemory(active);
   const editor = unavailable || active.kids ? undefined : viewLayoutEditor();
   const view = editor?.id === active.id && editor.binding === active.nativeBinding ? editor : undefined;
   const previewViewer = unavailable || active.kids ? null : viewerLocal("playback-choices");
@@ -673,8 +676,8 @@ function networkRow(): string {
     { value: "always", label: "Always", on: mode === "always" },
   ], "set-network-use", "network", "Save data");
   return row("Save data", choices + '<div class="settings-footer" role="status" data-network-status></div>',
-    "Pause automatic previews and next episode preloading. Metered includes mobile, limited, offline and unknown connections.",
-    "Your playback quality, downloads and manual choices stay the same.");
+    "Pause automatic trailers only. Metered includes mobile, limited and unknown connections.",
+    "Continue Watching, next episode preloading and trailers you start still work on Wi-Fi and mobile data.");
 }
 
 function updateNetworkRow(target: HTMLElement) {
@@ -684,7 +687,7 @@ function updateNetworkRow(target: HTMLElement) {
     metered: "Metered or mobile connection", unmetered: "No data limit reported",
   }[cost];
   const status = target.querySelector<HTMLElement>("[data-network-status]");
-  if (status) status.textContent = label + (saving ? ". Automatic previews and preloading paused." : ". Usual settings apply.");
+  if (status) status.textContent = label + (saving ? ". Automatic trailers paused." : ". Usual settings apply.");
   for (const option of target.querySelectorAll<HTMLElement>('[data-action="set-network-use"]')) {
     const selected = option.dataset.network === mode;
     option.classList.toggle("selected", selected);
@@ -750,9 +753,9 @@ function playbackSection(
         "Turn off to keep the manual Skip button for recaps.") : "") +
     stillWatchingRows(player.stillWatchingPrompt, player.stillWatchingAfterEpisodes) +
     row("Autoplay trailers", toggle("toggle-autoplay", autoplay && player.trailerAutoplayAllowed, false, "Autoplay trailers"),
-      "Featured previews fill the screen after five seconds without input. Move or press a key to return. When connected, this also changes your account autoplay setting.") +
+      "After five seconds without input, trailers for featured titles and posters you hover over or focus on fill the screen. Move or press a key to return. On Details, the page stays visible. When connected, this also changes your account autoplay setting.") +
     row("Autoplay with sound", toggle("toggle-trailer-sound", player.trailerAutoplaySound, false, "Autoplay with sound"),
-      "Sound starts only while the preview fills the screen. A muted player or browser restriction keeps it silent.") +
+      "On Details, sound starts after five seconds without input. Elsewhere, it starts when the trailer fills the screen. A muted player or browser setting can keep it silent.") +
     row("Which trailer to play", segmented([
       { value: "any", label: "Any", on: player.trailerAutoplayOrder === "any" },
       { value: "oldest", label: "Oldest", on: player.trailerAutoplayOrder === "oldest" },
@@ -1018,6 +1021,8 @@ function streamsSection(s: Settings): string {
       "Hides a release that clearly has one other audio language. Several languages or none stated pass this check.") +
     row("Max file size", maxS) +
     row("Sort sources by", sort, "Each title starts in this order. A sort chosen on the title lasts for that visit.") +
+    row("Remember filters", toggle("toggle-remember-filters", !!filterMemory?.enabled, !filterMemory),
+      "Keep Range and Codec for this profile on this device. Turn off to clear both.") +
     row("Compact source rows", toggle("toggle-compact-rows", s.compactLabels),
       "Show each source's quality pills and size without the full release name.") +
     row("Show source explanations", toggle("toggle-source-explanations", s.showSourceExplanations),
@@ -1444,9 +1449,10 @@ export function handleSettingsClick(target: EventTarget | null): boolean {
       }
       return true;
     }
+    case "toggle-remember-filters":
     case "toggle-post-play":
     case "toggle-bad-source-auto-retry": {
-      const editor = hit.action === "toggle-post-play" ? endEditor : retryEditor;
+      const editor = hit.action === "toggle-remember-filters" ? filterMemory : hit.action === "toggle-post-play" ? endEditor : retryEditor;
       if (editor && host?.contains(hit.node)) {
         const saved = editor.toggle();
         rerender();

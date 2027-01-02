@@ -2,6 +2,7 @@ package com.vortx.android.player
 
 import com.vortx.android.skip.SkipTimeline
 import com.vortx.android.trickplay.LocalTrickplayFrameCache
+import com.vortx.android.trickplay.previewWindowSeconds
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -13,7 +14,7 @@ internal enum class PreviewDensity(val everyMs: Long) {
     OFF(0), LIGHT(20_000), STANDARD(10_000), DENSE(5_000)
 }
 
-internal data class SeekPreviewSettings(val density: PreviewDensity = PreviewDensity.STANDARD, val delayMs: Int = 250) {
+internal data class SeekPreviewSettings(val density: PreviewDensity = PreviewDensity.STANDARD, val delayMs: Int = 0) {
     fun encode() = "${density.name}:$delayMs"
 
     /** The destination owns the delay. Moving the drag cancels it before decoding another JPEG. */
@@ -29,7 +30,7 @@ internal data class SeekPreviewSettings(val density: PreviewDensity = PreviewDen
         } catch (_: Exception) { null }
         currentCoroutineContext().ensureActive()
         val now = current() ?: return null
-        return frame?.takeIf { now >= position && shield.allows(target, target, now) }
+        return frame?.takeIf { (!shield.spoilerSafe || now >= position) && shield.allows(target, target, now) }
     }
 
     companion object {
@@ -61,10 +62,33 @@ internal data class PreviewShield(
     val duration: Long, val timeline: SkipTimeline, val scenes: List<SceneRange>?,
     val waiting: Boolean, val spoilerSafe: Boolean,
 ) {
+    // A community sheet is indexed by duration bucket. Never approximate an edited timeline.
+    val permitsCommunity: Boolean
+        get() = !waiting && scenes?.isEmpty() == true && duration > 0 &&
+            timeline.protectedUntil == 0.0 && timeline.permitsPreview(0, 0)
+
     fun allows(first: Long, last: Long, played: Long): Boolean =
         !waiting && scenes != null && first in 0..last && last < duration &&
             (!spoilerSafe || last <= played) && timeline.permitsPreview(first, last) &&
             scenes.none { first < it.endMs && last >= it.startMs }
+}
+
+/** Keep the first duration for a proven source, renderer, viewer binding and load.
+ * Successive estimates must not slide the anchor to another edit. */
+internal class PreviewTimeline(
+    private val key: PlayerPlaybackSessionKey, private val engine: Any, private val viewer: Any,
+    private val load: Long, val durationMs: Long,
+) {
+    private val toleranceMs = previewWindowSeconds(key.playable.mediaRef?.isSeries == true) * 1_000L
+
+    fun ownsClock(nextLoad: Long, measured: Long): Boolean =
+        load == nextLoad && durationMs > 0L && measured > 0L && abs(measured - durationMs) <= toleranceMs
+
+    fun follow(
+        source: PlayerPlaybackSessionKey, renderer: Any, owner: Any, nextLoad: Long, measured: Long,
+    ): PreviewTimeline = if (viewer === owner && key.ownsPlaybackReceipt(source, engine === renderer) &&
+        (ownsClock(nextLoad, measured) || nextLoad == load && measured == 0L)) this
+        else PreviewTimeline(source, renderer, owner, nextLoad, measured)
 }
 
 internal data class CaptureStamp(val load: Long, val revision: Long, val duration: Long, val position: Long) {

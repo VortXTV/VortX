@@ -27,7 +27,7 @@ source_file=app/SourcesShared/DebridResolver.swift
   done | sed 's/session: URLSession/session: FixtureTransport/g'
   sed -n '/^\/\/ MARK: - Coordinator: cloud library aggregate/,$p' "$source_file"
   printf '%s\n' 'enum EpisodePlaybackIdentity {'
-  for member in 'struct FileCandidate' 'struct EpisodeNumbers' 'static func provenEpisodeNumbers' \
+  for member in 'struct FileCandidate' 'struct EpisodeNumbers' 'enum DeliveryQuery' 'static func provenEpisodeNumbers' \
                 'static func pickFileOffset' 'private static func normalizedFileIdentity' \
                 'private static func episodeMatchScore' 'static func isEpisodicContext' 'static func providerArrayFallbackAllowed'; do
     sed -n "/^    $member[ (:]/,/^    }/p" app/SourcesShared/CoreModels.swift

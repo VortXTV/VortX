@@ -15,12 +15,25 @@ internal class PreviewSharing(
     private val currentViewer: (VortXApplication?) -> TrackViewer? = { TrackViewer.current(it) },
 ) {
     private val app = context.applicationContext
-    companion object { const val FILE = "vortx_preview_consent" }
+    companion object {
+        const val FILE = "vortx_preview_consent"
+        private val bindingLock = Any()
+    }
     private val prefs = app.getSharedPreferences(FILE, Context.MODE_PRIVATE)
     // A pre-v2 opt-in had no roster index. It must never authorize a recreated profile.
     private val prefix = "preview.v2." + trackViewerKey(viewer.account, viewer.profileId, viewer.scope).bound
     private val key = "$prefix.share"
     private val settingsKey = "$prefix.settings"
+
+    // Roster removal prunes this non-backed-up preference. Recreating the same ID gets a new cache.
+    fun replayBinding(): String? = synchronized(bindingLock) {
+        if (!retained()) return@synchronized null
+        val key = "$prefix.replay"
+        val binding = prefs.getString(key, null) ?: java.util.UUID.randomUUID().toString().also {
+            prefs.edit().putString(key, it).apply()
+        }
+        "$prefix.$binding".takeIf { retained() }
+    }
 
     // The picker, PIN or Kids setting can replace access without retiring playback.
     fun enabled(): Boolean = viewer.epoch.isActive && prefs.getBoolean(key, false) &&

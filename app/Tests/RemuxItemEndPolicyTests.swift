@@ -373,6 +373,20 @@ enum RemuxItemEndPolicyTests {
                 "player.rate = requestedRate",
             ]))
         let seekHandler = sourceSection(engine, from: "func seek(to seconds: Double)", to: "func seek(by seconds: Double)")
+        check("wiring: both the pending and ordinary seek require the served final video edge",
+              engine?.components(separatedBy: "finalized: remuxHLSServer?.hasServedFinalVideoWindow(endingAt: mountedWindow.producedEdge) == true").count == 3
+              && containsInOrder(server, ["private func serveMedia(", "publication.ended ? publication.videoWindow.segments.last?.id : nil",
+                  "respond(connection, body: body", "self.deliveredFinalVideoID = lastID"])
+              && containsInOrder(server, ["private func respond(", "let sentBody = delivery.wantsBody",
+                  "if sentBody, error == nil { bodySent?() }"])
+              && containsInOrder(server, ["func hasServedFinalVideoWindow(", "publishedVideoWindow?.segments.last",
+                  "deliveredFinalVideoID == last.id && last.end == edge"]))
+        check("wiring: both interruption and timeout allow one retry on the same owned mount",
+              engine?.components(separatedBy: "if self.retryMountedLanding(repairSourceSeconds) { return }").count == 3
+              && containsInOrder(engine, ["private func retryMountedLanding(", "!retriedMountedLanding", "isRemuxMounted",
+                  "RemuxResumePolicy.ownsSeekMount(restoringSeekMountTarget, target: seconds)",
+                  "retriedMountedLanding = true", "seek(to: seconds, recoveryTicket: nil)"])
+              && containsInOrder(engine, ["restoringSeekMountTarget = target", "retriedMountedLanding = false"]))
         check("wiring: rewind retires old EOF and tail recovery before issuing the new seek",
               containsInOrder(seekHandler, ["supersedeSeekRequest()", "eventOwnedRecoveryTask?.cancel()",
                   "deferredEventOwnedRecovery = nil", "deferredTerminal.discardEOF", "guard isReady else",

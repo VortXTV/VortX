@@ -71,9 +71,9 @@ final class URLSession: Sendable {
         print("Preview eligibility rejects empty and fully offscreen geometry")
 
         let auto = TrailerTiming("auto")
-        precondition(auto.beforeRequest(homeTV: true) == .seconds(3))
+        precondition(auto.beforeRequest(homeTV: true) == .seconds(1))
         precondition(auto.beforeRequest(homeTV: false) == .zero)
-        precondition(auto.revealDelay(tv: false) == 0.4 && auto.revealDelay(tv: true) == 2.5)
+        precondition(auto.revealDelay(tv: false) == 0.4 && auto.revealDelay(tv: true) == 0.8)
         for value in ["-1", "0", "2", "NaN", "99", ""] { precondition(TrailerTiming(value) == auto) }
         for seconds in [1, 3, 5, 10] {
             let timing = TrailerTiming(String(seconds))
@@ -83,7 +83,13 @@ final class URLSession: Sendable {
         }
         let focus = TrailerFocus()
         var trace = [String]()
-        focus.onChange = { trace.append($0?.id ?? "-") }
+        focus.onChange = { seat in
+            switch seat {
+            case .resting: trace.append("-")
+            case .withheld: trace.append("x")
+            case .poster(let title): trace.append(title.id)
+            }
+        }
         let first = focus.enter(.init(id: "a", type: "movie"))
         let second = focus.enter(.init(id: "b", type: "movie"))
         focus.leave(first)
@@ -96,6 +102,23 @@ final class URLSession: Sendable {
         precondition(focus.current?.type == "series")
         focus.release()
         precondition(focus.current == nil && trace == ["a", "b", "-", "b", "-"])
+        // A card or row that must not preview holds the seat without naming a title.
+        let hidden = focus.enter(nil)
+        precondition(focus.seat == .withheld && focus.current == nil)
+        focus.withhold(true)
+        focus.leave(hidden)
+        precondition(focus.seat == .withheld, "the row still holds the remote")
+        let inside = focus.enter(.init(id: "c", type: "movie"))
+        focus.withhold(false)
+        precondition(focus.current?.id == "c", "a poster outranks its row")
+        focus.leave(inside)
+        precondition(focus.seat == .resting && trace.suffix(3) == ["x", "c", "-"])
+        // The seat only changes hands when the expanded preview closes.
+        focus.hold()
+        focus.withhold(true)
+        precondition(focus.seat == .resting)
+        focus.release()
+        precondition(focus.seat == .withheld)
         print("Timing, movement, private-row retirement and expansion focus checks passed")
 
         let screen = CGSize(width: 320, height: 320)

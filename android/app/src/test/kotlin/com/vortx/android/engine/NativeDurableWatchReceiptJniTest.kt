@@ -783,6 +783,55 @@ class NativeDurableWatchReceiptJniTest {
         }
     }
 
+    @Test fun `local profile edits keep a watched receipt until the viewer permission changes`() = runBlocking {
+        open(Store()).use { session ->
+            val repo = repository { session }
+            val profiles = NativeProfileAccess { session }
+            val sparse = profiles.read().profiles.single().encode()
+                .put("playback", JSONObject().put("subColor", "yellow"))
+            session.dispatch(emptyList(), hostProfiles = JSONObject().put(session.read().owner.profileID, sparse))
+            val receipt = requireNotNull(finish(repo))
+            val initial = session.read().owner
+            val viewer = profiles.read().profiles.single()
+            val playback = requireNotNull(viewer.playback)
+            assertEquals("", playback.audioLang)
+            val renamed = viewer.copy(name = "Same viewer", avatar = "star", oled = !viewer.oled)
+            profiles.save(renamed, adding = false)
+            assertFalse(session.accepts(initial))
+            assertTrue(session.acceptsSelectionOwner(initial))
+            assertTrue(repo.reclaimAfterDurableWatchedPlaybackReceipt(receipt) { true })
+
+            val next = requireNotNull(finish(repo, context("another")))
+            val beforeLanguage = session.read().owner
+            val changed = renamed.copy(playback = playback.copy(audioLang = "fr"))
+            profiles.save(changed, adding = false)
+            assertFalse(session.acceptsSelectionOwner(beforeLanguage))
+            assertTrue(session.retainsPlaybackOwner(beforeLanguage))
+
+            val current = session.read().owner
+            profiles.save(changed.copy(isKids = true), adding = false)
+            assertFalse(session.retainsPlaybackOwner(current))
+            assertFalse(repo.reclaimAfterDurableWatchedPlaybackReceipt(next) { true })
+        }
+    }
+
+    @Test fun `watched receipt survives presentation sync only for the original viewer and committed event`() = runBlocking {
+        open(Store()).use { session ->
+            val repo = repository { session }
+            val receipt = requireNotNull(finish(repo))
+            val initial = session.read()
+            val preferences = initial.state.getJSONObject("hostProfilePreferences")
+            preferences.put(initial.owner.profileID, JSONObject().put("avatar", "new"))
+            session.dispatch(listOf(JSONObject().put("type", "merge_native_sync")
+                .put("document", initial.state.getJSONObject("nativeSync"))), initial.owner, preferences, notifyMutation = false)
+            assertFalse(session.accepts(initial.owner))
+            var count = 0
+            assertTrue(repo.reclaimAfterDurableWatchedPlaybackReceipt(receipt) { count++; true })
+            assertFalse(repo.reclaimAfterDurableWatchedPlaybackReceipt(receipt) { count++; true })
+            assertEquals(1, count)
+        }
+    }
+
     @Test fun `superseded terminal tokens and same account cold reopen cannot reclaim`() = runBlocking {
         val store = Store(); var mounted: VortxNativeSession? = open(store)
         val repository = repository { requireNotNull(mounted) }

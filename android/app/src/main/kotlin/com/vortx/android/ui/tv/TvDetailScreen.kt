@@ -311,6 +311,7 @@ fun TvDetailScreen(
     LaunchedEffect(playback, metaState) {
         val ready = playback as? Playback.Ready
         if (ready != null && !ready.isAdmitted()) {
+            if (viewModel.retryExpiredReady(ready)) return@LaunchedEffect
             if (viewModel.playback.value === ready) {
                 ready.playable.playbackLease?.close()
                 viewModel.clearPlayback()
@@ -455,7 +456,10 @@ private fun TvDetailContent(
     val hasSources = !manualMovieRowsOnly && !detail.hasEpisodeChoices && (streamsState as? UiState.Success)?.data?.any { it.streams.isNotEmpty() } == true
     val serverProgress by viewModel.serverProgress.collectAsStateWithLifecycle()
     val watchEnabled = hasSources && playback !is Playback.Resolving && serverProgress?.pending != true
-    val hasTrailer = detail.hasManualTrailer
+    val trailerCard = viewModel.detailTrailerCard(detail)
+    val hasTrailer = detail.hasManualTrailer || trailerCard != null
+    com.vortx.android.ui.components.DetailTrailerOffer(viewModel, playback, tv = true,
+        trigger = secondaryFocus.takeIf { hasTrailer })
     val trailerModifier = if (hasTrailer) Modifier.focusRequester(secondaryFocus) else Modifier
     val saveModifier = if (hasTrailer) Modifier else Modifier.focusRequester(secondaryFocus)
     val scope = rememberCoroutineScope()
@@ -668,6 +672,12 @@ private fun TvDetailContent(
             seed = detail.id,
             modifier = Modifier.fillMaxSize(),
         )
+        if (!playbackPending && !openingDownload && playback is Playback.Idle) {
+            DetailTrailerLayer(trailerCard, phone = false) {
+                page.current() && viewModel.playback.value is Playback.Idle && partyRoom?.session?.activeRoom() != true &&
+                    !scrollState.isScrollInProgress && scrollState.value == 0
+            }
+        }
         // Left-to-right + bottom scrims so the left-pane text and the right-pane list both stay legible over
         // the artwork.
         Box(

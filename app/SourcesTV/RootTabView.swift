@@ -38,6 +38,8 @@ struct PlaybackRequest: Identifiable {
     /// app instead of dead-ending on "Trailer unavailable". nil for a direct (non-YouTube) trailer stream
     /// whose meta carries no YouTube id, and for every content play.
     var trailerYouTubeID: String? = nil
+    /// Only the first minute of this trailer can be had, and no other app plays the rest. It ends without a word.
+    var trailerStopsEarly = false
     /// When this request plays a NATIVELY-resolved debrid link, its provenance so the play-record can store
     /// enough to reresolve a fresh link on a later Continue-Watching resume. nil for torrent/direct/trailer.
     var debridRef: DebridPlaybackRef? = nil
@@ -65,6 +67,7 @@ struct PlaybackRequest: Identifiable {
     var wasResume: Bool = false
     var preparedUpNext: Bool = false
     var preparedChoice: SeriesSourceSticky.Snapshot? = nil
+    var preparedUnproven: Bool = false
     /// "Play from start" (backlog E): start this playback at 0:00 even when a saved resume position exists,
     /// WITHOUT re-running source selection. It rides the SAME source-resolution path as Watch Now / Resume
     /// (so the source is identical, per the play-from-start invariant); only the start position differs. The
@@ -94,13 +97,13 @@ struct PlaybackRequest: Identifiable {
 
 /// Holds the active playback request. Set it to present the player; clear it to dismiss.
 final class PlayerPresenter: ObservableObject {
-    /// One close-scoped first-frame receipt. It is published only when its exact request closes and is cleared
-    /// when a newer request begins, so trailers, profile changes and later visits cannot reuse stale identity.
-    @Published private(set) var playbackCloseReceipt: PlaybackMeta?
+    /// The request is the single change observed by the shell and mounted detail pages. Stage both
+    /// receipts before closing it so they do not independently invalidate those views on open and exit.
+    private(set) var playbackCloseReceipt: PlaybackMeta?
     /// The closing request's intended target, retained separately from the first-frame receipt. It is used only
     /// to keep a failed-before-first-frame return on the episode the user tried to play; it is never persisted as
     /// watched/progress/scrobble state and is cleared when a newer request begins.
-    @Published private(set) var playbackCloseAttempt: PlaybackMeta?
+    private(set) var playbackCloseAttempt: PlaybackMeta?
     private var receiptState = EpisodeReturnReceiptState<UUID, PlaybackMeta>()
 
     // A private close has no episode receipt. Avoid jumping to an older ordinary resume point.
@@ -130,10 +133,6 @@ final class PlayerPresenter: ObservableObject {
         _ = receiptState.record(meta, requestID: requestID)
     }
 
-    /// Publish the exact committed first-frame identity before observers can see `request == nil`. Assigning nil
-    /// directly publishes the request edge before didSet finishes, so mounted detail pages could read a nil
-    /// receipt and fall back to engine history several episodes behind. Direct nil assignment remains supported
-    /// by didSet as a defensive fallback; the player exit path uses this deterministic close operation.
     @MainActor func presentDownloaded(
         _ candidate: AppleDownloadedPlayback, core: CoreBridge,
         replacing expectedRequestID: UUID? = nil,
@@ -172,6 +171,8 @@ final class PlayerPresenter: ObservableObject {
         }
     }
 
+    /// Observers of a nil request run before didSet. Record the exact first-frame and attempted
+    /// identities here so neither detail page falls back to stale history on a normal player exit.
     @discardableResult
     func close(requestID: UUID) -> Bool {
         guard let closing = request, closing.id == requestID else { return false }
@@ -366,6 +367,7 @@ struct RootView: View {
                              headers: req.debridRef == nil ? req.headers : nil, forceMPV: req.forceMPV, shareCaptions: req.shareCaptions,
                              initialEnginePreference: req.initialEnginePreference, isTrailer: req.isTrailer,
                              trailerYouTubeID: req.trailerYouTubeID,
+                             trailerStopsEarly: req.trailerStopsEarly,
                              audioSidecarURL: req.audioSidecarURL, debridRef: req.debridRef,
                              initialSourceStream: req.sourceStream,
                              initialSourceAddon: req.sourceAddon,
@@ -373,7 +375,7 @@ struct RootView: View {
                              initialEnginePlayerVideoId: req.enginePlayerVideoId,
                              debridProviders: req.debridProviders,
                              startedFromExplicitPick: req.wasExplicitPick, startedFromResume: req.wasResume, startedPreparedUpNext: req.preparedUpNext,
-                             initialPreparedChoice: req.preparedChoice,
+                             initialPreparedChoice: req.preparedChoice, initialPreparedUnproven: req.preparedUnproven,
                              startFromZero: req.startFromZero, startAtSeconds: req.startAtSeconds,
                              trackerResume: req.trackerResume,
                              privatePlayback: req.privatePlayback,
@@ -738,6 +740,237 @@ struct RootView: View {
     }
 }
 
+/// The warning and the QR code share one focus scope. Only Select starts the sign-in request.
+private struct TVSyncSignInNotice: View {
+    @EnvironmentObject private var sync: VortXSyncManager
+    @EnvironmentObject private var profiles: ProfileStore
+    @EnvironmentObject private var presenter: PlayerPresenter
+    @ObservedObject private var playback = FullscreenPlaybackGate.shared
+    @Environment(\.tvShellCovered) private var shellCovered
+    let available: () -> Bool
+    @Binding var reservesShell: Bool
+    @Namespace private var noticeFocus
+    @State private var pairing = false
+    @State private var presentingNotice = false
+    @State private var sheetAppeared = false
+    @State private var lastActivity = UUID()
+    @State private var lastEligibleViewer: PlaybackMutationTarget?
+    @State private var pendingSignIn: Request?
+    @State private var signInSheet: Request?
+
+    private struct Request {
+        let id = UUID()
+        let viewer: PlaybackMutationTarget
+        let owner: CoreBridge.NativeNavigationTarget
+    }
+
+    private var eligibleViewer: PlaybackMutationTarget? {
+        guard available(), sync.shouldPresentSyncSignInNotice, presenter.request == nil, !playback.playerActive,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              profiles.nativeProfileError == nil else { return nil }
+        let core = CoreBridge.shared
+        let target = core.captureNativePlaybackTarget()
+        guard case .native(let binding?) = target, case .account(let id) = binding.credential.scope,
+              id.uuidString.lowercased() == sync.account?.id,
+              core.isUnrestrictedActiveAdult(target) else { return nil }
+        return target
+    }
+
+    private var noOtherPresentation: Bool {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let root = scenes.first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController
+        else { return false }
+        return root.presentedViewController == nil && !root.isBeingDismissed
+    }
+
+    private struct QuietHome: Equatable {
+        let viewer: PlaybackMutationTarget
+        let input: UUID
+    }
+
+    private func interacted() {
+        guard !reservesShell else { return }
+        lastActivity = UUID()
+        pendingSignIn = nil
+    }
+
+    private func waitForQuietHome(_ quiet: QuietHome) async {
+        let core = CoreBridge.shared
+        guard let owner = core.captureNativeNavigationTarget() else { return }
+        do {
+            try await Task.sleep(for: .seconds(3))
+            while !Task.isCancelled, !reservesShell, available(), lastActivity == quiet.input,
+                  core.nativeNavigationTargetIsCurrent(owner) {
+                if eligibleViewer == quiet.viewer {
+                    if noOtherPresentation {
+                        guard core.nativeNavigationTargetIsCurrent(owner) else { return }
+                        queueSignIn(for: quiet.viewer, owner: owner)
+                        return
+                    }
+                } else {
+                    // A merge briefly removes playback access without changing the navigation owner.
+                    guard case .native(nil) = core.captureNativePlaybackTarget() else { return }
+                }
+                // The picker or update prompt can still be dismissing after its binding clears.
+                try await Task.sleep(for: .milliseconds(250))
+            }
+        } catch { return }
+    }
+
+    private func queueSignIn(for viewer: PlaybackMutationTarget, owner: CoreBridge.NativeNavigationTarget) {
+        guard pendingSignIn == nil, available(), !reservesShell, noOtherPresentation else { return }
+        pendingSignIn = Request(viewer: viewer, owner: owner)
+    }
+
+    private func presentSignIn(_ request: Request) async {
+        defer { if pendingSignIn?.id == request.id { pendingSignIn = nil } }
+        let core = CoreBridge.shared
+        guard await core.settleSyncSignInViewer(request.owner) else { return }
+        // A second sheet can appear while the account settles. Keep waiting only for this viewer.
+        while !Task.isCancelled, pendingSignIn?.id == request.id, !reservesShell, available(),
+              core.nativeNavigationTargetIsCurrent(request.owner) {
+            if eligibleViewer == request.viewer {
+                if noOtherPresentation {
+                    guard core.nativeNavigationTargetIsCurrent(request.owner) else { return }
+                    signInSheet = request
+                    reservesShell = true
+                    presentingNotice = true
+                    return
+                }
+            } else {
+                guard case .native(nil) = core.captureNativePlaybackTarget() else { return }
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
+    }
+
+    private func beginPairing(_ request: Request) {
+        guard presentingNotice, !mustYieldScreen, signInSheet?.id == request.id,
+              CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
+        pairing = true
+    }
+
+    private var mustYieldScreen: Bool {
+        shellCovered || presenter.request != nil || playback.playerActive
+    }
+
+    private func keepsSheet(_ request: Request, eligible: PlaybackMutationTarget?, blocked: Bool) -> Bool {
+        // A scene pause or an account merge can temporarily hide the binding.
+        // A Top Shelf link or incoming player needs the presentation slot.
+        !mustYieldScreen && !blocked && (eligible == nil || eligible == request.viewer)
+            && CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner)
+    }
+
+    private var retainedSheet: Request? {
+        guard let request = signInSheet, sync.shouldPresentSyncSignInNotice,
+              !profiles.needsPicker, profiles.pickerPresentation().pinChallenge == nil,
+              profiles.nativeProfileError == nil, !ProfileStore.activeIsKids() else { return nil }
+        let core = CoreBridge.shared
+        let target = core.captureNativePlaybackTarget()
+        let temporarilyMissing: Bool
+        if case .native(nil) = target { temporarilyMissing = true } else { temporarilyMissing = false }
+        guard keepsSheet(request, eligible: temporarilyMissing ? nil : target,
+                         blocked: !temporarilyMissing && !core.isUnrestrictedActiveAdult(target))
+        else { return nil }
+        return request
+    }
+
+    private func answerSignIn(_ request: Request) {
+        guard presentingNotice, !mustYieldScreen, signInSheet?.id == request.id,
+              CoreBridge.shared.nativeNavigationTargetIsCurrent(request.owner) else { return }
+        sync.dismissSyncSignInNotice()
+        presentingNotice = false
+    }
+
+    private func retireSignIn() {
+        presentingNotice = false
+        // A player or deep link can take the slot before SwiftUI presents the sheet.
+        // No dismissal callback is guaranteed in that case.
+        if !sheetAppeared { finishSignIn() }
+    }
+
+    private func finishSignIn() {
+        // A system dismissal or a profile switch is not an answer. Keep the
+        // shell reserved until the dismissal animation actually completes.
+        signInSheet = nil
+        sheetAppeared = false
+        pairing = false
+        reservesShell = false
+    }
+
+    /// A redraw during a merge must not cancel the existing quiet timer. Only
+    /// keep the task key here. The request still needs the real playback binding.
+    private var temporarilyHiddenViewer: PlaybackMutationTarget? {
+        guard let lastEligibleViewer, available(), sync.shouldPresentSyncSignInNotice,
+              case .native(nil) = CoreBridge.shared.captureNativePlaybackTarget() else { return nil }
+        return lastEligibleViewer
+    }
+
+    var body: some View {
+        let viewer = reservesShell ? nil : eligibleViewer ?? temporarilyHiddenViewer
+        let quiet = viewer.map { QuietHome(viewer: $0, input: lastActivity) }
+        let sheet = retainedSheet
+        Color.clear.frame(width: 0, height: 0)
+        .background {
+            if viewer != nil || pendingSignIn != nil {
+                AmbientActivityProbe(onActivity: interacted)
+                    .onReceive(NotificationCenter.default.publisher(for: UIFocusSystem.didUpdateNotification)) { note in
+                        guard let update = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
+                              !update.focusHeading.isEmpty,
+                              update.previouslyFocusedItem !== update.nextFocusedItem else { return }
+                        interacted()
+                    }
+            }
+        }
+        .task(id: quiet) {
+            // Keep the timer restartable if a press cancels the queued request
+            // during a second merge. A restored binding need not cause a redraw.
+            lastEligibleViewer = quiet?.viewer
+            if let quiet { await waitForQuietHome(quiet) }
+        }
+        .task(id: pendingSignIn?.id) {
+            if let request = pendingSignIn { await presentSignIn(request) }
+        }
+        .onChange(of: available()) { _, ready in
+            if !ready { pendingSignIn = nil }
+        }
+        .onChange(of: presentingNotice && sheet == nil) { _, retired in
+            if retired { retireSignIn() }
+        }
+        .sheet(isPresented: $presentingNotice, onDismiss: finishSignIn) {
+            if let sheet {
+                VStack(spacing: Theme.Space.lg) {
+                    if pairing {
+                        VortXAccountJoinerView(onSignedIn: {
+                            if signInSheet?.id == sheet.id { presentingNotice = false }
+                        })
+                        Button("Cancel") { pairing = false }
+                            .buttonStyle(ChipButtonStyle())
+                    } else {
+                        Label("This TV isn’t saving changes to your account.", systemImage: "exclamationmark.icloud.fill")
+                            .font(Theme.Typography.sectionTitle)
+                            .foregroundStyle(Theme.Palette.textPrimary)
+                            .multilineTextAlignment(.center)
+                        Button("Sign in again") { beginPairing(sheet) }
+                            .buttonStyle(PrimaryActionStyle())
+                            .prefersDefaultFocus(true, in: noticeFocus)
+                        Button("Not now") { answerSignIn(sheet) }
+                            .buttonStyle(ChipButtonStyle())
+                    }
+                }
+                .frame(maxWidth: 860)
+                .padding(Theme.Space.xl)
+                .focusScope(noticeFocus)
+                .vortxDialogSurface()
+                .onAppear { sheetAppeared = true }
+                .onExitCommand {
+                    if pairing { pairing = false } else { answerSignIn(sheet) }
+                }
+            }
+        }
+    }
+}
+
 /// The app shell: Home · Discover · Library · Add-ons · Search · Settings.
 ///
 /// Uses the native tvOS `TabView` so the top tab bar gets correct focus behaviour for free: tabs switch
@@ -758,12 +991,20 @@ struct RootTabView: View {
     @EnvironmentObject private var presenter: PlayerPresenter
     /// Phase-0 seeding nag (com.vortx move): armed once per launch by MoveSeeding.armLaunchNag.
     @State private var showSeedingNag = false
+    @State private var showReconnectNotice = false
+    @State private var homeTrailerExpanded = false
     @State private var selection = 0
     @StateObject private var navigation = TVTabNavigation()
     @Environment(\.tvShellCovered) private var shellCovered
     @State private var homePartyActivation = UUID()
     @ObservedObject private var partyLobby = WatchPartyLobby.shared
     private var showsPartyTab: Bool { launchReady && partyLobby.eligible }
+    private var canOfferSyncSignIn: Bool {
+        launchReady && presenter.request == nil && scenePhase == .active && selection == 0
+            && !navigation.homeHasDestination && !navigation.hasDestination(tab: 0)
+            && !shellCovered && updates.prompt == nil && !showSeedingNag
+            && !homeTrailerExpanded
+    }
 
     // Per-tab identity token. Each tab owns its own NavigationStack whose pushed pages persist
     // while the tab stays alive (tvOS keeps tabs mounted). Bumping the token of the tab you LEAVE
@@ -849,6 +1090,8 @@ struct RootTabView: View {
     private var browsingTabs: some View {
         TabView(selection: selectionBinding) {
             HomeView(isActive: selection == 0).id(resetTokens[0])
+                .modifier(TopShelfPreviewWatch())
+                .onPreferenceChange(TrailerExpandedKey.self) { [binding = $homeTrailerExpanded] in binding.wrappedValue = $0 }
                 .environment(\.tvHomePartyActivation, launchReady && presenter.request == nil ? $homePartyActivation : nil)
                 .environment(\.engineObservationActive, engineVisible(0))
                 .tabItem { Label("Home", systemImage: "house.fill") }.tag(0)
@@ -907,10 +1150,12 @@ struct RootTabView: View {
                 .padding(.horizontal, simpleViewOptions.tvHorizontalInset)
                 .padding(.vertical, simpleViewOptions.tvVerticalInset)
                 .environment(\.tvTabNavigation, navigation)
-                .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag)
-                .disablePosterTrailers(updates.prompt != nil || showSeedingNag)
-                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag)
+                .environment(\.tvShellCovered, shellCovered || updates.prompt != nil || showSeedingNag || showReconnectNotice)
+                .disablePosterTrailers(updates.prompt != nil || showSeedingNag || showReconnectNotice)
+                .trailerAutoplayCovered(updates.prompt != nil || showSeedingNag || showReconnectNotice)
             offlineBanner
+            // The presenter stays mounted through dismissal, even if Home becomes covered.
+            TVSyncSignInNotice(available: { canOfferSyncSignIn }, reservesShell: $showReconnectNotice)
             if launchReady, presenter.request == nil {
                 VStack(spacing: 0) {
                     NativeWatchedMigrationNotice()
@@ -943,7 +1188,7 @@ struct RootTabView: View {
         .onExitCommand(perform: navigation.exitAction(
             tab: selection,
             available: launchReady && !shellCovered && presenter.request == nil
-                && updates.prompt == nil && !showSeedingNag && scenePhase == .active,
+                && updates.prompt == nil && !showSeedingNag && !showReconnectNotice && scenePhase == .active,
             returnHome: { selection = 0 }
         ))
         // Automatic update popup on the shell (never over the player, which replaces this view). Appears once
@@ -979,6 +1224,9 @@ struct RootTabView: View {
             VXProbeState.shared.setRoute(name)
             VXProbe.event("nav", "tab \(name)")
         }
+        .onChange(of: canOfferSyncSignIn && !showReconnectNotice) { _, ready in
+            if ready { presentUpdateIfReady() }
+        }
         .onChange(of: launchReady) { _, _ in presentUpdateIfReady() }
         .onChange(of: showsPartyTab) { _, visible in
             if !visible, selection == 7 { selection = 0 }
@@ -1002,6 +1250,7 @@ struct RootTabView: View {
             let name = Self.tabName(new)
             VXProbeState.shared.setRoute(name)
             VXProbe.event("nav", "tab \(name)")
+            if new == 3 { VXProbe.logChargedMemory(opening: "add-ons") }
         }
         // If a hideable tab is hidden while it was the selected one (Settings toggle, or synced from
         // another device), fall back to Home so the TabView never points at a tag that no longer exists
@@ -1063,7 +1312,8 @@ struct RootTabView: View {
     /// playing (the player covers the shell); MoveSeeding gates once-per-launch + needs-seeding.
     private func armSeedingNag() async {
         await MoveSeeding.armLaunchNag {
-            guard presenter.request == nil, updates.prompt == nil else { return false }
+            guard presenter.request == nil, updates.prompt == nil, !showReconnectNotice,
+                  !VortXSyncManager.shared.accountSignInAgainRequired else { return false }
             showSeedingNag = true
             return true
         }
@@ -1071,7 +1321,7 @@ struct RootTabView: View {
 
     /// Present only after the real Home shell is visible, never behind the splash, picker, or player.
     private func presentUpdateIfReady(force: Bool = false) {
-        guard launchReady, selection == 0, !showSeedingNag else { return }
+        guard launchReady, selection == 0, !showSeedingNag, !showReconnectNotice else { return }
         updates.presentAvailableIfNeeded(force: force)
     }
 
@@ -1156,6 +1406,26 @@ struct RootTabView: View {
 @MainActor
 enum TabBarHealer {
     private static let log = Logger(subsystem: "com.stremiox.app", category: "tabbar")
+
+    static func restoreRoot(_ tabs: UITabBarController, settled: Bool) {
+        let bar = tabs.tabBar
+        let outside = !tabs.view.bounds.intersects(bar.convert(bar.bounds, to: tabs.view))
+        var hidden = bar.isHidden
+        if #available(tvOS 18.0, *) {
+            hidden = hidden || tabs.isTabBarHidden
+            if hidden || (settled && outside) {
+                // A cancelled visibility transition can leave the bar offscreen even
+                // though the controller reports it as visible. Reconcile via UIKit.
+                if !tabs.isTabBarHidden { tabs.setTabBarHidden(true, animated: false) }
+                tabs.setTabBarHidden(false, animated: false)
+            }
+        }
+        if hidden || outside {
+            bar.setNeedsLayout()
+            tabs.view.setNeedsLayout()
+        }
+        VXProbe.log("nav", "root menu settled=\(settled) hidden=\(hidden) outside=\(outside)")
+    }
 
     static func heal(_ reason: String) {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {

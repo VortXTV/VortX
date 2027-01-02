@@ -11,7 +11,11 @@ enum DiagnosticsLog { static func log(_ category: String, _ text: String) {} }
 enum DebridPublicURLPolicy { static func permits(_ url: URL) -> Bool { false } }
 
 private enum Mode: String { case cold, split, full }
-private let prefix = 768 * 1024, suffix = 384 * 1024
+// The high-bitrate fixture crosses the actual production window. The compact fixture
+// also exercises loading an entire file and advancing at double speed.
+private let uhd = CommandLine.arguments.contains("--uhd")
+private let prefix = uhd ? 8 << 20 : 768 * 1024
+private let suffix = uhd ? 1 << 20 : 384 * 1024
 private let source = URL(string: "https://addon.example/next.mkv")!
 private let delivery = URL(string: "https://media.example/next.mkv")!
 private let tag = "\"synthetic\""
@@ -107,34 +111,44 @@ private actor Origin {
 private enum NextVideoPlaybackTests {
     static func main() async {
         do {
+            check(AudioLanguagePolicy.mpvFileOptions(start: nil, episodeAudio: nil) == nil, "plain load")
+            check(AudioLanguagePolicy.mpvFileOptions(start: 8.5, episodeAudio: nil) == "start=8.500", "resume only")
+            check(AudioLanguagePolicy.mpvFileOptions(start: 8.5, episodeAudio: "ENG") == "start=8.500,alang=en",
+                  "resume and audio share one option list")
+            for tag in ["", "und", "x", "mul", "zxx", "en,start=6", "a,b", "a=b", "abc,aid=2"] {
+                check(AudioLanguagePolicy.mpvFileOptions(start: nil, episodeAudio: tag) == nil, "invalid tag")
+            }
             let data = try Data(contentsOf: URL(fileURLWithPath: "synthetic.mkv"))
-            check((2 << 20 ... 8 << 20).contains(data.count), "unexpected fixture size")
+            let sizes = uhd ? (10 << 20 ... 64 << 20) : (2 << 20 ... 8 << 20)
+            check(sizes.contains(data.count), "unexpected fixture size")
             let cues = Data([0x1c, 0x53, 0xbb, 0x6b])
             check(data.suffix(suffix).range(of: cues) != nil, "Matroska seek index missing from suffix")
             try await CommunityStreamGateway.shared.start()
             defer { CommunityStreamGateway.shared.stop() }
-            for (small, eof) in [(true, false), (true, true), (false, false)] {
+            let pairs = uhd ? [(false, true), (true, true), (false, false)]
+                            : [(true, false), (true, true), (false, false)]
+            for (small, eof) in pairs {
                 let cold = try await run(data, .cold, small, eof)
                 let warm = try await run(data, .split, small, eof)
                 check(cold - warm > 300, "preparation did not hide the resolver delay")
             }
-            _ = try await run(data, .full, false, false)
+            if !uhd { _ = try await run(data, .full, false, false) }
             print("PASS next video playback")
         } catch { fail("fixture error \(type(of: error))") }
     }
 
     private static func run(_ data: Data, _ mode: Mode, _ small: Bool, _ eof: Bool) async throws -> Int {
         print("case \(mode.rawValue) \(small ? "small" : "normal") \(eof ? "eof" : "manual")")
-        guard let p = nvCreate(small) else { fail("libmpv init") }
+        guard let p = nvCreate(small, uhd) else { fail("libmpv init") }
         let gateway = CommunityStreamGateway.shared
         let origin = Origin(data, mode)
         let key = NextVideoPreloader.Key(episode: "2", generation: 1, source: source)
-        let loader = NextVideoPreloader(prepare: { url, size, current in
-            if mode == .full {
-                return try await NextVideoBuffer.load(source: url, expectedSize: size, stream: origin.stream, current: current)
+        let loader = NextVideoPreloader(prepare: { url, size, permits, current in
+            if mode == .full || uhd {
+                return try await NextVideoBuffer.load(source: url, expectedSize: size, stream: origin.stream, permitsMediaLocation: permits, current: current)
             }
             return try await NextVideoBuffer.load(source: url, expectedSize: size, headBytes: prefix,
-                                                  tailBytes: suffix, stream: origin.stream, current: current)
+                                                  tailBytes: suffix, stream: origin.stream, permitsMediaLocation: permits, current: current)
         })
         defer { loader.stop() }
         var state = NVState()
@@ -153,7 +167,7 @@ private enum NextVideoPlaybackTests {
         var grants = 0
         func tick(_ elapsed: Double, duration: Double = 1440) {
             loader.update(key, position: elapsed, duration: duration, eligible: true, expectedSize: Int64(data.count),
-                          authorized: { true }, allow: { grants += 1; return true }, current: { true })
+                          permitsMediaLocation: { _ in true }, authorized: { true }, allow: { grants += 1; return true }, current: { true })
         }
         tick(2700, duration: 3600)
         try await until("first episode") { s in
@@ -163,6 +177,7 @@ private enum NextVideoPlaybackTests {
             tick(elapsed)
             return false
         }
+        check(nvHasAudio(p, "jpn"), "fixture audio default")
         tick(1079)
         check(grants == 0 && !loader.busy, "acquisition with 361 seconds remaining")
         if small { check(nvStillReading(p), "first demuxer already at EOF") }
@@ -187,7 +202,12 @@ private enum NextVideoPlaybackTests {
             guard let mounted = loader.open(loader.take(key), episode: key.episode, source: source) else { fail("no adoption") }
             url = mounted
         }
-        check(url.host == "127.0.0.1" && url.scheme == "http" && nvReplace(p, url.absoluteString), "replacement")
+        // The MKV defaults to Japanese. A post-load aid change can starve the new file at 80 ms.
+        // Use the actual production per-file option so the first moving frame already has English.
+        guard let option = AudioLanguagePolicy.mpvFileOptions(start: nil, episodeAudio: "en") else {
+            fail("missing file-scoped language")
+        }
+        check(url.host == "127.0.0.1" && url.scheme == "http" && nvReplace(p, url.absoluteString, option), "replacement")
         loader.didLoad(url)
         var pixels = -1, restart = -1
         try await until("second episode") { s in
@@ -196,6 +216,7 @@ private enum NextVideoPlaybackTests {
             return pixels >= 0 && restart >= 0
         }
         check(state.starts == 2 && (0..<0.5).contains(state.position), "wrong episode")
+        check(nvHasAudio(p, "eng"), "audio did not match at first frame")
         var position = state.position, changed = now(), gap = 0
         try await until("continuous decode past prefix") { s in
             check(!s.buffering && s.restarts == 2, "second episode stalled")
@@ -218,6 +239,12 @@ private enum NextVideoPlaybackTests {
             try await until("post-seek decode") { $0.position > target + 0.12 && $0.frames > before.frames }
         }
         try await until("midpoint progress") { $0.position > 7.30 }
+        check(nvHasAudio(p, "eng"), "audio changed on seek")
+        if mode == .full {
+            check(nvNewTitle(p), "fresh title")
+            try await until("fresh title") { $0.loads == 3 && $0.frames > 0 }
+            check(nvHasAudio(p, "jpn"), "the episode language leaked into another title")
+        }
         nvDestroy(p)
         gateway.retireBufferedFile(url)
         for _ in 0..<100 {

@@ -9,8 +9,8 @@
     <string name="network_cost_limited">Android Data Saver is on</string>
     <string name="network_cost_metered">Metered or mobile connection</string>
     <string name="network_cost_unmetered">No data limit reported</string>
-    <string name="network_paused">%1$s. Automatic previews and next episode preloading are paused.</string>
-    <string name="network_normal">%1$s. Usual preview and preload settings apply.</string>
-    <string name="network_detail">Metered includes mobile, Android Data Saver, offline and unknown connections. This choice stays on this device. Playback quality, downloads and manual choices stay the same.</string>
+    <string name="network_paused">%1$s. Automatic trailers are paused.</string>
+    <string name="network_normal">%1$s. Your trailer autoplay settings apply.</string>
+    <string name="network_detail">Save data only pauses automatic trailers on this device. Metered includes mobile connections and Android Data Saver. You can still play trailers manually.</string>
     <string name="network_save_failed">Could not save this choice. Check device storage.</string>
 </resources>

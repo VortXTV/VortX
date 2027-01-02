@@ -9,6 +9,8 @@ import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeParseException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 
 internal enum class TrailerAutoplayOrder(val storageValue: String, val label: String) {
@@ -19,12 +21,12 @@ internal enum class TrailerAutoplayOrder(val storageValue: String, val label: St
     }
 }
 
-/** Local to a viewer. The existing TV autoplay switch is independent of the new phone opt-in. */
+/** Local to a viewer. TV and phone use independent switches. Sound waits for idle playback. */
 internal data class TrailerAutoplay(
-    val sound: Boolean = false,
+    val sound: Boolean = true,
     val order: TrailerAutoplayOrder = TrailerAutoplayOrder.ANY,
     val teasersOnly: Boolean = false,
-    val phoneEnabled: Boolean = false,
+    val phoneEnabled: Boolean = true,
     val delay: PreviewDelay = PreviewDelay.AUTO,
     val framing: PreviewFraming = PreviewFraming.FILL,
     val focal: PreviewFocal = PreviewFocal.CENTER,
@@ -40,13 +42,16 @@ internal data class TrailerAutoplay(
         .toString()
 
     companion object {
+        val DISABLED = TrailerAutoplay(sound = false, phoneEnabled = false)
+
         fun decode(raw: String?): TrailerAutoplay {
-            val obj = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return TrailerAutoplay()
+            if (raw == null) return TrailerAutoplay()
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return DISABLED
             return TrailerAutoplay(
-                sound = obj.opt("trailerAutoplaySound") == true,
+                sound = !obj.has("trailerAutoplaySound") || obj.opt("trailerAutoplaySound") == true,
                 order = TrailerAutoplayOrder.fromStorage(obj.opt("trailerAutoplayOrder") as? String),
                 teasersOnly = obj.opt("trailerAutoplayTeasersOnly") == true,
-                phoneEnabled = obj.opt("phoneEnabled") == true,
+                phoneEnabled = !obj.has("phoneEnabled") || obj.opt("phoneEnabled") == true,
                 delay = PreviewDelay.entries.firstOrNull { it.name == obj.opt("delay") } ?: PreviewDelay.AUTO,
                 framing = PreviewFraming.entries.firstOrNull { it.name == obj.opt("framing") } ?: PreviewFraming.FILL,
                 focal = PreviewFocal.entries.firstOrNull { it.name == obj.opt("focal") } ?: PreviewFocal.CENTER,
@@ -81,7 +86,7 @@ internal fun MetaItem.mayAutoplayTrailer(): Boolean =
         continueWatchingAdmission == null && continueWatchingMayUseGenericEnrichment(this)
 
 /**
- * The ordinary TV path uses the existing trailer verbatim. Filtered choices need the catalogue's
+ * Both heroes reuse an existing trailer without another lookup. Filtered choices need the catalogue's
  * complete list, even when the preview has no trailer. Never substitute an unclassified manual id
  * for a filtered miss. Equal or missing dates favour the viewer's language, then catalogue order.
  */
@@ -90,28 +95,49 @@ internal suspend fun autoplayTrailerId(
     options: TrailerAutoplay,
     language: String,
     discoverMissing: Boolean = false,
+    current: () -> Boolean = { true },
     fetch: suspend (String) -> JSONObject? = { CatalogTmdbEdge.getJson(it, maxBodyBytes = 512 * 1024) },
 ): String? {
-    if (!item.mayAutoplayTrailer()) return null
+    if (!item.mayAutoplayTrailer() || !current()) return null
+    if (options.order == TrailerAutoplayOrder.ANY && !options.teasersOnly) {
+        val existing = item.trailerYouTubeId
+        if (existing != null || !discoverMissing) return existing?.takeIf(trailerKey::matches)
+    }
+    return catalogueTrailerId(item, language, current, options, fetch)
+}
+
+/** A new lookup needs a public title and the same viewer and selection on every network hop. */
+internal suspend fun catalogueTrailerId(
+    item: MetaItem,
+    language: String,
+    current: () -> Boolean,
+    options: TrailerAutoplay = TrailerAutoplay(),
+    fetch: suspend (String) -> JSONObject? = { CatalogTmdbEdge.getJson(it, maxBodyBytes = 512 * 1024) },
+): String? {
+    if (!item.supportsCardTrailer() || !current()) return null
     val media = when (item.type) {
         MediaType.MOVIE -> "movie"
         MediaType.SERIES -> "tv"
         else -> return null
     }
-    if (options.order == TrailerAutoplayOrder.ANY && !options.teasersOnly) {
-        val existing = item.trailerYouTubeId?.takeIf(trailerKey::matches)
-        if (existing != null || !discoverMissing) return existing
+    suspend fun load(path: String): JSONObject? {
+        currentCoroutineContext().ensureActive()
+        if (!current()) return null
+        val result = fetch(path)
+        currentCoroutineContext().ensureActive()
+        return result.takeIf { current() }
     }
     val id = item.id
     val tmdb = when {
-        id.matches(Regex("tt[0-9]+")) -> fetch("/find/$id?external_source=imdb_id")
+        id.matches(Regex("tt[0-9]+")) -> load("/find/$id?external_source=imdb_id")
             ?.optJSONArray("${media}_results")?.optJSONObject(0)?.optInt("id")
-        id.matches(Regex("tmdb:(?:$media:)?[0-9]+")) -> id.substringAfterLast(':').toIntOrNull()
+        // supportsCardTrailer has already rejected a mismatched type or non-numeric id.
+        id.startsWith("tmdb:") -> id.substringAfterLast(':').toIntOrNull()
         else -> null
     }?.takeIf { it > 0 } ?: return null
     val preferred = language.substringBefore('-').lowercase().takeIf { it.matches(Regex("[a-z]{2}")) } ?: "en"
     val languages = listOf(preferred, "en", "null").distinct().joinToString(",")
-    val rows = fetch("/$media/$tmdb/videos?include_video_language=$languages")?.optJSONArray("results") ?: return null
+    val rows = load("/$media/$tmdb/videos?include_video_language=$languages")?.optJSONArray("results") ?: return null
 
     var best: String? = null
     var bestDate: Instant? = null

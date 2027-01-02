@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import com.vortx.android.model.Episode
 import com.vortx.android.model.Playable
+import com.vortx.android.model.PlaybackContext
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.usenet.UsenetReleaseMemory
 import com.vortx.android.model.StreamGroup
@@ -35,7 +36,8 @@ class WatchedReleaseTest {
         assertTrue(ranked(listOf(group.copy(streams = listOf(relisted)))).isEmpty())
         assertTrue(eligible("Show.S01E02.mkv?prior=Show.S01E01.mkv"))
         assertTrue(eligible("Show.S01E01/video.mkv"))
-        assertTrue(eligible("opaque-S01E01-identifier?filename=Show.S01E03.mkv"))
+        assertTrue(eligible("opaque-S01E01-identifier?filename=Show.S01E02.mkv"))
+        assertFalse(eligible("opaque-S01E01-identifier?filename=Show.S01E03.mkv"))
         assertTrue(eligible("Show.S01E01%2FShow.S01E02.mkv"))
         for (leaf in listOf("Show.S01E01.mkv?token=new", "Show.%5301E03.MP4", "Show.S01E02-E03.mkv",
             "Show%2FShow.1x01.webm", "show.Season%201%20Episode%203.m4v?next=S01E02")) {
@@ -123,7 +125,14 @@ class WatchedReleaseTest {
         assertEquals(1, eligible("Series.S01E02.x265.1080p.BluRay.mkv").size)
         assertTrue("a generic name alone is no reason to veto the add-on", ranked(listOf(
             group.copy(streams = listOf(next.copy(filename = "video.mkv"))))).isNotEmpty())
-        assertEquals(1, eligible("Series - 720 [1080p.BluRay].mkv").size)
+        val absolute = "Series - 720 [1080p.BluRay].mkv"
+        assertTrue(eligible(absolute).isEmpty())
+        assertEquals(1, eligible("Series - 02 [1080p.BluRay].mkv").size)
+        assertTrue(eligible("Series - 02 [720p.BluRay].mkv").isEmpty())
+        val longSeries = next.copy(title = "Series S01E720 1080p BluRay English", filename = absolute,
+            url = "https://cdn.invalid/720", nativePlaybackToken = "720")
+        assertEquals(listOf(longSeries), seen.eligible(listOf(group.copy(streams = listOf(longSeries))),
+            Episode("720", "Episode 720", 1, 720), 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }.flatMap { it.streams })
         for (bad in listOf("Show.S01E02.UHD.BluRay.720p.x265-TEAM.mkv", "Show.S01E02.1280x720.BluRay.x265-TEAM.mkv",
             "Show.S01E02.1080p.BluRay.720p.x265-TEAM.mkv", "Show.S01E02.BluRay.x265-OTHER.mkv",
             "[Other] Show - 02 [1080p.BluRay].x265-Else.mkv", origin.filename!!)) assertTrue(bad, eligible(bad).isEmpty())
@@ -199,4 +208,84 @@ class WatchedReleaseTest {
         assertTrue(ranked(listOf(group.copy(streams = listOf(next, next.copy(id = "other", url = "https://cdn.invalid/other",
             nativePlaybackToken = "unknown-cut"))))).isEmpty())
     }
+    @Test fun aQueryCanVetoButNeverSelectASuccessor() {
+        fun row(query: String) = next.copy(url = "https://cdn.invalid/Show.S01E02.mkv?$query")
+        fun accepts(vararg rows: StreamSource) = ranked(listOf(group.copy(streams = rows.toList()))).isNotEmpty()
+        for (query in listOf("s=1&e=2", "Season=1&episode=02", "season=1&episode=2&e=4102444800"))
+            assertTrue(query, accepts(row(query)))
+        for (query in listOf("s=1&e=3", "season=1&episode=3", "season=1", "episode=2", "e=2", "S=1&s=1&e=2",
+            "s=1&e=2&episode=2", "s=1&e=2&exp=1", "s=1&e=2&filename=Show.S01E03.mp4",
+            "s=1&e=2&file=Show.S01E02.mkv&File=Show.S01E03.mkv", "s=opaque&e=2", "e=1700000000", "s=1&e=2&X-Amz-Expires=60"))
+            assertFalse(query, accepts(row(query)))
+        assertFalse(accepts(row("s=1&e=2"), row("s=1&e=3").copy(nativePlaybackToken = "other")))
+    }
+
+    @Test fun opaqueSelectorsArePartOfTheSameFileAcrossDeliveryRefreshes() {
+        val old = watched.copy(url = watched.url + "?s=abcXYZ&e=1700000000", videoHash = "12345678abcdef12", videoSize = 300L)
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "1", "series", 1, 1,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val mounted = Playable(requireNotNull(old.url), "Show", watchPartyVideoId = "1", playbackContext = context)
+        val held = requireNotNull(WatchedRelease.capture(old, mounted, 1080, "en", 2L))
+        for (s in listOf("s=abcXYZ&", "s=different&", "")) {
+            val link = "https://cdn.invalid/file?${s}e=4102444800"
+            val fresh = old.copy(url = link, nativePlaybackToken = "renewed")
+            val rows = held.eligible(listOf(group.copy(streams = listOf(fresh))), null, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }
+            assertEquals(s, s == "s=abcXYZ&", rows.isNotEmpty())
+            assertEquals(s, s == "s=abcXYZ&", held.permits(mounted.copy(url = link)))
+        }
+    }
+
+    @Test fun theWatchedOriginalTitleSurvivesTheFinalDeliveryCheck() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "tt222", "1", "series", 2, 5,
+            "Frieren Beyond Journey's End", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val file = "[Team] Sousou no Frieren S2 - 05 (1080p).mkv"
+        fun url(name: String) = "https://cdn.invalid/" + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+        val origin = watched.copy(url = url(file), filename = file, title = "1080p WEB-DL English")
+        val playing = Playable(requireNotNull(origin.url), "First", watchPartyVideoId = "1", playbackContext = context)
+        val held = requireNotNull(WatchedRelease.capture(origin, playing, 1080, "en", 2L))
+        val nextFile = file.replace("05", "06")
+        val next = playing.copy(url = url(nextFile), watchPartyVideoId = "2",
+            playbackContext = context.copy(videoId = "2", episode = 6))
+        assertTrue(held.permits(playing))
+        assertTrue(held.permits(next))
+        val pending = next.playbackContext!!.copy(title = context.contentId)
+        assertTrue(held.permits(next.copy(playbackContext = pending)))
+        assertFalse(held.permits(next.copy(playbackContext = pending, url = url(nextFile.replace("Frieren", "Other")))))
+        assertFalse(held.permits(next.copy(playbackContext = pending.copy(title = context.title, nativeSessionRevision = 3))))
+        val stale = requireNotNull(WatchedRelease.capture(origin.copy(filename = nextFile), playing, 1080, "en", 2L))
+        assertFalse(stale.permits(next))
+        assertTrue(held.permits(next.copy(url = url(nextFile.replace("Sousou no Frieren", context.title)))))
+        assertFalse(held.permits(next.copy(url = url(nextFile.replace("Frieren", "Other")))))
+        assertFalse(held.permits(next.copy(url = url(nextFile.replace("S2", "S3")))))
+        assertFalse(held.permits(next.copy(transportUrl = url(file))))
+        assertFalse(held.permits(next.copy(playbackContext = next.playbackContext!!.copy(contentId = "other"))))
+        assertFalse(held.permits(next.copy(playbackContext = next.playbackContext!!.copy(
+            owner = PlaybackContext.Owner("other", true)))))
+    }
+
+    @Test fun sameFileRefreshKeepsTheMountedEpisodeAndChecksTheResolvedLink() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "1", "series", 1, 1,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val old = watched.copy(url = watched.url + "?s=1&e=1&exp=1", videoHash = "12345678abcdef12", videoSize = 300L)
+        val mounted = Playable(requireNotNull(old.url), "Show", watchPartyVideoId = "1", playbackContext = context)
+        val held = requireNotNull(WatchedRelease.capture(old, mounted, 1080, "en", 2L))
+        fun check(query: String, allowed: Boolean) {
+            val fresh = old.copy(url = "https://cdn.invalid/file?$query", nativePlaybackToken = "fresh")
+            val rows = held.eligible(listOf(group.copy(streams = listOf(fresh))), null, 2L, UsenetReleaseMemory.Snapshot.EMPTY) { false }
+            assertEquals(query, allowed, rows.isNotEmpty())
+            assertEquals(query, allowed, held.permits(mounted.copy(url = requireNotNull(fresh.url))))
+        }
+        check("season=1&episode=1&e=4102444800", true)
+        check("s=1&e=1&sig=renewed", true)
+        check("s=1&e=2", false)
+        check("s=1&e=1&expires=1", false)
+        check("s=1&e=1&filename=Show.S01E02.mp4", false)
+        check("s=abcXYZ&e=4102444800", false)
+        check("season=1&episode=1&episode=1", false)
+        assertFalse(held.permits(mounted.copy(url = "https://cdn.invalid/file?s=1&e=1",
+            playbackContext = context.copy(type = "movie"))))
+        assertFalse(held.permits(mounted.copy(url = "https://cdn.invalid/file?s=1&e=1",
+            transportUrl = "https://cdn.invalid/other?s=1&e=2")))
+    }
+
 }

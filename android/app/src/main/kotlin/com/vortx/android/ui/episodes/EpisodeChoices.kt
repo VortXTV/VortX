@@ -84,10 +84,13 @@ internal fun rememberEpisodeChoiceSnapshot(
     if (viewer.isKids || roster.needsSelection || profiles.preparedPlaybackAccess !== selection ||
         roster.account.id.isBlank() || viewer.id.isBlank()) return null
     val generation by episodeBookChanges.collectAsStateWithLifecycle()
+    // The editor retains its exact roster. A running series revalidates its
+    // episode book against the live viewer rather than the roster object.
+    val bookOwner = if (vm == null) roster else roster.mount
     // The player browser also sees progress-only updates. Keep its book stable without
     // installing or changing the actual playback advance plan.
     val visit = if ((forPlayback || playing != null) && vm != null && detail != null) {
-        val previous = remember(vm, room, roster, selection, generation) { LastEpisodeVisit() }
+        val previous = remember(vm, room, bookOwner, roster.account, roster.activeID, selection, generation) { LastEpisodeVisit() }
         val active = previous.committed?.takeIf { it.accepts(detail, playing) } ?: EpisodeVisit(detail, playing)
         SideEffect {
             active.mounted(playing, detail)
@@ -95,11 +98,11 @@ internal fun rememberEpisodeChoiceSnapshot(
         }
         active
     } else null
-    return keyedContent(vm, visit ?: detail, room, roster, selection, generation, forPlayback) {
+    return keyedContent(vm, visit ?: detail, room, bookOwner, roster.account, roster.activeID, selection, generation, forPlayback) {
         val epoch = remember { PlaybackOwnerEpoch.capture() } ?: return@keyedContent null
         val access = selection
         val version = generation
-        fun admitted(mounting: String?) = PlaybackOwnerEpoch.isCurrent(epoch) && profiles.pickerRoster.value === roster &&
+        fun admitted(mounting: String?) = PlaybackOwnerEpoch.isCurrent(epoch) && (vm != null || profiles.pickerRoster.value === roster) &&
             profiles.preparedPlaybackAccess === access && profiles.active?.isKids == false &&
             episodeBookChanges.value == version && room?.session?.state?.value?.phase.allowsPersonalChoices() &&
             (vm == null || if (visit == null) detail != null && vm.canUseEpisodeChoices(detail)
@@ -125,7 +128,10 @@ internal fun rememberEpisodeChoiceSnapshot(
                 }
                 if (index?.supported == false || !current()) return@LaunchedEffect
                 ready = EpisodeChoices(book, index, ::current) { next ->
-                    store.save(book, next) { current() && app.isPickerRosterCurrent(manager, roster) }
+                    store.save(book, next) {
+                        val live = profiles.pickerRoster.value
+                        live != null && current() && app.isPickerRosterCurrent(manager, live)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled

@@ -8,6 +8,8 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
 
 @MainActor final class SkipTransitionPlayer {
     struct Party { var isFollowing = false }
+    struct SubtitleTiming { var earTool: String? }
+    var subtitleTiming = SubtitleTiming()
     var watchPartyPanelModel: Party?
     var skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
     var skipSegments: [SkipSegment] {
@@ -46,6 +48,63 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
     var currentTime = 20.0, duration = 1400.0, autoSkipDelaySeconds = 0.0
     var episodeSwitchGeneration = 0, sourceSwitchGeneration = 0
     var seeks = [Double]()
+    var hasNext = false
+    var advances = [Bool]()
+
+    // Run the real closing-credits decision and both host button handlers against a
+    // recorder. A refusal or prompt still owns the action and must not trigger a tail seek.
+    enum Phase { case active }
+    enum Direction { case next }
+    struct Item { let videoId: String }
+    struct EpisodePlaybackIdentity {
+        static func engineWritesAllowed(boundVideoID: String, displayedVideoID: String) -> Bool {
+            boundVideoID == displayedVideoID
+        }
+    }
+    struct ScrobbleCoordinator {
+        static let shared = Self()
+        @MainActor func playbackStopped(_ item: Item, position: Double, duration: Double, sessionToken: SkipTransitionPlayer) {
+            precondition(item.videoId == "one" && position == duration && duration == sessionToken.duration)
+            sessionToken.events.append("finished")
+        }
+    }
+    var isEpisodePlaybackContext = true, leftPlayback = false, playbackExited = false
+    var allowsWholeEpisodeChoices = true, sleepAtEpisodeEnd = false, episodeEndAutoplay = true
+    var watchPartyScenePhase = Phase.active, showPlaybackProblem = false
+    var completedEpisodeLoad: Int?, markedWatched = false, activeLoadToken: Int? = 7
+    var hasNextEpisode: Bool { hasNext }
+    var hasAiredNextEpisode: Bool { hasNext }
+    var curMeta: Item? = Item(videoId: "one")
+    var automaticEpisodeRoute: (target: String?, skipsEpisodes: Bool) { (hasNext ? "two" : nil, false) }
+    var coordinator: SkipTransitionPlayer { self }
+    var player: SkipTransitionPlayer? { self }
+    var assetSanityAttempt: SkipTransitionPlayer { self }
+    var playbackDeadlineClock: SkipTransitionPlayer { self }
+    var core: SkipTransitionPlayer { self }
+    var playbackSessionID: SkipTransitionPlayer { self }
+    var playbackMutationTarget = 1, engineWritesOpen = true, enginePlayerVideoId = "one"
+    var events = [String]()
+    var nextAccepted = true
+    var switchingEpisode = false
+    var pendingAdvance: Int?, pendingManualEpisodeNavigation: Int?
+    func callbackBelongsToCommittedMedia(_ owner: Int) -> Bool { owner == 7 }
+    func isAccepted(owner: Int) -> Bool { owner == 7 }
+    func automaticHistoryDuration(owner: Int) -> Double? { duration }
+    func holdsSeekProgress(_ owner: Int) -> Bool { false }
+    func episodeHasAired(_ target: String) -> Bool { hasNext }
+    func markPlaybackWatched(_ item: Item, target: Int, sessionToken: SkipTransitionPlayer, allowEngineWrite: Bool) {
+        precondition(item.videoId == "one" && completedEpisodeLoad == 7 && markedWatched && allowEngineWrite)
+        events.append("watched")
+    }
+    func requestManualEpisodeNavigation(_ direction: Direction) -> Bool { advance(false) }
+    func autoAdvanceDecision() -> Bool { advance(true) }
+    func advanceToAiredEpisode(_ target: String) -> Bool { advance(true) }
+    func advance(_ automatic: Bool) -> Bool {
+        advances.append(automatic)
+        switchingEpisode = nextAccepted
+        events.append("handoff")
+        return nextAccepted
+    }
 
     func issueSeek(to destination: Double, reason: String) {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown)
@@ -379,6 +438,65 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         check(player.seeks.isEmpty && player.currentSkip != nil, "title-only markers always wait for a tap")
         if let current = player.currentSkip { player.makeTap(current)() }
         check(player.seeks == [78.125], "visible manual credits button stops at the first story")
+        let closingCue = SkipSegment(kind: .credits, start: 3400, end: 3437)
+        for auto in [false, true] {
+            let closing = SkipTransitionPlayer()
+            closing.duration = 3438.464
+            closing.currentTime = 3406
+            closing.hasNext = true
+            closing.autoSkipDelaySeconds = auto ? 2 : 0
+            closing.show(closingCue)
+            if auto {
+                for position in 3407...3410 { closing.sample(Double(position)) }
+            } else {
+                closing.makeTap(closingCue)()
+            }
+            check(closing.advances == [auto] && closing.seeks.isEmpty,
+                  "closing credits hand off once without a tail seek, automatic=\(auto)")
+        }
+        for manual in [false, true] {
+            for accepted in [false, true] {
+                let player = SkipTransitionPlayer()
+                player.duration = 1000
+                player.currentTime = 860
+                player.hasNext = true
+                player.nextAccepted = accepted
+                player.autoSkipDelaySeconds = 2
+                let cue = SkipSegment(kind: .credits, start: 860, end: 994, manualOnly: manual)
+                player.show(cue)
+                for position in 861...865 { player.sample(Double(position)) }
+                if manual {
+                    check(player.events.isEmpty, "manual-only credits never count down")
+                    player.makeTap(cue)()
+                }
+                check(player.advances == [!manual] && player.seeks.isEmpty &&
+                      player.events == ["watched", "finished", "handoff"],
+                      "complete before a prompt or rejected switch, manual=\(manual), accepted=\(accepted)")
+                _ = player.advancePastClosingCredits(cue, automatic: !manual)
+                let retry = manual && !accepted
+                check(player.events == ["watched", "finished", "handoff"] + (retry ? ["handoff"] : []),
+                      "only a rejected manual handoff retries and never completes twice")
+                player.switchingEpisode = false
+                player.pendingAdvance = 1
+                player.nextAccepted = true
+                let before = player.events
+                _ = player.advancePastClosingCredits(cue, automatic: false)
+                player.pendingAdvance = nil
+                player.pendingManualEpisodeNavigation = 1
+                _ = player.advancePastClosingCredits(cue, automatic: false)
+                check(player.events == before, "a pending lookup or inventory request owns the handoff")
+                player.pendingManualEpisodeNavigation = nil
+                _ = player.advancePastClosingCredits(cue, automatic: false)
+                check(player.events == before + ["handoff"], "tap retries a failed accepted handoff once")
+            }
+        }
+        let finalEpisode = SkipTransitionPlayer()
+        finalEpisode.duration = 3438.464
+        finalEpisode.currentTime = 3406
+        finalEpisode.show(closingCue)
+        finalEpisode.makeTap(closingCue)()
+        check(finalEpisode.advances.isEmpty && finalEpisode.seeks == [3437],
+              "no next episode leaves the final seek in charge")
         let lateCredits = SkipTransitionPlayer()
         lateCredits.autoSkipDelaySeconds = 2
         lateCredits.skipTimingPending = true

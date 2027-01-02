@@ -14,7 +14,7 @@ s=app/SourcesShared
     sed -n '/^enum VortxNativeError:/,/^}$/p' "$s/VortxNativeRuntime.swift"
     sed -n '/^indirect enum VortxJSON:/,/^}$/p; /^struct VortxResourceRequest:/,/^}$/p; /^struct VortxResourceAddon:/,/^}$/p; /^struct VortxResourceGroup:/,/^}$/p; /^struct VortxResourceSnapshot:/,/^}$/p' "$s/VortxResourceBridge.swift"
     sed -n '/^enum VortxResourceProjection {/,/^}$/p' "$s/VortxResourceProjection.swift"
-    sed -n '/^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreCWItem:/,/^}$/p; /^struct CoreLibState:/,/^}$/p' "$s/CoreModels.swift"
+    sed -n '/^struct CoreSearchCard:/,/^}$/p; /^struct CoreMeta:/,/^}$/p; /^struct CoreLink:/,/^}$/p; /^struct CoreCWItem:/,/^}$/p; /^struct CoreLibState:/,/^}$/p' "$s/CoreModels.swift"
     echo 'enum CoreMetaItem {'
     sed -n '/^    struct Credit: Equatable, Sendable {$/,/^    }$/p' "$s/CoreModels.swift"
     echo '}'
@@ -23,10 +23,31 @@ s=app/SourcesShared
 } > "$out/Models.swift"
 {
     sed '$d' app/Tests/TitleSearchAccessTests.swift
-    sed -n '/^    struct TitleSearchRevision:/,/^    }$/p; /^    @MainActor func titleSearchRevision(for query:/,/^    }$/p' "$s/CoreBridge.swift"
+    sed -n '/^    @MainActor private var currentSearchLibrary:/,/^    }$/p; /^    struct TitleSearchRevision:/,/^    }$/p; /^    @MainActor func titleSearchRevision(for query:/,/^    }$/p' "$s/CoreBridge.swift"
     echo '}'
 } > "$out/Access.swift"
-swiftc -swift-version 6 -warnings-as-errors -strict-concurrency=complete -j 1 "$out/Models.swift" "$out/Access.swift" \
+{
+    cat app/Tests/TitleSearchReadinessTests.swift
+    echo 'extension SearchReadinessFixture {'
+    sed -n '/^    @MainActor private var currentSearchLibrary:/,/^    }$/p;
+        /^    @MainActor private struct SearchReader {/,/^    }$/p;
+        /^    @MainActor func needsTitleSearchRetry(/,/^    }$/p;
+        /^    private func markInterruptedSearch(/,/^    }$/p;
+        /^    @MainActor private func refreshLocalMatches(/,/^    }$/p;
+        /^    @MainActor private func retireTitleSearch(/,/^    }$/p;
+        /^    @MainActor private func unloadSearchIfNeeded(/,/^    }$/p;
+        /^    private func localTitleMatches(/,/^    }$/p;
+        /^    private func displayedTitleMatches(/,/^    }$/p;
+        /^    @MainActor @discardableResult$/N;
+        /\n    func prepareSearch(/,/^    }$/p;
+        /^    private func loadSearchRange(/,/^    }$/p;
+        /^    func search(_ query: String)/,/^    }$/p;
+        /^    private func startTitleSearch(/,/^    }$/p;
+        /^    private func acceptsTitleSample(/,/^    }$/p;
+        /^    private func setSearchLoading(/,/^    }$/p' "$s/CoreBridge.swift"
+    echo '}'
+} > "$out/Readiness.swift"
+swiftc -swift-version 6 -warnings-as-errors -strict-concurrency=complete -j 1 "$out/Models.swift" "$out/Access.swift" "$out/Readiness.swift" \
     "$s"/{AddonDisplayText,PortableWatchHistory,HomeProjection,FilmWatchOrders,TitleSearchRefinement}.swift \
     app/Tests/TitleSearchRefinementTests.swift -o "$out/check"
 "$out/check"

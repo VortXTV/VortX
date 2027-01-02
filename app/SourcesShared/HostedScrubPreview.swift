@@ -9,6 +9,7 @@ struct HostedScrubPreview: Equatable, Sendable {
     let manifest: URL
     let sprite: URL
     let duration: Double
+    let isEpisode: Bool
     private let edition: Edition
 
     /// A selected file, never a name, a URL or an unqualified season-pack hash. This stays local.
@@ -76,6 +77,7 @@ struct HostedScrubPreview: Equatable, Sendable {
             name = String(episode)
         } else { return nil }
         self.duration = duration
+        self.isEpisode = episode != nil
         self.edition = edition
         manifest = folder.appendingPathComponent(name + ".vtt")
         sprite = folder.appendingPathComponent(name + ".jpg")
@@ -131,7 +133,9 @@ struct HostedScrubPreview: Equatable, Sendable {
         guard columns <= count, let cues = TrickplayTimeline.parseVTT(
             text, frameCount: count, cols: columns, tileW: tileWidth, tileH: tileHeight
         ), cues.first?.start == 0, let last = cues.last,
-           let measured = TrickplayTimeline.milliseconds(duration), TrickplayTimeline.milliseconds(last.end) == measured,
+           // File identity and the complete contiguous grid must already match.
+           // Different decoders can round the final timestamp differently.
+           SeekPreviewWindow.matchesDuration(duration, anchor: last.end, episode: isEpisode),
            zip(cues, cues.dropFirst()).allSatisfy({ pair in pair.0.end == pair.1.start }) else { return nil }
         let index = Index(cues: cues, columns: columns, tileWidth: tileWidth, tileHeight: tileHeight,
                           jpegSHA256: jpegSHA256)
@@ -208,8 +212,6 @@ struct HostedScrubPreview: Equatable, Sendable {
         config.urlCredentialStorage = nil
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
-        config.allowsConstrainedNetworkAccess = false
-        config.allowsExpensiveNetworkAccess = false
         config.timeoutIntervalForResource = 6
         let session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }

@@ -206,7 +206,7 @@ private struct HomeCatalogueEditor: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Remove local folders, genre filters, pins, order, visibility and row appearance choices. Repeated titles will show again. Release sources, installed add-ons, imported collections and account preferences stay unchanged.")
+            Text("Remove local folders, genre filters, pins, order, visibility and row appearance choices. Repeated titles will be hidden. Release sources, installed add-ons, imported collections and account preferences stay unchanged.")
         }
         .confirmationDialog("Remove folder?", isPresented: Binding(
             get: { removal != nil }, set: { if !$0 { removal = nil } }
@@ -393,9 +393,12 @@ private struct HomeCatalogueEditor: View {
     @ViewBuilder private var catalogueSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             Text("Latest releases").sectionTitleStyle()
-            Text("Choose movie and series catalogues below. Home shows releases from today and yesterday only when those catalogues are visible and loaded.")
+            watchToggle("Use all visible catalogues", enabled: layout.useAllReleaseSources) {
+                update { $0.useAllReleaseSources.toggle() }
+            }
+            Text("Home shows releases from today and yesterday in visible, loaded movie and series catalogues. Turn this off to choose individual catalogues below.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
-            if !layout.releaseSources.isEmpty {
+            if !layout.useAllReleaseSources && !layout.releaseSources.isEmpty {
                 Button("Clear release sources") { update { $0.releaseSources = [] } }
                     .buttonStyle(ChipButtonStyle())
             }
@@ -504,10 +507,10 @@ private struct HomeCatalogueEditor: View {
                     .buttonStyle(ChipButtonStyle(selected: selected != nil))
                     .accessibilityHint("Filter \(item.title.addonDisplayText) on Home")
                 }
-                if item.supportsReleases {
+                if item.supportsReleases && !layout.useAllReleaseSources {
                     let selected = layout.releaseSources.contains(id)
                     Button {
-                        guard owner == store.owner, layout.releaseSources.contains(id) == selected,
+                        guard owner == store.owner, !layout.useAllReleaseSources, layout.releaseSources.contains(id) == selected,
                               selected || HomeCatalogueInventory(core: .shared).items[id]?.supportsReleases == true else { return }
                         update { next in
                             if selected { next.releaseSources.remove(id) }

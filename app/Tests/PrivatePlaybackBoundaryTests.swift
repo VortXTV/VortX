@@ -27,7 +27,8 @@ private struct LastStreamStore {
         let savedAt: Date, headers: [String: String]?, debridService: String?, debridOrigin: Int?
         let infoHash: String?, debridFileId: Int?, debridTorrentId: Int?, fileIdx: Int?, linkSavedAt: Date?
     }
-    @MainActor static func recordPresented(libraryId: String, entry: Entry, profileID: UUID, source: Stream?) {
+    @MainActor static func recordPresented(libraryId: String, entry: Entry, profileID: UUID, source: Stream?,
+                                           installation: String?, resuming: Bool, groups: @autoclosure () -> [Int]) {
         writes.append("last source")
     }
 }
@@ -88,7 +89,7 @@ private enum VXProbeRedaction { static func identityToken(_ s: String) -> String
 private enum DiagnosticsLog { static func log(_ topic: String, _ message: String) {} }
 
 @MainActor private enum SeriesSourceSticky {
-    struct Snapshot: Equatable { var addon: String?, bingeGroup: String? }
+    struct Snapshot: Equatable { var addon: String?, bingeGroup: String?, audioLanguage: String? }
     static func currentSnapshot(for key: String) -> Snapshot { .init() }
     static func recordAudio(seriesKey: String, language: String) { writes.append("audio") }
 }
@@ -140,6 +141,11 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     let privatePlayback: Bool?
     init(_ isPrivate: Bool) { privatePlayback = isPrivate ? true : nil }
     var curMeta: Meta? = Meta(), meta: Meta? = Meta()
+    enum PendingSelection { case label }
+    var pendingSubtitleReapply: PendingSelection?
+    var appliedAutoTracks = false, hasStartedPlaying = true
+    var episodeStart = EpisodeStartPosition()
+    func autoSelectTracks(applyAutomaticSelections: Bool) { writes.append("selection") }
     let core = Core(), account = Core(), coordinator = Coordinator(), playbackMutationTarget = Target()
     var duration = 2000.0, currentTime = 20.0
     var isTrailer = false, isLive = false, isCurrentLiveStream = false, isEpisodePlaybackContext = true
@@ -159,6 +165,8 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     var historyStartEffectsToken: Int?, curDebridRef: Reference?
     var effectivelyLive = false, curIsTorrent = false, curTitle = "Fixture"
     var curHint: String?, recordQualityText: String?, curBingeState: String?, recordBingeGroup: String?, curBinge: String?
+    let mountedInstallation: String? = nil, mountedSourceEvidence: [Int] = []
+    let currentPlaybackIsResume = false
     var currentStream: Stream? { curSourceStream }
     var curHeaders: [String: String]?
     func audioAllowsEffects(_ load: Int) -> Bool { true }
@@ -168,8 +176,10 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     func restoreSeasonSubtitle(explicit: Bool = false) -> Bool { false }
     func applyTrackerResume(owner: Int, duration: Double) { writes.append("tracker") }
     func rememberAcceptedSeriesChoice() { writes.append("choice") }
+    func rememberMissingOrigin(_ load: PlayerLoadToken) {}
     func publishAcceptedDurationSideEffectsIfNeeded(loadToken: Int, durationSeconds: Double) { writes.append("duration") }
     var observedAudioLanguage: String?, incomingEpisodeChoice: SeriesSourceSticky.Snapshot?
+    var copyAudio: (videoID: String?, language: String)?
     func holdsSeekProgress(_ owner: Int?) -> Bool { false }
     func admittedProgressPosition(_ requested: Double, owner: Int?) -> Double? { requested }
     func assetSanityExpectedRuntimeSeconds(for meta: Meta? = nil) -> Double? { duration }
@@ -246,6 +256,9 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
             touch.exercise()
             television.exercise()
             let expected = privacy ? 0 : 1
+            for player in [touch as State, television as State] {
+                precondition(player.episodeStart.resumesOnNext("episode") == !privacy)
+            }
             let admitted = touch.advisories.starts == expected && television.advisories.starts == expected
             print(admitted ? "PASS" : "FAIL", "advisory start calls after decoder replacement", expected)
             if !admitted { failed = true }

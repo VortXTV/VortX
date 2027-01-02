@@ -1,8 +1,8 @@
 import Foundation
 import CryptoKit
 
-/// One initial cloud lookup and two quiet retries per exact content key. Player clock calls may consult
-/// this policy, but never create overlapping requests or a retry timer. The store's epoch owns completion.
+/// Remember a hit or confirmed absence for this visit. Only transient failures
+/// have quiet retries. The store's epoch owns completion.
 struct TrickplayCommunityFetchPolicy {
     private var attempts = 0
     private var inFlight = false
@@ -15,10 +15,10 @@ struct TrickplayCommunityFetchPolicy {
         return true
     }
 
-    mutating func finish(now: Double, succeeded: Bool) {
+    mutating func finish(now: Double, succeeded: Bool, missing: Bool = false) {
         guard inFlight else { return }
         inFlight = false
-        retryAfter = succeeded ? .infinity : now + (attempts == 1 ? 30 : 120)
+        retryAfter = succeeded || missing ? .infinity : now + (attempts == 1 ? 30 : 120)
     }
 
     mutating func reset() { self = Self() }
@@ -480,7 +480,7 @@ struct TrickplayFrameDiskStore {
         )
     }
 
-    private func filePrefix(_ mediaKey: String) -> String {
+    func filePrefix(_ mediaKey: String) -> String {
         Data(mediaKey.utf8).base64EncodedString()
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "+", with: "-")

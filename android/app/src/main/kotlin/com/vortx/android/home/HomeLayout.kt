@@ -17,8 +17,11 @@ internal data class HomeLayout(
     val genres: Map<String, String> = emptyMap(),
     val releaseSources: Set<String> = emptySet(),
     val rowStyles: Map<String, HomeRowStyle> = emptyMap(),
-    val hideRepeats: Boolean = false,
+    val hideRepeats: Boolean = true,
+    val automaticReleases: Boolean = releaseSources.isEmpty(),
 ) {
+    val releasesEnabled get() = automaticReleases || releaseSources.isNotEmpty()
+
     data class Folder(val id: String, val name: String, val members: List<String>)
     data class Section<T>(val id: String, val folder: Folder?, val rows: List<T>)
 
@@ -47,14 +50,15 @@ internal data class HomeLayout(
         return result.sortedWith(compareByDescending<Section<T>> { it.id in pinned }.thenBy { ranks[it.id] ?: Int.MAX_VALUE })
     }
 
-    fun resetLayout() = HomeLayout(releaseSources = releaseSources)
-    fun resetRowStyles() = copy(rowStyles = emptyMap(), hideRepeats = false)
+    fun resetLayout() = HomeLayout(releaseSources = releaseSources, automaticReleases = automaticReleases)
+    fun resetRowStyles() = copy(rowStyles = emptyMap(), hideRepeats = true)
     fun setRowStyle(id: String, style: HomeRowStyle): HomeLayout {
         val next = if (style == HomeRowStyle()) rowStyles - id else rowStyles + (id to style)
         return copy(rowStyles = next).validatedOr(this)
     }
 
-    fun toggleReleaseSource(id: String) = copy(releaseSources = releaseSources.toggled(id)).validatedOr(this)
+    fun toggleReleaseSource(id: String) =
+        copy(releaseSources = releaseSources.toggled(id), automaticReleases = false).validatedOr(this)
 
     fun selectGenre(row: String, option: String?): HomeLayout =
         copy(genres = if (option == null) genres - row else genres + (row to option)).validatedOr(this)
@@ -167,7 +171,8 @@ internal data class HomeLayout(
             .apply { if (releaseSources.isNotEmpty()) put("releaseSources", JSONArray(releaseSources.toList())) }
             .apply { if (watch != HomeWatchOptions()) put("watch", watch.encode()) }
             .apply {
-                if (hideRepeats) put("hideRepeats", true)
+                put("hideRepeats", hideRepeats)
+                put("automaticReleases", automaticReleases)
                 if (rowStyles.isNotEmpty()) put("rowStyles", JSONObject().also { styles ->
                     rowStyles.forEach { (key, style) -> styles.put(key, style.encode()) }
                 })
@@ -250,7 +255,9 @@ internal data class HomeLayout(
                 }, value.getJSONArray("order").strings(), value.getJSONArray("pinned").strings().toSet(),
                     value.getJSONArray("hidden").strings().toSet(),
                     HomeWatchOptions.decode(value.optJSONObject("watch")), genres, releaseSources = releases,
-                    rowStyles = styles, hideRepeats = value.opt("hideRepeats") == true).validatedOr(HomeLayout())
+                    // Older custom layouts omitted both preferences when the shelves and deduplication were off.
+                    rowStyles = styles, hideRepeats = value.opt("hideRepeats") == true,
+                    automaticReleases = saved == null && value.opt("automaticReleases") == true).validatedOr(HomeLayout())
             } catch (_: Exception) { HomeLayout() }
         }
     }
@@ -301,7 +308,8 @@ internal class HomeLayoutStore(
     ): () -> Boolean {
         val previous = read(owner)
         val presentationOnly = previous != layout && previous.copy(
-            releaseSources = layout.releaseSources, rowStyles = layout.rowStyles, hideRepeats = layout.hideRepeats,
+            releaseSources = layout.releaseSources, automaticReleases = layout.automaticReleases,
+            rowStyles = layout.rowStyles, hideRepeats = layout.hideRepeats,
         ) == layout
         val raw = if (layout == HomeLayout()) null else layout.encode()
         return {

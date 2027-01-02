@@ -57,6 +57,10 @@ private enum UploadFailure { case upgradeRequired }
     var accountSignInAgainRequired = false
     var isSignedIn = true
     var dataKey: Data? = Data([1])
+    var isApplyingRemote = false
+    var pendingSyncCapture: CredentialScopeRegistry.Capture?
+    var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
+    private func backupUploadReconnectRequired(for capture: CredentialScopeRegistry.Capture) -> Bool { false }
     var pendingAddonOrderIntent: String?
     private var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
     private var activeSyncDown: (id: UUID, capture: CredentialScopeRegistry.Capture)?
@@ -74,6 +78,18 @@ private enum UploadFailure { case upgradeRequired }
     var duringUpload: (() -> Void)?
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var nativeDurablePushPending = false
+    var accountFileRestoreBusy = false
+    var pendingApply = false
+    var dirtySettings: [String: Double] = [:]
+    var nativePreferenceIntentStatus = "idle"
+    var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
+    var nativeLegacyWatchlistPending = Set<String>()
+    var nativeUnsupportedSettings: [String] = []
+    func nativeSettingCanAdvance(_ key: String) -> Bool {
+        !key.hasPrefix("stremiox.autoAddedLibrary.") && key != "stremiox.profiles" && key != "stremiox.profiles.modified"
+    }
+    func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
+    func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
 
     func isCurrent(_ capture: CredentialScopeRegistry.Capture) -> Bool { capture == credentialAuthority.capture() }
     func withRemoteApplySuppressed(_ body: () -> Void) { body() }
@@ -113,6 +129,12 @@ private enum UploadFailure { case upgradeRequired }
     func occupyReceive() -> UUID {
         let id = UUID(); activeSyncDown = (id, credentialAuthority.capture()); return id
     }
+    func acknowledge(_ operationID: UUID, covering coveredGeneration: UInt64, deferQueue: Bool = false) {
+        /* PRODUCTION_ACCEPTED_UPLOAD */
+        if deferQueue { return }
+        nativePushQueue.acknowledge(coveredGeneration, accepted: true)
+        if !nativePushQueue.hasPendingPush { nativeDurablePushPending = false }
+    }
     func releaseUpload(_ id: UUID) { finishSyncUp(id) }
     func releaseReceive(_ id: UUID) { finishSyncDown(id) }
     func recoverSeed(_ id: UUID, capture: CredentialScopeRegistry.Capture) async {
@@ -124,6 +146,11 @@ private enum UploadFailure { case upgradeRequired }
 
 private typealias VortXSyncManager = Manager
 
+@MainActor private final class CoreBridge {
+    static let shared = CoreBridge()
+    var nativeWriteAwaitingSync = false
+}
+
 /// The production upload worker, manual Sync now, upload queue and slot bookkeeping, run against a
 /// scripted transport. FixtureSleep replaces only the worker's clock.
 @MainActor private final class WorkerHost {
@@ -132,10 +159,23 @@ private typealias VortXSyncManager = Manager
     var isSignedIn = true
     var dataKey: Data? = Data([1])
     var isApplyingRemote = false
+    var pendingAddonOrderIntent: String?
     var realtimeActive = true
     var backupUploadFailure: UploadFailure?
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var nativeDurablePushPending = false
+    var accountFileRestoreBusy = false
+    var pendingApply = false
+    var dirtySettings: [String: Double] = [:]
+    var nativePreferenceIntentStatus = "idle"
+    var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
+    var nativeLegacyWatchlistPending = Set<String>()
+    var nativeUnsupportedSettings: [String] = []
+    func nativeSettingCanAdvance(_ key: String) -> Bool {
+        !key.hasPrefix("stremiox.autoAddedLibrary.") && key != "stremiox.profiles" && key != "stremiox.profiles.modified"
+    }
+    func nativePreferenceIntentsNeedReplay() -> Bool { nativePreferenceIntentStatus == "pending" }
+    func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { pendingApply }
     private var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
     var pendingSync: Task<Void, Never>?
     private var pendingSyncCapture: CredentialScopeRegistry.Capture?
@@ -147,6 +187,20 @@ private typealias VortXSyncManager = Manager
     private var transportWaiters: [CheckedContinuation<Void, Never>] = []
     var waits: Int { syncCompletionWaiters.values.reduce(0) { (total: Int, waiters: [UUID: CheckedContinuation<Void, Never>]) -> Int in total + waiters.count } }
     /// How many of the next uploads wait for the test to answer them, like a slow server.
+    enum Stage: CaseIterable { case checkpoint, merge, response, accepted }
+    var holdAt = Stage.response
+    var sentGenerations: [UInt64] = []
+
+    private func pause(_ stage: Stage) async {
+        guard stage == holdAt else { return }
+        if holdUploads > 0 {
+            holdUploads -= 1
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) -> Void in
+                transportWaiters.append(continuation)
+            }
+        }
+    }
+
     var holdUploads = 0
     var heldUploads: Int { transportWaiters.count }
     /// How many of the next uploads the server refuses, after any hold.
@@ -166,22 +220,36 @@ private typealias VortXSyncManager = Manager
         let operationID = UUID()
         activeSyncUp = (operationID, capture)
         defer { finishSyncUp(operationID) }
+        acceptedSyncUp = nil
+        let coveredGeneration = nativePushQueue.generation
         uploadsStarted += 1
-        if holdUploads > 0 {
-            holdUploads -= 1
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) -> Void in
-                transportWaiters.append(continuation)
-            }
-        }
-        guard isCurrent(capture) else { return false }
+        let capturedKey = dataKey
+        await pause(.checkpoint)
+        let snapshotGeneration = nativePushQueue.generation
+        await pause(.merge)
+        sentGenerations.append(snapshotGeneration)
+        await pause(.response)
+        guard isCurrent(capture), dataKey == capturedKey, !Task.isCancelled else { return false }
         if refuseUploads > 0 {
             refuseUploads -= 1
             return false
         }
         uploads += 1
+        /* PRODUCTION_ACCEPTED_UPLOAD */
+        await pause(.accepted)
         return true
     }
 
+    func leave() async {
+        realtimeActive = false
+        preserveUnreportedWrites()
+        await flushBackgroundSync(capture: credentialAuthority.capture(), dataKey: dataKey)
+    }
+
+    func finishApplying() {
+        isApplyingRemote = false
+        drainNativeMutationPush()
+    }
     /* PRODUCTION_WORKER_METHODS */
 }
 
@@ -249,6 +317,77 @@ private typealias VortXSyncManager = Manager
                "Sync now uploads once after the in-flight upload finishes")
         expect(DiagnosticsLog.manualLines.count == 1 && isManualLine(DiagnosticsLog.manualLines[0], "completed"),
                "each Sync now writes exactly one manual result line")
+
+        DiagnosticsLog.lines = []
+        for scenario in ["clean", "already queued", "late", "after", "dirty", "intent", "order", "import",
+                         "durable", "earlier id", "pending apply", "unsupported", "failed", "different before tap",
+                         "delayed worker", "late worker edit", "owner changed", "unsupported key", "watchlist", "roster",
+                         "retained", "edited retained", "retained and eligible", "retained and roster"] {
+            let server = Manager()
+            let retained = "stremiox.autoAddedLibrary.native.account.synthetic.profile"
+            if scenario.contains("retained") {
+                server.nativeUnsupportedSettings = [retained]
+                server.dirtySettings[retained] = 1
+                if scenario == "retained and eligible" { server.dirtySettings["stremiox.autoSkip"] = 2 }
+                if scenario == "retained and roster" { server.dirtySettings["stremiox.profiles.modified"] = 2 }
+            }
+            let delayed = ["delayed worker", "late worker edit", "owner changed"].contains(scenario)
+            if scenario == "already queued" || delayed {
+                server.pendingSyncCapture = server.credentialAuthority.capture()
+                server.nativePushQueue.request()
+                server.nativeDurablePushPending = true
+            }
+            let operation = server.occupyUpload()
+            let generation = server.nativePushQueue.generation
+            if scenario == "different before tap" {
+                server.pendingSyncCapture = server.credentialAuthority.capture()
+                server.nativePushQueue.request()
+            }
+            let tap = Task { @MainActor in
+                await server.pushThisDeviceForSyncNow(reserveAddonUploadTime: scenario == "import")
+            }
+            await waitForJoin(server)
+            if scenario == "late" { server.nativePushQueue.request() }
+            if scenario != "failed" {
+                server.acknowledge(scenario == "earlier id" ? UUID() : operation, covering: generation, deferQueue: delayed)
+            }
+            server.releaseUpload(operation)
+            // Interleave after completion but before the waiting task gets the main actor.
+            switch scenario {
+            case "edited retained": server.dirtySettings[retained] = 2
+            case "owner changed": server.pendingSyncCapture = nil
+            case "unsupported key": server.nativeUnsupportedSettings = ["legacy"]
+            case "watchlist": server.nativeLegacyWatchlistPending = ["profile"]
+            case "roster": server.pendingLocalRosterPush = server.credentialAuthority.capture()
+            case "after", "late worker edit": server.nativePushQueue.request()
+            case "dirty": server.dirtySettings["subtitles"] = 2
+            case "intent": server.nativePreferenceIntentStatus = "pending"
+            case "unsupported": server.nativePreferenceIntentStatus = "unavailable"
+            case "order": server.pendingAddonOrderIntent = "second"
+            case "durable": server.nativeDurablePushPending = true
+            case "pending apply": server.pendingApply = true
+            default: break
+            }
+            let result = await tap.value
+            let reuse = ["clean", "already queued", "delayed worker", "retained", "retained and roster"].contains(scenario)
+            if scenario == "retained" {
+                expect(server.dirtySettings[retained] == 1 && server.nativeUnsupportedSettings == [retained],
+                       "an unchanged local entry remains intact and is never acknowledged as sent")
+            }
+            if scenario == "delayed worker" {
+                expect(!server.nativePushQueue.hasPendingPush && !server.nativeDurablePushPending,
+                       "manual waiter acknowledges the same accepted generation before its worker runs")
+                server.nativePushQueue.request()
+                server.nativePushQueue.acknowledge(generation, accepted: true)
+                expect(server.nativePushQueue.hasPendingPush, "a delayed acknowledgement leaves a newer edit queued")
+            }
+            expect(result == .completed && server.writes == (reuse ? 0 : 1),
+                   "only the verified upload the tap waited for can cover Sync now: \(scenario)")
+            if reuse {
+                let later = await server.pushThisDeviceForSyncNow()
+                expect(later == .completed && server.writes == 1, "a later manual tap still makes its own upload")
+            }
+        }
 
         DiagnosticsLog.lines = []
         let busyReceive = Manager()
@@ -471,7 +610,170 @@ private typealias VortXSyncManager = Manager
     }
 
     /// The upload worker after a manual Sync now, and a replay of the owner's Mac log.
+    static func leaveChecks() async {
+        for stage in WorkerHost.Stage.allCases {
+            for edit in 0...2 {
+                let m = WorkerHost()
+                let viewer = m.credentialAuthority.capture()
+                m.holdAt = stage
+                m.holdUploads = 1
+                m.nativeMutationDidCommit(credentialCapture: viewer)
+                let worker = m.pendingSync!
+                await settle { FixtureSleep.sleepers == 1 }
+                if edit == 1 { m.nativeMutationDidCommit(credentialCapture: viewer) }
+                FixtureSleep.wakeAll()
+                await settle { m.heldUploads == 1 }
+                let initial = m.nativePushQueue.generation
+                let leaving = Task { await m.leave() }
+                await settle { m.waits == 1 }
+                let second = Task { await m.leave() }
+                await settle { m.waits == 2 }
+                expect(m.waits == 2 && m.nativePushQueue.generation == initial && m.nativeDurablePushPending,
+                       "two leases keep the pending save without inventing edits during \(stage)")
+                if edit == 2 {
+                    m.nativeMutationDidCommit(credentialCapture: viewer, progressOnly: true)
+                    m.holdUploads = 1
+                }
+                m.answerHeldUpload()
+                if edit == 2 {
+                    await settle { m.heldUploads == 1 && m.waits == 1 }
+                    expect(m.heldUploads == 1 && m.waits == 1 && m.nativeDurablePushPending,
+                           "both leases stay through the new position upload during \(stage)")
+                    m.answerHeldUpload()
+                }
+                await leaving.value
+                await second.value
+                await worker.value
+                expect(m.uploadsStarted == (edit == 2 ? 2 : 1) && m.uploads == m.uploadsStarted
+                    && m.sentGenerations.last == m.nativePushQueue.generation
+                    && !m.nativeDurablePushPending && !m.nativePushQueue.hasPendingPush,
+                       "only accepted current work satisfies the leases during \(stage), edit=\(edit)")
+            }
+        }
+
+        let missed = WorkerHost()
+        missed.holdUploads = 1
+        missed.holdAt = .accepted
+        missed.nativeMutationDidCommit(credentialCapture: missed.credentialAuthority.capture())
+        let active = missed.pendingSync!
+        await settle { FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await settle { missed.heldUploads == 1 }
+        let exit = Task { await missed.leave() }
+        await settle { missed.waits == 1 }
+        missed.dirtySettings["language"] = 2
+        missed.refuseUploads = 1
+        missed.answerHeldUpload()
+        await exit.value
+        await active.value
+        expect(missed.uploadsStarted == 2 && missed.nativePushQueue.hasPendingPush && missed.nativeDurablePushPending,
+               "if the first receipt misses an outstanding setting, a failed second attempt stays queued")
+        await missed.leave()
+        expect(missed.uploadsStarted == 3 && !missed.nativeDurablePushPending, "the next exit can retry that edit")
+        if let pending = missed.pendingSync {
+            await settle { FixtureSleep.sleepers > 0 || missed.pendingSync == nil }
+            FixtureSleep.wakeAll()
+            await pending.value
+        }
+
+        let cold = WorkerHost()
+        await cold.leave()
+        expect(cold.uploadsStarted == 1 && cold.uploads == 1, "without an active upload the final export still runs")
+
+        for change in ["success", "refusal", "interrupted", "viewer", "key", "return", "setting", "intent", "unreported"] {
+            let m = WorkerHost()
+            m.holdUploads = 1
+            if change == "refusal" { m.refuseUploads = 1 }
+            let direct = Task { await m.syncUp() }
+            await settle { m.heldUploads == 1 }
+            CoreBridge.shared.nativeWriteAwaitingSync = change == "unreported"
+            let leaving = Task { await m.leave() }
+            await settle { m.waits == 1 }
+            CoreBridge.shared.nativeWriteAwaitingSync = false
+            expect(m.waits == 1 && m.nativeDurablePushPending, "a direct upload also has a durable retry")
+            switch change {
+            case "interrupted": leaving.cancel()
+            case "viewer": m.credentialAuthority.generation += 1
+            case "key": m.dataKey = Data([9])
+            case "return": m.realtimeActive = true
+            case "setting": m.dirtySettings["language"] = 2
+            case "intent": m.pendingAddonOrderIntent = "pending"
+            default: break
+            }
+            if change == "interrupted" {
+                await leaving.value
+                expect(m.waits == 0 && m.nativeDurablePushPending, "expiration ends only this wait")
+            }
+            m.answerHeldUpload()
+            _ = await direct.value
+            await leaving.value
+            let stopped = ["interrupted", "viewer", "key"].contains(change)
+            let retry = ["refusal", "setting", "intent", "unreported"].contains(change)
+            expect(m.uploadsStarted == (retry ? 2 : 1) && m.nativeDurablePushPending == stopped,
+                   "a stale or interrupted lease cannot acknowledge the retry for \(change)")
+            let worker = m.pendingSync
+            if stopped { worker?.cancel() }
+            await settle { FixtureSleep.sleepers > 0 || m.pendingSync == nil }
+            FixtureSleep.wakeAll()
+            await worker?.value
+            expect(m.uploadsStarted == (retry ? 2 : 1), "no deferred duplicate after \(change)")
+        }
+    }
+
     static func workerChecks() async {
+        // A local tick can land in the short interval that suppresses remote write echoes.
+        // It still belongs to the playing episode and must not trigger a full sync mid-play.
+        let changed = WorkerHost()
+        changed.isApplyingRemote = true
+        let oldCapture = changed.credentialAuthority.capture()
+        changed.nativeMutationDidCommit(credentialCapture: oldCapture)
+        changed.credentialAuthority.generation += 1
+        let currentCapture = changed.credentialAuthority.capture()
+        changed.nativePushQueue.holdForPlayback(owner: UUID())
+        changed.nativeMutationDidCommit(credentialCapture: currentCapture, progressOnly: true)
+        changed.nativeMutationDidCommit(credentialCapture: oldCapture)
+        let latest = changed.nativePushQueue.generation
+        changed.finishApplying()
+        expect(!changed.nativePushQueue.hasUrgentPush && changed.nativePushQueue.generation == latest,
+               "do not inherit a different account's urgency or count the tick again")
+        await changed.pendingSync?.value
+        expect(changed.uploadsStarted == 0 && changed.nativePushQueue.hasPendingPush,
+               "only new viewer progress remains in the queue")
+        let playing = WorkerHost()
+        let viewer = playing.credentialAuthority.capture()
+        playing.nativePushQueue.holdForPlayback(owner: UUID())
+        playing.isApplyingRemote = true
+        playing.nativeMutationDidCommit(credentialCapture: viewer, progressOnly: true)
+        expect(playing.nativeDurablePushPending && playing.pendingSync == nil, "retain progress across a merge")
+        playing.finishApplying()
+        expect(!playing.nativePushQueue.hasUrgentPush, "a merge must not make a progress update urgent")
+        await playing.pendingSync?.value
+        expect(playing.uploadsStarted == 0 && playing.nativePushQueue.hasPendingPush, "playback still holds progress")
+        let previous = playing.nativePushQueue.generation
+        playing.nativeMutationDidCommit(credentialCapture: viewer, progressOnly: true)
+        expect(playing.nativePushQueue.generation == previous + 1, "a commit registers one generation")
+        await playing.pendingSync?.value
+        playing.isApplyingRemote = true
+        playing.nativeMutationDidCommit(credentialCapture: viewer)
+        let urgent = playing.nativePushQueue.generation
+        playing.finishApplying()
+        expect(playing.nativePushQueue.hasUrgentPush && playing.nativePushQueue.generation == urgent,
+               "wake a real edit once and keep its priority")
+        let edit = playing.pendingSync!
+        await settle { FixtureSleep.sleepers == 1 }
+        FixtureSleep.wakeAll()
+        await edit.value
+        expect(playing.uploads == 1 && !playing.nativeDurablePushPending, "a real edit uploads once")
+
+        let covered = WorkerHost()
+        covered.isApplyingRemote = true
+        covered.nativeMutationDidCommit(credentialCapture: covered.credentialAuthority.capture(), progressOnly: true)
+        covered.nativePushQueue.acknowledge(covered.nativePushQueue.generation, accepted: true)
+        covered.nativeDurablePushPending = false
+        covered.finishApplying()
+        expect(covered.pendingSync == nil && !covered.nativePushQueue.hasPendingPush,
+               "applying a pull must not repeat a covered position")
+
         let acknowledged = WorkerHost()
         acknowledged.nativeMutationDidCommit(credentialCapture: acknowledged.credentialAuthority.capture())
         let sleepingWorker = acknowledged.pendingSync!
@@ -746,6 +1048,7 @@ private typealias VortXSyncManager = Manager
         await manualSyncChecks()
         await ownerAddonChecks()
         await workerChecks()
+        await leaveChecks()
         await slowOwnUploadChecks()
         await diagnosticsChecks()
         print("Apple account recovery: \(checks) focused checks passed")

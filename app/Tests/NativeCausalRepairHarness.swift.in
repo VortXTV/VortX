@@ -2,7 +2,6 @@
 // Central receive/upload/suppression/scheduler decisions are extracted from production.
 // BEGIN DEFAULTS ENVIRONMENT
     static let didChangeNotification = Notification.Name("synthetic.causal.defaultsChanged")
-    func dictionary(forKey key: String) -> [String: Any]? { object(forKey: key) as? [String: Any] }
     func persistentDomain(forName name: String) -> [String: Any]? { lock.withLock { values } }
 // END DEFAULTS ENVIRONMENT
 // BEGIN PROFILE ENVIRONMENT
@@ -15,6 +14,7 @@
     func saveNative(_ profile: UserProfile, creating: Bool, target: PlaybackMutationTarget, preferenceIntents: [NativePreferenceIntentStore.Intent]) async -> Bool { preconditionFailure("profile edit outside causal repair proof") }
 // END PROFILE ENVIRONMENT
 // BEGIN MANAGER ENVIRONMENT
+    private var acceptedSyncUp: (id: UUID, generation: UInt64)?
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var settingsShadow: [String: Any] = [:]
     var isApplyingRemote = false
@@ -33,7 +33,8 @@
     var fixtureProviderState: VortxNativeProviderCredentials?
     // Real ordinary raw export remains in mergeLocalIntoDoc. Typed app authority is excluded.
     private func mergeOwnerHistoryForExport(plaintext: Data, version: Int, observation: UUID,
-        capture: CredentialScopeRegistry.Capture, orderIntent: AddonOrderIntent?) async -> DerivedSyncDoc? { nil }
+        capture: CredentialScopeRegistry.Capture, orderIntent: AddonOrderIntent?,
+        cloudAuthority: ReceivedProviderCloudAuthority) async -> DerivedSyncDoc? { nil }
     func restoreAccountDocIfNeeded(credentialCapture capture: CredentialScopeRegistry.Capture) async -> Bool { preconditionFailure("cold restore outside causal repair proof") }
     func nativeEmptyAccountDocument(capture: CredentialScopeRegistry.Capture) throws -> [String: Any] { preconditionFailure("empty account outside causal repair proof") }
     func restoreNativeCheckpoint(credentialCapture capture: CredentialScopeRegistry.Capture) async -> Bool { preconditionFailure("session restore outside causal repair proof") }

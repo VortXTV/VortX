@@ -68,6 +68,36 @@ func check(_ name: String, _ condition: Bool) {
     if condition { print("PASS  \(name)") } else { failures += 1; print("FAIL  \(name)") }
 }
 
+// The player view can remain open on the failure panel long after AVPlayer stops.
+do {
+    let probe = VXProbeState.shared
+    let screen = UUID(), next = UUID()
+    probe.setRoute("player", playerScreen: screen)
+    probe.setPlayer(state: "playing", pos: 0, dur: 3590, engine: "avplayer", buffering: true)
+    TerminalLoadFailurePolicy.presentTerminal(
+        retire: { probe.failPlayer(screen) },
+        publish: {
+            let line = probe.snapshot()
+            check("terminal heartbeat precedes the error panel",
+                  line.contains("player=failed pos=0/3590s") && line.contains("engine=avplayer buf=0"))
+            check("screen identity stays out of the heartbeat", !line.contains(screen.uuidString))
+        })
+    probe.setPlayer(state: "buffering", buffering: true)
+    check("retry can replace the terminal state", probe.snapshot().contains("player=buffering "))
+    probe.setRoute("player", playerScreen: next)
+    probe.setPlayer(state: "playing", pos: 42, buffering: false)
+    let active = probe.snapshot()
+    probe.failPlayer(screen)
+    check("the retired screen cannot overwrite a new player", probe.snapshot() == active)
+    probe.setRoute("home")
+    probe.failPlayer(next)
+    check("a late error cannot mark the next screen failed", !probe.snapshot().contains("player=failed "))
+    probe.setRoute("player", playerScreen: next)
+    probe.clearPlayer()
+    probe.failPlayer(next)
+    check("closing the player retires its heartbeat owner", probe.snapshot().contains("player=idle "))
+}
+
 // MARK: - Scoping: which mounted engine gets retired
 
 check("scope: the native (AVFoundation) engine is retired before publishing",

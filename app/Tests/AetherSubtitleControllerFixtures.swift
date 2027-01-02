@@ -1,11 +1,26 @@
 import Foundation
 import os
 
-@MainActor enum VXProbe {
-    static var enabled = false
-    static var records: [String] = []
+@MainActor final class VXProbeState {
+    static let shared = VXProbeState()
+    func setPlayer(state: String? = nil, pos: Int? = nil, dur: Int? = nil, source: String? = nil,
+                   engine: String? = nil, buffering: Bool? = nil) {}
+}
+
+enum VXProbe {
+    private static let state = OSAllocatedUnfairLock(initialState: (active: false, lines: [String]()))
+    static var enabled: Bool {
+        get { state.withLock { $0.active } }
+        set { state.withLock { $0.active = newValue } }
+    }
+    static var records: [String] {
+        get { state.withLock { $0.lines } }
+        set { state.withLock { $0.lines = newValue } }
+    }
     static func log(_ category: StaticString, _ value: @autoclosure () -> String) {
-        if enabled { records.append(value()) }
+        guard enabled else { return }
+        let line = value()
+        state.withLock { $0.lines.append(line) }
     }
 }
 

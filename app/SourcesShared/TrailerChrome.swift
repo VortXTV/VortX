@@ -28,7 +28,19 @@ private enum TrailerChromeKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private enum TrailerIdleKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
+    /// The viewer has left a moving preview alone for five seconds, so its sound may start.
+    /// This says nothing about the page around it. See `trailerChromeReceded`.
+    var trailerIdle: Bool {
+        get { self[TrailerIdleKey.self] }
+        set { self[TrailerIdleKey.self] = newValue }
+    }
+
+    /// Only a page that opted in with `fadesPage` gives its controls up to an idle preview.
     var trailerChromeReceded: Bool {
         get { self[TrailerChromeKey.self] }
         set { self[TrailerChromeKey.self] = newValue }
@@ -54,12 +66,16 @@ extension View {
     /// Apply only to a foreground element or the gradient above a preview.
     func trailerChrome() -> some View { modifier(TrailerChrome()) }
 
-    func trailerIdleScope(onPlaying: @escaping @MainActor (Bool) -> Void = { _ in }) -> some View {
-        modifier(TrailerIdleScope(onPlaying: onPlaying))
+    /// `fadesPage` is for Home and Discover, where the viewer is only looking around. Every other
+    /// page keeps its controls and source search readable for as long as it is open.
+    func trailerIdleScope(fadesPage: Bool = false,
+                          onPlaying: @escaping @MainActor (Bool) -> Void = { _ in }) -> some View {
+        modifier(TrailerIdleScope(fadesPage: fadesPage, onPlaying: onPlaying))
     }
 }
 
 private struct TrailerIdleScope: ViewModifier {
+    let fadesPage: Bool
     let onPlaying: @MainActor (Bool) -> Void
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
@@ -67,42 +83,48 @@ private struct TrailerIdleScope: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var moving = false
+    @State private var continues = false
     @State private var audible = false
     @State private var expanded = false
+    @State private var bufferingHold = false
     @State private var receded = false
     @State private var clock = TrailerIdleClock()
 
     func body(content: Content) -> some View {
-        // tvOS starts silently. Waiting for audible output before starting the idle timer
-        // would prevent the very transition that opens the audio gate.
-        #if os(tvOS)
+        // All previews start silently. Waiting for audible output here would prevent
+        // the transition that opens the audio gate.
         let preview = moving
-        #else
-        let preview = audible
-        #endif
-        let active = TrailerIdleClock.canFade(moving: preview, activeScene: scenePhase == .active,
+        let active = TrailerIdleClock.canFade(moving: preview || (continues && receded), activeScene: scenePhase == .active,
                                               voiceOver: voiceOver, highContrast: contrast == .increased,
                                               reduceTransparency: reduceTransparency, reduceMotion: reduceMotion)
         content
-            .environment(\.trailerChromeReceded, active && receded)
-            #if os(tvOS)
+            .environment(\.trailerIdle, active && receded)
+            .environment(\.trailerChromeReceded, fadesPage && active && receded)
             .onPreferenceChange(TrailerBackdropMovingKey.self) { [binding = $moving] in
                 binding.wrappedValue = $0
             }
-            #endif
+            .onPreferenceChange(TrailerContinuesKey.self) { [binding = $continues] in
+                binding.wrappedValue = $0
+            }
             .onPreferenceChange(TrailerBackdropPlayingKey.self) { [binding = $audible] in
                 binding.wrappedValue = $0
             }
             .onPreferenceChange(TrailerExpandedKey.self) { [binding = $expanded] in
                 binding.wrappedValue = $0
             }
-            // A silent expanded preview must hold Home rotation too.
-            .onValueChange(of: audible || expanded) { playing in onPlaying(playing) }
+            .onPreferenceChange(TrailerBackdropBufferingHoldKey.self) { [binding = $bufferingHold] in
+                binding.wrappedValue = $0
+            }
+            // Hold the featured title through the idle delay, even when a slow start
+            // left less than five seconds before the next automatic rotation.
+            .onValueChange(of: active || audible || expanded || bufferingHold) { playing in onPlaying(playing) }
             .onDisappear {
                 onPlaying(false)
                 moving = false
+                continues = false
                 audible = false
                 expanded = false
+                bufferingHold = false
                 wake()
             }
             #if os(iOS)

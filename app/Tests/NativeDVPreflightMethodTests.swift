@@ -51,6 +51,7 @@ typealias PlayerLoadToken = Int
     var activeLoadToken: PlayerLoadToken? = 1
     var itemGeneration: UInt64 = 1
     var nativePreflightState = AppleAVStartWatchdogPolicy.NativePreflightState()
+    let displayHold = TVDisplayPlaybackHold()
     var nativePreAttachTask: Task<Void, Never>?
     var nativePreAttachDeadlineTask: Task<Void, Never>?
     var replacementReadyDeadlineTask: Task<Void, Never>?
@@ -281,10 +282,17 @@ typealias PlayerLoadToken = Int
         check("accepted native DV criteria hold attachment during HDMI negotiation",
               switching.nativeDisplayCriteria === criteria && switching.player.currentItem == nil
                 && switching.phase == .preparing(generation: 1))
+        // Await this generation's actual poller. A slow runner may not schedule a
+        // 25 ms poll within a fixed sleep, and a deadline fallback must not pass.
+        let settling = switching.nativePreAttachTask
+        let logStart = DiagnosticsLog.messages.count
         HDRDisplayMode.nativeDisplaySwitchSettled = true
-        try? await Task.sleep(for: .milliseconds(150))
+        await settling?.value
+        let settled = DiagnosticsLog.messages.dropFirst(logStart).contains {
+            $0.contains("native display preflight completed reason=display-settled")
+        }
         check("settled native DV attaches once with the original pause intent",
-              switching.player.currentItem === switchingItem && switching.player.replacements == 1
+              settled && switching.player.currentItem === switchingItem && switching.player.replacements == 1
                 && switching.readyPlayCalls == 0 && switching.nativePreAttachTask == nil
                 && switching.nativePreAttachDeadlineTask == nil)
 
@@ -294,13 +302,14 @@ typealias PlayerLoadToken = Int
         await flush()
         abandonedAsset.finish(criteria)
         await flush()
+        let retiring = abandoned.nativePreAttachTask
         abandoned.invalidateLoadToken()
         abandoned.activeLoadToken = 1
         abandoned.itemGeneration += 1
         HDRDisplayMode.nativeDisplaySwitchSettled = true
-        try? await Task.sleep(for: .milliseconds(150))
+        await retiring?.value
         check("a superseded same-token generation cannot attach on a later switch end",
-              abandoned.player.replacements == 0)
+              retiring?.isCancelled == true && abandoned.player.replacements == 0)
 
         HDRDisplayMode.nativeDisplaySwitchSettled = false
         HDRDisplayMode.acceptsCriteria = false

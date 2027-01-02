@@ -103,18 +103,22 @@ enum Issue240PlaybackFailureTests {
             check("\(name) opting out skips backoff but still offers same-file renewal and manual recovery",
                   exhausted.contains("recoverCurrentNativeDebridLink(") && exhausted.contains("presentTerminalLoadFailure()")
                     && timed.contains("BadSourceAutoRetrySetting.isEnabled()") && timed.contains("handleLoadFailure(")
-                    && method("handleStartTimeout").contains("if bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled()"))
+                    && method("handleStartTimeout").contains("if reopenSlowPick() { return }")
+                    && method("reopenSlowPick").contains("bufferGraceUsed < maxBufferGraceExtensions, BadSourceAutoRetrySetting.isEnabled() else { return false }"))
+            let waiting = method("awaitCopy")
+            let wait = section(waiting, from: "guard downloadedPlayback == nil", to: "awaitedFreshSources = true")
             check("\(name) a disabled retry cannot wait for late alternatives or spend a source hop",
-                  exhausted.contains("!awaitedFreshSources, BadSourceAutoRetrySetting.isEnabled()")
-                    && exhausted.contains("guard BadSourceAutoRetrySetting.isEnabled() else { break }")
+                  exhausted.contains("if awaitCopy() { return }")
+                    && wait.contains("BadSourceAutoRetrySetting.isEnabled() else { return false }")
+                    && waiting.contains("guard BadSourceAutoRetrySetting.isEnabled(), sourceHops < maxSourceHops else { break }")
                     && method("nextUntriedStream").contains("guard BadSourceAutoRetrySetting.isEnabled() else { return nil }")
                     && section(method("hopToNextSource"), from: "ProviderHealth.noteFailure(", to: "guard switchStream(")
                         .contains("nextUntriedStream()"))
-            let wait = section(exhausted, from: "if hopToNextSource(reason:", to: "awaitedFreshSources = true")
             check("\(name) a spent hop budget goes straight to the terminal overlay",
                   wait.contains("sourceHops < maxSourceHops") && wait.contains("downloadedPlayback == nil"))
             check("\(name) waiting on a row does not keep recording the same provider failure",
-                  exhausted.contains("hopToNextSource(reason: \"fresh sources after wait\", recordFailure: false)")
+                  waiting.contains("hopToNextSource(reason: \"fresh sources after wait\", recordFailure: false)")
+                    && waiting.contains("hopToNextSource(reason: \"closest copy\", recordFailure: false, closest: copy)")
                     && method("hopToNextSource").contains("if recordFailure, let dying = currentStream"))
             let audio = method("admitIncomingEpisodeAudio")
             check("\(name) a rejected track still blocks commitment with automatic retry off",
@@ -155,6 +159,13 @@ enum Issue240PlaybackFailureTests {
         }
         let property = section(player, from: "private func handleProperty(", to: "if let loadToken, loadToken == recoveryPauseOwner")
         check("terminal overlay fences late playback callbacks", property.contains("guard !loadFailed else { return }"))
+        let changed = section(player, from: "guard resultIsCurrent else {", to: "let healthyPending")
+        check("a retired lookup at the end exits to a new choice only while it owns the episode",
+              changed.contains("autoAdvance && resolutionBudget.origin == .automatic")
+              && changed.contains("!Task.isCancelled && pendingAdvance == nil")
+              && changed.contains("currentEpisodeResolutionOwner == resolutionOwner && !episodeResolutionAdmitted")
+              && changed.contains("failedEpisodeResolutionID = videoId")
+              && changed.contains("presentTerminalLoadFailure()") && changed.contains("showExhaustedEpisodeSources()"))
         let nilEpisode = section(player, from: "guard let es = resolved, resolutionBudget.canAdmit(", to: "guard EpisodePlaybackIdentity.canIssueEpisodeSwitch(")
         check("failed next-episode resolution cannot silently dismiss playback",
               !nilEpisode.isEmpty && !nilEpisode.contains("onClose()") && nilEpisode.contains("presentTerminalLoadFailure()"))
@@ -218,6 +229,16 @@ enum Issue240PlaybackFailureTests {
               && recovery.contains("request.target.index(in: rows)")
               && recovery.components(separatedBy: "autoPlayOnAppear: false").count == 3
               && recovery.components(separatedBy: "suppressPreferenceAutoPlay: true").count == 3)
+        check("only a current, unissued successor can open its source picker after all releases fail",
+              [player, tv].allSatisfy { source in
+                  let next = section(source, from: "private func showExhaustedEpisodeSources()", to: "private func showFailedEpisodeSources(")
+                  return next.contains("watchPartyScenePhase == .active, allowsWholeEpisodeChoices")
+                      && next.contains("pendingAdvance == nil, let request = failedEpisodeSources")
+                      && next.contains("request.target.video.id == failedEpisodeResolution")
+                      && next.contains("request.target.video.id != curMeta?.videoId")
+                      && next.contains("showFailedEpisodeSources(request)")
+                      && source.components(separatedBy: "showExhaustedEpisodeSources()").count >= 4
+              })
         check("retry and ordinary Back stay independent of the exact player exit",
               [player, tv].allSatisfy {
                   $0.contains("failedEpisodeSources?.id == request.id")

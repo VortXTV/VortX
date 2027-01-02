@@ -64,9 +64,9 @@ const classStart = unique(source, classSignature);
 const avatarStart = source.indexOf('private struct ProfileAvatarTile:', classStart);
 if (avatarStart < 0 || classStart + actualClass.length > avatarStart || actualClass.length > 35_000)
   throw new Error('Artwork extraction escaped the bounded production class.');
-for (const member of ['private static func publicMovieID(', 'private static func publicPoster(',
-  'private static func readPublicSeed()', 'private static func writePublicSeed(',
-  'private func showInitialCandidate() async', 'func load() async']) unique(actualClass, member);
+for (const member of ['private static func publicMovieID(', 'private static func readPublicSeed()',
+  'private func writePublicSeed(', 'func display(maxPixel:', 'func refresh(now:',
+  'private nonisolated static func familyPage(']) unique(actualClass, member);
 if (actualClass.includes('CoreBridge') || actualClass.includes('ProfileStore') || actualClass.includes('VortXSyncManager'))
   throw new Error('Pre-profile public-artwork class acquired a private owner/profile dependency.');
 
@@ -76,10 +76,10 @@ let testedClass = actualClass.replace(cacheURL,
 const transformations = [{ declaration: 'publicSeedURL', reason: 'disposable file location only',
   originalSHA256: hash(cacheURL), replacement: 'FixtureCacheBoundary.seedURL' }];
 if (mode === 'negative-warm-gate') {
-  const fastReturn = '        if movie != nil { return }\n';
-  unique(testedClass, fastReturn);
-  testedClass = testedClass.replace(fastReturn, '');
-  transformations.push({ reason: 'intentional negative control', removed: fastReturn.trim() });
+  const start = '    func display(maxPixel: Int, still: Bool) async {';
+  unique(testedClass, start);
+  testedClass = testedClass.replace(start, start + '\n        while !FixtureCatalogBoundary.pending.isEmpty { await Task.yield() }');
+  transformations.push({ reason: 'intentional negative control', added: 'hold display behind the public catalog' });
 }
 let template = readFileSync(templatePath, 'utf8');
 const baseMatch = addon.match(/^    static let cinemeta = "[^"\n]+"$/m);
@@ -96,8 +96,7 @@ for (const [marker, bytes] of Object.entries(replacements)) {
 }
 if (template.includes('/* ACTUAL_')) throw new Error('Unresolved production extraction marker.');
 writeFileSync(resolve(output, 'ProfilePickerPublicSeed.generated.swift'), template);
-const dependencies = ['app/SourcesShared/ArtworkFallbackPolicy.swift',
-  'app/SourcesShared/HeroArtworkQualityPolicy.swift'];
+const dependencies = ['app/SourcesShared/HeroArtworkQualityPolicy.swift'];
 const inputs = [pickerPath, addonPath, templatePath, ...dependencies.map(path => resolve(root, path))];
 writeFileSync(resolve(output, 'source-sha256.txt'), inputs.map(path => `${hash(readFileSync(path))}  ${path}`).join('\n') + '\n');
 writeFileSync(resolve(output, 'extraction-receipt.json'), JSON.stringify({
@@ -106,7 +105,7 @@ writeFileSync(resolve(output, 'extraction-receipt.json'), JSON.stringify({
   transformations,
   exactProductionDependencies: dependencies,
   boundaries: ['Combine ObservableObject/Published retained', 'image cache/load synthetic and main-actor isolated',
-    'public catalog response manually held with no URLSession', 'cache URL redirected to receipt-local Caches'],
+    'URLSession stand-in holds both fixed public Family responses offline', 'cache URL redirected to receipt-local Caches'],
   notProven: ['SwiftUI composition', 'real PosterImageLoader byte/decode behavior', 'UI first-image elapsed timing',
     'device focus/network/cache behavior', 'physical iOS/iPadOS/tvOS rendering'],
 }, null, 2) + '\n');
@@ -121,7 +120,6 @@ git -C "$picker_source_root" rev-parse HEAD > "$picker_receipt/source-head.txt"
 nice -n 15 "$picker_swiftc" -j 1 -num-threads 1 -parse-as-library \
   -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   -target "$picker_arch-apple-macos14.0" -sdk "$picker_sdk" \
-  "$picker_source_root/app/SourcesShared/ArtworkFallbackPolicy.swift" \
   "$picker_source_root/app/SourcesShared/HeroArtworkQualityPolicy.swift" \
   "$picker_receipt/ProfilePickerPublicSeed.generated.swift" \
   -o "$picker_receipt/profile-picker-public-seed" 2>&1 | tee "$picker_receipt/compile.log"
@@ -136,7 +134,7 @@ if [[ "$picker_mode" == negative-warm-gate ]]; then
     printf '%s\n' 'Negative control did not fail at the intended warm catalog boundary.' >&2
     exit 1
   fi
-  printf '%s\n' 'PASS negative control: removing the actual warm fast return is detected.'
+  printf '%s\n' 'PASS negative control: waiting for the catalog before showing a warm image is detected.'
 elif [[ "$picker_run_status" -ne 0 ]]; then
   exit "$picker_run_status"
 fi

@@ -95,6 +95,33 @@ async function setup(t, reply, { query = "valley", providers = [provider("north"
     load: () => search.loadSearch(providers, query, false), ...search };
 }
 
+test("Franchise matches need a complete series prefix and preserve exact films and same-name releases", async t => {
+  const series = "Demon Slayer: Kimetsu no Yaiba", castle = series + " Infinity Castle", train = series + " – The Movie: Mugen Train";
+  let names;
+  const f = await setup(t, () => names.map(([type, name], i) => ({ type, name, id: "title" + i })));
+  async function first(query, movies, shows) {
+    names = [...movies.map(name => ["movie", name]), ...shows.map(name => ["series", name])];
+    await f.loadSearch(f.providers, query, false);
+    return f.get("#search-grid").querySelector(".poster-name").textContent;
+  }
+  for (const query of ["démon sl", "kimetsu no yaiba", "demon slayer anime", "demon slayer series"])
+    assert.equal(await first(query, [castle, train], [series]), series, query);
+  assert.equal(await first("demon slayer", [castle], ["Demon Slayer: Training", series]), series);
+  assert.equal(await first("demon slayer mugen train", [train], [series]), train);
+  assert.equal(await first(train, [castle, train], [series]), train);
+  assert.equal(await first("demon slayer anime", ["Demon Slayer Anime"], [series]), "Demon Slayer Anime");
+  assert.equal(await first("spider", ["Spider-Man: No Way Home", "Spider-Man"], ["Spider-Man"]), "Spider-Man: No Way Home");
+  assert.equal(await first("avengers", ["Avengers: Endgame"], ["Avengers Assemble"]), "Avengers: Endgame");
+  assert.equal(await first("dune", ["Dune"], ["Dune: Prophecy"]), "Dune");
+  assert.equal(await first("demon", ["Demon Slayers"], ["Demon Slayer"]), "Demon Slayers");
+  assert.equal(await first("demon", [castle], ["Demon A", "Demon B", "Demon C", series]), castle);
+  const before = f.calls.length;
+  names = [...Array.from({ length: 16 }, (_, i) => ["movie", castle + " " + i]), ["series", series]];
+  await f.updateSearchSuggestions(f.providers, "demon slayer");
+  assert.equal(f.get("#search-suggest").querySelector(".suggest-name").textContent, series);
+  assert.equal(f.calls.length, before + 1);
+});
+
 test("Search refines visible names, explicit transliterations and facts locally, preserving the original route", async t => {
   const f = await setup(t, () => [film, show, { id: "other", type: "movie", name: "Unknown Valley" }]);
   await f.load();

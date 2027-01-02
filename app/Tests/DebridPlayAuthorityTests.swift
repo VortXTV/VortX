@@ -54,12 +54,16 @@ struct CredentialScopeRegistry {
     struct Registry { let profileID: String; var generation = UUID() }
     struct Facade {
         var registryBinding: Registry?
+        var viewerBinding: Registry? { registryBinding }
         var isCurrent = true
         func addonOrderIsCurrent(_ urls: [String], registry: Registry) -> Bool { isCurrent }
     }
     var nativeFacade: Facade?
     func captureNativePlaybackTarget() -> UUID { session }
     func nativePlaybackTargetIsCurrent(_ target: UUID) -> Bool { target == session }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> UUID { captureNativePlaybackTarget() }
+    func nativeViewerTargetIsCurrent(_ target: UUID) -> Bool { nativePlaybackTargetIsCurrent(target) }
 }
 struct PlaybackMutationTarget: Equatable, Sendable {
     let session: UUID
@@ -429,7 +433,7 @@ struct FixtureLease: Sendable {
 }
 enum LastStreamStore {
     struct Entry {
-        let url = "https://fixture.invalid/saved.mkv"
+        var url = "https://fixture.invalid/saved.mkv"
         let type = "series"
         let videoId = "show:1:2"
         let debridService: String? = "torBox"
@@ -1122,6 +1126,94 @@ enum DebridPlayAuthorityTests {
         func row(_ id: Int, _ name: String, _ short: String = "") -> DebridFile {
             DebridFile(id: id, name: name, shortName: short, size: 100 + Int64(id), mimetype: nil)
         }
+        let fourth = DebridEpisode(season: 2, episode: 4)
+        for title in [".Episode.4", ".Ep.04", ".Episode4", " - EPISODE 004", ".Episode.04.x265", " - Episode 4 -"] {
+            let episode = row(4, "Show.S02E04\(title).1080p.mkv")
+            check(DebridResolve.episodeMatches(episode, episode: fourth, directRow: true),
+                  "the title repeats the requested episode number \(title)")
+            check(DebridResolve.verifiedFile([episode], episode: fourth)?.id == 4,
+                  "the same episode is eligible in a pack \(title)")
+        }
+        for claim in ["S02E05.Episode.4", "S02E04.Episode.5", "S02E04.Ep.41", "S02E04.Episode.4-5",
+                      "S02E04.Episode.4-E05", "S02E04.Ep.4.and.5", "S02E04.Episode.4.Episode.5",
+                      "S02E04.Episode.4E05", "S02E04.Episode.4x05", "S02E04.Episode.4.S03E04"] {
+            let episode = row(5, "Show.\(claim).1080p.mkv")
+            check(!DebridResolve.episodeMatches(episode, episode: fourth, directRow: true) &&
+                  DebridResolve.verifiedFile([episode], episode: fourth) == nil,
+                  "a numbered title cannot hide another episode \(claim)")
+        }
+        let third = DebridEpisode(season: 3, episode: 5)
+        for folder in ["S01-S09", "Season 1-5", "S01, S02, S03", "S01 to S05", "S02 + S03",
+                       "Seasons 1, 2, and 3", "S01, S02, & S03", "Season 1, + 3", "S01,_and_S03",
+                       "Season 1 2 3 4 5", "Seasons 1 through 5", "S01 thru S05", "S01 ~ S05",
+                       "S01_S05", "S01 bis S05", "S01 (2008) - S05 (2013)", "S01 y S02 y S03",
+                       "Seasons.1.2.3.4.5", "S01 (2008-2013) S01-S05", "S01.02.03.04", "1st to 5th Season", "S1 - 2 - 3 - 4", "S1.1999.S3.2001",
+                       "S01.S03", "S01-03", "S02 and 3", "S01 - S03 Episodes", "Season 1, 3", "S01 & 03", "S01 a S04",
+                       "S01.to.S08", "S01 - S08", "S1–S3", "S01-S05.COMPLETE/S03", "S01-S02 + S03",
+                       "S01-02, S03-S06", "S03", "Season 3 (2024)", "3rd Season"] {
+            let label = "Show \(folder) 1080p BluRay x265"
+            let file = row(7, "\(label)/Show.S03E05.mkv", "Show.S03E05.mkv")
+            check(DebridResolve.verifiedFile([file], episode: third)?.id == 7 &&
+                  DebridResolve.verifiedFile([file], episode: third, fileID: 7)?.id == 7,
+                  "a pack containing season 3 permits its proven episode \(folder)")
+            check(DebridResolve.episodeMatches(row(1, "\(label)\nShow.S03E05.mkv\nDTS-HD / AC3"),
+                                               episode: third, directRow: true),
+                  "a slash in the add-on display does not change the season \(folder)")
+            check(DebridResolve.verifiedFile([row(1, "\(label)/opaque.mkv")], episode: third) == nil &&
+                  DebridResolve.verifiedFile([row(1, "\(label)/Show.S03E06.mkv")], episode: third) == nil,
+                  "the season range cannot choose the episode \(folder)")
+        }
+        for folder in ["S02", "Season 2 (2004)", "S01-S02", "S01-S08/Season 2", "S01-S02/Season 3",
+                       "S01, S02, and 4", "Season 1, and 3 Episodes", "S01, and 3.1 audio",
+                       "S01, S02, S04", "S01 and 4", "S01 5.1", "S01.5.1", "S01 - 2024",
+                       "S01 - 8 Episodes", "S01.to.10.Eps", "S01 - 3 ep", "S1 - 03Episode", "S01 - 8-episodes",
+                       "S01 03 Episodes", "S01 3-episodes", "S01 3.1", "S01 03.1", "Season 1 1080p",
+                       "S01 (2008) S01", "Season 1 2 4 5", "S1 through 2", "S01 bis S02", "S01_S05/S02",
+                       "S01 - 5.1", "S01 - 1080p", "S01-S02 + S04-S07", "2nd Season"] {
+            let file = row(7, "Show \(folder)/Show.S03E05.mkv")
+            check(DebridResolve.verifiedFile([file], episode: third) == nil &&
+                  DebridResolve.verifiedFile([file], episode: third, fileID: 7) == nil,
+                  "missing season or conflicting inner directory still blocks the file \(folder)")
+        }
+        for suffix in [".002.1080p", ".02.Mijo", " 02 of 10", ".013.1080p", " (E15)",
+                       ".01.00.PM-02.00.PM", ".08.00.A.M.", ".03.10.2024", ".03-10-2024"] {
+            let name = "Show.S01E02" + suffix + ".mkv"
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,
+                  "a repeated number, running number, date or clock can follow an exact episode \(name)")
+        }
+        for suffix in [".03", "_03", " 03", " (E03)", ".03.1080p", ".03.10", ".03.25.1234",
+                       " 03 of 10", " (E01)", " (E02-E05)", ".03.Old.Title", ",E03", "~E07"] {
+            let name = "Show.S01E02" + suffix + ".mkv"
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target) == nil,
+                  "an adjacent episode, malformed clock or second member cannot become a running number \(name)")
+        }
+        for marker in ["S01E02", "S01 E02", "S01EP02", "1x02", "Season 1 Episode 2", "S01E02v2.x265"] {
+            let name = "Show \(marker).Show.S01E02.mkv"
+            check(DebridResolve.verifiedFile([row(1, name)], episode: target)?.id == 1,
+                  "a repeated coordinate still identifies a single member \(name)")
+        }
+        for marker in ["S01E03", "S02 E02", "1x03", "S01E02E03", "S01E02v2-03", "S01E02.x265-E03",
+                       "S01E02junk", "S01E02+03", "S01E02-03", "S01E02-E03"] {
+            for name in ["Show \(marker).Show.S01E02.mkv", "Show.S01E02.Show \(marker).mkv"] {
+                check(DebridResolve.verifiedFile([row(1, name)], episode: target) == nil,
+                      "a repeated label cannot conceal a second episode or range \(name)")
+            }
+        }
+        for pack in ["S01 E01-E10", "S01.E01-E10", "S01 E01 - E10", "S01EP01-EP10",
+                     "S01E01-E10", "S01E01-10", "S01E01-S01E10", "S01 E02–S01 E10", "S01E01-E02"] {
+            let parent = "Show.\(pack).2160p"
+            check(DebridResolve.verifiedFile([row(1, parent + "/Show.S01E02.mkv")], episode: target)?.id == 1,
+                  "a pack includes the requested single episode \(pack)")
+            for file in [parent + ".mkv", parent + "/Show.S01E03.mkv", parent + "/file.mkv"] {
+                check(DebridResolve.verifiedFile([row(1, file)], episode: target) == nil,
+                      "a range is not the member \(file)")
+            }
+        }
+        for pack in ["S01 E05-E10", "S01E01-S02E10", "S01E02-S02E10", "S01E02-E10 E03",
+                     "S01E01-E10 S01E03", "S01E01-10-E11", "S01E01-E10 E04", "S01E01-E10 S02"] {
+            check(DebridResolve.verifiedFile([row(1, "Show.\(pack)/Show.S01E02.mkv")], episode: target) == nil,
+                  "a conflicting pack vetoes even the right member \(pack)")
+        }
         let real = row(1, "Sample Pack/Show.S01E02.mkv", "Show.S01E02.mkv")
         for name in ["Show.S01E02/opaque.mkv", "Show.S01E01-E40/opaque.mkv", "Season 2/Show.S01E02.mkv",
                      "Show.S01E02.sAmPlE.mkv", "Show.S01E02.sample02.mkv", "Show.S01E02.01sample.mkv",
@@ -1325,6 +1417,13 @@ enum DebridPlayAuthorityTests {
         check(instant.refreshed && instant.torrentId == 31 && instant.fileId == 4 &&
               instantStats.reads == 0 && instantStats.links == 0,
             "fresh stored resume keeps exact IDs without a provider lookup")
+        await transport.reset(.owned)
+        let expired = await CWResume.resolvedURL(for: .init(url: "https://fixture.invalid/saved.mkv?expires=1",
+            debridTorrentId: 31, debridFileId: 4, linkSavedAt: Date()))
+        let renewedStats = await transport.count()
+        check(expired.refreshed && expired.fileId == 4 && expired.url.query != "expires=1" &&
+              renewedStats.links == 1 && renewedStats.creates == 0,
+            "explicit expiry inside the replay window renews the original file without creating a transfer")
         let absolute = DebridEpisode(season: 2, episode: 3, sourceFilename: "Show - 27.mkv")
         let dualName = "Show.S02E03 - 27.mkv"
         let dual = DebridFile(id: 1, name: dualName, shortName: dualName, size: 800, mimetype: nil)
@@ -1630,7 +1729,7 @@ enum DebridPlayAuthorityTests {
         check(lines.contains("\(admit) { return } \(resolve) \(admit) { ref?.nativeUsenetLease?.close() return }") &&
               lines.contains("sourceGenerationAlreadyClaimed: true, preparedMovie: prepared, addon: row.origin.addon, selectedBase: row.origin.id ) { ref?.nativeUsenetLease?.close() }"),
               "late source changes cancel earlier tasks and release rejected leases")
-        check(player.contains("permitsProviderCreate: resolutionBudget.origin == .manual && index == 0") &&
+        check(lines.contains("permitsProviderCreate: resolutionBudget.origin == .manual && index == 0 && !continuePeer && heldService == nil") &&
               player.contains("play(episode: target, origin: .retry)") &&
               sharedPlayer.contains("goToEpisode(target, origin: .retry)") &&
               sharedPlayer.contains("goToEpisode(target, origin: .languageRecovery)"),

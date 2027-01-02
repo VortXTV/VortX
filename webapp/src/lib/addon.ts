@@ -97,7 +97,7 @@ async function resourceJson<T>(url: string, current: () => boolean, read?: Resou
   };
   const abort = () => controller.abort();
   read?.signal?.addEventListener("abort", abort, { once: true });
-  const remaining = until === undefined ? REQUEST_TIMEOUT_MS : Math.min(REQUEST_TIMEOUT_MS, Math.max(0, until - now));
+  const remaining = until === undefined ? REQUEST_TIMEOUT_MS : Math.max(0, Math.floor(until - now));
   const timer = setTimeout(abort, remaining);
   let admitted = false;
   try {
@@ -431,8 +431,13 @@ export function admitsCatalogType({ manifest }: Addon, type: string): boolean {
 }
 
 export function acceptsSearch({ addon, def }: CatalogRef, query?: string): boolean {
-  return catalogText(def.type) && catalogText(def.id) && admitsCatalogType(addon, def.type) &&
-    acceptsCatalog(def, "search", query);
+  if (!catalogText(def.type) || !catalogText(def.id) || !acceptsCatalog(def, "search", query)) return false;
+  const { resources, types, catalogs } = addon.manifest;
+  if (resources?.length) return admitsCatalogType(addon, def.type);
+  // Some clients normalize missing global lists to []. The installed catalogue's own
+  // search extra is enough for that exact public title route, never another resource.
+  return (def.type === "movie" || def.type === "series") && !!catalogs?.includes(def) &&
+    (!types?.length || types.includes(def.type)) && admitsPublicCatalog(addon);
 }
 
 /** With no value, check whether the installed catalogue admits a genre selection. */
@@ -457,7 +462,8 @@ export function catalogRefs(addons: Addon[], purpose: "browse" | "search" | "hom
   const locks = liveLocks();
   const withhold = purpose !== "live" && locks.restricted;
   for (const addon of addons) {
-    if (!resourceNames(addon.manifest).includes("catalog") || (withhold && !locks.forSource(addon)({}))) continue;
+    if (purpose !== "search" && !resourceNames(addon.manifest).includes("catalog")) continue;
+    if (withhold && !locks.forSource(addon)({})) continue;
     for (const def of addon.manifest.catalogs ?? []) {
       if (withhold && isLiveType(def.type)) continue;
       const ref = { addon, def };
@@ -1037,6 +1043,38 @@ interface StreamListing extends ResourceRead, PlaybackIdentity {
   current: () => boolean;
   onGroup?: (group: StreamGroup, pending: number) => void;
   watchedInstallation?: (transport: string) => boolean;
+  continuingUntil?: number;
+}
+
+// A lost request and its second attempt share one deadline and one result.
+// Keep the original alive while its replacement is in flight.
+async function continuingStreams(listing: StreamListing, until: number,
+  read: (input: ResourceRead) => Promise<StreamResponse>): Promise<StreamResponse> {
+  if (until - performance.now() <= 25_000) return read(listing);
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  listing.signal?.addEventListener("abort", cancel, { once: true });
+  const ask = (again: boolean) => read({ ...listing, signal: controller.signal, refind: again || listing.refind,
+    get foreground() { return listing.foreground; } });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const first = ask(false);
+    const result = await Promise.race([first.then(data => ({ data })),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 25_000); })]);
+    if (result) return result.data;
+    if (controller.signal.aborted || !listing.current() || performance.now() >= until) return await first;
+    const usable = async (answer: Promise<StreamResponse>) => {
+      const data = await answer;
+      if (!Array.isArray(data?.streams) || !data.streams.some(isStreamRow)) throw new ProviderError("No sources");
+      return data;
+    };
+    try { return await Promise.any([usable(first), usable(ask(true))]); }
+    catch { return await first; }
+  } finally {
+    clearTimeout(timer);
+    listing.signal?.removeEventListener("abort", cancel);
+    cancel();
+  }
 }
 
 /** Keep the success-only projection for standalone callers. A mounted listing also receives
@@ -1083,14 +1121,21 @@ export async function fetchStreams(addons: Addon[], type: string, id: string,
     let group: StreamGroup;
     try {
       const url = (video: string) => `${addonBaseDir(transportUrl)}/stream/${encodeURIComponent(type)}/${encodeId(video)}.json`;
-      const deadline = requestID === id ? undefined : performance.now() + REQUEST_TIMEOUT_MS;
+      // Only the watched installation or a sole provider, even after reconfiguration,
+      // gets the longer deadline. Alternate IDs and retries share that same budget.
+      const until = listing?.continuingUntil;
+      const continuing = until !== undefined && (listing?.watchedInstallation?.(transportUrl) || candidates.length === 1);
+      const deadline = continuing ? until : requestID !== id ? performance.now() + REQUEST_TIMEOUT_MS : undefined;
       let blocked = false, hidden = false;
       const observe = isLiveType(type) ? (headers: Headers, redirected: boolean) => {
         blocked ||= redirected || !recordingHeaders(key => headers.get(key));
         hidden ||= redirected || !stationHeaders(headers);
       } : undefined;
       const inspect = observe ? (strict: boolean) => { blocked ||= !strict; hidden ||= !strict; } : undefined;
-      let data = await resourceJson<StreamResponse>(url(requestID), active, listing, deadline, generation, observe, inspect);
+      const ask = (read?: ResourceRead) =>
+        resourceJson<StreamResponse>(url(requestID), active, read, deadline, generation, observe, inspect);
+      let data = continuing && listing && !observe && (type === "movie" || type === "series")
+        ? await continuingStreams(listing, until, ask) : await ask(listing);
       // Some installations advertise both IDs but only populate the catalog one.
       if (requestID !== id && Array.isArray(data?.streams) && !data.streams.length && active() &&
           supportsResource(addon, "stream", type, id)) {

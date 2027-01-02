@@ -231,6 +231,147 @@ private enum PlaybackCompletionEvidenceTests {
         expect(keptOpenEnd(keptOpen: true, skipTarget: .nan, mpvSeeksToEnd: false, lastPlayed: 1_200)
                == .premature(position: 1_200, duration: 2_700),
                "a truncated file that plays out to its cut is premature with or without the prefetch")
+        // On some engines a direct jump to the end delivers EOF without a final time sample.
+        func jump(_ reason: String = "relative", _ target: Double = 3300) -> Evidence {
+            var result = Evidence()
+            result.begin(owner: 11, mountGeneration: 1)
+            result.recordDuration(3300, owner: 11)
+            result.recordPosition(45, owner: 11, at: 2)
+            result.noteSeek(to: target, reason: reason, owner: 11, at: 3)
+            return result
+        }
+        func handoff(_ value: inout Evidence, at now: Double = 4) -> Bool {
+            value.takeEndSeek(owner: 11, protectedUntil: 0, now: now)
+        }
+        for (reason, target) in [("relative", 3299.0), ("scrub", 3295.0), ("skip", 3300.0),
+                                 ("system-seek", 3300.0), ("skip-credits", 3300.0),
+                                 ("chapter", 3300.0), ("automatic-credits", 3300.0)] {
+            var issued = jump(reason, target)
+            expect(issued.settledProgress(owner: 11)?.position == 45, "a command is not watched time")
+            expect(issued.holdsEndSeekProgress(owner: 11) && !issued.holdsEndSeekProgress(owner: 12),
+                   "the optimistic end position never belongs to another load")
+            expect(!issued.takeEndSeek(owner: 12, protectedUntil: 0, now: 4), "another load cannot claim the seek")
+            issued.recordPosition(target, owner: 11, transportSettled: false, at: 3.1)
+            expect(handoff(&issued) && !handoff(&issued), "one handoff on real EOF for \(reason)")
+            expect(issued.holdsEndSeekProgress(owner: 11), "the outgoing progress flush cannot save a requested end position")
+            issued.recordPosition(target, owner: 11, at: 4.1)
+            expect(issued.holdsEndSeekProgress(owner: 11), "a late outgoing clock cannot undo a navigation-only handoff")
+            expect(issued.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .ignore,
+                   "no second chance to write completion after \(reason)")
+        }
+        var remountedAfterCredits = jump("automatic-credits")
+        expect(handoff(&remountedAfterCredits), "credits skip without a final sample can hand off")
+        remountedAfterCredits.begin(owner: 11, mountGeneration: 2)
+        expect(!remountedAfterCredits.holdsEndSeekProgress(owner: 11), "a replacement AVPlayer item can save progress")
+        var chapterLanding = jump("chapter")
+        chapterLanding.recordPosition(3299, owner: 11)
+        expect(!chapterLanding.holdsEndSeekProgress(owner: 11), "an actual landing retires the progress hold")
+        var cancelled = jump("scrub")
+        cancelled.noteSeek(to: 0, reason: "restart", owner: 11)
+        expect(!cancelled.holdsEndSeekProgress(owner: 11) && !handoff(&cancelled), "a new command cancels the end handoff")
+        for reason in ["automatic-skip", "personal-scene", "resume", "watch-party-sync", "editor-end"] {
+            var other = jump(reason)
+            expect(!handoff(&other), "only an explicit jump to the end can stand in for a missing sample")
+        }
+        for reason in ["skip", "automatic-credits", "chapter"] {
+            var mid = jump(reason, 3225)
+            expect(!handoff(&mid), "an earlier \(reason) cannot turn a truncated file into a handoff")
+        }
+        var back = jump()
+        back.noteSeek(to: 0, reason: "relative", owner: 11, at: 3.5)
+        expect(!handoff(&back), "a rewind retires the jump")
+        back.recordPosition(3299, owner: 11)
+        expect(back.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .allowCompletion,
+               "rewinding never forbids the eventual end")
+        // A remote file can buffer at the end without sending another settled position.
+        for elapsed in [12.0, 30, 60] {
+            var delayed = jump("scrub", 3295)
+            delayed.recordPosition(3295, owner: 11, transportSettled: false, at: 3.25)
+            expect(handoff(&delayed, at: 3 + elapsed), "allow a delayed end for this scrub")
+            expect(!handoff(&delayed, at: 3 + elapsed), "one handoff per ending after buffering")
+            expect(delayed.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .ignore,
+                   "a slow jump does not also earn completion credit")
+        }
+        // Without a next episode nobody claims the jump. The end is still a finish, once.
+        for reason in ["relative", "scrub", "skip", "chapter", "automatic-credits"] {
+            var film = jump(reason)
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 4) == .allowCompletion,
+                   "a film that ends right after \(reason) finished")
+            expect(film.holdsEndSeekProgress(owner: 11), "an unanswered jump cannot write position on exit")
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 5) == .ignore,
+                   "the same film end cannot close or complete twice")
+        }
+        var optimisticFilm = jump("chapter")
+        optimisticFilm.recordPosition(3300, owner: 11, transportSettled: false, at: 3.1)
+        expect(optimisticFilm.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 4) == .allowCompletion,
+               "optimistic end before a landing can exit cleanly")
+        optimisticFilm.recordPosition(3300, owner: 11, at: 4.1)
+        expect(optimisticFilm.holdsEndSeekProgress(owner: 11), "late position cannot credit a movie after exit")
+        expect(optimisticFilm.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: 5) == .ignore,
+               "optimistic end exits once")
+        for mode in ["expired", "trailer", "exhausted", "protected"] {
+            // Only the app's own skip answers to a protected scene.
+            var optimistic = jump(mode == "protected" ? "automatic-credits" : "chapter")
+            optimistic.recordPosition(3300, owner: 11, transportSettled: false, at: 3.1)
+            expect(optimistic.consumeEOF(owner: 11, isLive: false, isTrailer: mode == "trailer",
+                                         protectedUntil: mode == "protected" ? .infinity : 0,
+                                         decoderEOF: mode != "exhausted", at: mode == "expired" ? 100 : 4)
+                   == .premature(position: 45, duration: 3300), "ignore the requested position after \(mode)")
+        }
+        var failedSeek = jump()
+        expect(failedSeek.consumeEOF(owner: 11, isLive: false, isTrailer: false, decoderEOF: false, at: 4)
+               == .premature(position: 45, duration: 3300), "a seek recovery failure is not a decoder end")
+        var trailerJump = jump()
+        expect(trailerJump.consumeEOF(owner: 11, isLive: false, isTrailer: true, at: 4)
+               == .premature(position: 45, duration: 3300), "a truncated trailer still needs recovery")
+        for (label, change) in [
+            ("a jump long ago", { (_: inout Evidence) in }),
+            ("a rewind", { $0.noteSeek(to: 0, reason: "relative", owner: 11, at: 4) }),
+            ("a landing elsewhere", { $0.recordPosition(1800, owner: 11, at: 4) }),
+            ("a new runtime", { $0.recordDuration(3600, owner: 11) })
+        ] as [(String, (inout Evidence) -> Void)] {
+            var film = jump(); change(&film)
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, at: label == "a jump long ago" ? 64 : 5) != .allowCompletion,
+                   "\(label) leaves a cut file a source failure")
+        }
+        var guarded = jump("automatic-credits")
+        expect(guarded.consumeEOF(owner: 11, isLive: false, isTrailer: false, protectedUntil: .infinity, at: 4) != .allowCompletion,
+               "the app never skips a protected scene by itself")
+        // Skip times still loading or a scene without a known end cannot overrule the viewer.
+        for reason in ["relative", "scrub", "system-seek", "skip", "skip-credits", "chapter"] {
+            var next = jump(reason), film = jump(reason)
+            expect(next.takeEndSeek(owner: 11, protectedUntil: .infinity, now: 4), "\(reason) to the end still starts Next")
+            expect(film.consumeEOF(owner: 11, isLive: false, isTrailer: false, protectedUntil: .infinity, at: 4) == .allowCompletion,
+                   "\(reason) to the end still ends a film")
+            expect(next.holdsEndSeekProgress(owner: 11) && film.holdsEndSeekProgress(owner: 11),
+                   "\(reason) past an unknown scene is no watch receipt")
+        }
+        var staleJump = jump()
+        expect(!handoff(&staleJump, at: 64), "an old seek cannot excuse a later source failure")
+        var delayedFailure = jump()
+        delayedFailure.recordPosition(1800, owner: 11, at: 5)
+        expect(!handoff(&delayedFailure, at: 16), "a different landing rules out a delayed handoff")
+        var reversed = jump()
+        reversed.noteSeek(to: 0, reason: "relative", owner: 11, at: 5)
+        expect(!handoff(&reversed, at: 32), "a rewind cancels a jump even if its EOF arrives late")
+        var otherMount = jump()
+        otherMount.begin(owner: 11, mountGeneration: 2)
+        otherMount.recordDuration(3300, owner: 11)
+        expect(!handoff(&otherMount), "an item replacement retires the jump even with the same runtime")
+        var failedJump = jump()
+        failedJump.recordPosition(50, owner: 11)
+        expect(!handoff(&failedJump), "a landing elsewhere is authoritative")
+        var landed = jump()
+        landed.recordPosition(3300, owner: 11)
+        expect(!handoff(&landed) && landed.consumeEOF(owner: 11, isLive: false, isTrailer: false) == .allowCompletion,
+               "a real landing still uses ordinary completion")
+        var pending = jump("automatic-credits")
+        expect(!pending.takeEndSeek(owner: 11, protectedUntil: .infinity, now: 4),
+               "never infer the end of a protected scene")
+        var changedDuration = jump()
+        changedDuration.recordDuration(3600, owner: 11)
+        expect(!handoff(&changedDuration), "runtime correction supersedes an old boundary")
+
         var keptOpenRule = MPVSeekSettlementPolicy<Int>()
         keptOpenRule.reset(owner: 3)
         let unsettled = keptOpenRule.evidence(owner: 3, seeking: true, eofReached: true)
@@ -254,6 +395,78 @@ private enum PlaybackCompletionEvidenceTests {
         expect(KeptOpen.endWindowSeconds < min(30, max(2, 1 * 0.01)),
                "the end window stays inside the guard's smallest tail tolerance")
 
+        // Bedroom Fix 5, a clean END_FILE after uninterrupted playback with 24.192 s
+        // of the advertised runtime remaining. Advance to a proven successor at most once.
+        func ending(length: Double = 1723.723, position: Double = 1699.531, samples: Int = 25) -> Evidence {
+            var e = Evidence()
+            e.begin(owner: 31, mountGeneration: 1)
+            e.recordDuration(length, owner: 31)
+            for i in (0..<samples).reversed() {
+                let offset = 0.25 * Double(i)
+                e.recordPosition(position - offset, owner: 31, at: 100 - offset)
+            }
+            return e
+        }
+        func claim(_ e: inout Evidence, _ now: Double = 100.1, _ tail: Bool = true,
+                   until limit: Double = 0, owner: Int = 31) -> Bool {
+            e.takeClosingEpisode(owner: owner, protectedUntil: limit, fileTail: tail, now: now)
+        }
+        var late = ending()
+        expect(!claim(&late, owner: 32) && !claim(&late, 100.1, false)
+               && !claim(&late, until: 1710) && !claim(&late, until: .infinity),
+               "stale owner, remaining media, final scene and pending skip data all prevent advance")
+        expect(claim(&late) && !claim(&late)
+               && late.consumeEOF(owner: 31, isLive: false, isTrailer: false) == .ignore,
+               "play a successor once without treating a short file as a completed episode")
+        var noBytes = ending()
+        expect(!claim(&noBytes, 100.1, false), "no extra tail allowance without confirmed final bytes")
+        for var noMotion in [ending(samples: 1), ending(samples: 2), ending(position: 1690),
+                             ending(length: 300, position: 295), ending(length: 900, position: 881)] {
+            expect(!claim(&noMotion), "a selected seek time, short content or earlier end is insufficient")
+        }
+        var expired = ending()
+        expect(!claim(&expired, 103), "a stalled frame is not a natural late end")
+        expired.recordPosition(1700.5, owner: 31, transportSettled: false, at: 100.3)
+        expect(!claim(&expired, 100.4), "no optimistic or unsettled seek")
+        var moved = ending()
+        moved.recordPosition(1706.1, owner: 31, at: 100.1)
+        expect(!claim(&moved, 100.2), "a large jump cannot grant advance")
+        var terminal = ending(position: 1720)
+        expect(!claim(&terminal) && terminal.consumeEOF(owner: 31, isLive: false, isTrailer: false) == .allowCompletion,
+               "an ordinary end must still run the existing completion logic")
+        var remounted = ending()
+        remounted.begin(owner: 31, mountGeneration: 2)
+        remounted.recordDuration(1723.723, owner: 31)
+        remounted.recordPosition(1699.531, owner: 31, at: 100)
+        expect(!claim(&remounted), "replacing the physical item erases motion")
+        var invalidated = ending()
+        invalidated.invalidateSettledPosition(owner: 31)
+        expect(!claim(&invalidated), "an invalidated transport cannot claim the end")
+        var bytes = EpisodeFileTail<Int>()
+        bytes.observeDuration(1723.723, owner: 31)
+        expect(!bytes.wantsSample(owner: 31, seconds: 1200, now: 54)
+               && bytes.wantsSample(owner: 31, seconds: 1699, now: 100), "sample only the last part of a long file")
+        bytes.sample(owner: 31, seconds: 1699, now: 100, position: 2347504593, size: 2347534470, cacheEnd: 1699.7)
+        expect(bytes.reached(owner: 31, at: 1699.531, now: 100.4) == true
+               && !bytes.wantsSample(owner: 31, seconds: 1699.1, now: 100.3),
+               "the near-end demux position corroborates progress without polling on every frame")
+        expect(bytes.reached(owner: 31, at: 1699.531, now: 107) == false
+               && bytes.reached(owner: 32, at: 1699.531, now: 100.4) == false
+               && bytes.reached(owner: 31, at: 1688, now: 100.4) == false, "age, owner and time mismatches drop byte evidence")
+        bytes.sample(owner: 31, seconds: 1700, now: 101, position: 2080000000, size: 2347534470, cacheEnd: 1699.7)
+        expect(bytes.reached(owner: 31, at: 1700, now: 101.3) == false,
+               "a response truncated while the source still has data must recover")
+
+        for (i, sample) in [(999_000, 1704.0), (998_999, 1700.0), (1_000_000, nil), (999_000, 1702.0)].enumerated() {
+            let time = 102.0 + Double(i)
+            bytes.sample(owner: 31, seconds: 1700, now: time, position: sample.0, size: 1_000_000, cacheEnd: sample.1)
+            expect(bytes.reached(owner: 31, at: 1700, now: time) == (i == 3),
+                   "require both 99.9 percent read and a known cache end within two seconds")
+        }
+        bytes.recordFailure(owner: 32)
+        expect(bytes.reached(owner: 31, at: 1700, now: 105), "a retired failure cannot close the live gate")
+        bytes.recordFailure(owner: 31)
+        expect(!bytes.reached(owner: 31, at: 1700, now: 105), "a terminal error must stay a failure")
         let root = FileManager.default.currentDirectoryPath
         for path in ["app/Sources/PlayerScreen.swift", "app/SourcesTV/TVPlayerView.swift"] {
             let source = try String(contentsOfFile: root + "/" + path, encoding: .utf8)

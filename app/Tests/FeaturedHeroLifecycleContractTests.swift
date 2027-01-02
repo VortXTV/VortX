@@ -128,6 +128,8 @@ private func makeProductionHarness(root: URL, buildDirectory: URL) -> URL {
         "    func mergingSeed(_ fresh: FeaturedHeroItem)",
         "    private func applyPendingSeed()",
         "    private static func cachedItem(_ item: FeaturedHeroItem)",
+        "    func beginTrailerLookup()",
+        "    func endTrailerLookup(_ ticket: UUID)",
     ]
     var members: [String] = []
     for signature in signatures {
@@ -159,6 +161,7 @@ private func makeProductionHarness(root: URL, buildDirectory: URL) -> URL {
     let mergingSeed = members[14]
     let applyPendingSeed = members[15]
     let cachedItem = members[16]
+    let beginTrailer = members[17], endTrailer = members[18]
 
     var harness = #"""
 import Foundation
@@ -266,6 +269,7 @@ final class FeaturedHeroProductionHarness {
     private var pendingSeedTask: Task<Void, Never>?
     private var interactionHeld = false
     private var audiblePreview = false
+    private var trailerLookup: UUID?
     private var lightweightBrowsing = false
     private var resumeTask: Task<Void, Never>?
     private var motionEnabled = true
@@ -283,6 +287,8 @@ final class FeaturedHeroProductionHarness {
     var cachedItems: [String: FeaturedHeroItem] { Self.enrichmentCache }
 
     func start(_ candidates: [FeaturedHeroItem]) { seed(candidates, reduceMotion: true) }
+
+    func settle() { pendingSeedTask?.cancel(); applyPendingSeed() }
 
     func removeAllEnrichmentForTest() {
         cancelObsoleteEnrichments(keeping: [])
@@ -307,6 +313,7 @@ final class FeaturedHeroProductionHarness {
     harness += "\n\n" + show + "\n\n" + feature + "\n\n" + enrich + "\n\n" + publish + "\n\n" + isCurrent + "\n\n" + finish
     harness += "\n\n" + cache + "\n\n" + metaURLs
     harness += "\n\n" + applyPendingSeed + "\n\n" + cachedItem
+    harness += "\n\n" + beginTrailer + "\n\n" + endTrailer
     harness += #"""
 }
 
@@ -351,6 +358,32 @@ private enum FeaturedHeroProductionLifecycleCases {
     static func main() async {
         FeaturedHeroProductionHarness.enrichmentCache.removeAll()
         FeaturedHeroProductionHarness.enrichmentOrder.removeAll()
+
+        // A slow Trailer press must survive a catalog refresh. An older lookup
+        // cannot unpin a replacement, and clearing the catalog always wins.
+        let pressed = FeaturedHeroProductionHarness()
+        let original = item("trailer-pressed")
+        let replacement = item("trailer-replacement")
+        pressed.start([original])
+        require(await waitForStarts([original.id], each: 1), "pressed title lookup started")
+        let firstPress = pressed.beginTrailerLookup()
+        let current = pressed.beginTrailerLookup()
+        pressed.start([replacement])
+        pressed.endTrailerLookup(firstPress)
+        pressed.settle()
+        require(pressed.hero?.id == original.id, "stale completion cannot release a newer press")
+        pressed.endTrailerLookup(current)
+        pressed.settle()
+        require(pressed.hero?.id == replacement.id, "latest seed resumes after the active press")
+        require(await waitForStarts([replacement.id], each: 1), "replacement title lookup started")
+        let cleared = pressed.beginTrailerLookup()
+        pressed.start([])
+        pressed.endTrailerLookup(cleared)
+        require(pressed.hero == nil, "a trailer press cannot repopulate an empty shelf")
+        pressed.stop()
+        for key in [original.id, replacement.id] {
+            await featuredHeroHeldFetchGate.release(id: key, result: result("retired"))
+        }
 
         // Five real production enrichIfNeeded leases are held, then stop() cancels all five. Late responses
         // are released after cancellation and must fail the production cancellation/token fences.

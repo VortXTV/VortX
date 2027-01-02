@@ -818,6 +818,53 @@ check("(g) a level-triggered defer inside the band still holds even before any l
         restoreThresholdBytes: bandRestore, policyDefer: true,
         hasFlushedSinceHeadroomRecovered: false))
 
+// MARK: - Memory keeps falling after the one clamp of this file
+
+// Free memory the bedroom TV reported on 2026-12-29 before the system ended the app mid-episode. The cache
+// was already clamped to its floor, so nothing answered the fall. Samples are 15 seconds apart.
+let threeGiB = UInt64(3) << 30
+func relieved(_ samples: [Int], cached: Int = 192, inFlight: Bool = false) -> [Int] {
+    var last: Double?
+    var acted: [Int] = []
+    for (index, free) in samples.enumerated() {
+        let now = Double(index) * Proactive.sampleInterval
+        guard Proactive.shouldRelieveInPlace(availableMemoryBytes: UInt64(free * mib), physicalMemoryBytes: threeGiB,
+                                             cachedBytes: cached * mib, secondsSinceLastFlush: last.map { now - $0 },
+                                             flushInFlight: inFlight) else { continue }
+        last = now
+        acted.append(free)
+    }
+    return acted
+}
+check("the logged fall is answered before memory is gone", relieved([420, 310, 208, 150, 56, 17]) == [56])
+check("steady playback at 400 to 420 MiB free is never interrupted", relieved(Array(repeating: 405, count: 40)).isEmpty)
+check("nothing changes at or above 128 MiB free", relieved(Array(repeating: 128, count: 8)).isEmpty)
+check("a low but stable reading interrupts at most once a minute",
+      relieved(Array(repeating: 100, count: 9)).count == 3)
+check("an almost empty cache is left alone, a flush would free nothing", relieved([100, 40], cached: 24).isEmpty)
+check("a running flush is never doubled", relieved([100, 40], inFlight: true).isEmpty)
+check("no memory left at all is still answered", relieved([0]) == [0])
+var reads = 0
+for free in [900, 405, 128, 100] {
+    _ = Proactive.shouldRelieveInPlace(availableMemoryBytes: UInt64(free * mib), physicalMemoryBytes: threeGiB,
+                                       cachedBytes: { reads += 1; return 192 * mib }(), secondsSinceLastFlush: nil,
+                                       flushInFlight: false)
+}
+check("the player is only asked for its cache size when memory is low", reads == 1)
+
+// On 2026-12-30 a flush at 408 MiB free was skipped because the resume seek had not settled. It still counted
+// as this episode's one flush, so the next warning was deferred and free memory fell to 74 MiB.
+var usedFlush = false
+let warnings: [CacheFlushDisposition] = [.skipped, .started, .started]
+let acted = warnings.map { outcome -> Bool in
+    let deferred = P.shouldDeferInBandFlush(availableBytes: UInt64(409 * mib), pressureThresholdBytes: UInt64(384 * mib),
+        restoreThresholdBytes: UInt64(768 * mib), policyDefer: false, hasFlushedSinceHeadroomRecovered: usedFlush)
+    if !deferred, outcome.freesMemory { usedFlush = true }
+    return !deferred
+}
+check("a skipped flush does not use up the one flush of a pressure episode", acted == [true, true, false])
+check("joining a running flush does count", CacheFlushDisposition.coalesced.freesMemory)
+
 // MARK: - Result
 
 print("")

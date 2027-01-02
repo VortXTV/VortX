@@ -117,7 +117,7 @@ enum InfuseReturnCoordinator {
                 remaining.append(handoff); continue
             }
             guard case .native(let binding?) = target, binding.profileID.uuidString.lowercased() == handoff.profileID,
-                  core.nativePlaybackTargetIsCurrent(target) else {
+                  core.nativeViewerTargetIsCurrent(target) else {
                 waiting = true; remaining.append(handoff); continue
             }
             core.reportNativeProgress(for: handoff.meta, positionSeconds: position, durationSeconds: duration, target: target)

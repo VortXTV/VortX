@@ -191,7 +191,7 @@ test("a live stream keeps a plain label", () => {
 test("the clock shows the time of day when it is on, and follows the setting", () => {
   reset();
   const ui = mount();
-  assert.equal(ui.clock().hidden, true, "off by default");
+  assert.equal(ui.clock().hidden, true, "the saved clock setting is off");
   updateSettings({ showClock: true });
   assert.equal(ui.clock().hidden, false);
   assert.equal(ui.clock().textContent, at(21, 0));
@@ -487,6 +487,37 @@ test("gamepad shoulders prefer chapters, use the real next episode and refuse li
     assert.equal(live.video.currentTime, 600);
     assert.equal(advanced, 2);
   } finally { live.dispose(); }
+});
+
+test("Previous uses the drawer's current target only when the chapter action reaches an episode boundary", () => {
+  const episode = { id: "show:2:1", season: 2, episode: 1 };
+  const previous = { id: "show:1:8", season: 1, episode: 8 };
+  let valid = true, target = previous;
+  const plays = [];
+  const browse = {
+    item: { type: "series", id: "show", name: "Show" }, episode, current: () => valid,
+    episodes: () => [previous, episode], previous: () => target, play: picked => plays.push(picked),
+  };
+  const ui = mount({ context: { browse } });
+  try {
+    ui.video.textTracks = [{ kind: "chapters", mode: "hidden", cues: [{ startTime: 0 }, { startTime: 120 }] }];
+    assert.equal(padPress(ui, "previous"), true);
+    assert.equal(ui.video.currentTime, 120);
+    assert.deepEqual(plays, []);
+    ui.video.currentTime = 1;
+    assert.equal(padPress(ui, "previous"), true);
+    assert.deepEqual(plays, [previous]);
+    ui.video.textTracks = [{ kind: "chapters", mode: "disabled", cues: [] }];
+    assert.equal(padPress(ui, "previous"), false);
+    ui.video.textTracks = [];
+    assert.equal(padPress(ui, "previous"), true);
+    target = undefined;
+    assert.equal(padPress(ui, "previous"), false);
+    target = previous;
+    valid = false;
+    assert.equal(padPress(ui, "previous"), false);
+    assert.deepEqual(plays, [previous, previous]);
+  } finally { ui.dispose(); }
 });
 
 test("a focused volume range still allows controller navigation, while a text editor owns the input", () => {
@@ -893,7 +924,7 @@ test("a scrub paints only already decoded frames within one fixed sheet and comm
     assert.equal(frame.hidden, true, "unseen video has only a time preview");
     assert.match(ui.host.querySelector("#pl-tip").textContent, /33:20/);
     scrub("pointermove", 598);
-    assert.equal(frame.hidden, true, "do not show a frame from after the preview time");
+    assert.equal(frame.hidden, false, "the nearest decoded picture can be just ahead of the pointer");
     scrub("pointermove", 609);
     assert.equal(frame.hidden, false);
     assert.deepEqual(writes, []);
@@ -913,6 +944,24 @@ test("a scrub paints only already decoded frames within one fixed sheet and comm
     assert.equal(atlases[0].width, 0, "the retired viewer's sheet has been erased");
     scrub("pointermove", 609);
     assert.equal(frame.hidden, true);
+  });
+});
+
+test("a stationary scrub picks up a new local frame immediately and keeps it during a pending seek", () => {
+  withScrubFrames(({ ui, frame, draws, sample, scrub, writes }) => {
+    scrub("pointermove", 562);
+    assert.ok(frame.hidden);
+    sample(565);
+    assert.equal(frame.hidden, false, "a sample in the next cell repaints without a second pointer event");
+    assert.equal(draws.length, 2);
+    ui.video.seeking = true;
+    scrub("pointermove", 535);
+    assert.equal(frame.hidden, false, "a saved picture remains valid at the 30 second boundary");
+    sample(538);
+    assert.equal(draws.length, 2, "never draw a new video frame until the seek settles");
+    scrub("pointermove", 534);
+    assert.ok(frame.hidden);
+    assert.deepEqual(writes, []);
   });
 });
 
@@ -941,7 +990,7 @@ test("scrub thumbnails stay off for unavailable, encrypted, external, live or un
   }
 });
 
-test("no frame extraction when the browser requests reduced data, and no thumbnail can trigger a network request", () => {
+test("local thumbnails use existing pictures regardless of browser data preference, with no network request", () => {
   const original = Object.getOwnPropertyDescriptor(navigator, "connection");
   const fetch = globalThis.fetch;
   const requests = [];
@@ -951,7 +1000,7 @@ test("no frame extraction when the browser requests reduced data, and no thumbna
     withScrubFrames(({ draws, sample, scrub }) => {
       sample(600);
       scrub("pointermove", 608);
-      assert.equal(draws.length, 0);
+      assert.equal(draws.length, 2);
       navigator.connection.saveData = false;
       sample(600);
       scrub("pointermove", 608);
@@ -1631,6 +1680,49 @@ test("scrolling the editor leaves media alone and dismissing the menu resumes au
     fire(3000);
     assert.equal(ui.hidden(), true);
   } finally { ui.dispose(); }
+});
+
+test("TV Down reaches transport then titles without changing volume or skipping a layer on hold", () => {
+  document.documentElement.classList.add("tv");
+  dom.FakeElement.prototype.append = function (...nodes) {
+    for (const node of nodes) this.appendChild(node);
+  };
+  const ui = mount({ context: { browse: {
+    item: { type: "series", id: "tt0000001", name: "Series" }, current: () => true,
+    metadataKey: () => "", episodes: () => [], related: async () => [], sources: () => [],
+  } } });
+  const down = init => {
+    const event = keydown("ArrowDown", init);
+    document.activeElement.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  try {
+    const active = () => document.activeElement.id;
+    ui.stage.focus();
+    assert.ok(down(), "the first Down belongs to the transport, never the volume shortcut");
+    assert.equal(active(), "pl-play");
+    assert.equal(ui.host.querySelector(".pb-titles"), null);
+    assert.ok(down({ repeat: true }));
+    assert.equal(ui.host.querySelector(".pb-titles"), null);
+    assert.ok(down());
+    assert.ok(ui.host.querySelector(".pb-titles"));
+    assert.equal(ui.controller.dismissSurface(), true);
+    assert.equal(active(), "pl-browse");
+    fire(3000);
+    assert.ok(ui.hidden());
+    assert.ok(down());
+    assert.equal(ui.hidden(), false);
+    assert.equal(ui.host.querySelector(".pb-titles"), null, "first wake never opens a drawer");
+    assert.equal(active(), "pl-play");
+    ui.stage.focus();
+    document.documentElement.classList.remove("tv");
+    assert.equal(down(), false, "the desktop volume shortcut is still available");
+    assert.equal(ui.video.volume, 0.5);
+    assert.equal(ui.video.currentTime, 600);
+  } finally {
+    ui.dispose(); document.documentElement.classList.remove("tv");
+    delete dom.FakeElement.prototype.append;
+  }
 });
 
 test("TV can reach a pinned action on the visible bar, Sources returns to More and Down still opens titles", () => {
@@ -2429,7 +2521,7 @@ test("nearby capture buckets cannot spend two draws across one split second", ()
   });
 });
 
-test("spoiler-safe server previews require played time and a changed disclosure cancels the read", async () => {
+test("a deliberate seek requests unseen thumbnails even with episode spoilers hidden, and respects withdrawal", async () => {
   const { previewEditor, previewTarget } = await import("./hostedPreview.ts");
   const src = "https://media.invalid/film.mp4";
   const target = previewTarget({ id: "tt1234567", type: "movie" }, undefined,
@@ -2451,9 +2543,6 @@ test("spoiler-safe server previews require played time and a changed disclosure 
     const seek = ui.host.querySelector("#pl-seek");
     seek.getBoundingClientRect = () => ({ left: 0, width: 3000 });
     ui.pointer("pointermove", { target: seek, clientX: 600 });
-    for (let i = 0; i < 8; i++) await turn();
-    assert.equal(calls.length, 0, "unseen time is never requested");
-    ui.pointer("pointermove", { target: seek, clientX: 150 });
     const deadline = performance.now() + 1000;
     while (!calls.length && performance.now() < deadline) await turn();
     assert.equal(calls.length, 1);
@@ -2498,3 +2587,59 @@ test("editing personal scenes erases old pictures and guards the entire preview 
   }, { context: { replay: { current: () => true, captions },
     scene: { identity: ["movie", "scene-check"], maySkip: () => true } } });
 });
+
+for (const surface of ["TV", "controller"]) {
+  test(surface + " keeps the paused cross-origin trailer out of remote navigation", async t => {
+    const { trailerOffer } = await import("./trailerPlayback.ts");
+    const saved = { create: document.createElement, location: globalThis.location, top: window.top };
+    const ui = mount({ paused: true, media: { error: { code: 2 } } });
+    const original = globalThis.MutationObserver;
+    const observers = new Map();
+    globalThis.MutationObserver = class {
+      constructor(refresh) { this.refresh = refresh; }
+      observe(node) { observers.set(node, this); }
+      disconnect() { observers.clear(); }
+    };
+    t.after(() => { globalThis.MutationObserver = original; });
+    const request = new AbortController();
+    t.after(() => {
+      request.abort();
+      document.createElement = saved.create;
+      globalThis.location = saved.location;
+      window.top = saved.top;
+      document.documentElement.classList.remove(mode);
+      ui.dispose();
+    });
+    window.top = window;
+    globalThis.location = { origin: "https://web.vortx.tv" };
+    document.createElement = tag => tag === "iframe" ? Object.assign(new dom.FakeElement(tag), { sandbox: {} }) :
+      saved.create.call(document, tag);
+    const opened = [];
+    ui.stage.focus();
+    const mode = surface === "TV" ? "tv" : "controller-focus";
+    document.documentElement.classList.add(mode);
+    trailerOffer(ui.host, ui.video, "abcdefghijk", () => true, request.signal, frame => opened.push(frame))();
+    assert.equal(ui.stage.querySelector(".trailer-alternative"), null);
+    assert.equal(document.activeElement, ui.stage);
+    assert.equal(opened.length, 0);
+    document.documentElement.classList.remove(mode);
+    observers.get(document.documentElement)?.refresh();
+    const choice = ui.stage.querySelector(".trailer-alternative");
+    assert.ok(choice?.closest(".pl-corner.trailer-choice"));
+    choice.focus();
+    if (surface === "controller") {
+      // The first press is delivered before controller-focus is set.
+      ui.controller.gamepad({ action: "select", repeat: false, multiplier: 1 });
+      assert.equal(opened.length, 0);
+      choice.focus();
+    }
+    document.documentElement.classList.add(mode);
+    observers.get(document.documentElement)?.refresh();
+    assert.equal(document.activeElement, ui.stage);
+    assert.equal(choice.isConnected, false);
+    choice.click();
+    assert.equal(opened.length, 0);
+    request.abort();
+    assert.equal(observers.size, 0);
+  });
+}

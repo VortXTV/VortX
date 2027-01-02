@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.KeyGenerator
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withTimeout
@@ -118,13 +119,32 @@ class VortxNativeLiveJniTest {
                     priorSync.owner, priorSync.state.getJSONObject("hostProfilePreferences"), notifyMutation = false)
                 assertEquals(priorSync.owner, session.read().owner)
                 repository.reportProgress(playback, 44000, 123450).getOrThrow()
+                val next = com.vortx.android.model.Episode("tt-fixture:1:3", "Next", 1, 3)
+                fixture.getJSONObject("stream").getJSONArray("streams")
+                    .put(JSONObject().put("url", "https://fixture.invalid/next.mp4"))
+                fixture.getJSONObject("meta").getJSONObject("meta").getJSONArray("videos")
+                    .put(JSONObject().put("id", next.id).put("season", 1).put("episode", 3).put("title", "Next"))
+                val prepared = requireNotNull(repository.openSourcePreparation(MediaType.SERIES, "tt-fixture", next,
+                    requireNotNull(source.sourceInstallation)))
+                prepared.updates().toList()
+                val warm = prepared.groups.flatMap { it.streams }.first { it.url != null }
                 val remote = bindings.hydrate(session.read().state.toString())
                 try {
                     assertTrue(JSONObject(bindings.dispatch(remote, """{"type":"patch_profile","id":"native-owner","edits":[{"field":"name","value":"Remote name"}]}""")!!).getBoolean("ok"))
                     session.dispatch(listOf(JSONObject().put("type", "merge_native_sync").put("document", JSONObject(bindings.state(remote)!!).getJSONObject("nativeSync"))))
                     assertNotEquals(priorSync.owner, session.read().owner)
-                    assertTrue(repository.reportProgress(playback, 45000, 123450).isFailure)
-                } finally { bindings.free(remote) }
+                    assertEquals("Remote name", session.read().state.getJSONObject("roster")
+                        .getJSONObject("profiles").getJSONObject("native-owner").getString("name"))
+                    assertFalse(session.accepts(priorSync.owner))
+                    assertTrue(session.acceptsSelectionOwner(priorSync.owner))
+                    assertTrue(prepared.isCurrent())
+                    repository.reportProgress(playback, 45000, 123450).getOrThrow()
+                    assertEquals(45000L, repository.resolve(source).getOrThrow().startPositionMs)
+                    repository.endPlaybackSession(playback, 46000, 123450).getOrThrow()
+                    val adoption = requireNotNull(prepared.adopt())
+                    assertTrue(repository.resolve(warm, next).isSuccess)
+                    adoption.rollback()
+                } finally { prepared.close(); bindings.free(remote) }
                 repository.setCatalogWatched(com.vortx.android.model.MetaItem("unsaved", MediaType.MOVIE, "Unsaved movie", "https://fixture.invalid/poster"), true).getOrThrow()
                 val projection = session.resolve(JSONObject().put("kind", "profile_playback").put("profileId", "native-owner"))
                 val history = projection.getJSONArray("history")

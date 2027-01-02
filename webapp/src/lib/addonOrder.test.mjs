@@ -57,7 +57,7 @@ const { renderBoardShell, loadBoard, disposeFeatured } = await import("../views/
 const { disposeLibrary } = await import("../views/library.ts");
 const { disposeDiscover, renderDiscoverShell, loadDiscover, loadMoreDiscover } = await import("../views/discover.ts");
 const { renderSearchShell, bindSearchForm, disposeSearch, loadSearch, loadMoreSearch, updateSearchSuggestions } = await import("../views/search.ts");
-const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources } = await import("../views/detail.ts");
+const { openDetail, closeDetail, handleDetailClick, refreshDesktopSources, retainSyncedEpisode } = await import("../views/detail.ts");
 const store = await import("./store.ts"), profiles = await import("./profiles.ts");
 const host = document.body.appendChild(document.createElement("main"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -113,6 +113,9 @@ function arrange() {
 beforeEach(() => {
   streamReply=null; customMeta=null; quota=false; missingMeta=null; missingEpisodes=null; pending=new Map(); requests.length=0;
   for (const [k] of [...local(), ...policyEntries()]) saved.delete(k);
+  // A deleted and restored viewer gets a new slot. Reset the fixture with
+  // that slot so a later test doesn't simulate a second profile replacement.
+  roster[1].recommendationSlot = profiles.profiles().find(row => row.id === "two")?.recommendationSlot;
   saved.set(rosterKey, JSON.stringify(roster)); saved.set(selected,"one");
   allow(base);
   host.innerHTML="";
@@ -255,14 +258,14 @@ test("focus lookup is idle when disabled and a normal open retains its request s
   assert.ok(find('[data-action="play-best"]'));
 });
 
-for (const why of ["move", "hidden", "metered", "lost viewer", "scroll", "settings", "disabled", "provider", "expired"]) {
+for (const why of ["move", "hidden", "browser data saver", "lost viewer", "scroll", "settings", "disabled", "provider", "expired"]) {
   test("focus lookup retires a held read on " + why, async t => {
     const f = await focusedMovie(t);
     f.point(); await f.pass(800);
     assert.equal(f.calls.length, 1);
     if (why === "move") f.point(1);
     if (why === "hidden") { document.hidden = true; document.dispatchEvent(new FakeEvent("visibilitychange")); }
-    if (why === "metered") { f.link.saveData = true; f.link.dispatchEvent(new Event("change")); }
+    if (why === "browser data saver") { f.link.saveData = true; f.link.dispatchEvent(new Event("change")); }
     if (why === "lost viewer") {
       saved.set(selected,"two"); window.dispatchEvent(new Event("vortx:profile-changed")); saved.set(selected,"one");
     }
@@ -283,11 +286,11 @@ for (const why of ["move", "hidden", "metered", "lost viewer", "scroll", "settin
   });
 }
 
-for (const why of ["fast moves", "series", "ambiguous", "touch swipe", "cellular", "save data", "battery",
+for (const why of ["fast moves", "series", "ambiguous", "touch swipe", "offline", "save data", "battery",
   "private", "disabled stream", "kids", "different poster", "obscured", "stale grant", "scroll", "unfocused"]) {
   test("focus lookup skips " + why, async t => {
     const f = await focusedMovie(t);
-    if (why === "cellular") f.link.type = "cellular";
+    if (why === "offline") f.link.type = "none";
     if (why === "save data") f.link.saveData = true;
     if (why === "battery") navigator.getBattery = async () => ({ charging:false, level:0.05 });
     if (why === "private") f.first.transportUrl = A.transportUrl;
@@ -552,14 +555,16 @@ test("focus lookup skips scheduled cards, a retired surface and a blocked public
 });
 
 for (const [name, userAgent, touch, connection, allowed] of [
-  ["Android tablet", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, undefined, false],
-  ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, undefined, false],
-  ["tablet in TV layout", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "unknown", false],
+  ["Android tablet", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, undefined, true],
+  ["iPad desktop mode", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, undefined, true],
+  ["tablet in TV layout", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "unknown", true],
   ["Android tablet on Wi-Fi", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "wifi", true],
   ["iPad on Ethernet", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 5, "ethernet", true],
   ["Mac desktop", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)", 0, undefined, true],
   ["Tizen TV", "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0)", 0, undefined, true],
   ["webOS TV", "Mozilla/5.0 (Web0S; Linux/SmartTV)", 0, undefined, true],
+  ["tablet on mobile data", "Mozilla/5.0 (Linux; Android 13; Tablet)", 5, "cellular", true],
+  ["offline TV", "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0)", 0, "none", false],
 ]) test("focus lookup checks the available network on " + name, async t => {
   const f = await focusedMovie(t, { tv:name.includes("TV") });
   for (const [key, value] of Object.entries({ userAgent, maxTouchPoints:touch, userAgentData:{ mobile:false } })) {
@@ -702,6 +707,361 @@ for (const selector of [".recent-chip", ".suggest-recent", ".suggest-row:not(.su
     assert.equal(cancelled("auxclick"), true);
   });
 }
+
+function typeTitle(input, text) {
+  input.value = text;
+  input.dispatchEvent(new FakeEvent("input"));
+  return find("#search-grid").querySelectorAll("a.poster").map(card => card.querySelector(".poster-name").textContent);
+}
+
+test("Live title search narrows visible saved and in-progress cards from the first letter, without waiting for a provider", async t => {
+  t.after(restoreSearchStorage());
+  assert.ok(store.toggleLibrary({ type:"movie", id:"ff", name:"Faces" }));
+  assert.ok(store.toggleLibrary({ type:"movie", id:"é", name:"Été" }));
+  assert.ok(store.toggleLibrary({ type:"movie", id:"other", name:"Love from Paris" }));
+  assert.ok(store.toggleLibrary({ type:"series", id:"hi", name:"कहानी" }));
+  store.recordProgress({ type:"series", id:"tt9813792", name:"From", resumeId:"tt9813792:1:1" }, 157, 2600);
+  const { input, invoke, writes } = deferredSearch(t);
+  assert.deepEqual(typeTitle(input, "F").sort(), ["Faces", "From"]);
+  for (const next of ["Fr", "Fro", "From"]) assert.deepEqual(typeTitle(input, next), ["From"]);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(writes, []);
+  invoke(220);
+  await tick();
+  assert.deepEqual(writes, ["#/search/From"]);
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(([, path]) => path.endsWith("/search=From.json")));
+  assert.match(find("#search-grid").textContent, /From/);
+  assert.deepEqual(typeTitle(input, "e"), ["Été"]);
+  assert.deepEqual(typeTitle(input, "क"), ["कहानी"]);
+  assert.deepEqual(typeTitle(input, "कि"), []);
+  assert.deepEqual(typeTitle(input, "  "), []);
+  assert.equal(find("#search-suggest").hidden, true);
+});
+
+test("Live title search moves the IMDb series ahead of sixteen films in the grid, suggestions and the next keystroke", async t => {
+  const original = globalThis.fetch, reply = Promise.withResolvers();
+  t.after(restoreSearchStorage());
+  t.after(() => { reply.resolve(); globalThis.fetch = original; });
+  const name = "Demon Slayer: Kimetsu no Yaiba";
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    requests.push([hostname, pathname]);
+    if (hostname === "bravo.invalid") {
+      await reply.promise;
+      return Response.json({ metas:[{ type:"series", id:"tt9335498", name, behaviorHints:{ hasScheduledVideos:true } }] });
+    }
+    return Response.json({ metas:hostname !== "alpha.invalid" ? [] : Array.from({length:16}, (_, i) =>
+      ({ type:"movie", id:"film" + i, name:name + (i ? " – Movie " + i : " Infinity Castle") })) });
+  };
+  const { input, invoke } = deferredSearch(t);
+  typeTitle(input, "demon slayer");
+  invoke(220);
+  await tick();
+  const grid = find("#search-grid"), first = grid.querySelector("a.poster");
+  assert.equal(grid.querySelectorAll("a.poster").length, 16);
+  first.focus();
+  reply.resolve();
+  await tick();
+  assert.equal(grid.querySelector(".poster-name").textContent, name);
+  assert.equal(grid.querySelectorAll("a.poster").length, 17);
+  assert.equal(document.activeElement, first);
+  assert.equal(find("#search-suggest").querySelector(".suggest-name").textContent, name);
+  assert.equal(typeTitle(input, "demon slayer ki")[0], name);
+  assert.equal(requests.length, 3);
+  arrange();
+  const custom = deferredSearch(t);
+  typeTitle(custom.input, "demon slayer");
+  custom.invoke(220);
+  await tick();
+  assert.equal(find("#search-grid").querySelector(".poster-name").textContent, name + " Infinity Castle");
+  assert.equal(find("#search-suggest").querySelector(".suggest-name").textContent, name + " Infinity Castle");
+});
+
+test("Live title search keeps exact and prefix matches ahead of loose ones when From arrives from a later page", async t => {
+  const original = globalThis.fetch;
+  t.after(restoreSearchStorage());
+  t.after(() => { globalThis.fetch = original; });
+  const series = Promise.withResolvers();
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    requests.push([hostname, pathname]);
+    if (hostname === "bravo.invalid") {
+      await series.promise;
+      return Response.json({ metas:[{ type:"series", id:"from", name:"From" }] });
+    }
+    return Response.json({ metas:Array.from({length: 7}, (_, i) => ({
+      type:"movie", id:"film" + i, name:i ? "Letter " + i + " from Albania" : "From China with Love",
+    })) });
+  };
+  const { input, invoke } = deferredSearch(t);
+  typeTitle(input, "From");
+  invoke(220);
+  await tick();
+  assert.match(find("#search-grid").textContent, /From China/);
+  series.resolve();
+  await tick();
+  assert.equal(find("#search-grid").querySelector(".poster-name").textContent, "From");
+  assert.equal(find("#search-suggest").querySelector(".suggest-name").textContent, "From");
+  assert.equal(requests.length, 3);
+});
+
+test("Live title search reveals a series behind a stalled movie lookup, refines it through typing and retires it on a viewer change", async t => {
+  const original = globalThis.fetch;
+  const release = Promise.withResolvers();
+  t.after(restoreSearchStorage());
+  t.after(() => { release.resolve(); globalThis.fetch = original; });
+  globalThis.fetch = async url => {
+    const { hostname, pathname } = new URL(url);
+    requests.push([hostname, pathname]);
+    if (hostname === "alpha.invalid") await release.promise;
+    return Response.json({ metas:hostname === "bravo.invalid" ? [
+      { type:"series", id:"faces", name:"Faces" }, { type:"series", id:"from", name:"From" },
+    ] : [] });
+  };
+  const { input, invoke } = deferredSearch(t);
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  assert.match(find("#search-suggest").textContent, /From/);
+  assert.deepEqual(typeTitle(input, "Fr"), ["From"]);
+  assert.deepEqual(typeTitle(input, "Fro"), ["From"]);
+  assert.equal(find("#search-suggest").hidden, true, "a suggestion for F cannot survive a narrower query");
+  assert.deepEqual(typeTitle(input, "From"), ["From"]);
+  saved.set(selected, "two");
+  window.dispatchEvent(new Event("vortx:profile-changed"));
+  invoke(220);
+  const fresh = document.getElementById("search-input");
+  renderSearchShell(host, "");
+  bindSearchForm(() => base, () => assert.fail("unexpected submit"));
+  assert.notEqual(find("#search-input"), fresh);
+  assert.deepEqual(typeTitle(find("#search-input"), "Fr"), []);
+  release.resolve();
+  await tick();
+  assert.doesNotMatch(find("#search-grid").textContent, /Faces|From/);
+  assert.equal(requests.length, 3);
+});
+
+test("Live title search accepts omitted or normalized empty global grants only for installed, public title searches", async t => {
+  const { acceptsSearch, catalogRefs, loadAddon } = await import("./addon.ts");
+  const original = globalThis.fetch, seen = [];
+  t.after(restoreSearchStorage());
+  t.after(() => { globalThis.fetch = original; });
+  const def = { id:"series-only", name:"Shows", type:"series", extra:[{name:"search", isRequired:true}] };
+  const manifest = { id:"s", name:"Shows", catalogs:[def] };
+  globalThis.fetch = async url => {
+    const path = new URL(url).pathname;
+    if (path.endsWith("/manifest.json")) return Response.json(manifest);
+    seen.push(path);
+    return Response.json({ metas:[{ id:"show", name:"From", type:"series" }] });
+  };
+  for (const declaration of [{}, { resources:[], types:[] }, { resources:[], types:["series"] }]) {
+    Object.assign(manifest, declaration);
+    const list = [await loadAddon(B.transportUrl)];
+    allow(list);
+    const [ref] = catalogRefs(list, "search");
+    assert.ok(ref && acceptsSearch(ref, "From"));
+    assert.deepEqual(catalogRefs(list, "browse"), []);
+    assert.equal(acceptsSearch({ ...ref, def:{ ...def, id:"other" } }, "From"), false);
+    renderSearchShell(host, "From");
+    await loadSearch(list, "From", false);
+    assert.equal(find("#search-grid").querySelector(".poster-name").textContent, "From");
+  }
+  assert.equal(seen.length, 3);
+  assert.ok(seen.every(path => path.endsWith("/catalog/series/series-only/search=From.json")));
+  for (const declaration of [{resources:["stream"]}, {types:["movie"]},
+    {resources:[{name:"catalog", types:[]}]}, {catalogs:[{...def, type:"tv"}]}, {catalogs:[{...def, extra:[]}]},
+    {catalogs:[{...def, extraRequired:["search","genre"]}]}]) {
+    const addon = {transportUrl:B.transportUrl, manifest:{...manifest, ...declaration}};
+    assert.deepEqual(catalogRefs([addon], "search"), []);
+  }
+  const privateAddon = {transportUrl:"https://bingecat.com/custom/manifest.json", manifest};
+  assert.deepEqual(catalogRefs([privateAddon], "search"), []);
+});
+
+test("Live title search remembers both kinds from one installation and respects a disabled type", async t => {
+  const original = globalThis.fetch;
+  t.after(restoreSearchStorage());
+  t.after(() => { globalThis.fetch = original; });
+  const previous = window.setTimeout;
+  window.setTimeout = () => 1;
+  t.after(() => { window.setTimeout = previous; });
+  const addon = make("Both");
+  addon.manifest.catalogs.push({ ...B.manifest.catalogs[0] });
+  const list = [addon];
+  allow(list);
+  globalThis.fetch = async url => Response.json({metas: url.includes("/movie/") ?
+    [{type:"movie",id:"ff",name:"Free Fall"}] : [{type:"series",id:"from",name:"From"}]});
+  const search = async () => {
+    renderSearchShell(host, "F");
+    bindSearchForm(() => list, () => assert.fail("unexpected submit"));
+    await loadSearch(list, "F", false);
+    return typeTitle(find("#search-input"), "Fr").sort();
+  };
+  assert.deepEqual(await search(), ["Free Fall", "From"]);
+  disposeSearch();
+  setOff(list, 0, "series");
+  assert.ok(store.toggleLibrary({type:"series",id:"from",name:"From"}));
+  assert.deepEqual(await search(), ["Free Fall"]);
+});
+
+test("Live title search replaces a provisional poster with the current provider's title and keeps one card per identity", async t => {
+  t.after(restoreSearchStorage());
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  assert.ok(store.toggleLibrary({ type:"series", id:"from", name:"From (2022)" }));
+  const { input, invoke } = deferredSearch(t);
+  globalThis.fetch = async url => Response.json({ metas:url.includes("/series/") ?
+    [{ type:"series", id:"from", name:"From", poster:"https://art.invalid/current.jpg" }] : [] });
+  assert.deepEqual(typeTitle(input, "From"), ["From (2022)"]);
+  invoke(220);
+  await tick();
+  const grid = find("#search-grid");
+  assert.equal(grid.querySelectorAll("a.poster").length, 1);
+  assert.equal(grid.querySelector(".poster-name").textContent, "From");
+  assert.match(grid.innerHTML, /current\.jpg/);
+});
+
+function liveSearchFixture(t) {
+  const restore = restoreSearchStorage(), original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; restore(); });
+  const page = deferredSearch(t);
+  const grid = find("#search-grid");
+  // The suite's simple append shim reserializes all existing nodes. Real beforeend
+  // insertion leaves the remote's focused anchor mounted.
+  grid.insertAdjacentHTML = (position, html) => {
+    assert.equal(position, "beforeend");
+    const row = document.createElement("div");
+    row.innerHTML = html;
+    for (const child of [...row.childNodes]) grid.appendChild(child);
+  };
+  return { ...page, grid };
+}
+
+test("Live title search keeps a focused hit when a second provider arrives after focus moved", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  const late = Promise.withResolvers();
+  t.after(() => late.resolve());
+  assert.ok(store.toggleLibrary({type:"series", id:"from", name:"From (2022)"}));
+  globalThis.fetch = async url => {
+    if (url.includes("/movie/")) {
+      await late.promise;
+      return Response.json({ metas:[{ type:"movie", id:"film", name:"From Above" }] });
+    }
+    return Response.json({ metas:url.includes("/series/") ?
+      [{ type:"series", id:"from", name:"From", poster:"https://art.invalid/new.jpg" }] : [] });
+  };
+  typeTitle(input, "From");
+  invoke(220);
+  const card = grid.querySelector("a.poster");
+  card.focus();
+  await tick();
+  const label = card.getAttribute("title"), art = card.innerHTML;
+  assert.equal(document.activeElement, card);
+  find("#search-form button").focus();
+  late.resolve();
+  await tick();
+  assert.deepEqual(grid.querySelectorAll(".poster-name").map(node => node.textContent), ["From", "From Above"]);
+  assert.equal(grid.querySelector("a.poster"), card);
+  assert.equal(label, "From");
+  assert.match(art, /new\.jpg/);
+  assert.equal(card.hasAttribute("data-quick-hit"), false);
+});
+
+test("Live title search still dispatches after Down to an instant poster during the typing delay without reopening suggestions", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  assert.ok(store.toggleLibrary({type:"movie", id:"ff", name:"From Above"}));
+  typeTitle(input, "From");
+  const card = grid.querySelector("a.poster");
+  input.dispatchEvent(new FakeEvent("blur", { relatedTarget:card }));
+  card.focus();
+  invoke(150);
+  invoke(220);
+  await tick();
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(([, path]) => path.endsWith("/search=From.json")));
+  assert.equal(document.activeElement, card);
+  assert.ok(card.isConnected);
+  assert.match(grid.textContent, /bravo/);
+  assert.equal(find("#search-suggest").hidden, true);
+});
+
+test("Live title search drops a stale prefix after empty success and lets Load more own the current result", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  const prior = { type:"series", id:"from", name:"From before" };
+  globalThis.fetch = async url => {
+    if (url.includes("/series/") && url.endsWith("search=F.json")) return Response.json({ metas:[prior] });
+    if (url.includes("/movie/") && url.endsWith("search=From.json"))
+      return Response.json({ metas:[{ type:"movie", id:"film", name:"From Inside" }] });
+    if (url.includes("/movie/") && url.includes("skip=1"))
+      return Response.json({ metas:[{ ...prior, name:"From now", poster:"https://art.invalid/current.jpg" }] });
+    return Response.json({ metas:[] });
+  };
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  assert.deepEqual(typeTitle(input, "From"), ["From before"]);
+  invoke(220);
+  await tick();
+  const firstPage = grid.textContent;
+  await loadMoreSearch();
+  assert.doesNotMatch(firstPage, /From before/);
+  assert.deepEqual(grid.querySelectorAll(".poster-name").map(node => node.textContent), ["From Inside", "From now"]);
+  assert.match(grid.innerHTML, /current\.jpg/);
+});
+
+test("Live title search never carries private rows, withdrawn repeats or a withheld response into a narrower query", async t => {
+  const { input, invoke } = liveSearchFixture(t);
+  globalThis.fetch = async url => {
+    if (url.includes("/series/")) return Response.json({ private:true, metas:[{type:"series", id:"from", name:"From"}] });
+    if (url.includes("/movie/")) return Response.json({metas:[
+      {type:"movie", id:"private", name:"From private", isPrivate:true},
+      {type:"movie", id:"old", name:"From old"},
+      {type:"movie", id:"old", name:"From old", hidden:true},
+      {type:"movie", id:"public", name:"From public"},
+    ]});
+    return Response.json({metas:[]});
+  };
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  assert.deepEqual(typeTitle(input, "From"), ["From public"]);
+  disposeSearch();
+  assert.doesNotMatch(find("#search-grid").textContent, /From public/);
+});
+
+test("Live title search keeps the viewer's own alias after an empty reply, then upgrades it on Load more", async t => {
+  const { input, invoke, grid } = liveSearchFixture(t);
+  assert.ok(store.toggleLibrary({ type:"series", id:"from", name:"From (2022)" }));
+  globalThis.fetch = async url => {
+    const from = { type:"series", id:"from", name:"From" };
+    if (url.includes("/series/") && url.endsWith("search=F.json")) return Response.json({ metas:[from] });
+    if (url.includes("/movie/") && url.endsWith("search=From.json"))
+      return Response.json({ metas:[{ type:"movie", id:"other", name:"From Above" }] });
+    if (url.includes("/movie/") && url.includes("skip=1")) return Response.json({ metas:[from] });
+    return Response.json({ metas:[] });
+  };
+  typeTitle(input, "F");
+  invoke(220);
+  await tick();
+  typeTitle(input, "From");
+  invoke(220);
+  await tick();
+  assert.match(grid.textContent, /From \(2022\)/);
+  await loadMoreSearch();
+  const labels = grid.querySelectorAll(".poster-name").map(card => card.textContent);
+  assert.deepEqual(labels.sort(), ["From", "From Above"]);
+});
+
+test("Live title search ignores a retired field's late blur while the next form is awaiting replies", async t => {
+  const { input, mount, invoke } = liveSearchFixture(t);
+  const next = mount();
+  typeTitle(next, "F");
+  invoke(220);
+  input.dispatchEvent(new FakeEvent("blur"));
+  await tick();
+  assert.match(find("#search-suggest").textContent, /alpha/);
+});
 
 test("Search choices are per installation and type, keep order, and cover suggestions, paging and reload", async () => {
   const first = make("First"), second = make("Second");
@@ -1355,6 +1715,49 @@ test("Live opens the lineup for a guest created in another tab without replacing
   assert.equal(saved.has("vortx.live.numbers.third"), true);
 });
 
+for (const change of ["profile", "installation", "replace viewer", "duplicate", "replace source", "bad roster", "switch back"]) {
+  test("a second tab can append to a roster without adopting the playing episode: " + change, async t => {
+    const { addonOrder, captureMetadataScope } = await import("./addonOrder.ts");
+    const { viewerLocal } = await import("./viewerLocal.ts");
+    const before = new Map([installed,rosterKey,selected].map(k => [k,saved.get(k)]));
+    t.after(() => {
+      for (const [key,value] of before) saved.set(key,value);
+      window.dispatchEvent(new Event("vortx:profile-changed"));
+      window.dispatchEvent(new Event("vortx:addons-changed"));
+    });
+    const order = addonOrder(base,"stream");
+    const held = order.retainStream(B.transportUrl);
+    const metadata = captureMetadataScope([A.transportUrl,B.transportUrl]);
+    const viewer = viewerLocal("up-next");
+    assert.ok(held() && metadata() && viewer?.current());
+    const set = (key,value) => {
+      const oldValue = saved.get(key);
+      saved.set(key,value);
+      window.dispatchEvent(Object.assign(new Event("storage"),{key,oldValue,newValue:value}));
+    };
+    const add = make("New");
+    const rows = JSON.parse(saved.get(rosterKey));
+    if (change === "profile") set(rosterKey,JSON.stringify([...rows,{id:"three",name:"New",look:{}}]));
+    if (change === "installation") set(installed,JSON.stringify([...base,add].map(a => a.transportUrl)));
+    if (change === "replace viewer") set(rosterKey,JSON.stringify([{...rows[0],kids:true},rows[1]]));
+    if (change === "duplicate") set(rosterKey,JSON.stringify([...rows,rows[0]]));
+    if (change === "bad roster") set(rosterKey,"[]");
+    if (change === "switch back") { set(selected,"two"); set(selected,"one"); }
+    if (change === "replace source") {
+      set(installed,JSON.stringify([A.transportUrl,C.transportUrl]));
+      set(installed,before.get(installed));
+    }
+    const keep = change === "profile" || change === "installation";
+    if (keep) {
+      addonOrder(change === "profile" ? base : [...base,add],"stream");
+      assert.equal(order.retainStream(add.transportUrl)(),false,"the old press cannot use the new installation");
+    }
+    assert.equal(held(),keep,"watched installation");
+    assert.equal(metadata(),keep,"current catalogue");
+    if (change !== "replace source") assert.equal(viewer.current(),keep,"active viewer");
+  });
+}
+
 test("guest orders stay independent on reload with opaque installation IDs, keyboard focus and per-task reset", () => {
   const original = saved.get(installed);
   show();
@@ -1519,6 +1922,32 @@ for (const [name, retire] of Object.entries({
     } finally { saved.delete(sessionKey); }
   });
 }
+
+test("a cross-tab rename keeps the episode reader until the roster actually changes", async () => {
+  const { addonOrder } = await import("./addonOrder.ts");
+  const { viewerStorageChanged } = await import("./viewerLocal.ts");
+  const reader = addonOrder(base, "stream");
+  assert.equal(reader.current(), true);
+  const update = rows => {
+    const oldValue = saved.get(rosterKey), newValue = JSON.stringify(rows);
+    saved.set(rosterKey, newValue);
+    const event = Object.assign(new Event("storage"), { key:rosterKey, oldValue, newValue });
+    window.dispatchEvent(event);
+    return event;
+  };
+  const renamed = [{ ...roster[0], name:"New name", avatar:"M" },roster[1]];
+  const cosmetic = update(renamed);
+  assert.equal(viewerStorageChanged(cosmetic), false);
+  assert.equal(reader.current(), true);
+  const retired = update([{ ...renamed[0], recommendationSlot:"retired" },renamed[1]]);
+  assert.equal(viewerStorageChanged(retired), true);
+  assert.equal(reader.current(), false);
+  update(roster);
+  assert.equal(reader.current(), false, "a later return cannot revive it");
+  for (const oldValue of [null, "{", "[]", JSON.stringify(roster.toReversed())]) {
+    assert.equal(viewerStorageChanged({ key:rosterKey, oldValue, newValue:saved.get(rosterKey) }), true);
+  }
+});
 
 test("a retired order restores progressive default search after a complete reinstall", async () => {
   arrange();
@@ -2844,6 +3273,136 @@ for (const when of ["cold", "pending", "ready"]) {
   });
 }
 
+function slowListing(t) {
+  const read = globalThis.fetch, held = Promise.withResolvers(), signals = [];
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.fetch = async (url, options) => {
+    const { hostname, pathname } = new URL(url);
+    if (pathname.includes("/stream/") && hostname === "alpha.invalid") {
+      const { signal } = options;
+      signals.push(signal);
+      await Promise.race([held.promise, new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
+    }
+    return read(url, options);
+  };
+  t.after(() => { held.resolve(); globalThis.fetch = read; });
+  return { signals, release: held.resolve, async advance(ms) {
+    await tick();
+    now += ms;
+    t.mock.timers.tick(ms);
+    await tick();
+  } };
+}
+
+for (const type of ["movie", "series"]) {
+  test("Slow listing on a first Watch keeps its sole eligible provider for 32 seconds · " + type, async t => {
+    const providers = type === "series" ? [A] : [A, { ...B, manifest: { ...B.manifest, resources: ["meta"] } }];
+    allow(providers);
+    globalThis.episodePlays = [];
+    streamReply = id => Response.json({ streams: [direct(id, type === "series" ? 1 : undefined)] });
+    const slow = slowListing(t);
+    const opened = openDetail(host, providers, type, "tt123", null);
+    if (type === "series") await opened;
+    const lookup = type === "series" ? handleDetailClick(find('[data-action="open-episode"]')) : opened;
+    await slow.advance(32_000);
+    assert.equal(slow.signals.length, 2);
+    assert.equal(slow.signals[0].aborted, false);
+    slow.release();
+    await lookup; await tick();
+    await handleDetailClick(find('[data-action="play-best"]'));
+    assert.deepEqual(episodePlays[0]?.fallbacks, [direct("alpha", type === "series" ? 1 : undefined).url]);
+    assert.equal(slow.signals.length, 2);
+  });
+}
+
+for (const reason of ["manual", "eof", "choose"]) {
+  test("Slow listing prepared for Next shares one 50-second window · " + reason, async t => {
+    const providers = reason === "manual" ? [A] : base;
+    allow(providers);
+    const play = await watchFirstEpisode(providers);
+    const slow = slowListing(t);
+    play.onPrepareNextEpisode();
+    await slow.advance(5_000);
+    assert.equal(slow.signals.length, 1);
+    if (reason === "choose") play.upNext.choose();
+    else play.onNextEpisode(reason === "eof" ? reason : undefined);
+    await slow.advance(27_000);
+    assert.equal(slow.signals[0].aborted, false);
+    assert.equal(episodePlays.length, 1);
+    slow.release();
+    await tick(); await tick();
+    if (reason === "choose") {
+      assert.equal(episodePlays.length, 1);
+      assert.deepEqual(host.querySelectorAll(".stream").map(row => row.dataset.base), base.map(addon => addon.transportUrl));
+    } else assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+    assert.equal(slow.signals.length, 2);
+  });
+}
+
+test("Slow listing on first Watch still yields to a configured backup after 12 seconds", async t => {
+  useBackups(1);
+  const slow = slowListing(t);
+  const opened = openDetail(host, [A, B], "movie", "tt123", null);
+  await slow.advance(12_000);
+  assert.equal(slow.signals[0]?.aborted, true);
+  assert.deepEqual(streamHosts(), ["bravo"]);
+  await opened;
+  assert.ok(find('[data-action="play-best"]'));
+});
+
+for (const reason of ["manual", "eof"]) {
+  test("Slow listing stops after the only provider spends its full window · " + reason, async t => {
+    allow([A]);
+    const play = await watchFirstEpisode([A]);
+    const slow = slowListing(t), misses = [];
+    play.onEpisodeListMiss(again => { misses.push(again); return reason === "manual"; });
+    play.onNextEpisode(reason === "eof" ? reason : undefined);
+    await slow.advance(49_999);
+    assert.equal(slow.signals[0].aborted, false);
+    await slow.advance(1);
+    assert.equal(slow.signals[0].aborted, true);
+    assert.equal(slow.signals.length, 2);
+    assert.equal(slow.signals[1].aborted, true);
+    assert.deepEqual(misses, [undefined]);
+    assert.equal(episodePlays.length, 1);
+    if (reason === "eof") assert.ok(find('[data-action="refresh-sources"]'));
+  });
+}
+
+test("Next waits for the watched provider at 32 seconds without extending unrelated providers", async t => {
+  globalThis.episodePlays = [];
+  streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
+  await openDetail(host, base, "series", "tt123", null);
+  await handleDetailClick(find('[data-action="open-episode"]'));
+  await handleDetailClick(find('[data-action="play-best"]'));
+  const [play] = episodePlays;
+  play.continuity.measured(1920, 1080);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const read = globalThis.fetch, signals = new Map();
+  t.after(() => { globalThis.fetch = read; });
+  globalThis.fetch = (url, options) => {
+    signals.set(new URL(url).hostname.split(".")[0].toLowerCase(), options.signal);
+    return read(url, options);
+  };
+  wait("alpha", "bravo", "charlie");
+  try {
+    play.onNextEpisode();
+    await tick();
+    now = 32_000;
+    t.mock.timers.tick(now);
+    assert.equal(signals.get("bravo").aborted, true);
+    assert.equal(signals.get("charlie").aborted, true);
+    assert.equal(signals.get("alpha").aborted, false);
+    await finish("alpha");
+    assert.equal(episodePlays[1]?.fallbacks[0], direct("alpha", 2).url);
+  } finally { await finish("alpha", "bravo", "charlie"); }
+});
+
 test("when the watched provider finishes last, Next retains the complete list in saved order", async () => {
   globalThis.episodePlays = [];
   streamReply = (id, path) => Response.json({ streams: [direct(id, path.endsWith(":2.json") ? 2 : 1)] });
@@ -3011,13 +3570,15 @@ test("live titles and marked live episodes keep the original full fan-out", asyn
   assert.deepEqual(streamHosts(),["alpha","bravo","charlie"]);
 });
 
-for (const mode of ["matching","wrong episode","provider change","no measurement","conflicting labels"]) {
+for (const mode of ["matching","matching query","wrong query","wrong episode","provider change","no measurement","conflicting labels"]) {
   test("prepared Next respects the watched episode and backup threshold on "+mode, async () => {
     useBackups(1);
     globalThis.episodePlays=[];
     streamReply=(id,path)=>{
       const next = path.endsWith(":2.json");
       const row=direct(id,next?2:1);
+      if (next && mode==="matching query") row.url+="?s=1&e=2&exp=9999999999";
+      if (next && mode==="wrong query") row.url+="?season=1&episode=3";
       if (next && mode==="wrong episode") row.behaviorHints.filename="Series.S01E03.mp4";
       if (next && mode==="conflicting labels") row.title="Series.S01E03";
       if (next && mode==="provider change") row.behaviorHints.bingeGroup="other";
@@ -3031,13 +3592,14 @@ for (const mode of ["matching","wrong episode","provider change","no measurement
     if (mode!=="no measurement") play.continuity.measured(1920,1080);
     requests.length=0;
     play.onPrepareNextEpisode();await tick();await tick();
-    const expected=mode==="matching"?["alpha","charlie"]:["alpha","charlie","bravo"];
+    const matches=mode==="matching" || mode==="matching query";
+    const expected=matches?["alpha","charlie"]:["alpha","charlie","bravo"];
     assert.deepEqual(streamHosts(),expected);
     play.onNextEpisode();await tick();await tick();
-    const relisted = ["provider change", "wrong episode", "conflicting labels"].includes(mode);
+    const relisted = ["provider change", "wrong episode", "wrong query", "conflicting labels"].includes(mode);
     assert.deepEqual(streamHosts(), relisted ? [...expected, ...expected] : expected);
     if (relisted) assert.equal(episodePlays.length, 1, "re-finding cannot relax the episode or release requirements");
-    if (mode==="matching") {
+    if (matches) {
       assert.equal(episodePlays[1]?.item.resumeId,"tt123:1:2");
       assert.ok(allBackups());
     }
@@ -4088,6 +4650,7 @@ function deferredSearch(t) {
   const mount = () => {
     renderSearchShell(host, "");
     bindSearchForm(() => installed, q => submitted.push(q));
+    find("#search-input").focus();
     return find("#search-input");
   };
   const input = mount();
@@ -4096,7 +4659,7 @@ function deferredSearch(t) {
   return {input, writes, submitted, mount, replace:()=>{ installed = [C]; }, invoke:delay=>timers.get(delay)()};
 }
 
-for (const retire of ["remount", "profile", "installations", "route", "escape", "blur"]) {
+for (const retire of ["remount", "profile", "installations", "route", "escape", "navigation after blur", "submit"]) {
   test("a held search debounce cannot publish after " + retire, async t => {
     const page = deferredSearch(t);
     switch (retire) {
@@ -4105,7 +4668,10 @@ for (const retire of ["remount", "profile", "installations", "route", "escape", 
       case "installations": page.replace(); break;
       case "route": location.hash = "#/settings"; break;
       case "escape": page.input.dispatchEvent(keydown("Escape")); break;
-      case "blur": page.input.dispatchEvent(new FakeEvent("blur")); page.invoke(150); break;
+      case "navigation after blur":
+        page.input.dispatchEvent(new FakeEvent("blur"));
+        location.hash = "#/settings"; page.invoke(150); break;
+      case "submit": find("#search-form").dispatchEvent(new FakeEvent("submit")); break;
     }
     page.invoke(220);
     await tick();
@@ -5099,7 +5665,7 @@ async function openingAtBoot(t, route) {
     bindFocusLookup(read) { const lookup = bindFocusLookup(read); t.after(lookup.dispose); return lookup; },
     installMiniPlayerNavigation: noop, keepMiniPlayer: () => false,
     hashFor: (await import("./router.ts")).hashFor,
-    el: () => host, closeDetail,
+    el: () => host, closeDetail, retainSyncedEpisode,
     disposeLogin: noop, disposeApprove: noop, disposeSettingsHistory: noop,
     markActiveNav: noop, disposeFeatured: noop, disposeSearch, disposeDiscover, disposeLibrary, liveChannelLookup: noop,
     isPlayerOpen: () => playing, closePlayer: () => assert.fail("boot closed playback"),
@@ -6591,7 +7157,7 @@ test("sign-out retires a pending provider retry and prevents a press on the old 
   assert.equal(episodePlays.length, 0);
 });
 
-test("data saving retires speculative focus metadata on an unmetered connection", async t => {
+test("Save data and mobile allow only the authorised focus metadata request", async t => {
   const f = await focusedMovie(t);
   try {
     f.point();
@@ -6599,10 +7165,15 @@ test("data saving retires speculative focus metadata on an unmetered connection"
     assert.equal(f.calls.length, 1);
     localStorage.setItem("vortx.network-use.v1", "always");
     window.dispatchEvent(new Event("vortx:network-use"));
-    assert.equal(f.calls[0].options.signal.aborted, true);
+    f.link.type = "cellular";
+    f.link.metered = true;
+    f.link.dispatchEvent(new Event("change"));
+    assert.equal(f.calls[0].options.signal.aborted, false);
+    await f.pass(2100);
     f.point(1);
     await f.pass(800);
-    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls.length, 2);
+    assert.ok(f.calls.every(call => call.pathname.startsWith("/meta/movie/")));
   } finally { localStorage.removeItem("vortx.network-use.v1"); f.ready(); }
 });
 

@@ -6,13 +6,84 @@ import Foundation
         let auto = EpisodeResolutionBudget(episodeID: "episode2", origin: .automatic, now: 100)
         let manual = EpisodeResolutionBudget(episodeID: "episode2", origin: .manual, now: 100)
         precondition(auto.deadline == 165 && auto.deadline == manual.deadline)
+        var entry = EpisodeStartPosition()
+        for origin in [EpisodeResolutionBudget.Origin.automatic, .manual] {
+            let next = EpisodeResolutionBudget(episodeID: "episode2", origin: origin, now: 100)
+            precondition(!entry.shouldResume(next, nextButton: origin == .manual))
+            for retry in [EpisodeResolutionBudget.Origin.languageRecovery, .retry, .sourceRecovery] {
+                let retryBudget = EpisodeResolutionBudget(episodeID: "episode2", origin: retry, now: 105)
+                precondition(!entry.shouldResume(retryBudget, nextButton: false))
+            }
+            precondition(entry.shouldResume(manual, nextButton: false), "selecting the same episode in the panel takes priority")
+            precondition(entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode2", origin: .retry, now: 106), nextButton: false))
+        }
+        precondition(!entry.shouldResume(auto, nextButton: false))
+        precondition(entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode1", origin: .manual, now: 109), nextButton: false),
+                     "Previous uses the target episode's saved position")
+        // Only the first frame in this player permits Next to reuse a previous position.
+        entry.firstFrame("episode1")
+        precondition(entry.resumesOnNext("episode1") && !entry.resumesOnNext("episode2"))
+        precondition(!entry.shouldResume(auto, nextButton: false))
+        precondition(entry.promotesPick("episode2", origin: .manual, nextButton: false))
+        precondition(!entry.promotesPick("episode2", origin: .manual, nextButton: true))
+        precondition(!entry.promotesPick("episode2", origin: .retry, nextButton: false))
+        precondition(!entry.promotesPick("episode3", origin: .manual, nextButton: false))
+        // A refused pick of another target cannot change Next's pending start.
+        let search = entry
+        precondition(!entry.resumesPending("episode2"))
+        precondition(entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode8", origin: .manual, now: 110), nextButton: false))
+        entry = search
+        precondition(!entry.resumesPending("episode2"))
+        // A list pick of the same target changes the pending start without marking it viewed.
+        entry.restore("episode2", resume: true)
+        precondition(entry.resumesPending("episode2") && !entry.resumesOnNext("episode2"))
+        precondition(!entry.promotesPick("episode2", origin: .manual, nextButton: false))
+        entry.restore("episode2", resume: false)
+        let nextRetry = EpisodeResolutionBudget(episodeID: "episode2", origin: .retry, now: 111)
+        precondition(!entry.shouldResume(nextRetry, nextButton: false))
+        entry.restore("episode2", resume: true)
+        precondition(entry.shouldResume(nextRetry, nextButton: false))
+        entry.firstFrame("episode2")
+        precondition(entry.shouldResume(auto, nextButton: false))
+        precondition(entry.shouldResume(manual, nextButton: true))
+        precondition(entry.shouldResume(nextRetry, nextButton: false))
+        precondition(!entry.shouldResume(EpisodeResolutionBudget(episodeID: "episode3", origin: .automatic, now: 115), nextButton: false))
+        entry.restore("episode2", resume: false)
+        precondition(entry.shouldResume(nextRetry, nextButton: false), "a restored attempt cannot erase a confirmed watch")
+        precondition(entry.resumesOnNext("episode1") && !entry.resumesOnNext("episode3"))
+        var secondPlayer = EpisodeStartPosition()
+        precondition(!secondPlayer.shouldResume(auto, nextButton: false))
         let detailRoutes = try! String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
         let tvRoutes = try! String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
+        let playerRoutes = try! String(contentsOfFile: "app/Sources/PlayerScreen.swift", encoding: .utf8)
+        let preparer = try! String(contentsOfFile: "app/SourcesiOS/iOSNextEpisodePreparer.swift", encoding: .utf8)
+        for client in [playerRoutes, tvRoutes] {
+            let start = client.range(of: "episodeStart.shouldResume(")!
+            let gate = client.range(of: "guard ownsRelease,", range: start.upperBound..<client.endIndex)
+            precondition(gate != nil && client.contains("episodeStart.firstFrame(") && client.contains("episodeStart.restore("))
+            let promote = client.range(of: "if pickingStart { return resumePendingPick(pending) }")!
+            precondition(promote.lowerBound < start.lowerBound && client.contains("replaceWaiting: pickingStart"))
+            precondition(client.contains("episodeStart = previousStart") && client.contains("pendingAdvance?.resumeEpisode = true")
+                         && client.contains("pendingAdvance?.loadToken = replacement"))
+        }
+        precondition(playerRoutes.contains("if pickingStart { episodeStart.restore(videoId, resume: true) }") &&
+                     playerRoutes.contains("resumeEpisode: episodeStart.resumesPending(videoId)") &&
+                     playerRoutes.contains("savedResume: es.resume,") &&
+                     playerRoutes.contains("resumeOnNext: episodeStart.resumesOnNext(nextID)"))
+        precondition(preparer.contains("startAtSeconds: request.resumeOnNext ? retained.resume : 0,") &&
+                     preparer.contains("startAtSeconds: request.resumeOnNext ? resume : 0,") &&
+                     detailRoutes.contains("startAtSeconds: request.resumeOnNext ? resolvedResume : 0,") &&
+                     tvRoutes.contains("episodeStart.resumesOnNext($0.videoId) ? localPreparedResumeOffset(for: $0) : 0"))
         for (source, expected) in [(detailRoutes, 2), (tvRoutes, 1)] {
             precondition(source.components(separatedBy: "resolutionBudget.collectRanked(").count - 1 == expected)
             precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
             precondition(source.components(separatedBy: "ifExhausted: {").count - 1 == expected)
-            precondition(source.components(separatedBy: "recoverDirectNext(v, choice: choice, rank: rank)").count - 1 == expected)
+            precondition(source.components(separatedBy: "firstCountedNext(v, choice:").count - 1 == expected)
+            precondition(source.components(separatedBy: "recoverNext(v, from:").count - 1 == expected)
+            precondition(source.components(separatedBy: "reusesAnswer: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "keptWithoutAsking: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "returnToPrepared: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "isUnanswered: {").count - 1 == expected)
         }
         // A provider returned 129 raw rows and zero acceptable releases after a pause.
         // A second list must replace the first, and must not start another playback budget.
@@ -56,12 +127,12 @@ import Foundation
         // changes the budget, and a successful strict result suppresses recovery entirely.
         var recoveredListings: [Int] = []
         func recovery(_ budget: EpisodeResolutionBudget, enabled: Bool = true, now: TimeInterval = 120,
-                      strict: Int? = nil, retire: Bool = false) async -> Pick? {
+                      strict: Int? = nil, retire: Bool = false, audioRetry: Bool = false, selected: Bool = false) async -> Pick? {
             var listing = 0
             active = true
             recoveredListings = []
             return await budget.collectRanked(firstDeadline: 125, refindEnabled: { enabled },
-                isCurrent: { active }, now: { now }, ifExhausted: {
+                isCurrent: { active }, now: { now }, verifiedMemberRetry: audioRetry, verifiedSelection: selected, ifExhausted: {
                     recoveredListings.append(listing)
                     return (listing, ["direct"])
                 }) { _, refind in
@@ -69,6 +140,22 @@ import Foundation
                 precondition(refind == (listing == 2))
                 if refind && retire { active = false }
                 return (listing, strict == listing ? ["strict"] : [])
+            }
+        }
+        for origin in [EpisodeResolutionBudget.Origin.automatic, .manual, .sourceRecovery, .languageRecovery] {
+            let budget = EpisodeResolutionBudget(episodeID: "episode2", origin: origin, now: 100)
+            for expired in [false, true] {
+                var clock: TimeInterval = 120
+                var owned = true
+                let found: Pick? = await budget.collectRanked(firstDeadline: 125, refindEnabled: { false },
+                    isCurrent: { owned }, now: { clock }, verifiedMemberRetry: true, verifiedSelection: true,
+                    ifExhausted: {
+                        await Task.yield()
+                        if expired { clock = budget.candidateDeadline } else { owned = false }
+                        return (1, ["too late"])
+                    }) { _, _ in (1, []) }
+                precondition(expired ? found?.candidates.isEmpty == true : found == nil,
+                             "suspended alternate cannot override owner or deadline")
             }
         }
         let final = await recovery(auto)
@@ -79,10 +166,75 @@ import Foundation
             let preferred = await recovery(auto, strict: stage)
             precondition(preferred?.candidates == ["strict"] && preferred?.groups == stage && recoveredListings.isEmpty)
         }
-        for origin in [EpisodeResolutionBudget.Origin.manual, .retry, .languageRecovery] {
+        for origin in [EpisodeResolutionBudget.Origin.manual, .retry, .languageRecovery, .sourceRecovery] {
             let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100))
             precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
         }
+        let opening = EpisodeResolutionBudget(episodeID: "episode2", origin: .sourceRecovery, now: 100)
+        let sibling = await recovery(opening, audioRetry: true)
+        precondition(sibling?.candidates == ["direct"] && recoveredListings == [1])
+        // Rows an earlier answer left spent no question. Without a usable one the add-on is asked.
+        for (kept, usable, listings) in [(true, 2, 2), (false, 2, 1), (true, 1, 1)] {
+            var listing = 0
+            let result: Pick? = await opening.collectRanked(firstDeadline: 125, refindEnabled: { false },
+                isCurrent: { true }, now: { 120 }, verifiedMemberRetry: true,
+                reusesAnswer: { kept && listing == 1 }) { deadline, refind in
+                listing += 1
+                precondition(refind == (listing == 2) && deadline == (refind ? 155 : 125),
+                             "the time a slow add-on needs, within what is left to open a file")
+                return (listing, listing == usable ? ["copy"] : [])
+            }
+            precondition(listing == listings && result?.candidates == (usable == listings ? ["copy"] : []))
+        }
+        // The watched add-on alone may be slow from the first question on, a list of many add-ons settles as before.
+        precondition(opening.firstDeadline(window: 25, asksWatchedAlone: true) == 150 && opening.firstDeadline(window: 25, asksWatchedAlone: false) == 125)
+        for origin in [EpisodeResolutionBudget.Origin.automatic, .sourceRecovery] {
+            let budget = EpisodeResolutionBudget(episodeID: "episode2", origin: origin, now: 100)
+            var clock = 100.0, asked: [TimeInterval] = []
+            let slow: Pick? = await budget.collectRanked(firstDeadline: budget.firstDeadline(window: 25, asksWatchedAlone: true),
+                refindEnabled: { true }, isCurrent: { true }, now: { clock }, verifiedMemberRetry: origin == .sourceRecovery,
+                isUnanswered: { true }) { deadline, _ in
+                asked.append(deadline)
+                let found = clock + 32 <= deadline
+                clock = min(clock + 32, deadline)
+                return (asked.count, found ? ["copy"] : [])
+            }
+            precondition(asked == [150] && slow?.candidates == ["copy"] && clock == 132, "an add-on that needs 32 seconds is waited for")
+        }
+        // A silent add-on gets one more question while there is time, whatever was kept before. An answer ends it.
+        for (kept, silent, clock, limits) in [(false, [1], 120.0, [125, 155]), (false, [1, 2], 120, [125, 155]), (false, [], 120, [125]),
+                                              (true, [2], 120, [125, 155, 155]), (true, [2, 3], 120, [125, 155, 155]),
+                                              (true, [], 120, [125, 155]), (false, [1], 155, [125])] as [(Bool, Set<Int>, TimeInterval, [TimeInterval])] {
+            var asked: [TimeInterval] = []
+            let result: Pick? = await opening.collectRanked(firstDeadline: 125, refindEnabled: { false },
+                isCurrent: { true }, now: { clock }, verifiedMemberRetry: true,
+                reusesAnswer: { kept && asked.count == 1 }, isUnanswered: { silent.contains(asked.count) }) { deadline, _ in
+                asked.append(deadline)
+                return (asked.count, [])
+            }
+            precondition(asked == limits && result?.groups == limits.count && result?.candidates.isEmpty == true,
+                         "kept \(kept) silent \(silent): \(asked)")
+        }
+        let expired = await recovery(opening, now: opening.candidateDeadline, audioRetry: true)
+        precondition(expired?.candidates.isEmpty == true && recoveredListings.isEmpty)
+        let audio = EpisodeResolutionBudget(episodeID: "episode2", origin: .languageRecovery, now: 100)
+        let retry = await recovery(audio, audioRetry: true)
+        precondition(retry?.candidates == ["direct"] && recoveredListings == [1],
+                     "an authenticated track mismatch checks the new listing exactly once")
+        let strictRetry = await recovery(audio, strict: 1, audioRetry: true)
+        precondition(strictRetry?.candidates == ["strict"] && recoveredListings.isEmpty)
+        for origin in [EpisodeResolutionBudget.Origin.manual, .retry] {
+            let other = await recovery(.init(episodeID: "episode2", origin: origin, now: 100), audioRetry: true)
+            precondition(other?.candidates.isEmpty == true && recoveredListings.isEmpty)
+        }
+        let requested = await recovery(manual, strict: 2, selected: true)
+        precondition(requested?.groups == 2 && requested?.candidates == ["strict"] && recoveredListings.isEmpty)
+        let direct = await recovery(manual, strict: 1, selected: true)
+        precondition(direct?.groups == 1 && direct?.candidates == ["strict"] && recoveredListings.isEmpty)
+        let dropped = await recovery(manual, retire: true, selected: true)
+        precondition(dropped == nil && recoveredListings.isEmpty)
+        let expiredRetry = await recovery(audio, now: audio.candidateDeadline, audioRetry: true)
+        precondition(expiredRetry?.candidates.isEmpty == true && recoveredListings.isEmpty)
         let retired = await recovery(auto, retire: true)
         precondition(retired == nil && recoveredListings.isEmpty)
         let tooLate = await recovery(auto, now: 155)
@@ -139,6 +291,11 @@ import Foundation
         // EOF can claim the preload before Play Now arrives, while pendingAdvance is still nil.
         // A duplicate at 99 ms must join before either the preparation or the deadline is replaced.
         let advance = ios.components(separatedBy: "private func goToEpisode(_ videoId: String,").last!
+        for surface in [ios, tv] {
+            precondition(!surface.contains("if let held = preparedAlternate, held.videoID ==")
+                && surface.contains("ticket.groups != nil"),
+                "a spare can survive a silent retry but cannot block the next scheduled preparation")
+        }
         let beforeTake = advance.components(separatedBy: "let retainedPreparedEpisode = takePreparedEpisode(").first!
         let join = beforeTake.components(separatedBy: "if origin != .retry, origin != .languageRecovery,").last!
         precondition(join != beforeTake && join.contains("owner.videoID == videoId")
@@ -158,18 +315,86 @@ import Foundation
                      && tvAdvance.components(separatedBy: "suspendNextEpisodePreparationForAdmission(")
                          .first!.contains("pending resolution retained"),
                      "Apple TV holds the pending identity before scheduling resolution")
+        let tvTake = tv.components(separatedBy: "let preparedEpisode: PreloadedEpisode?").last!
+            .components(separatedBy: "let buffered = nextVideo.take(").first!
+        let phoneTake = advance.components(separatedBy: "else if let retainedPreparedEpisode,").last!
+            .components(separatedBy: "await AppleEpisodeResolverAdmission.resolve(resolverRoute)").first!
+        precondition(tvTake.contains("handoff.admitsMemberForPlayback(pre.stream,")
+                     && tvTake.contains("preparedEpisode = nil")
+                     && phoneTake.contains("admit(retainedPreparedEpisode, prepared: true)")
+                     && phoneTake.contains("retirePreparedTorrentEngine(")
+                     && advance.contains("usingPreparedEpisode || admit(es, prepared: false)"),
+                     "a refused preparation resolves normally without spending the winning receipt twice")
+        let selector = try! String(contentsOfFile: "app/SourcesShared/EpisodePreparationSelection.swift", encoding: .utf8)
         for surface in [ios, tv] {
-            precondition(surface.contains(".expectDirectNext(from:") && surface.contains(".admitsDirectNext(")
-                         && surface.contains("audio: selected?.lang ?? observedAudioLanguage")
+            precondition(surface.contains("let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,")
+                && surface.components(separatedBy: "verifiedCurrentHash: verifiedCurrentHash, currentService: currentCachedService)").count == 3
+                && surface.contains("EpisodeCacheWitness.watchedHash(for: episodeViewerRetry.source, service: service,")
+                && surface.contains("verifiedCurrentHash: watchedHash, currentService: service)")
+                && selector.contains("current: retry.source, url: retry.watchedURL,")
+                && surface.contains("verifiedCachedService: "),
+                "manual selection, automatic Next and explicit retry must recheck the outgoing and incoming cache service")
+            precondition(surface.contains(".expectSelectedEpisode(from:") && surface.contains(".admitsMemberForPlayback(")
+                         && selector.contains("return !prepared && admitsFreshResolution("),
+                         "the episode browser can open an exact one-use link without broadening automatic Next")
+            precondition(surface.contains(".expectDirectNext(from:") && selector.contains("guard !prepared, !resolved, admitsDirectNext(")
+                         && selector.contains("directNext?.issuedInstallation = proof.installation")
+                         && selector.contains("directNext?.issuedResolutionURL = url")
+                         && surface.contains("audio: choice?.audioLanguage, episodeTitle:")
+                         && !surface.contains("audio: choice?.audioLanguage ?? selected?.lang")
+                         && surface.components(separatedBy: surface == tv
+                            ? "episodeTitle: targetTitle, verifiedCurrentHash:"
+                            : "episodeTitle: catalogueTitle(for: videoId), verifiedCurrentHash:").count == 3
                          && surface.contains("exhausted: exhaustedURLs"),
                          "both cold players bind the recovery to watched tracks, blocked media and issue-time admission")
+            // End-file and premature EOF mark the issued mount terminal before handleLoadFailure.
+            // Recovery is still about that same mount until a different command owns the player.
+            let hop = surface.components(separatedBy: "private func hopToNextSource(").last!
+                .components(separatedBy: "let retry = receipt.openingRetry(").first!
+            precondition(hop.contains("if let pending = pendingAdvance, pending.issued, !hasStartedPlaying,") &&
+                         !hop.contains("!pending.terminal") &&
+                         hop.contains("pending.generation == episodeSwitchGeneration, pending.url == curURL") &&
+                         hop.contains("coordinator.player?.activeLoadToken == token") &&
+                         surface.contains("sourceHops = \(surface == tvRoutes ? "handoff" : "sourceReceipt").directNext?.failedOpenings ?? 0"),
+                         "terminal open and ordinary timeout must see the original release and a shared hop limit")
+            precondition(surface.contains("hopToNextSource(reason: \"episode link failed to open\")") &&
+                         surface.contains("receipt.openingRetry(after: currentStream, url: pending.url,") &&
+                         surface.contains("origin: .sourceRecovery, openingRetry: retry)") &&
+                         surface.contains(".resumeDirectNext(openingRetry, choice: choice)") &&
+                         surface.contains("audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,"),
+                         "a failed link or a timeout retries the same pending episode and verifies unlabelled siblings")
+            precondition(surface.contains("pendingAdvance?.selectionReceipt")
+                         && surface.contains(".audioRetry(after: currentStream, url: pendingAdvance?.url, choice: choice)")
+                         && surface.contains(".resumeDirectNext(")
+                         && surface.contains("currentStream.map {")
+                         && surface.contains("$0.behaviorHints?.bingeGroup != choice.bingeGroup")
+                         && surface.contains(".accept([winner], videoID:"),
+                         "prepared and cold failures must reuse the original verified release and recheck actual audio")
+            let replacement = surface.components(separatedBy: "let retry = receipt.openingRetry(").last!
+                .components(separatedBy: "\n        }").first!
+            precondition(replacement.contains("resumeAfterLanguageRetry = resumeAfterLanguageRetry || !isPaused\n            coordinator.player?.pause()\n            incomingAudioHold.finish()\n            retireSceneCare()\n            coordinator.player?.invalidateLoadToken()"),
+                         "quiet the rejected file before releasing the audio hold and retiring its token")
+            let terminal = surface.components(separatedBy: "private func presentTerminalLoadFailure()").last!
+                .components(separatedBy: "publish: {").first!
+            precondition(terminal.contains("defer { incomingAudioHold.finish() }") &&
+                         terminal.contains("mpv.parkAfterTerminalFailure(owner: owner)") && terminal.contains("else { mpv.pause() }"),
+                         "a retired token cannot leave the player running behind a terminal overlay")
             precondition(surface.contains("episodeResolutionDeadlineSeconds = EpisodeResolutionBudget.maximumDuration"))
             precondition(surface.contains("budget.deadline - ProcessInfo.processInfo.systemUptime"))
             precondition(surface.contains("origin=\\(budget.origin.rawValue)"))
             precondition(surface.contains("budget: resolutionBudget"))
         }
+        let commit = tvRoutes.components(separatedBy: "private func commitPendingAdvanceOnFirstFrame(").last!
+            .components(separatedBy: "private func ").first!
+        precondition(!tvRoutes.contains("hydrateEpisodeSourcesForPlayerUI(newMeta, remaining: handoff)") &&
+                     commit.contains("hydrateEpisodeSourcesForPlayerUI(pending.meta, remaining: receipt)"),
+                     "the active tvOS handoff keeps its fresh provider reply until the picture commits")
         precondition(ios.contains("EpisodeResolutionBudget.$current.withValue(resolutionBudget)"))
-        precondition(detail.components(separatedBy: "deadline: resolutionBudget.candidateDeadline").count == 3,
+        let preparedLimit = "deadline: resolutionBudget.candidateDeadline, rank: rank"
+        precondition(detail.components(separatedBy: preparedLimit).count == 3 && tv.contains(preparedLimit),
+                     "each retained alternate uses the candidate deadline on the press")
+        let ordinary = detail.replacingOccurrences(of: preparedLimit, with: "")
+        precondition(ordinary.components(separatedBy: "deadline: resolutionBudget.candidateDeadline").count == 3,
                      "CW and detail callbacks pass the same deadline into actual candidate helper")
         precondition(tv.contains("ref = await BoundedPreloadWorkPool.valueBeforeDeadline(legDeadline)"))
         precondition(tv.contains("isUsenet: candidate.isUsenet, remainingCandidates: candidates.count - index"))

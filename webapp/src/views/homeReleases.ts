@@ -4,6 +4,9 @@ import type { openHomeChoices } from "../lib/homeChoices";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { episodeHasAired, isSchedule } from "../lib/series";
 import type { MetaItem } from "../lib/types";
+import { recommendationViewerAllowed } from "../lib/homeLayout";
+import { selectedStorageProfile } from "../lib/profiles";
+import { previewAllowed } from "./catalogRows";
 
 type Source = { i: number; key: string; type: string; label: string; row: HTMLElement };
 type Release = { item: MetaItem; date: string; identity: string };
@@ -40,7 +43,7 @@ function release(item: MetaItem): Release | undefined {
   const date = raw.trim();
   if (/[+-](?:14:(?!00)|1[5-8]:)/.test(date)) return;
   const identity = titleIdentity(id, type);
-  if (identity) return { item: { type, id, name, poster }, date, identity };
+  if (identity && previewAllowed(item, "calendar")) return { item: { type, id, name, poster }, date, identity };
 }
 
 function dayStart(now: number, offset: number) {
@@ -55,7 +58,7 @@ function releaseTime(date: string) {
 
 function project(sources: Source[], mounted: WeakMap<Element, Release>, now: number) {
   const today = dayStart(now, 0), yesterday = dayStart(now, -1);
-  let next = dayStart(now, 1);
+  let next = Infinity;
   const cards = new Map<string, Card>();
   for (const source of sources) {
     for (const node of source.row.querySelectorAll("a.poster:not([hidden])")) {
@@ -71,6 +74,7 @@ function project(sources: Source[], mounted: WeakMap<Element, Release>, now: num
       cards.set(identity, { release, at, key: source.key, node, day: at >= today ? "Today" : "Yesterday" });
     }
   }
+  if (cards.size) next = Math.min(next, dayStart(now, 1));
   return { cards: [...cards.values()].sort((a, b) => b.at - a.at).slice(0, 24), next };
 }
 
@@ -81,22 +85,33 @@ export function bindHomeReleases(viewer: NonNullable<ReturnType<typeof openHomeC
   const host = document.getElementById("home-releases")!;
   const editor = document.getElementById("home-release-options")!;
   const buttons = document.getElementById("release-sources")!;
+  const all = document.getElementById("release-all")!;
   const clear = document.getElementById("release-clear")!;
   const status = document.getElementById("release-status")!;
   const edit = document.getElementById("edit-catalogs")!;
-  if (!host || !editor || !buttons || !clear || !status || !edit) return;
+  if (!host || !editor || !buttons || !all || !clear || !status || !edit) return;
   const mounted = new WeakMap<Element, Release>();
-  const selection = () => viewer.releaseSources ?? [];
+  const viewerID = selectedStorageProfile()?.id;
+  const automatic = () => viewer.choices.releases === "all";
+  const selection = (sources: Source[]) => {
+    const selected = viewer.releaseSources;
+    return selected === "all" ? sources.map(row => row.key) : selected ?? [];
+  };
   const editing = () => edit.getAttribute("aria-expanded") === "true";
   let timer: number | undefined;
   let shown: Card[] = [];
   let disposed = false;
   let selectedRows = new Set<number>();
+  let batchHasDate = false;
   let buttonMarkup = "";
-  const available = (selected?: string[]) =>
-    !disposed && host.isConnected && viewer.releaseSources && viewer.ownsChoices() ? rows(selected) : null;
+  const available = (includeAll = false) => {
+    const selected = viewer.releaseSources;
+    if (disposed || !host.isConnected || !selected || !viewerID ||
+        !viewer.ownsChoices() || !recommendationViewerAllowed(viewerID)) return null;
+    return rows(includeAll || selected === "all" ? undefined : selected);
+  };
   bindPosterOwner(host, () => {
-    const admitted = available(selection());
+    const admitted = available();
     if (!admitted) return false;
     const keys = new Set(admitted.map(source => source.key));
     // A tab waking from sleep may receive an action before its delayed rollover timer.
@@ -111,10 +126,11 @@ export function bindHomeReleases(viewer: NonNullable<ReturnType<typeof openHomeC
 
   function controls(sources: Source[]) {
     if (!editing()) return;
-    const selected = selection();
+    const selected = selection(sources);
+    all.setAttribute("aria-pressed", String(automatic()));
     const active = document.activeElement;
     const prior = active && buttons.contains(active) ? active.id : "";
-    editor.hidden = !sources.length && !selected.length;
+    editor.hidden = !sources.length && !selected.length && !automatic();
     const counts = new Map<string, number>();
     for (const { label } of sources) counts.set(label, (counts.get(label) ?? 0) + 1);
     const html = sources.map(({ i, key, label }) => {
@@ -124,10 +140,10 @@ export function bindHomeReleases(viewer: NonNullable<ReturnType<typeof openHomeC
       return `<button type="button" class="board-unhide" id="release-source-${i}" data-release="${i}" aria-pressed="${pressed}">${check}${escapeHtml(title)}</button>`;
     }).join("");
     if (buttonMarkup !== html) buttons.innerHTML = buttonMarkup = html;
-    clear.hidden = !selected.length;
-    const summary = !selected.length ? "Off" : shown.length ? `${selected.length} selected` : "No recent releases in the visible rows.";
+    clear.hidden = !selected.length && !automatic();
+    const summary = clear.hidden ? "Off" : shown.length ? `${selected.length} selected` : "No recent releases in the visible rows.";
     if (status.textContent !== summary) status.textContent = summary;
-    if ((prior && !active?.isConnected) || (active === clear && !selected.length)) {
+    if ((prior && !active?.isConnected) || (active === clear && clear.hidden)) {
       (document.getElementById(prior) ?? buttons.querySelector("button") ?? edit)?.focus();
     }
   }
@@ -163,34 +179,37 @@ export function bindHomeReleases(viewer: NonNullable<ReturnType<typeof openHomeC
     timer = undefined;
     if (disposed) return;
     if (!editing() && buttonMarkup) buttons.innerHTML = buttonMarkup = "";
-    if (!editing() && !selection().length && !shown.length) return;
-    const sources = available(editing() ? undefined : selection());
+    if (!editing() && !viewer.releaseSources?.length && !shown.length) return;
+    const sources = available(editing());
     if (!sources) {
       paint([]);
       buttons.innerHTML = buttonMarkup = "";
       editor.hidden = true;
       return;
     }
-    const lookup = new Map(sources.map(row => [row.key, row]));
-    const selected = selection().flatMap(key => lookup.get(key) ?? []);
+    let selected = sources;
+    if (editing() && !automatic()) {
+      const lookup = new Map(sources.map(row => [row.key, row]));
+      selected = selection(sources).flatMap(key => lookup.get(key) ?? []);
+    }
     selectedRows = new Set(selected.map(source => source.i));
     const now = Date.now();
     const { cards, next } = project(selected, mounted, now);
     paint(cards);
     controls(sources);
     // Civil days can be 23 or 25 hours. Also pick up clock and zone changes while open.
-    if (selected.length && !document.hidden) timer = window.setTimeout(refresh, Math.min(60_000, next - now));
+    if (Number.isFinite(next) && !document.hidden) timer = window.setTimeout(refresh, Math.min(60_000, next - now));
   }
 
   editor.addEventListener("click", event => {
     const button = (event.target as HTMLElement).closest("button");
     if (!button?.isConnected || !editing()) return;
-    const sources = available();
+    const sources = available(true);
     if (!sources) return;
     const key = sources.find(source => source.i === Number(button.dataset.release))?.key;
-    if (!key && button !== clear) return;
-    const prior = selection();
-    const next = !key ? [] : prior.includes(key) ? prior.filter(value => value !== key) : [...prior, key];
+    if (!key && button !== clear && button !== all) return;
+    const prior = selection(sources);
+    const next = button === all ? "all" : !key ? [] : prior.includes(key) ? prior.filter(value => value !== key) : [...prior, key];
     if (next.length > 512 || !viewer.save({ ...viewer.choices, releases: next.length ? next : undefined })) {
       status.textContent = "Could not save. Reload Home and try again.";
       return;
@@ -209,15 +228,21 @@ export function bindHomeReleases(viewer: NonNullable<ReturnType<typeof openHomeC
   return {
     refresh,
     rendered(i: number) {
-      if (selectedRows.has(i)) refresh();
+      // Tracking and mounting a page are synchronous. Loading undated or
+      // historical catalogues shouldn't rescan every previously mounted row.
+      const changed = batchHasDate && (automatic() || selectedRows.has(i));
+      batchHasDate = false;
+      if (changed) refresh();
       else if (editing()) {
-        const sources = available();
+        const sources = available(true);
         if (sources) controls(sources);
       }
     },
     track(card: HTMLElement, item: MetaItem) {
       const candidate = release(item);
-      if (candidate) mounted.set(card, candidate);
+      if (!candidate) return;
+      mounted.set(card, candidate);
+      batchHasDate ||= releaseTime(candidate.date) >= dayStart(Date.now(), -1);
     },
     dispose() {
       disposed = true;

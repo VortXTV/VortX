@@ -200,6 +200,8 @@ struct TrackPreferences: Equatable {
     var rejectTerms: [String]
     var hearing: TrackHearingPreference = .auto
     var originalAudio = false
+    /// Set when `audioLanguages` starts with the language heard in this series. These are the viewer's own.
+    var viewerAudioLanguages: [String]? = nil
 
     enum ForcedPolicy: String, CaseIterable, Equatable {
         case off       // never auto-show subtitles once you have your audio language
@@ -384,7 +386,16 @@ enum SettingsChangeLog {
             guard state.watching else { return }
             let current = snapshot()
             for (key, value) in current where state.last[key] != value {
-                DiagnosticsLog.log("settings", "key=\(key) value=\(VXProbeRedaction.scrub(value))")
+                // Sync and media server keys include an account suffix and can carry
+                // a whole dictionary. Never pass either to the diagnostic sinks.
+                if key.hasPrefix("vortx.mediaServers.") {
+                    DiagnosticsLog.log("settings", "key=vortx.mediaServers")
+                } else if key.hasPrefix("vortx.sync.") {
+                    DiagnosticsLog.log("settings", key.hasPrefix("vortx.sync.dirtySettings.")
+                        ? "key=vortx.sync.dirtySettings" : "key=vortx.sync")
+                } else {
+                    DiagnosticsLog.log("settings", "key=\(key) value=\(VXProbeRedaction.scrub(value))")
+                }
             }
             state.last = current
         }

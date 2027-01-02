@@ -80,8 +80,9 @@ struct PosterArt: View {
     private func load() async {
         // A recycled cell may still carry the previous title's art in `image`/`failed` (both @State outlive the
         // poster change), so clear them first: a changed URL that fails then shows the placeholder instead of the
-        // stale image, and a warm poster repaints instantly from the synchronous cache in `body`.
-        image = nil
+        // stale image, and a warm poster repaints instantly from the synchronous cache in `body`. The look comes before
+        // the clear, because after the caches were emptied this card can be the only one still holding its picture.
+        image = synchronousCache
         failed = false
         guard let raw = poster, !raw.isEmpty else { failed = true; return }   // no poster → film placeholder
         // Shared loader: dedicated large URLCache, bounded concurrency, OFF-MAIN ImageIO decode. Same fix as
@@ -278,7 +279,7 @@ extension CoreCWItem {
     /// The text block shows only while focus is in the page's TOP row; deeper rows keep just the
     /// backdrop art, so the details can never collide with content that scrolled up.
     @Published private(set) var detailsVisible = true
-    private var pending: Task<Void, Never>?
+    private var pending: DispatchWorkItem?
     private var pendingHero: FocusedHero?
     private var pendingDetails = true
     // One ordered provider chain per admitted page, grant and exact title. A warm subscriber
@@ -347,6 +348,29 @@ extension CoreCWItem {
 
     // A selected server card can gain or lose its poster without another focus movement.
     private var serverSelection: String?
+    /// The page picked the displayed title itself. Any card, public or private, takes that over.
+    private(set) var showsSeed = false
+    /// Home moved on to the displayed title by itself. Any card takes that over.
+    @Published private(set) var showsReel = false
+
+    /// The title on the page while no card holds it: Home's own first pick, or the one Home moved on to.
+    var unheldHero: FocusedHero? { showsReel || showsSeed ? hero : nil }
+
+    private func retireReel() {
+        if showsReel { showsReel = false }
+    }
+
+    /// A title no card holds. The text block stays as the focused row left it.
+    func present(_ hero: FocusedHero) {
+        guard let access = accessForFocus() else { return }
+        cancelPending()
+        serverSelection = nil
+        showsSeed = false
+        if !showsReel { showsReel = true }
+        let settled = Self.resolve(hero, access: access)
+        if self.hero != settled { self.hero = settled }
+        enrichIfNeeded(settled)
+    }
 
     func focusServer(_ key: String, hero: FocusedHero?) {
         if let hero { focus(hero) } else { resetFocus() }
@@ -365,6 +389,8 @@ extension CoreCWItem {
     func resetFocus() {
         artworkSuspended = false
         serverSelection = nil
+        showsSeed = false
+        retireReel()
         cancelPending()
         for request in enrichments.values { request.task.cancel() }
         enrichments.removeAll()
@@ -388,6 +414,8 @@ extension CoreCWItem {
 
     func focus(_ hero: FocusedHero, showsDetails: Bool = true) {
         serverSelection = nil
+        showsSeed = false
+        retireReel()
         guard let access = accessForFocus() else { return }
         if pendingHero == hero {
             pendingDetails = showsDetails
@@ -402,9 +430,8 @@ extension CoreCWItem {
         }
         pendingHero = hero
         pendingDetails = showsDetails
-        pending = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-            guard let self, !Task.isCancelled, self.artworkAccess?.id == access.id else { return }
+        pending = MainQueueTimer.start(after: .milliseconds(90)) { [weak self] in
+            guard let self, self.artworkAccess?.id == access.id else { return }
             self.pendingHero = nil
             self.pending = nil
             guard access.isCurrent else { return }
@@ -419,6 +446,7 @@ extension CoreCWItem {
     func seedIfEmpty(_ hero: FocusedHero?) {
         guard serverSelection == nil else { return }
         guard let access = accessForFocus(), self.hero == nil, let hero else { return }
+        showsSeed = true
         self.hero = Self.resolve(hero, access: access)
         detailsVisible = true
         enrichIfNeeded(self.hero ?? hero)
@@ -695,31 +723,77 @@ struct FocusReporter: View {
     @Environment(\.homeTrailerFocus) private var trailerFocus
     var trailerTitle: TrailerFocus.Title? = nil
     @State private var trailerTicket: UUID?
+    @State private var trailerViewer: PlaybackMutationTarget?
     @State private var ticket: UUID?
     var body: some View {
         Color.clear
             .onChange(of: isFocused) {
                 if isFocused {
-                    onFocus()
+                    // Poster focus, including focus restored by Back, is reconciled
+                    // together with its trailer ticket below.
+                    if trailerTitle == nil || trailerFocus == nil { onFocus() }
                     if visible { ticket = lookup?() }
                 } else { leave() }
             }
             .onChange(of: visible) { if !visible { leave() } }
             .onChange(of: isFocused && visible ? trailerTitle : nil, initial: true) { _, title in
-                if let title {
-                    trailerTicket = trailerFocus?.enter(title)
+                if let title, let trailerFocus {
+                    onFocus()
+                    trailerViewer = PlaybackMutationTarget.capture(core: .shared)
+                    trailerTicket = trailerFocus.enter(title)
                 } else {
                     trailerFocus?.leave(trailerTicket)
                     trailerTicket = nil
+                    trailerViewer = nil
+                }
+            }
+            .background {
+                // A catalogue refresh can revoke the old artwork without moving tvOS focus.
+                // Only the currently focused card can reassert itself after that reset.
+                if isFocused, visible, let title = trailerTitle, let token = trailerTicket, let viewer = trailerViewer {
+                    Color.clear
+                        .onReceive(LiveStationPrivacy.shared.$revision.dropFirst().receive(on: DispatchQueue.main)) { _ in
+                            restoreFocus(title, token, viewer)
+                        }
+                        .onReceive(CoreBridge.shared.$addons.dropFirst().receive(on: DispatchQueue.main)) { _ in
+                            restoreFocus(title, token, viewer)
+                        }
                 }
             }
             .onDisappear(perform: leave)
     }
 
+    private func restoreFocus(_ title: TrailerFocus.Title, _ token: UUID, _ viewer: PlaybackMutationTarget) {
+        guard isFocused, visible, trailerTitle == title, trailerFocus?.owns(token, title: title) == true,
+              !ProfileStore.shared.needsPicker, viewer.stillOwnsCurrentContext(core: .shared) else { return }
+        onFocus()
+    }
+
     private func leave() {
+        trailerViewer = nil
         trailerFocus?.leave(trailerTicket)
         trailerTicket = nil
         SourceFocus.shared.leave(ticket)
+        ticket = nil
+    }
+}
+
+/// Holds the Home seat for a card that must not preview. It reports no title and starts no lookup.
+private struct WithheldTrailerSeat: View {
+    @Environment(\.isFocused) private var isFocused
+    let seat: TrailerFocus
+    @State private var ticket: UUID?
+
+    var body: some View {
+        Color.clear
+            .onChange(of: isFocused, initial: true) { _, focused in
+                if focused { ticket = seat.enter(nil) } else { leave() }
+            }
+            .onDisappear(perform: leave)
+    }
+
+    private func leave() {
+        seat.leave(ticket)
         ticket = nil
     }
 }
@@ -944,6 +1018,8 @@ struct LandscapeArt: View {
     @State private var logo: UIImage?
     @State private var usedBackdrop = false
     @State private var failed = false
+    /// What `image` belongs to. A card that comes back keeps its picture while it looks again.
+    @State private var shown: Request?
 
     private var height: CGFloat { (width * 9 / 16).rounded() }
 
@@ -998,7 +1074,8 @@ struct LandscapeArt: View {
     }
 
     private func load(_ request: Request) async {
-        image = nil; logo = nil; usedBackdrop = false; failed = false
+        if shown != request { image = nil; logo = nil; usedBackdrop = false; shown = request }
+        failed = false
         guard await rendering.readyForArtwork() else { return }
         // Clean TMDB textless 16:9 backdrop (cached by id). Only a real backdrop fills the cell.
         if let id = request.id, let bd = await LandscapeBackdropCache.backdrop(id: id, type: request.type),
@@ -1010,14 +1087,15 @@ struct LandscapeArt: View {
                !Task.isCancelled {
                 let loadedLogo = await fetch(lg)
                 guard !Task.isCancelled else { return }
-                logo = loadedLogo
+                logo = loadedLogo ?? logo
             }
             return
         }
+        if usedBackdrop { return }
         let loaded = await ArtworkFallbackPolicy.firstAvailable(request.posters) { await fetch($0) }
         guard !Task.isCancelled else { return }
-        image = loaded
-        failed = loaded == nil
+        image = loaded ?? image
+        failed = image == nil
     }
 
     private func fetch(_ raw: String?) async -> UIImage? {
@@ -1047,6 +1125,7 @@ private struct PosterSourcePressStyle: ButtonStyle {
 /// in-progress titles.
 struct PosterCard: View {
     @Environment(\.movieWatchCounts) private var movieCounts
+    @Environment(\.homeTrailerFocus) private var trailerFocus
     let title: String
     let poster: String?
     let type: String
@@ -1100,6 +1179,10 @@ struct PosterCard: View {
     private var landscape: Bool {
         watching?.options.art != .poster && (!privateArtwork || serverTitleOnly)
             && homeCatalogueShape.landscape(default: catalogPrefs.landscapeCards && apiKeys.hasTMDB)
+    }
+    /// Only a public card that drives the backdrop may preview.
+    private var trailerTitle: TrailerFocus.Title? {
+        privateArtwork || serverTitleOnly || onFocus == nil ? nil : .init(id: id, type: type)
     }
     private var hidesLabels: Bool { watching?.hidesLabels(catalogPrefs.hidePosterLabels) ?? catalogPrefs.hidePosterLabels }
     /// A rendered catalog card retains the minimum engine preview needed for a menu action after the
@@ -1235,11 +1318,12 @@ struct PosterCard: View {
             // timecode together, not a stray "1:03" after the title.
             .accessibilityElement(children: .combine)
             .background {
+                if trailerTitle == nil, let trailerFocus { WithheldTrailerSeat(seat: trailerFocus) }
                 if let onFocus {
                     FocusReporter(onFocus: onFocus, lookup: {
                         guard !privateArtwork, !serverTitleOnly else { return nil }
                         return SourceFocus.shared.begin(.navigation, type: type, id: id, videoID: focusedVideoID)
-                    }, trailerTitle: privateArtwork || serverTitleOnly ? nil : .init(id: id, type: type))
+                    }, trailerTitle: trailerTitle)
                     .id([type, id, focusedVideoID ?? ""])
                 }
             }

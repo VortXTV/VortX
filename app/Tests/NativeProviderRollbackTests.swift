@@ -1,5 +1,6 @@
 import Foundation
 import CoreFoundation
+import CryptoKit
 
 private enum CredentialScopeRegistry {
     struct Capture: Equatable { let namespace: String }
@@ -26,6 +27,10 @@ private enum DiagnosticsLog { static func log(_ category: String, _ message: Str
     var nativePushQueue = NativeForegroundSyncPolicy.PushQueue()
     var nativeDurablePushPending = false
     var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
+    var pendingSyncCapture: CredentialScopeRegistry.Capture?
+    var pendingSync: Task<Void, Never>?
+    var pendingSyncID: UUID?
+    var pendingSyncAwaitsProgressWindow = false
     var requests = 0
     let credentialAuthority = Authority()
     struct Account { let id = "synthetic.account" }
@@ -56,11 +61,12 @@ private enum DiagnosticsLog { static func log(_ category: String, _ message: Str
     }
     /// Production `requestSyncSoon(progressOnly:)` shape; a provider commit is never progress-only.
     var progressOnlyRequests = 0
-    func requestSyncSoon(progressOnly: Bool = false) { requests += 1; if progressOnly { progressOnlyRequests += 1 } }
+    func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) { requests += 1; if progressOnly { progressOnlyRequests += 1 } }
     func hasPendingAccountDocApply(for capture: CredentialScopeRegistry.Capture) -> Bool { false }
     func rememberNativeBackup(capture: CredentialScopeRegistry.Capture) -> Bool { true }
     func persistLastSyncedVersion() {}
     func stampSyncSuccess() {}
+    func withRemoteApplySuppressed(_ body: () -> Void) { preconditionFailure("unexpected 401 in provider fixture") }
     static func markSawDocV2(_ accountID: String) { preconditionFailure("v2 disabled") }
     static func documentVersion(_ raw: Any?) -> Int? { raw as? Int }
     func request(_ method: String, _ path: String, body: [String: Any], auth: Bool,

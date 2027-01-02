@@ -111,6 +111,8 @@ internal fun playbackInfoMeasurements(
     addMatching("Buffer ahead", bufferSeconds)
 }
 
+internal const val ACTIVE_ANDROID_ROUTE = "Active Android audio route"
+
 internal enum class PlaybackInfoSection { PLAYER, VIDEO, AUDIO, OUTPUT, PERFORMANCE, SOURCE }
 
 /** Compatibility and listing claims are kept out of the live input and output groups. */

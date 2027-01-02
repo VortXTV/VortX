@@ -247,7 +247,7 @@ class RewindCaptionsTest {
         assertNull(pick(1))
     }
 
-    @Test fun optInIsStrictLocalToOneViewerAndIndependentOfSavedStyles() {
+    @Test fun onlyNewPersonalRecordsEnableRewindByDefaultAndSavedOffSurvives() {
         val file = LayoutMemoryPreferences()
         val viewer = CaptionViewer(requireNotNull(CaptionViewer.key("a", "one")), 1, Any(), Any(),
             binding = captionScopeDigest("slot"))
@@ -256,14 +256,20 @@ class RewindCaptionsTest {
         val original = CaptionLooks(first = plain, named = listOf(CaptionPreset("Home", plain)))
         assertFalse(original.captionsOnRewind)
         assertFalse(CaptionLooks.read("""{"captionsOnRewind":"true"}""").captionsOnRewind)
+        assertTrue(file.captionLooks(viewer).captionsOnRewind)
+        assertFalse(file.captionLooks(null).captionsOnRewind)
+        assertFalse(file.captionLooks(viewer.copy(personal = false)).captionsOnRewind)
+        file.edit().putString(viewer.key, "{}").apply()
+        assertFalse(file.captionLooks(viewer).captionsOnRewind)
         file.saveCaptionLooks(viewer, "a", original)
+        assertFalse(file.captionLooks(viewer).captionsOnRewind)
         var active = viewer
         fun settings() = CaptionSettings(plain, file.captionLooks(active), active, { active }, { file.captionLooks(active) },
             { plain }, { file.saveCaptionLooks(active, "a", it) }, { it() })
         val stale = settings()
         assertTrue(settings().setRewindCaptions(true))
         assertEquals(original.copy(captionsOnRewind = true), file.captionLooks(viewer))
-        assertFalse(file.captionLooks(other).captionsOnRewind)
+        assertTrue(file.captionLooks(other).captionsOnRewind)
         assertFalse(file.captionLooks(viewer.copy(binding = "different")).captionsOnRewind)
         assertFalse(stale.setRewindCaptions(false))
         val menu = settings()

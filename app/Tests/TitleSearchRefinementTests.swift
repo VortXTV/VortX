@@ -22,13 +22,48 @@ enum TitleSearchRefinementTests {
         return try JSONDecoder().decode(CoreCWItem.self, from: JSONSerialization.data(withJSONObject: fields))
     }
 
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         SearchAccessFixture.verify()
         var checks = 0
         func expect(_ ok: @autoclosure () -> Bool, _ message: String) {
             guard ok() else { print("FAIL  " + message); exit(1) }
             checks += 1
         }
+
+        let beginning = try card("a", "Ferry")
+        let coming = try card("s", "From", type: "series")
+        let related = try card("m", "Spider-Man: Far From Home")
+        let fixtureExact = try card("m", "Spider-Man: Far From Home", provider: "new")
+        let excluded = try card("ad", "Forbidden", ["ageRestricted": true])
+        let savedMovie = try saved("u", "Fólk")
+        let removed = try saved("x", "Forbidden", ["removed": true])
+        await SearchReadinessFixture.verify(first: coming, saved: savedMovie)
+        var fixtureFirst = LiveTitleMatches(query: " f ")
+        for item in [related, beginning, beginning, coming, excluded] { fixtureFirst.include(item) }
+        for item in [savedMovie, removed] { fixtureFirst.includeSaved(item) }
+        expect(fixtureFirst.items.map(\.id) == ["a", "s", "u"], "one letter shows distinct visible prefixes, including saved")
+        var continued = LiveTitleMatches(query: "from")
+        for item in [related, coming, beginning] { continued.include(item) }
+        expect(continued.items.map(\.id) == ["s", "m"], "exact series wins over a partial movie")
+        var fixtureSingle = LiveTitleMatches(query: "fol")
+        fixtureSingle.includeSaved(savedMovie)
+        expect(fixtureSingle.items.first?.name == "Fólk", "diacritic-insensitive local card")
+        // The shape in which film catalogues send every show.
+        let scheduled = try card("tt9335498", "Demon Slayer", type: "series",
+                                 ["behaviorHints": ["defaultVideoId": NSNull(), "hasScheduledVideos": true] as [String: Any]])
+        var typedShow = LiveTitleMatches(query: "demon")
+        typedShow.include(scheduled)
+        expect(typedShow.items.map(\.id) == ["tt9335498"], "a show appears while typing, not only films")
+        var blank = LiveTitleMatches(query: " ")
+        blank.include(beginning)
+        expect(blank.items.isEmpty, "clearing never shows old titles")
+        let ordered = LiveTitleMatches.ranked([beginning, related, coming], for: "FROM")
+        expect(ordered.map(\.id) == ["s", "m", "a"], "server fuzzy hits retained after direct matches")
+        expect(LiveTitleMatches.ranked([beginning, fixtureExact], for: "Spider-Man: Far From Home").first?.listingProvider == "new",
+               "provider result remains authoritative")
+        let mixedJSON = #"[{"type":"movie","id":"a","name":"Ferry"},{"id":"missing-name","type":"movie"},false,{"type":"series","id":"s","name":"From"}]"#
+        let decoded = try JSONDecoder().decode([CoreSearchCard].self, from: Data(mixedJSON.utf8))
+        expect(decoded.compactMap(\.card).map(\.id) == ["a","s"], "one malformed result cannot blank a provider")
         let movie = try card("same", "Lumière", ["year": 1986, "country": "FR", "edition": "Festival cut",
             "aliases": ["Light", "Night sky", "https://invalid.invalid"], "original_title": "Soleil",
             "cast": ["Mira Star", "Other Artist"]])
@@ -159,12 +194,51 @@ enum TitleSearchRefinementTests {
         let firstRows = #"[{"id":"m","type":"movie","name":"Sky","year":2020,"cut":"Festival"},{"id":"m","type":"movie","name":"Sky","year":2020,"cut":"Extended"}]"#
         let laterRows = #"[{"id":"m","type":"movie","name":"Sky","year":2020,"cut":"Extended"},{"id":"m","type":"movie","name":"Sky","year":2022}]"#
         let firstPage = try page(firstRows, at: 0)
+        let lookupTitle = VortxJSON.object(["id":.string("m"), "type":.string("movie"), "name":.string("From")])
+        for (name, denial) in [("hiddenFromSearch", VortxJSON.bool(true)), ("visible", .bool(false)),
+                               ("permissions", .object(["private": .bool(true)]))] {
+            let envelope = VortxResourceGroup(addonId: addon.id, status: .ready,
+                content: .object(["metas": .array([lookupTitle]), name: denial]), error: nil)
+            let response = try VortxResourceProjection.entry(envelope, request: firstPage.request, registry: [addon])
+            let raw = response["content"]!["content"]!
+            let fromHome = try raw.decode([CoreMeta].self)
+            var typing = LiveTitleMatches(query: "F")
+            fromHome.forEach { typing.include($0) }
+            let direct = try raw.decode([CoreSearchCard].self).compactMap(\.card)
+            expect(fromHome.count == 1 && typing.items.isEmpty && direct.isEmpty, "provider envelope preserves \(name) in both search paths")
+            if name == "hiddenFromSearch" {
+                expect(fromHome[0].liveAllowance.permitsSinglePlayback, "search-only refusal leaves playback alone")
+            }
+        }
+        for flags: [String: Any] in [["permissions": ["visible": false]], ["hidden_from_search": true],
+                                    ["withdrawn": true], ["behaviorHints": ["private": true]]] {
+            let item = try card("deny", "From", flags)
+            var typing = LiveTitleMatches(query: "F")
+            typing.include(item)
+            expect(typing.items.isEmpty, "local result honors explicit provider denial")
+        }
+
         let fast = try VortxResourceProjection.entry(firstPage.groups[0], request: firstPage.request, registry: [addon])
         expect(fast["content"]?["content"]?.array?.count == 2, "first incremental response keeps separate cuts")
         let board = try VortxResourceProjection.board(pages: [firstPage, page(laterRows, at: 2), page(laterRows, at: 4)], registry: [addon])
         let pages = board["catalogs"]?.array?.first?.array ?? []
         expect(pages.map { $0["content"]?["content"]?.array?.count } == [2, 1, 0], "keep new editions, skip boundary overlaps and stop repeated pages")
         expect(pages.allSatisfy { $0["content"]?["sourceCount"]?.projectedUInt64 == 2 }, "provider offsets always use raw counts")
+        func cards(_ board: VortxJSON) throws -> [CoreMeta] {
+            try (board["catalogs"]?.array?.first?.array ?? []).flatMap {
+                try $0["content"]!["content"]!.decode([CoreSearchCard].self).compactMap(\.card)
+            }
+        }
+        let editions = try cards(board)
+        expect(editions.count == 3 && editions.allSatisfy { !$0.liveAllowance.permitsSinglePlayback },
+               "distinct years for one ID stay listed without authorizing ambiguous playback")
+        let unplayable = try page(#"[{"id":"m","type":"movie","name":"Sky","canPlay":false}]"#, at: 2)
+        let publicTitles = try cards(VortxResourceProjection.board(pages: [firstPage, unplayable], registry: [addon]))
+        expect(!publicTitles.isEmpty && publicTitles.allSatisfy { !$0.liveAllowance.permitsSinglePlayback },
+               "a playback denial alone cannot remove visible titles")
+        let withheld = try page(#"[{"id":"m","type":"movie","name":"Sky","hiddenFromSearch":true}]"#, at: 4)
+        let hiddenEditions = try cards(VortxResourceProjection.board(pages: [firstPage, unplayable, withheld], registry: [addon]))
+        expect(hiddenEditions.isEmpty, "a later explicit listing veto applies to all pages")
         let plain = try page(firstRows, at: 0, searching: false)
         let browse = try VortxResourceProjection.entry(plain.groups[0], request: plain.request, registry: [addon])
         expect(browse["content"]?["content"]?.array?.count == 1, "ordinary browsing retains its own identity policy")

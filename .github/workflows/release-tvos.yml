@@ -209,9 +209,10 @@ jobs:
     # out at Xcode 26.6). The image default is Xcode 27.1 with the 27.0 tvOS and macOS SDKs, so the first
     # step after checkout selects the one reviewed Xcode 27.2 (27B52) and its 27.2 SDKs or fails.
     runs-on: xcode-27
-    # Cold native SDK, simulator and four device-app builds took 168 to 203 minutes on Beta 15 and
-    # 0.5.7. A new engine revision starts with no engine cache, and a re-run keeps this limit.
-    timeout-minutes: 300
+    # A cold build took 218 minutes for 0.5.8 Beta 3. The app sources have grown by a third since and
+    # a new tag starts with no engine cache, so the same steps need close to 300 minutes. A re-run
+    # keeps this limit. 360 minutes is the longest a hosted job may run.
+    timeout-minutes: 360
     env:
       # Non-dispatch events have no dispatch inputs. The dispatch input is kept for compatibility with the
       # release tooling; an explicit false is rejected before anything is fetched or built.
@@ -1195,9 +1196,9 @@ jobs:
       # A device Release product cannot be installed into CoreSimulator. Build the same current
       # source as a Release simulator product and require it to remain alive after first launch.
       - name: Smoke-test tvOS launch in a simulator (fail closed)
-        # AetherEngine adds two Swift packages and its FFmpeg to this cold simulator build; 20 minutes was
-        # spent on package resolution plus compilation before the launch could run.
-        timeout-minutes: 40
+        # This cold simulator build compiles the whole app before the launch can run. It took 32 minutes
+        # for 0.5.8 Beta 3 and grows with the app sources.
+        timeout-minutes: 75
         env:
           # The exact tvOS SDK the toolchain step verified; the simulator runtime must equal it.
           TVOS_SDK: ${{ steps.toolchain.outputs.tvos_sdk }}
@@ -1310,7 +1311,8 @@ jobs:
           xcrun simctl boot "$SIM_UDID"
           xcrun simctl bootstatus "$SIM_UDID" -b > "$SMOKE_TMP/bootstatus.log" 2>&1 &
           BOOTSTATUS_PID=$!
-          for _ in $(seq 1 60); do
+          # Boot, install and launch took up to 105 seconds together for 0.5.8 Beta 3.
+          for _ in $(seq 1 150); do
             if ! jobs -pr | grep -qx "$BOOTSTATUS_PID"; then break; fi
             sleep 2
           done
@@ -1318,7 +1320,7 @@ jobs:
             kill "$BOOTSTATUS_PID" >/dev/null 2>&1 || true
             wait "$BOOTSTATUS_PID" >/dev/null 2>&1 || true
             cat "$SMOKE_TMP/bootstatus.log"
-            echo "::error::tvOS simulator did not finish booting within 120 seconds"
+            echo "::error::tvOS simulator did not finish booting within 300 seconds"
             exit 1
           fi
           if ! wait "$BOOTSTATUS_PID"; then
@@ -1969,6 +1971,7 @@ jobs:
     if: >-
       always() && !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.prerelease_id &&
       github.ref != 'refs/tags/v0.5.8-beta.4' && inputs.release_tag != 'v0.5.8-beta.4' &&
+      github.ref != 'refs/tags/v0.5.8-beta.5' && inputs.release_tag != 'v0.5.8-beta.5' &&
       github.ref != 'refs/tags/v0.5.6-beta.13' && inputs.release_tag != 'v0.5.6-beta.13' &&
       !startsWith(github.ref, 'refs/tags/v0.5.6-beta.13-candidate.') &&
       !startsWith(inputs.release_tag, 'v0.5.6-beta.13-candidate.') &&

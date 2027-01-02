@@ -36,6 +36,11 @@ import SwiftUI
         (entries[tab]?.stack?.depth ?? 0) > 0
     }
 
+    /// A delayed visibility repair belongs only to the selected, still-mounted root.
+    func canRestoreMenu(_ stack: any TVTabStack, tab: Int) -> Bool {
+        entries[tab]?.stack === stack && stack.depth == 0 && stack.isFrontmost
+    }
+
     /// A nil action leaves the native Menu behaviour intact at Home. Re-read depth on every
     /// press, including repeated presses between SwiftUI updates. Never pop a replaced stack.
     func exitAction(tab: Int, available: @autoclosure @escaping () -> Bool,
@@ -131,6 +136,7 @@ extension UINavigationController: TVTabStack {
 struct TVTabStackAnchor: UIViewControllerRepresentable {
     let tab: Int
     @Environment(\.tvTabNavigation) private var navigation
+    @Environment(\.tvShellCovered) private var covered
 
     func makeUIViewController(context: Context) -> Observer {
         let observer = Observer()
@@ -141,12 +147,15 @@ struct TVTabStackAnchor: UIViewControllerRepresentable {
 
     func updateUIViewController(_ observer: Observer, context: Context) {
         observer.owner = navigation
+        observer.covered = covered
     }
 
     final class Observer: UIViewController {
         weak var owner: TVTabNavigation?
         var tabTag = 0
-        private var wasPushed = false
+        var covered = false
+        private var returning = false
+        private var repair: Task<Void, Never>?
 
         override func loadView() {
             view = UIView()
@@ -162,14 +171,30 @@ struct TVTabStackAnchor: UIViewControllerRepresentable {
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             record(appearing: true)
-            if wasPushed, let stack = navigationController, stack.isFrontmost, stack.depth == 0 {
-                wasPushed = false
-                TabBarHealer.heal("tab-root-return")
+            guard returning, let stack = navigationController else { return }
+            returning = false
+            // The pop can finish before UIKit commits the final tab-bar layout. Recheck
+            // after the transition, without changing selection or moving poster focus.
+            repair?.cancel()
+            repair = Task { @MainActor [weak self, weak stack] in
+                for pass in 0...1 {
+                    if pass == 0 { await Task.yield() }
+                    else { do { try await Task.sleep(for: .milliseconds(400)) } catch { return } }
+                    guard !Task.isCancelled, let self, let stack else { return }
+                    guard !self.covered, self.navigationController === stack,
+                          self.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
+                          self.owner?.canRestoreMenu(stack, tab: self.tabTag) == true,
+                          let tabs = stack.tabBarController else { continue }
+                    TabBarHealer.restoreRoot(tabs, settled: pass == 1)
+                }
             }
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
+            repair?.cancel()
+            repair = nil
+            returning = true
             record(appearing: false)
         }
 
@@ -188,7 +213,6 @@ struct TVTabStackAnchor: UIViewControllerRepresentable {
                     guard self != nil, stack.viewIfLoaded?.window != nil else { return }
                     owner.attach(stack, tab: tabTag)
                 } else {
-                    if stack.depth > 0 { self?.wasPushed = true }
                     owner.refresh(stack, tab: tabTag)
                 }
             }

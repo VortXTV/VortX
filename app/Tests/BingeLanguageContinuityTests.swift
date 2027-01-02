@@ -14,6 +14,12 @@ import Foundation
         precondition(!P.inventoryLacksDesired(["fre", "und"], desired: "en"))
         precondition(!P.inventoryLacksDesired([], desired: "en"))
         precondition(!P.inventoryLacksDesired([""], desired: "en"))
+        let knownRelease = SeriesSourceSticky.Snapshot(seriesKey: "series", profile: "p",
+            addon: "add", bingeGroup: "release", audioLanguage: nil, resolution: 1080, installation: "install")
+        precondition(knownRelease.matchesRelease(installation: "install", group: "release"))
+        precondition(!knownRelease.matchesRelease(installation: "other", group: "release"))
+        precondition(!knownRelease.matchesRelease(installation: "install", group: nil))
+        precondition(!knownRelease.matchesRelease(installation: "install", group: "different"))
         precondition(P.maximumRejectedSources == 3)
         precondition(P.shouldRetry(newlyRejected: true, rejectedCount: 1))
         precondition(P.shouldRetry(newlyRejected: true, rejectedCount: 2))
@@ -23,6 +29,22 @@ import Foundation
         // Production first-frame gate: a frame can beat the asynchronous audio topology by 9 ms.
         // Empty discovery may never publish progress/watch, and an actual untagged row is different.
         var inventory = BingeAudioInventoryAdmission<String>()
+        precondition(inventory.evaluate(owner: "mix", languages: [], desired: "en", now: 0) == .waiting)
+        precondition(!inventory.mixWaitElapsed(owner: "mix", now: 2.9))
+        precondition(inventory.mixWaitElapsed(owner: "mix", now: 3))
+        precondition(inventory.evaluate(owner: "mix", languages: ["en", "eng"], desired: "en", now: 3,
+            requireKnownMatch: true, selectingMix: true) == .waiting)
+        precondition(inventory.requestSelection(owner: "mix", id: 2))
+        precondition(inventory.mixWaitElapsed(owner: "mix", now: 3.01))
+        precondition(!inventory.mixWaitElapsed(owner: "replacement", now: 3.01))
+        var stalled = inventory
+        precondition(stalled.evaluate(owner: "mix", languages: ["en", "eng"], desired: "en", now: 6,
+            requireKnownMatch: true, selectingMix: true) == .unavailable)
+        precondition(inventory.evaluate(owner: "mix", languages: ["en", "eng"], desired: "en", now: 3.1,
+            requireKnownMatch: true, selectedLanguage: "eng") == .accepted)
+        precondition(inventory.evaluate(owner: "replacement", languages: [], desired: "en", now: 9) == .waiting)
+        precondition(!inventory.mixWaitElapsed(owner: "replacement", now: 9.1))
+
         precondition(inventory.evaluate(owner: "E27-old", languages: [], desired: "en", now: 100) == .waiting)
         precondition(!inventory.permitsCommit(owner: "E27-old"))
         precondition(inventory.evaluate(owner: "E27-old", languages: ["fre", "jpn"], desired: "en", now: 100.009) == .mismatch)
@@ -49,6 +71,61 @@ import Foundation
             precondition(inventory.permitsCommit(owner: parked + "-good") && !inventory.permitsCommit(owner: parked))
         }
         precondition(inventory.evaluate(owner: "untagged", languages: [""], desired: "en", now: 102) == .accepted)
+        precondition(inventory.evaluate(owner: "unlabelled", languages: ["und"], desired: "en", now: 103, requireKnownMatch: true) == .waiting)
+        precondition(!inventory.permitsCommit(owner: "unlabelled"))
+        precondition(inventory.evaluate(owner: "unlabelled", languages: ["eng"], desired: "en", now: 104,
+                                        requireKnownMatch: true, selectedLanguage: "eng") == .accepted)
+        // An exact successor from the viewer's release doesn't have to prove a missing
+        // language twice. It still needs a real audio track under the current load.
+        for desired in ["en", "und"] {
+            for tag in ["", "unknown", "und", "mul", "zxx"] {
+                let id = "installed-\(desired)-\(tag)"
+                precondition(inventory.evaluate(owner: id, languages: [], desired: desired, now: 1,
+                    requireKnownMatch: true, verifiedMember: true) == .waiting)
+                precondition(!inventory.permitsCommit(owner: id))
+                precondition(inventory.evaluate(owner: id, languages: [tag], desired: desired, now: 1.01,
+                    requireKnownMatch: true, selectedLanguage: tag, verifiedMember: true) == .accepted)
+                precondition(inventory.permitsCommit(owner: id))
+            }
+        }
+        precondition(inventory.evaluate(owner: "unknown-to-known", languages: ["eng", "fre"], desired: "und",
+            now: 3, requireKnownMatch: true, selectedLanguage: "fre", verifiedMember: true) == .accepted)
+        precondition(inventory.evaluate(owner: "mixed", languages: ["jpn", "und"], desired: "en",
+            now: 3, requireKnownMatch: true, selectedLanguage: "und", verifiedMember: true) == .accepted)
+        precondition(inventory.evaluate(owner: "stay-specific", languages: ["eng", "und"], desired: "en",
+            now: 3, requireKnownMatch: true, selectedLanguage: "und", verifiedMember: true) == .waiting)
+        precondition(inventory.evaluate(owner: "stay-specific", languages: ["eng", "und"], desired: "en",
+            now: 3.1, requireKnownMatch: true, selectedLanguage: "eng", verifiedMember: true) == .accepted)
+        precondition(inventory.evaluate(owner: "no-sound", languages: [], desired: "und", now: 3,
+            requireKnownMatch: true, verifiedMember: true) == .waiting)
+        precondition(inventory.evaluate(owner: "no-sound", languages: [], desired: "und", now: 6.1,
+            requireKnownMatch: true, verifiedMember: true) == .unavailable)
+        precondition(inventory.evaluate(owner: "other", languages: ["fre"], desired: "en", now: 4,
+            requireKnownMatch: true, selectedLanguage: "fre", verifiedMember: true) == .mismatch)
+        precondition(inventory.evaluate(owner: "unknown-unrelated", languages: ["und"], desired: "und", now: 3,
+            requireKnownMatch: true, selectedLanguage: "und") == .waiting)
+        precondition(!inventory.permitsCommit(owner: "stay-specific"))
+        // A valid track list is not confirmation of the playing track. A delayed/no-op
+        // engine switch must never admit the wrong dub or dispatch the same request twice.
+        precondition(inventory.evaluate(owner: "dual", languages: ["spa", "eng"], desired: "en", now: 104,
+                                        requireKnownMatch: true, selectedLanguage: "spa") == .waiting)
+        precondition(!inventory.permitsCommit(owner: "dual"))
+        precondition(inventory.requestSelection(owner: "dual", id: 7))
+        precondition(!inventory.requestSelection(owner: "dual", id: 7))
+        precondition(inventory.evaluate(owner: "dual", languages: ["spa", "eng"], desired: "en", now: 104.1,
+                                        requireKnownMatch: true, selectedLanguage: "eng") == .accepted)
+        precondition(inventory.permitsCommit(owner: "dual"))
+        precondition(inventory.evaluate(owner: "no-op", languages: ["spa", "eng"], desired: "en", now: 104,
+                                        requireKnownMatch: true, selectedLanguage: "spa") == .waiting)
+        precondition(!inventory.requestSelection(owner: "dual", id: 7))
+        precondition(inventory.requestSelection(owner: "no-op", id: 7))
+        precondition(inventory.evaluate(owner: "no-op", languages: ["spa", "eng"], desired: "en", now: 107,
+                                        requireKnownMatch: true, selectedLanguage: "spa") == .unavailable)
+        precondition(!inventory.permitsCommit(owner: "no-op"))
+        precondition(inventory.evaluate(owner: "wrong", languages: ["fra"], desired: "en", now: 105, requireKnownMatch: true) == .mismatch)
+        precondition(inventory.evaluate(owner: "missing", languages: ["fra", "und"], desired: "en", now: 106, requireKnownMatch: true) == .waiting)
+        precondition(inventory.evaluate(owner: "missing", languages: ["und"], desired: "en", now: 109, requireKnownMatch: true) == .unavailable)
+        precondition(!inventory.permitsCommit(owner: "missing"))
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 103) == .waiting)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 105.999) == .waiting)
         precondition(inventory.evaluate(owner: "no-inventory", languages: [], desired: "en", now: 106) == .unavailable)
@@ -244,6 +321,19 @@ import Foundation
             && SeriesSourceSticky.currentSnapshot(for: freshSeries).resolution == 1080,
             "with no watched floor yet, an automatic new anchor of unknown size takes its label")
         // Same add-on, another release: an automatic fallback inside the watched add-on is a new anchor too.
+        let cropSeries = "fixture-crop-series"
+        SeriesSourceSticky.record(seriesKey: cropSeries, addon: "X", bingeGroup: "RX", resolution: 2160)
+        func acceptCrop(_ height: Int, manual: Bool) {
+            _ = SeriesSourceSticky.recordWatchedClass(seriesKey: cropSeries, watchedClass: .instant,
+                explicit: manual, decodedResolution: 2160, labelResolution: 2160,
+                addon: "X", bingeGroup: "RX", installation: "token", displayedHeight: height)
+        }
+        acceptCrop(1744, manual: true)
+        acceptCrop(1740, manual: false)
+        precondition(SeriesSourceSticky.currentSnapshot(for: cropSeries).displayedHeight == 1744)
+        acceptCrop(1740, manual: true)
+        precondition(SeriesSourceSticky.currentSnapshot(for: cropSeries).displayedHeight == 1740)
+
         let releaseSeries = "fixture-release-anchor-series"
         SeriesSourceSticky.record(seriesKey: releaseSeries, addon: "X", bingeGroup: "RX", resolution: 1080)
         precondition(SeriesSourceSticky.recordWatchedClass(seriesKey: releaseSeries, watchedClass: .instant,
@@ -350,6 +440,12 @@ import Foundation
             let admission = source.components(separatedBy: "private func admitIncomingEpisodeAudio").last!
                 .components(separatedBy: "private func").first!
             precondition(admission.contains("guard !pending.terminal else { return false }"))
+            precondition(admission.contains("let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current,") &&
+                         admission.contains("episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle,") &&
+                         admission.contains("heard: copyLanguage) else {") &&
+                         admission.contains("verifiedMember:") &&
+                         !source.contains("currentPickWasExplicit || incomingEpisodeChoice?.audioLanguage == nil"),
+                         "only the loaded episode can confirm audio, even when the previous file had no language")
             precondition(admission.contains("coordinator.player?.invalidateLoadToken()"),
                          "rejected file's queued frames must not terminate or commit its replacement")
             precondition(source.contains("rememberSeriesAudio(track.lang, explicit: true)"))
@@ -371,6 +467,12 @@ import Foundation
                          "an owned late track receipt must re-enter the held first frame")
             precondition(admission.contains("pendingAdvance?.loadToken == loadToken else { return }"),
                          "inventory timeout must not act on a replacement episode")
+            precondition(source.contains("sameRelease: choice.matchesRelease(installation: mountedInstallation,") &&
+                         !source.contains("sameRelease: pendingAdvance?.loadToken"),
+                         "the same verified crop applies before commit and after an in-place reload")
+            precondition(source.contains("mount.identity.matches(episode: episodeSwitchGeneration, source: sourceSwitchGeneration,") &&
+                         !source.contains("mount.load == coordinator.player?.activeLoadToken"),
+                         "a renewed source belongs to its exact episode and source across decoder retries")
             precondition(!source.contains("if explicit { incomingEpisodeChoice = nil }"))
             precondition(!source.contains("rememberSeriesAudio(selectedSubtitle"))
             precondition(source.contains("rememberWatchedSourceClass(seriesKey: key)\n        refreshTracks()"),
@@ -381,8 +483,8 @@ import Foundation
                          && watched.contains("debridResolved: curDebridRef != nil")
                          && watched.contains("servedByTorrentEngine: currentTorrentHash != nil")
                          && watched.contains("explicit: currentPickWasExplicit,")
-                         && watched.contains("decodedResolution: decoded")
-                         && watched.contains("labelResolution: label"),
+                         && watched.contains("decodedResolution: capped(decoded)")
+                         && watched.contains("labelResolution: capped(label)"),
                          "the class comes from the rendered file, and only the viewer's own pick may record P2P over instant")
         }
         precondition(player.contains("initialSourceAddon"))
@@ -393,7 +495,10 @@ import Foundation
         precondition(tv.contains("let wantedAddon = choice?.addon"))
         let detailTV = try String(contentsOfFile: "app/SourcesTV/DetailView.swift", encoding: .utf8)
         precondition(!detailTV.contains("SeriesSourceSticky.record("))
-        precondition(detailTV.components(separatedBy: "sourceAddon: sourceOrigin?.addon").count >= 3)
+        precondition(detailTV.components(separatedBy: "sourceAddon: launchOrigin?.addon").count >= 5
+                     && detailTV.components(separatedBy: "sourceInstallation: launchOrigin.flatMap").count >= 5
+                     && detailTV.contains("launchOrigin = admittedSourceOrigin(for: stream, clicked: sourceOrigin)"),
+                     "Save the verified provider on automatic, selected, resolved and renewed launches")
         let rootTV = try String(contentsOfFile: "app/SourcesTV/RootTabView.swift", encoding: .utf8)
         precondition(rootTV.contains("initialSourceAddon: req.sourceAddon"))
         print("PASS actual/delayed/empty audio inventory, bounded retry, manual-source admission, profiles, migration, delayed resolver/audio-change admission, exact-episode restart, player wiring")

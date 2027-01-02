@@ -1883,6 +1883,82 @@ check(TopShelfSnapshot.maxContextScalars == 80 && TopShelfSnapshot.maxSummarySca
         && TopShelfSnapshot.maxGenreScalars == 80 && TopShelfSnapshot.maxLabelScalars == 60,
       "the string bounds are 80 scalars for a context label, 400 for a summary, 80 for a genre and 60 for a section title")
 
+section("only the matching private, complete and current spotlight movie can play")
+
+do {
+    typealias Preview = TopShelfSnapshot.Preview
+    let container = try disposableDirectory("preview")
+    let manager = FileManager.default
+    defer { try? manager.removeItem(at: container) }
+    let directory = Preview.directory(in: container)
+    let wide = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    try manager.createDirectory(at: wide, withIntermediateDirectories: true)
+    let branded = wide.appendingPathComponent("logo.jpg")
+    try jpegBytes.write(to: branded)
+    let now = Date(timeIntervalSince1970: 10_000)
+    let receipt = Preview(generation: UUID(), bytes: 64, expires: 10_060)
+    let movie = TopShelfSnapshot.Item(id: "tt1234567", type: "movie", title: "Movie", poster: nil, progress: 0.4,
+                                      wide: branded.absoluteString).replacingPreview(receipt)
+    let series = TopShelfSnapshot.Item(id: movie.id, type: "series", title: "Series", poster: nil, progress: 0,
+                                       wide: branded.absoluteString).replacingPreview(receipt)
+    func playable(_ item: TopShelfSnapshot.Item, group: TopShelfSnapshot.AppGroupSource = .canonical,
+                  at instant: Date = now) -> URL? {
+        TopShelfSnapshot.previewVideoURL(for: item, group: group, inContainer: container, now: instant)
+    }
+    let file = receipt.file(for: movie, in: container)
+    check(playable(movie) == nil && file.pathExtension == "mp4", "an absent receipt file never starts playback")
+    let fixture = Data(repeating: 0x78, count: receipt.bytes)
+    try fixture.write(to: file)
+    check(playable(movie) == file && playable(movie, group: .dedicated) == file,
+          "both private group types may render the app's completed file")
+    check(playable(movie, group: .signer) == nil && playable(movie, group: .none) == nil,
+          "even a well-formed shared-signer snapshot cannot supply a video")
+    check(playable(series) == nil && playable(movie.replacingWide(nil)) == nil,
+          "a receipt cannot cross title types or play without artwork")
+    check(playable(movie, at: now.addingTimeInterval(60)) == nil &&
+          playable(movie, at: now.addingTimeInterval(-Double(Preview.lifetime))) == nil,
+          "expired and implausibly long-lived receipts are ignored")
+    check(movie.replacingSummary(nil).replacingGenre(nil).replacingContext(nil).replacingPoster(nil)
+        .replacingProgress(0.8).preview == receipt && movie.compacted(titleScalars: 3).preview == nil,
+          "ordinary row changes keep a receipt but the compact fallback does not")
+    let both = TopShelfSnapshot.Content(items: [movie], recommended: [series], layout: .spotlight, labels: nil)
+    check(TopShelfSnapshot.writeResult(both, inContainer: container) == .written, "a mixed carousel is written")
+    let read = TopShelfSnapshot.readResult(inContainer: container)
+    check(read.items == [movie] && read.recommended == [series], "optional receipts survive a real publication")
+    let data = try Data(contentsOf: TopShelfSnapshot.snapshotFileURL(inContainer: container))
+    check(!String(decoding: data, as: UTF8.self).contains("top-shelf-previews"), "no preview path enters JSON")
+    let padding = String(repeating: "s", count: TopShelfSnapshot.maxSnapshotBytes - data.count + 40)
+    let oversize = TopShelfSnapshot.Content(items: [movie.replacingSummary(padding)], recommended: [series],
+                                           layout: .spotlight, labels: nil)
+    let fitted = TopShelfSnapshot.writeOutcome(oversize, inContainer: container)
+    check(fitted.content?.items.first?.preview == nil && fitted.content?.items.first?.summary == padding &&
+          fitted.content?.recommended == [series.replacingPreview(nil)], "overflow drops clips before summaries or titles")
+    var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(movie)) as! [String: Any]
+    for injected in ["https://example.invalid/preview.mp4", "file:///private/preview.mp4"] {
+        object["preview"] = injected
+        let decoded = try JSONDecoder().decode(TopShelfSnapshot.Item.self, from: JSONSerialization.data(withJSONObject: object))
+        check(decoded == movie.replacingPreview(nil), "an injected address costs only the preview")
+    }
+    try Data(fixture.dropLast()).write(to: file)
+    check(playable(movie) == nil, "a truncated or replaced file stays on the still image")
+    try fixture.write(to: file)
+    let alternate = container.appendingPathComponent("other.mp4")
+    try manager.linkItem(at: file, to: alternate)
+    check(playable(movie) == nil, "a hard-linked preview is refused")
+    try manager.removeItem(at: file)
+    try manager.createSymbolicLink(at: file, withDestinationURL: alternate)
+    check(playable(movie) == nil, "a linked preview is refused")
+    try manager.removeItem(at: file)
+    try manager.moveItem(at: alternate, to: file)
+    let moved = container.appendingPathComponent("outside", isDirectory: true)
+    try manager.moveItem(at: directory, to: moved)
+    try manager.createSymbolicLink(at: directory, withDestinationURL: moved)
+    check(playable(movie) == nil && onDisk(branded), "a linked folder is refused without removing the logo")
+} catch {
+    check(false, "preview fixture failed: \(error)")
+}
+
 section("a wide image is committed by renaming its temporary file, and only inside the managed folder")
 
 do {
@@ -2255,6 +2331,43 @@ do {
           "clearing removes such a link and never the folder behind it")
 } catch {
     check(false, "disposable wide prune fixture failed: \(error)")
+}
+
+section("moving the wide folder into another container")
+
+do {
+    let shared = try disposableDirectory("wide-move-shared")
+    let own = try disposableDirectory("wide-move-own")
+    defer { for directory in [shared, own] { try? FileManager.default.removeItem(at: directory) } }
+    func fill(_ container: URL, _ names: [String]) throws -> [URL] {
+        let folder = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return try names.map { name in
+            let file = folder.appendingPathComponent(name, isDirectory: false)
+            try jpegBytes.write(to: file)
+            return file
+        }
+    }
+    func names(_ container: URL) -> [String] {
+        let folder = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
+        return ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted()
+    }
+    let files = try fill(shared, ["a.jpg", "b.jpg", "c.part"])
+    let old = try fill(own, ["old.jpg"])
+    check(TopShelfSnapshot.moveWideArtwork(keeping: [files[0], files[1]], from: shared, to: own)
+            && names(own) == ["a.jpg", "b.jpg"] && !onDisk(files[0].deletingLastPathComponent()) && !onDisk(old[0]),
+          "only the named files arrive, what was there before is gone and the source folder is gone")
+    check(!TopShelfSnapshot.moveWideArtwork(keeping: [], from: shared, to: own) && names(own).isEmpty,
+          "with no source folder nothing arrives, and the destination is still emptied")
+
+    let stuck = try fill(shared, ["a.jpg"])
+    let parent = TopShelfSnapshot.storageDirectoryURL(inContainer: own)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: parent.path)
+    check(!TopShelfSnapshot.moveWideArtwork(keeping: Set(stuck), from: shared, to: own) && !onDisk(stuck[0]) && names(own).isEmpty,
+          "a move the system refuses deletes the files instead of leaving them where others can read them")
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+} catch {
+    check(false, "disposable wide move fixture failed: \(error)")
 }
 
 section("a publication that runs no pass prunes to the wide files it names")

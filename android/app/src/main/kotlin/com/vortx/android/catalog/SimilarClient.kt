@@ -3,6 +3,16 @@ package com.vortx.android.catalog
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import org.json.JSONObject
+import kotlin.math.roundToInt
+
+/** TMDB uses zero votes as an unrated sentinel. The shared ratings plate uses percentages. */
+internal fun JSONObject.tmdbRecommendationPercent(): Int? {
+    val votes = (opt("vote_count") as? Number)?.toDouble() ?: return null
+    if (votes <= 0 || votes % 1 != 0.0) return null
+    val score = (opt("vote_average") as? Number)?.toDouble() ?: return null
+    if (score <= 0 || score > 10 || !score.isFinite()) return null
+    return (score * 10).roundToInt()
+}
 
 /** Do not discard an explicit provider veto or coerce an unrelated result into the requested type. */
 internal fun JSONObject.permitsRecommendation(type: MediaType): Boolean {
@@ -33,7 +43,13 @@ object SimilarClient {
     /// poster or title dropped, capped at [MAX_SIMILAR]. Ids are `tmdb:<n>` so the caller resolves them to a
     /// `tt` id before opening (exactly as the Person filmography tiles do), which gives the pushed detail its
     /// hero, ratings, and sources.
-    suspend fun similar(imdbId: String, type: MediaType): List<MetaItem> {
+    suspend fun similar(imdbId: String, type: MediaType): List<MetaItem> = similar(imdbId, type, null)
+
+    internal suspend fun similar(
+        imdbId: String,
+        type: MediaType,
+        onTmdbScore: ((String, Int) -> Unit)?,
+    ): List<MetaItem> {
         if (!imdbId.startsWith("tt")) return emptyList()
         val media = if (type == MediaType.SERIES) "tv" else "movie"
         val found = CatalogTmdbEdge.getJson("/find/$imdbId?external_source=imdb_id") ?: return emptyList()
@@ -56,6 +72,7 @@ object SimilarClient {
             val posterPath = entry.optStringOrNull("poster_path") ?: continue
             val cid = "tmdb:$tid"
             if (!seen.add(cid)) continue
+            if (onTmdbScore != null) entry.tmdbRecommendationPercent()?.let { onTmdbScore(cid, it) }
             val date = entry.optStringOrNull("release_date") ?: entry.optStringOrNull("first_air_date") ?: ""
             ranked += Ranked(
                 item = MetaItem(

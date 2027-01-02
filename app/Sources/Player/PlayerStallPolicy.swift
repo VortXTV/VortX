@@ -19,15 +19,15 @@ enum PlayerMidPlaybackStallPolicy {
         isLive: Bool,
         duration: Double,
         buffering _: Bool,
-        deferredResumeInFlight: Bool = false
+        deferredResumeInFlight: Bool = false,
+        isTrailer: Bool = false
     ) -> Bool {
         hasStartedPlaying
             && !deferredResumeInFlight
             && !isPaused
             && !loadFailed
             && !isLive
-            && duration.isFinite
-            && duration > 0
+            && (isTrailer || (duration.isFinite && duration > 0))
     }
 
     static func recoveryTickThreshold(buffering: Bool) -> Int {
@@ -132,6 +132,57 @@ struct PlayerRepeatedBufferingWindow<Owner: Equatable> {
     }
 }
 
+/// Observed at AVPlayer's wait edge, evaluated by the existing six-second screen watchdog.
+/// A loaded range can support an immediate play at the same rate. A published HLS range
+/// alone cannot. It can prove that replacing the consumer would preserve the playhead.
+struct AVPlayerBufferedWait {
+    enum Action: String { case none, observe, resume, requestReplacement }
+
+    private(set) var timer = AVPlayerMidPlaybackRecoveryPolicy.HardStallTimer()
+    private var baseline = 0.0
+    private var attempted: (generation: UInt64, position: Double, uptime: TimeInterval)?
+
+    mutating func begin(generation: UInt64, position: Double, now: TimeInterval) {
+        guard position.isFinite, position >= 0, now.isFinite else { end(); return }
+        if timer.generation != generation || abs(position - baseline) >= 0.1 {
+            end()
+            baseline = position
+        }
+        _ = timer.elapsed(generation: generation, hardStallObserved: true, now: now)
+    }
+
+    // A pause, seek or transport flip ends the observation, never the anti-thrash budget.
+    mutating func end() { timer.reset() }
+
+    mutating func poll(generation: UInt64, position: Double, now: TimeInterval, rate: Double,
+                       loadedAhead: Double, bufferEmpty: Bool, healthyWindow: ClosedRange<Double>?,
+                       finalized: Bool = false) -> Action {
+        guard timer.generation == generation, let started = timer.sinceUptime,
+              position.isFinite, position >= 0, abs(position - baseline) < 0.1,
+              rate.isFinite, rate > 0, now.isFinite, now >= started, now - started <= 24 else {
+            end()
+            return .none
+        }
+        let elapsed = now - started
+        guard elapsed >= PlayerMidPlaybackStallPolicy.pollIntervalSeconds else { return .none }
+        let prior = attempted?.generation == generation ? attempted : nil
+        let mayResume = prior.map { now - $0.uptime >= 60 && abs(position - $0.position) >= 6 } ?? true
+        if mayResume, !bufferEmpty, loadedAhead.isFinite, loadedAhead >= max(3, 3 * rate) {
+            attempted = (generation, position, now)
+            return .resume
+        }
+        let minimumWait = finalized ? AVPlayerMidPlaybackRecoveryPolicy.finalizedStallSeconds
+            : AVPlayerMidPlaybackRecoveryPolicy.consumerWedgeRecoverySeconds
+        guard elapsed >= minimumWait,
+              prior.map({ now - $0.uptime >= PlayerMidPlaybackStallPolicy.pollIntervalSeconds }) ?? true,
+              let healthyWindow, healthyWindow.lowerBound.isFinite, healthyWindow.upperBound.isFinite,
+              healthyWindow.contains(position),
+              PlayerMidPlaybackStallPolicy.prefersBufferedReloadBeforeRetirement(
+                  bufferedAheadSeconds: healthyWindow.upperBound - position) else { return .observe }
+        return .requestReplacement
+    }
+}
+
 /// The engine-side admission contract for a post-first-frame AVPlayer replacement.  A replacement is much
 /// more invasive than a seek nudge: it tears down AVFoundation's item-local decoder, media selections and
 /// display route.  It is therefore available only for a proven surface freeze on a healthy *local* HLS mount
@@ -179,6 +230,7 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
         let surfaceStallElapsedSeconds: TimeInterval
         let publishedAheadSeconds: Double
         let terminalProof: TerminalProof
+        let finalizedWindowContainsPosition: Bool
 
         init(
             generation: UInt64,
@@ -192,7 +244,8 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
             surfaceStalled: Bool,
             surfaceStallElapsedSeconds: TimeInterval,
             publishedAheadSeconds: Double,
-            terminalProof: TerminalProof
+            terminalProof: TerminalProof,
+            finalizedWindowContainsPosition: Bool = false
         ) {
             self.generation = generation
             self.ownershipMatches = ownershipMatches
@@ -206,6 +259,7 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
             self.surfaceStallElapsedSeconds = surfaceStallElapsedSeconds
             self.publishedAheadSeconds = publishedAheadSeconds
             self.terminalProof = terminalProof
+            self.finalizedWindowContainsPosition = finalizedWindowContainsPosition
         }
     }
 
@@ -300,6 +354,7 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
     /// admitted. The same threshold deliberately applies to an already-rich published window: a byte-budget
     /// parked producer need not manufacture a new segment merely to prove that the current mount is useful.
     static let consumerWedgeRecoverySeconds: TimeInterval = 12
+    static let finalizedStallSeconds: TimeInterval = 8
 
     /// After this much uninterrupted frozen-surface evidence with no producer/input/playlist activity, keeping
     /// the item is no longer an ordinary rebuffer decision. The caller maps this terminal proof to its existing
@@ -315,6 +370,19 @@ enum AVPlayerMidPlaybackRecoveryPolicy {
         // so a background end/failure cannot turn a deliberate pause into a replacement or autoplay.
         guard evidence.ownershipMatches else { return .retain(.staleOwnership) }
         guard evidence.playbackRequested else { return .retain(.userPaused) }
+        // The producer can finish while the viewer still has minutes of published video.
+        // Only rescue a proven frozen consumer inside its own healthy, retained playlist.
+        if evidence.terminalProof == .producerEnded, evidence.isLocalRemux,
+           evidence.finalizedWindowContainsPosition, !evidence.inputOpenInFlight,
+           PlayerMidPlaybackStallPolicy.prefersBufferedReloadBeforeRetirement(
+               bufferedAheadSeconds: evidence.publishedAheadSeconds) {
+            guard evidence.surfaceStalled else { return .retain(.noSurfaceStall) }
+            guard !replacementAlreadyUsed else { return .terminal(.producerEnded) }
+            guard evidence.surfaceStallElapsedSeconds.isFinite,
+                  evidence.surfaceStallElapsedSeconds >= finalizedStallSeconds
+            else { return .retain(.missingProgressEvidence) }
+            return .replaceFreshItem
+        }
         guard evidence.terminalProof == .none else { return .terminal(evidence.terminalProof) }
         guard !evidence.inputOpenInFlight else { return .retain(.inputInFlight) }
         guard evidence.surfaceStalled else { return .retain(.noSurfaceStall) }

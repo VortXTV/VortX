@@ -54,7 +54,8 @@ import Foundation
         precondition(prior.folders.isEmpty)
         layout.watching = .init()
         precondition(layout == .init() && layout.persist(in: defaults, key: a, current: { true }))
-        precondition(defaults.data(forKey: a) == nil)
+        precondition(defaults.data(forKey: a).flatMap(HomeCatalogueLayout.read) == layout,
+                     "resetting watch preferences keeps the previous layout’s opt-outs")
     }
 
     static func split() {

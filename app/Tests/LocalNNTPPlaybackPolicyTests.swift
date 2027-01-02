@@ -297,8 +297,9 @@ enum LocalNNTPPlaybackPolicyTests {
               && tvResume.contains("ownerMatches: localNNTPShortResume?.owner == coordinator.player?.activeLoadToken")
               && tvResume.contains("guard r > 5 || shortResumeAdmitted || (isTrailer && midPlayRecovery && r > 0 && r < duration),\n              midPlayRecovery || r < duration - 10 else {"),
               "TV actual maybeResume uses tested short gate and preserves ordinary near-end behavior")
-        check(tvResume.contains("else if shortResumeAdmitted, hasStartedPlaying")
-              && tvResume.contains("coordinator.player?.seekForResume(to: target)"),
+        check(tvResume.contains("else if hasStartedPlaying, let player = coordinator.player, let owner = player.activeLoadToken")
+              && tvResume.contains("player.seekForResume(to: target)")
+              && tvResume.contains("armPostFrameResumeSeekWatchdog(target: target, owner: owner)"),
               "TV late duration issues a warm short seek after first frame instead of stashing forever")
         let tvSeek = section(tv, "private func retireAbandonedResumeForUserSeek()", "private func cancelPendingLibmpvResumeForUserSeek()")
         check(tvSeek.contains("localNNTPShortResume = nil") && tvSeek.contains("suppressedResumeFloor = nil"),

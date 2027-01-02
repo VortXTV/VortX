@@ -12,6 +12,212 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlaybackIntentControllerTest {
+    @Test fun tvModeConfirmationPausesOnceAndRestoresWithoutRewindingTheResumedFile() {
+        val subject = PlaybackIntentController()
+        val decoder = RecordingEngine()
+        decoder.state.value = PlayerState(positionMs = 193_250L, seekLoad = 7)
+        subject.bind(decoder)
+        val switch = TvDisplaySwitch(subject, decoder, displayId = 2, targetModeId = 5)
+        assertFalse(switch.observe(2, 1))
+        assertFalse(switch.observe(3, 5))
+        assertEquals(listOf("play"), decoder.actions)
+        assertTrue(switch.observe(2, 5))
+        assertTrue(switch.observe(2, 5))
+        assertEquals(listOf("play", "pause"), decoder.actions)
+        assertFalse(subject.snapshot().shouldPlay)
+        switch.finish(resume = true)
+        switch.finish(resume = true)
+        assertEquals(listOf("play", "pause", "play"), decoder.actions)
+        assertEquals(null, decoder.requested)
+        assertEquals(193_250L, decoder.state.value.positionMs)
+        assertEquals(0L, subject.snapshot().viewerIntentRevision)
+    }
+
+    @Test fun displayHoldNeverOverridesManualPauseOrIndependentBlockers() {
+        for (reason in listOf("already paused", "toggle", "background", "focus", "terminal", "failed", "cancel")) {
+            val subject = PlaybackIntentController()
+            val decoder = RecordingEngine()
+            subject.bind(decoder)
+            if (reason == "already paused") subject.userPause()
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            switch.observe(2, 5)
+            when (reason) {
+                "toggle" -> {
+                    assertFalse(subject.snapshot().playOnToggle(currentlyPaused = true))
+                    subject.userToggle(currentlyPaused = true)
+                }
+                "background" -> subject.setBlocked(PlaybackBlocker.BACKGROUND, true)
+                "focus" -> subject.setBlocked(PlaybackBlocker.AUDIO_FOCUS, true)
+                "terminal" -> subject.setSourceTerminal(true)
+                "failed" -> decoder.state.value = decoder.state.value.copy(hasError = true)
+            }
+            switch.finish(resume = reason != "cancel")
+            assertEquals(reason, 1, decoder.actions.count { it == "play" })
+            assertFalse(reason, PlaybackBlocker.DISPLAY_CHANGE in subject.snapshot().blockers)
+            if (reason == "toggle") {
+                assertFalse(subject.snapshot().userWantsPlay)
+                assertTrue(subject.snapshot().playOnToggle(currentlyPaused = true))
+            }
+        }
+    }
+
+    @Test fun aCancelledRequestAndAnIndependentlyPausedEngineNeverIssueTransportCommands() {
+        val subject = PlaybackIntentController()
+        val decoder = RecordingEngine()
+        subject.bind(decoder)
+        val cancelled = TvDisplaySwitch(subject, decoder, 2, 5)
+        cancelled.finish(resume = false)
+        assertFalse(cancelled.observe(2, 5))
+        decoder.state.value = decoder.state.value.copy(isPaused = true)
+        val confirmed = TvDisplaySwitch(subject, decoder, 2, 5)
+        confirmed.observe(2, 5)
+        confirmed.finish(resume = true)
+        assertEquals(listOf("play"), decoder.actions)
+    }
+
+    @Test fun subtitleAndConversionRemountsDuringDisplayHoldFollowCurrentViewerIntent() {
+        for (action in listOf("add subtitle", "convert", "convert then recover", "pause", "background")) {
+            val subject = PlaybackIntentController()
+            val file = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any())
+            val decoder = RemountingEngine(file)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            val original = decoder.displayLoad()
+            assertTrue(switch.observe(2, 5))
+            if (action == "pause") subject.userPause()
+            if (action == "background") subject.setBlocked(PlaybackBlocker.BACKGROUND, true)
+            val revised = if (action.startsWith("convert")) file
+                else withAdditionalExternalSubtitle(file, "https://media.example/subtitle.srt")
+            decoder.mount(revised, remount = true)
+            if (action == "convert then recover") decoder.mount(file, remount = true)
+            assertEquals(action, original, decoder.displayLoad())
+            assertTrue(decoder.state.value.isPaused)
+            assertFalse(subject.snapshot().shouldPlay)
+            switch.finish(resume = true)
+            val plays = if (action == "pause" || action == "background") 1 else 2
+            assertEquals(action, plays, decoder.actions.count { it == "play" })
+            assertEquals(null, decoder.requested)
+            assertEquals(13_217L, decoder.state.value.positionMs)
+        }
+    }
+
+    @Test fun preparedOriginRetryReplacesTheSeekReceiptWithoutLosingAnActiveDisplayHold() {
+        for (pause in listOf(false, true)) {
+            val original = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any(),
+                startPositionMs = 43_712L, transportUrl = "https://cdn.example/prepared")
+            val subject = PlaybackIntentController()
+            val decoder = RemountingEngine(original)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            val preparedLoad = decoder.state.value.seekLoad
+            assertTrue(switch.observe(2, 5))
+            if (pause) subject.userPause()
+
+            val armed = com.vortx.android.player.warm.PreparedTransportFallback<Any>()
+            val failed = Any()
+            armed.arm(failed)
+            assertFalse(armed.takeFallback(Any(), hasStartedPlaying = false))
+            assertTrue(armed.takeFallback(failed, hasStartedPlaying = false))
+            decoder.mount(original.copy(transportUrl = null), remount = false, retryOrigin = original)
+            assertFalse(armed.takeFallback(failed, hasStartedPlaying = false))
+            assertTrue(decoder.state.value.seekLoad > preparedLoad)
+            assertEquals(decoder.state.value.seekLoad, decoder.state.value.seekRevision)
+            assertEquals(original.startPositionMs, decoder.state.value.positionMs)
+            assertTrue(decoder.state.value.isPaused)
+            assertFalse(subject.snapshot().shouldPlay)
+            switch.finish(resume = true)
+            assertEquals(if (pause) 1 else 2, decoder.actions.count { it == "play" })
+            assertEquals(null, decoder.requested)
+        }
+    }
+
+    @Test fun onlyTheExactArmedPreparedItemCanKeepItsDisplayGenerationOnRetry() {
+        val original = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any(),
+            transportUrl = "https://cdn.example/prepared")
+        val retry = original.copy(transportUrl = null)
+        for ((origin, next) in listOf(null to retry, original.copy() to retry,
+            original to retry.copy(url = "https://media.example/other"),
+            original to retry.copy(mountIdentity = Any()), original to retry.copy(watchPartyVideoId = "different"))) {
+            val subject = PlaybackIntentController()
+            val decoder = RemountingEngine(original)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            assertTrue(switch.observe(2, 5))
+            decoder.mount(next, remount = false, retryOrigin = origin)
+            switch.finish(resume = true)
+            assertEquals(listOf("play", "pause"), decoder.actions)
+        }
+    }
+
+    @Test fun freshMedia3LoadsDoNotInheritDisplayHoldsEvenWhenTheUrlMatches() {
+        val file = com.vortx.android.model.Playable("https://media.example/video", "Episode", mountIdentity = Any())
+        for ((next, remount) in listOf(file to false, file.copy(mountIdentity = Any()) to true,
+            file.copy(url = "https://media.example/other") to true,
+            file.copy(watchPartyVideoId = "different-episode") to true,
+            file.copy(playbackLease = AutoCloseable { }) to true)) {
+            val subject = PlaybackIntentController()
+            val decoder = RemountingEngine(file)
+            subject.bind(decoder)
+            val switch = TvDisplaySwitch(subject, decoder, 2, 5)
+            val original = decoder.displayLoad()
+            assertTrue(switch.observe(2, 5))
+            decoder.mount(next, remount)
+            assertFalse(original == decoder.displayLoad())
+            switch.finish(resume = true)
+            assertEquals(listOf("play", "pause"), decoder.actions)
+            assertTrue(subject.snapshot().shouldPlay)
+        }
+    }
+
+    private class RemountingEngine(private var file: com.vortx.android.model.Playable) :
+        RecordingEngine(), TvDisplayLoadOwner {
+        private val receipt = PlaybackSeekReceipt()
+        private var generation = receipt.reset()
+        init { state.value = PlayerState(seekLoad = generation, seekRevision = generation, positionMs = 13_217L) }
+        override fun displayMediaGeneration() = generation
+
+        fun mount(
+            next: com.vortx.android.model.Playable,
+            remount: Boolean,
+            retryOrigin: com.vortx.android.model.Playable? = null,
+        ) {
+            val revision = receipt.reset()
+            generation = media3DisplayGeneration(generation, revision, file, next,
+                state.value.positionMs.takeIf { remount }, retryOrigin)
+            file = next
+            val position = if (retryOrigin != null) admittedResumePosition(next.startPositionMs) ?: 0L else state.value.positionMs
+            state.value = freshPlayerStateForLoad().copy(seekLoad = revision, seekRevision = revision,
+                isPaused = true, positionMs = position)
+        }
+    }
+
+    @Test fun retiringAFileCancelsDisplayWorkWithoutTouchingItsSuccessor() {
+        val subject = PlaybackIntentController()
+        val original = RecordingEngine()
+        subject.bind(original)
+        val first = TvDisplaySwitch(subject, original, 2, 5)
+        first.observe(2, 5)
+        subject.unbind(original)
+        assertTrue(subject.snapshot().shouldPlay)
+        assertEquals(listOf("play", "pause"), original.actions)
+        val next = RecordingEngine()
+        subject.bind(next)
+        val second = TvDisplaySwitch(subject, next, 2, 5)
+        second.observe(2, 5)
+        first.finish(resume = true)
+        assertFalse(subject.snapshot().shouldPlay)
+        assertEquals(listOf("play", "pause"), next.actions)
+        next.state.value = next.state.value.copy(seekLoad = 1L)
+        second.finish(resume = true)
+        assertTrue(subject.snapshot().shouldPlay)
+        assertEquals(listOf("play", "pause"), next.actions)
+        val pending = TvDisplaySwitch(subject, next, 2, 5)
+        next.state.value = next.state.value.copy(seekLoad = 2L)
+        pending.observe(2, 5)
+        pending.finish(resume = true)
+        assertEquals(listOf("play", "pause"), next.actions)
+    }
+
     @Test fun externalPauseChangesAfterLocalPlayAndPauseButNotAfterFocusOrLifecycle() {
         val subject = PlaybackIntentController()
         val decoder = RecordingEngine()
@@ -474,7 +680,7 @@ class PlaybackIntentControllerTest {
         assertEquals(0L, engine.requested)
     }
 
-    private class RecordingEngine : PlayerEngine {
+    private open class RecordingEngine : PlayerEngine {
         override val state = MutableStateFlow(PlayerState())
         val actions = mutableListOf<String>()
         override fun load(playable: com.vortx.android.model.Playable) { actions += "load" }

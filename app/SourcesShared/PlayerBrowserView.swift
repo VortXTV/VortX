@@ -16,29 +16,34 @@ struct PlayerBrowserView: View {
     var validMini: () -> Bool = { false }
     @ObservedObject private var catalog = CatalogPreferences.shared
     @ReducedMotion private var reduceMotion
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-    @AppStorage(VisualEffects.glassKey) private var glassChoice = VisualEffects.auto
+    @GlassDeviceTier private var glassTier
     #if !os(tvOS)
     @FocusState private var keyboard: Cell?
     @AccessibilityFocusState private var assistive: Cell?
     #endif
 
     static func transition(reduceMotion: Bool) -> AnyTransition {
-        reduceMotion ? .identity : .offset(y: 44).combined(with: .opacity)
+        guard !reduceMotion else { return .identity }
+        #if os(tvOS)
+        let travel: CGFloat = 104
+        #else
+        let travel: CGFloat = 60
+        #endif
+        return .asymmetric(insertion: .offset(y: travel).combined(with: .opacity),
+                           removal: .offset(y: travel * 0.65).combined(with: .opacity))
     }
 
     static func animation(opening: Bool, reduceMotion: Bool) -> Animation? {
         let motion = PlayerBrowsePolicy.Appearance(reduceMotion: reduceMotion)
         guard !reduceMotion else { return nil }
-        return opening ? .timingCurve(0.22, 0.82, 0.24, 1, duration: motion.enter)
-                       : .easeInOut(duration: motion.exit)
+        // Keep the panel responsive while its lazy rails are mounting. The host still supplies
+        // the same eased slide; a shorter transaction avoids animating every card placeholder.
+        return opening ? .timingCurve(0.18, 0.82, 0.22, 1, duration: min(motion.enter, 0.32))
+                       : .timingCurve(0.4, 0, 0.65, 1, duration: min(motion.exit, 0.20))
     }
 
     private var appearance: PlayerBrowsePolicy.Appearance {
-        .init(reduceMotion: reduceMotion, opaque: VortXPlayerChromePolicy.requiresContrast(
-            reduceTransparency: reduceTransparency, highContrast: contrast == .increased,
-            glassEnabled: VisualEffects.glass(stored: glassChoice, reduced: false)))
+        .init(reduceMotion: reduceMotion, opaque: glassTier == .solid)
     }
 
     private struct ScoreRequest: Equatable {
@@ -67,15 +72,19 @@ struct PlayerBrowserView: View {
                     MiniPlayerControls(snapshot: snapshot, paused: paused, frame: layout.controls,
                                        valid: validMini, activate: activate)
                     drawer(snapshot, width: layout.browser.width)
+                        // The host animates the panel itself. Do not pass that transaction down
+                        // into every lazy card/artwork task during insertion or removal.
+                        .transaction { $0.animation = nil }
                         .frame(width: layout.browser.width, height: layout.browser.height)
-                        .background(PlayerBrowseGlass(appearance: appearance))
+                        .background(PlayerBrowseGlass(appearance: appearance, tier: glassTier, remote: snapshot.remote))
                         .clipped()
                         .position(x: layout.browser.midX, y: layout.browser.midY)
                 } else {
                     drawer(snapshot, width: frame.size.width)
+                        .transaction { $0.animation = nil }
                         .frame(maxWidth: .infinity, maxHeight: min(frame.size.height, max(286, frame.size.height * 0.72)))
                         .background {
-                            PlayerBrowseGlass(appearance: appearance)
+                            PlayerBrowseGlass(appearance: appearance, tier: glassTier, remote: snapshot.remote)
                                 .ignoresSafeArea(edges: [.horizontal, .bottom])
                         }
                 }
@@ -182,7 +191,7 @@ struct PlayerBrowserView: View {
             #endif
             ScrollViewReader { vertical in
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: snapshot.remote ? 28 : 20) {
+                    VStack(alignment: .leading, spacing: snapshot.remote ? 24 : 14) {
                         if !snapshot.policy.episodes.isEmpty {
                             rail(.episodes, "Episodes", snapshot.policy.episodes.count, snapshot, viewport: width)
                         } else if snapshot.policy.navigation.filtered {
@@ -190,17 +199,17 @@ struct PlayerBrowserView: View {
                         }
                         #if os(tvOS)
                         if snapshot.navigatorCount > 0 {
-                            rail(.navigator, String(localized: "Find an episode"), snapshot.navigatorCount, snapshot)
+                            rail(.navigator, String(localized: "Find an episode"), snapshot.navigatorCount, snapshot, viewport: width)
                         }
                         #endif
                         if snapshot.policy.seasons.count > 1 {
-                            rail(.seasons, "Seasons", snapshot.policy.seasons.count, snapshot)
+                            rail(.seasons, "Seasons", snapshot.policy.seasons.count, snapshot, viewport: width)
                         }
                         if !snapshot.home.isEmpty {
-                            rail(.home, String(localized: "From your catalogs"), snapshot.home.count, snapshot)
+                            rail(.home, String(localized: "From your catalogs"), snapshot.home.count, snapshot, viewport: width)
                         }
                         if !snapshot.collection.isEmpty {
-                            rail(.collection, snapshot.collectionTitle, snapshot.collection.count, snapshot)
+                            rail(.collection, snapshot.collectionTitle, snapshot.collection.count, snapshot, viewport: width)
                         }
                         if snapshot.allowsTitles {
                             if snapshot.similar.isEmpty {
@@ -211,7 +220,7 @@ struct PlayerBrowserView: View {
                                 }
                                 .padding(.horizontal, inset(snapshot))
                             } else {
-                                rail(.related, "More like this", snapshot.similar.count, snapshot)
+                                rail(.related, "More like this", snapshot.similar.count, snapshot, viewport: width)
                             }
                         }
                     }
@@ -291,20 +300,23 @@ struct PlayerBrowserView: View {
     }
 
     private var scrollAnimation: Animation? {
-        reduceMotion ? nil : .easeOut(duration: appearance.scroll)
+        reduceMotion ? nil : .timingCurve(0.22, 0.74, 0.24, 1, duration: appearance.scroll)
     }
 
     private func inset(_ snapshot: PlayerBrowseMenu) -> CGFloat { snapshot.remote ? 66 : 18 }
 
     private func rail(_ row: Row, _ heading: String, _ count: Int, _ snapshot: PlayerBrowseMenu,
-                      viewport: CGFloat = 0) -> some View {
+                      viewport: CGFloat) -> some View {
         let active = snapshot.policy.focus.flatMap { $0.row == row ? $0 : nil }
-        let layout = PlayerBrowsePolicy.Layout(row: row, landscapeCards: catalog.landscapeCards,
-                                              remote: snapshot.remote)
+        let width = catalog.posterWidth
+        let layout = PlayerBrowsePolicy.Layout(
+            row: row, landscapeCards: catalog.landscapeCards, remote: snapshot.remote, viewport: viewport,
+            posterWidth: snapshot.remote ? width.tvWidth : (viewport >= 960 ? width.regularWidth : width.compactWidth),
+            customRadius: catalog.posterRadius == .rounded ? nil : catalog.posterRadius.radius)
+        let look = appearance
         let first = row == .episodes ? snapshot.policy.episodeStart : (row == .collection ? snapshot.movieStart : nil)
-        // Allow Next to lead the row even when it's the last episode.
-        let trailing = max(inset(snapshot), viewport - inset(snapshot) - layout.width)
-        return VStack(alignment: .leading, spacing: 8) {
+        let trailing = layout.trailingInset(alignFirst: first != nil)
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(verbatim: heading).font(.headline).vortxGlassInk().accessibilityAddTraits(.isHeader)
                 #if !os(tvOS)
@@ -323,20 +335,24 @@ struct PlayerBrowserView: View {
                 }
                 #endif
             }
-            .padding(.horizontal, inset(snapshot))
+            .padding(.horizontal, layout.leading)
             ScrollViewReader { horizontal in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: snapshot.remote ? 22 : 14) {
+                    LazyHStack(alignment: .top, spacing: 0) {
                         ForEach(0..<count, id: \.self) { index in
                             let cell = Cell(row: row, index: index)
-                            card(cell, snapshot, layout).id(cell)
+                            // Scroll to the full lifted bounds, including the two end cards.
+                            card(cell, snapshot, layout, look)
+                                .padding(.horizontal, layout.gutter)
+                                .id(cell)
                         }
                     }
-                    .padding(.vertical, 5)
+                    .padding(.top, layout.headroom)
+                    .padding(.bottom, 6)
                     .padding(.trailing, trailing)
                 }
                 .clipped()
-                .padding(.leading, inset(snapshot))
+                .padding(.leading, layout.leading - layout.gutter)
                 #if !os(tvOS)
                 .simultaneousGesture(DragGesture(minimumDistance: 14).onChanged { _ in
                     if menu?.policy.clearsPreview(onDragIn: row, focusedInput: keyboardIsActive) == true {
@@ -364,7 +380,8 @@ struct PlayerBrowserView: View {
     }
 
     @ViewBuilder private func card(_ cell: Cell, _ snapshot: PlayerBrowseMenu,
-                                   _ layout: PlayerBrowsePolicy.Layout) -> some View {
+                                   _ layout: PlayerBrowsePolicy.Layout,
+                                   _ appearance: PlayerBrowsePolicy.Appearance) -> some View {
         let tile = PlayerBrowseTile(snapshot: snapshot, cell: cell, layout: layout, appearance: appearance)
         #if os(tvOS)
         if cell.row == .navigator {
@@ -376,7 +393,8 @@ struct PlayerBrowserView: View {
                 .frame(minWidth: 144, maxWidth: 590, minHeight: 66)
                 .background(selected ? Color.white : Color.white.opacity(0.12), in: Capsule())
                 .vortxGlassInk(!selected)
-                .animation(reduceMotion ? nil : .easeOut(duration: appearance.focus), value: selected)
+                .scaleEffect(selected && !reduceMotion ? 1.035 : 1)
+                .animation(appearance.focusAnimation, value: selected)
                 .accessibilityHidden(true)
         } else {
             tile.accessibilityHidden(true) // The player's single remote catcher supplies the accessible buttons.
@@ -576,6 +594,12 @@ private struct PlayerShuffleSheet: View {
     }
 }
 
+private extension PlayerBrowsePolicy.Appearance {
+    var focusAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: focus, dampingFraction: 0.88, blendDuration: 0.12)
+    }
+}
+
 private struct PlayerBrowseTile: View {
     let snapshot: PlayerBrowseMenu
     let cell: PlayerBrowsePolicy.Cell
@@ -599,14 +623,16 @@ private struct PlayerBrowseTile: View {
             id: season != nil ? snapshot.catalogID : title?.id, type: title?.type ?? snapshot.meta.type,
             posters: [season.flatMap { snapshot.posters[$0] } ?? title?.poster,
                       isEpisode || season != nil || active ? snapshot.meta.poster : nil])
-        let shape = RoundedRectangle(cornerRadius: wide ? 12 : 8, style: .continuous)
-        return VStack(alignment: .leading, spacing: wide ? 8 : 5) {
+        let shape = RoundedRectangle(cornerRadius: layout.cornerRadius, style: .continuous)
+        let lifted = selected && !appearance.reduceMotion
+        let badgeInset: CGFloat = wide ? 14 : 9
+        return VStack(alignment: .leading, spacing: wide ? 10 : 6) {
             ZStack {
                 Theme.Palette.surface2
                 // A concealed request contains only the series poster. Never fetch
                 // an unwatched still just to blur it.
                 if !hidden || (!appearance.opaque && snapshot.meta.poster != nil) {
-                    PlayerBrowseArtwork(request: art, snapshot: snapshot, opaque: appearance.opaque,
+                    PlayerBrowseArtwork(request: art, snapshot: snapshot, opaque: appearance.opaque, concealed: hidden,
                                         cachedOnly: cell.row == .collection && snapshot.savedOrderProof != nil,
                                         residentOnly: cell.row == .home)
                         .frame(width: width, height: height).clipped()
@@ -617,32 +643,48 @@ private struct PlayerBrowseTile: View {
                     Image(systemName: "eye.slash").font(.body).vortxGlassInk()
                 }
                 if let score = snapshot.score(cell) {
-                    Label(score, systemImage: "star.fill").font(.caption.bold())
-                        .padding(.horizontal, 7).padding(.vertical, 4)
-                        .background(Color.black.opacity(0.85), in: Capsule())
-                        .padding(7).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    HStack(spacing: wide ? 6 : 4) {
+                        Image(systemName: "star.fill").imageScale(.small)
+                        Text(verbatim: score).monospacedDigit()
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, wide ? 12 : 8).padding(.vertical, wide ? 6 : 4)
+                    .background(Color.black.opacity(appearance.opaque ? 1 : 0.72), in: Capsule())
+                    .padding(badgeInset).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                 }
                 if snapshot.filmWatched(cell) {
                     Image(systemName: "checkmark.circle.fill").font(.caption)
                         .padding(7).background(Color.black.opacity(0.8), in: Circle())
-                        .padding(7).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(badgeInset).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
                 if active {
                     Image(systemName: "play.fill").font(.caption)
                         .padding(7).background(Color.black.opacity(0.8), in: Circle())
-                        .padding(7).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .padding(badgeInset).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
             }
             .frame(width: width, height: height)
             .clipShape(shape)
             // A lost focus conceals the actual still immediately, even mid-animation.
             .transaction { $0.animation = nil }
-            .overlay(shape.strokeBorder(selected ? Color.white : .clear, lineWidth: wide ? 4 : 2))
-            .scaleEffect(appearance.reduceMotion || selected ? 1 : 0.975)
-            .animation(appearance.reduceMotion ? nil : .easeOut(duration: appearance.focus), value: selected)
+            .overlay {
+                shape.strokeBorder(.white.opacity(selected ? 1 : 0.16), lineWidth: selected ? (wide ? 4 : 2.5) : 1)
+            }
+            .background {
+                // Shadow the simple shape, never a live stack of artwork, text and badges.
+                if selected && !appearance.opaque {
+                    shape.inset(by: 2).fill(Theme.Palette.playerGlassAccent)
+                        .shadow(color: Theme.Palette.playerGlassAccent.opacity(0.76), radius: wide ? 10 : 6)
+                        .shadow(color: .black.opacity(0.55), radius: wide ? 8 : 4, y: layout.lift)
+                        .transition(.opacity)
+                }
+            }
+            .scaleEffect(lifted ? layout.focusScale : 1)
+            .offset(y: lifted ? -layout.lift : 0)
+            .animation(appearance.focusAnimation, value: selected)
             .accessibilityHidden(true)
             Text(verbatim: snapshot.label(cell))
-                .font(wide ? .body.bold() : .subheadline.bold())
+                .font(wide ? .body.weight(.semibold) : .subheadline.weight(.semibold))
                 .lineLimit(isEpisode || season != nil ? 1 : 2, reservesSpace: true)
                 .foregroundStyle(active || season != nil && season == snapshot.policy.activeSeason ? Theme.Palette.accentBright : .white)
                 .vortxGlassInk()
@@ -654,8 +696,9 @@ private struct PlayerBrowseTile: View {
                     .font(wide ? .caption : .footnote)
                     .lineLimit(2, reservesSpace: true)
                     .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(.white.opacity(0.95))
+                    .foregroundStyle(.white.opacity(0.94))
                     .vortxGlassInk()
+                    .transaction { $0.animation = nil }
             }
         }
         .frame(width: width, alignment: .leading)
@@ -663,21 +706,32 @@ private struct PlayerBrowseTile: View {
     }
 }
 
-/// Composite the profile colour before applying a single opacity. The uncovered
-/// video has no scrim and text gets its own local contrast protection.
+/// One profile-tinted surface for the entire drawer. Never put a second scrim
+/// over the picture or attach an individual backdrop filter to every card.
 private struct PlayerBrowseGlass: View {
     let appearance: PlayerBrowsePolicy.Appearance
+    let tier: VortXGlassTier
+    let remote: Bool
 
     var body: some View {
-        ZStack {
-            Theme.Palette.canvas
-            LinearGradient(colors: [Theme.Palette.playerGlassAccent.opacity(0.24),
-                                    Theme.Palette.playerGlassAccent.opacity(0.06)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        let radius: CGFloat = remote ? 40 : 25
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return ZStack {
+            if tier == .liquid {
+                VortXGlass.liquidGlass(Color.clear, in: shape, tint: .clear)
+            } else if tier == .frost {
+                shape.fill(.ultraThinMaterial)
+            }
+            shape.fill(Theme.Palette.canvas.opacity(tier == .liquid || tier == .frost ? 0.72 : 1))
+            shape.fill(LinearGradient(colors: [Theme.Palette.playerGlassAccent.opacity(0.32), .clear],
+                                      startPoint: .topLeading, endPoint: .bottomTrailing))
+            shape.strokeBorder(.white.opacity(0.48), lineWidth: 1)
         }
-        .overlay(alignment: .top) { Rectangle().fill(.white.opacity(0.36)).frame(height: 1) }
         .compositingGroup()
         .opacity(appearance.tintOpacity)
+        .padding(.bottom, -radius)
+        .clipped()
+        .allowsHitTesting(false)
     }
 }
 
@@ -685,6 +739,7 @@ private struct PlayerBrowseArtwork: View {
     let request: PlayerBrowsePolicy.Artwork
     let snapshot: PlayerBrowseMenu
     let opaque: Bool
+    let concealed: Bool
     let cachedOnly: Bool
     let residentOnly: Bool
     @State private var loaded: (request: PlayerBrowsePolicy.Artwork, image: VXPosterImage)?
@@ -697,7 +752,8 @@ private struct PlayerBrowseArtwork: View {
                 #else
                 let image = Image(nsImage: loaded.image)
                 #endif
-                if request.landscape && loaded.image.size.width <= loaded.image.size.height {
+                // Concealed episode tiles already blur the safe series art once.
+                if !concealed && request.landscape && loaded.image.size.width <= loaded.image.size.height {
                     LandscapePosterFallback(image: image, background: Theme.Palette.surface2,
                                             blurRadius: opaque || !VisualEffects.glassEnabled ? nil : 16)
                 } else {

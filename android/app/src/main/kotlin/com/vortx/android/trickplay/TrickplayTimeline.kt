@@ -28,6 +28,31 @@ data class TrickplayTimelineCue(
  */
 object TrickplayTimeline {
 
+    private fun after(time: Double, cues: List<TrickplayTimelineCue>): Int {
+        var lower = 0
+        var upper = cues.size
+        while (lower < upper) {
+            val middle = lower + (upper - lower) / 2
+            if (cues[middle].start <= time) lower = middle + 1 else upper = middle
+        }
+        return lower
+    }
+
+    internal fun coveringCue(time: Double, cues: List<TrickplayTimelineCue>): TrickplayTimelineCue? =
+        cues.getOrNull(after(time, cues) - 1)?.takeIf { it.contains(time) }
+
+    /** Only real VTT tiles on the live timeline are candidates. Never rescale a timestamp. */
+    internal fun nearestIndexedCue(
+        time: Double, cues: List<TrickplayTimelineCue>, duration: Double = Double.POSITIVE_INFINITY,
+    ): TrickplayTimelineCue? {
+        if (!time.isFinite() || time < 0.0 || time >= duration) return null
+        val next = after(time, cues)
+        val before = cues.getOrNull(next - 1)
+        val following = cues.getOrNull(next)?.takeIf { it.start < duration }
+        if (before == null) return following
+        return if (following == null || time - before.end <= following.start - time) before else following
+    }
+
     /** Derive an ordinary retained cadence without allowing a sparse seek gap to become the cadence. */
     fun nominalCadence(captureTimes: List<Double>, fallbackInterval: Double): Double {
         if (!fallbackInterval.isFinite() || fallbackInterval <= 0.0) return 0.0
@@ -253,16 +278,7 @@ object TrickplayTimeline {
         tileH: Int,
     ): TrickplayTimelineCue? {
         if (!time.isFinite() || time < 0.0) return null
-        if (parsedCues != null) {
-            var lower = 0
-            var upper = parsedCues.size
-            while (lower < upper) {
-                val middle = lower + (upper - lower) / 2
-                if (parsedCues[middle].start <= time) lower = middle + 1 else upper = middle
-            }
-            if (lower == 0) return null
-            return parsedCues[lower - 1].takeIf { it.contains(time) }
-        }
+        if (parsedCues != null) return coveringCue(time, parsedCues)
 
         if (frameCount <= 0 || cols <= 0 || tileW <= 0 || tileH <= 0 ||
             !legacyInterval.isFinite() || legacyInterval <= 0.0
@@ -298,21 +314,8 @@ object TrickplayTimeline {
         tileH: Int,
     ): TrickplayTimelineCue? {
         if (!time.isFinite() || time < 0.0) return null
-        cue(time, parsedCues, frameCount, legacyInterval, cols, tileW, tileH)?.let { return it }
-        if (parsedCues != null) {
-            if (parsedCues.isEmpty()) return null
-            var lower = 0
-            var upper = parsedCues.size
-            while (lower < upper) {
-                val middle = lower + (upper - lower) / 2
-                if (parsedCues[middle].start <= time) lower = middle + 1 else upper = middle
-            }
-            if (lower == 0) return parsedCues.first()
-            if (lower == parsedCues.size) return parsedCues.last()
-            val before = parsedCues[lower - 1]
-            val after = parsedCues[lower]
-            return if (time - before.end <= after.start - time) before else after
-        }
+        if (parsedCues != null) return nearestIndexedCue(time, parsedCues)
+        cue(time, null, frameCount, legacyInterval, cols, tileW, tileH)?.let { return it }
         if (frameCount <= 0 || cols <= 0 || tileW <= 0 || tileH <= 0 ||
             !legacyInterval.isFinite() || legacyInterval <= 0.0
         ) return null

@@ -274,8 +274,16 @@ object StreamRanking {
         val keepsInstant = keepInstantSource || sticky?.keepsInstantSource == true
         // Several installations may return the same handle with different playback tokens. Preserve
         // the winning row and its token before collapsing duplicates for retries.
-        return ordered.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
+        val ranked = ordered.sortedWith(compareBy({ it !in watched }, { keepsInstant && isPeerToPeer(it) }))
             .distinctBy(::handleOf)
+        return WatchedRelease.preferPicture(ranked, episodePicture(continuity), prefs, pin != null) { row ->
+            if (releaseVerdict(row, releases) == UsenetReleaseMemory.Verdict.DEAD ||
+                junkClass(qualityText(row)) != null || implausibleForResolution(qualityText(row))) null
+            else WatchedRelease.upNextAudioRank(row, null, "", prefs)?.let { voice ->
+                // Within each audio tier the watched signature still leads, even without a binge group.
+                voice * 2 + if (row in watched) 0 else 1
+            }
+        }
     }
 
     /// The full ranked candidate list, best-first, de-duplicated by playable handle and capped per add-on
@@ -347,10 +355,22 @@ object StreamRanking {
         fun retaining(previous: EpisodeFile?) = copy(grade = grade ?: previous?.grade, team = team ?: previous?.team)
     }
 
+    internal val bracketCredit = Regex(
+        """(?i)(\([^()]{0,144}\b(?:[xh]\.?26[45]|hevc|avc|av1))(?:[ ._-]+\d{1,2}bit)?[ ._-]+([a-z][a-z0-9]{2,23})\)(?=\.[a-z0-9]{2,5}$)""",
+    )
+
     internal fun episodeFile(stream: StreamSource): EpisodeFile {
         val base = stream.filename.orEmpty().substringAfterLast('/').substringAfterLast('\\')
         val file = mediaFileTags(base)
-        return if (file.grade != null) file else file.copy(grade = sourceGrade(technicalTags(signature(stream))))
+        // Provider members must agree with the numbered member's trailing codec credit.
+        // A direct service's per-file namespace has its own release identity.
+        val credited = if ((stream.isTorrent || stream.isUsenet) && '(' in base)
+            bracketCredit.replace(base, "$1-$2") else base
+        if (credited == base && file.grade != null) return file
+        return file.copy(
+            grade = file.grade ?: sourceGrade(technicalTags(signature(stream))),
+            team = if (credited == base) file.team else mediaFileTags(credited).team,
+        )
     }
 
     /** Only explicit technical tags in a filename. A bare episode number is not a resolution. */
@@ -366,12 +386,17 @@ object StreamRanking {
 
     private fun fileTeam(file: String): String? {
         val prefix = firstMatch(file, """(?<=^\[)[a-z][a-z0-9]{2,23}(?:-raws)?(?=\][ ._-])""")
-        val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)""")?.substringAfterLast('-')
-        return listOfNotNull(prefix, suffix).filterNot { value ->
-            re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
-                langTokens.values.any { value in it }
-        }.distinct().sorted().joinToString("|").ifEmpty { null }
+        // A posting tool or tracker may sign the name after the actual release credit.
+        // Keep the original filename intact for all member, language and delivery checks.
+        val suffix = firstMatch(file, """(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}""" +
+            """(?=(?:-(?:postbot|xpost|obfuscated))?(?: *\[(?:tgx|rartv|rarbg|eztv(?:\.re)?|ettv|publichd|no-rar)])?""" +
+            """(?:\.(?:mkv|mp4|m4v|webm|mov))?$)""")?.substringAfterLast('-')
+        return listOfNotNull(prefix, suffix).filterNot(::nonTeamTag).distinct().sorted().joinToString("|").ifEmpty { null }
     }
+
+    internal fun nonTeamTag(value: String) =
+        re("""^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$""").matches(value) ||
+            langTokens.values.any { value in it }
 
     /// Prefer the next episode from the same release family as what is playing: same resolution and flavor
     /// usually means the same release group, which the provider often already has hot. Mirrors Apple
@@ -678,6 +703,28 @@ object StreamRanking {
         """\d\s*(?:[GM]i?B\s*)?(?:\p{Pd}|[~/−]|to|or)\s*\d{1,12}(?:\.\d{1,6})?\s*[GM]i?B\b""",
         RegexOption.IGNORE_CASE,
     )
+
+    // For episode comparisons only. A season total beside a file size is ambiguous.
+    internal fun episodeSizeBytes(source: StreamSource): Long? {
+        source.videoSize?.takeIf { it > 0 }?.let { return it }
+        var bytes: Long? = null
+        for (field in listOfNotNull(source.title, source.description, source.quality, source.filename)) {
+            if (advertisedRange.containsMatchIn(field)) return null
+            for (match in advertisedSize.findAll(field)) {
+                val scale = when (match.groupValues[2].lowercase()) {
+                    "gib" -> 1L shl 30
+                    "mib" -> 1L shl 20
+                    "gb" -> 1_000_000_000L
+                    else -> 1_000_000L
+                }
+                val value = match.groupValues[1].toBigDecimal() * scale.toBigDecimal()
+                if (value < java.math.BigDecimal.ONE || value > Long.MAX_VALUE.toBigDecimal()) return null
+                if (bytes != null && bytes != value.toLong()) return null
+                bytes = value.toLong()
+            }
+        }
+        return bytes
+    }
 
     internal fun downloadSizeHint(source: StreamSource): String {
         if (source.isMediaServer) return "Download unavailable"
@@ -1040,8 +1087,7 @@ object StreamRanking {
         }
         // A proposed grade observes only direct rows. Cache markers and unverified revisions do not count.
         val instant = if (!grades) isCached(source, text) else !source.url.isNullOrBlank() && source.infoHash == null &&
-            !boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") &&
-            !matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+            !cacheMiss(text)
         return tokens.joinToString(" ") to instant
     }
 
@@ -1256,6 +1302,26 @@ object StreamRanking {
     private val subtitleContextTokens: Set<String> = setOf("korsub", "vostfr", "legendado")
     private val audioMarkers = langTokens.values.flatten().filterNot { it in subtitleContextTokens }
 
+    // A file can identify the language of a commentary track or subtitles without making any
+    // claim about the main audio. Keep explicit audio declarations, even on the same line.
+    private val ancillaryLanguage by lazy {
+        val language = audioMarkers.filter { it.all(Char::isLetter) }.joinToString("|") { Regex.escape(it) }
+        Regex("""(?i)(?<![a-z0-9])(?:sub(?:titles?)?(?:$language)|(?:$language)[ ._-]+(?:subbed|subtitles?|commentary))(?![a-z0-9])""")
+    }
+    // Scope a labelled subtitle language to its own field. In particular, leave the next
+    // "Audio: ..." intact on a combined track line.
+    private val subtitleField = Regex(
+        """(?i)(?<![a-z0-9])sub(?:s|titles?)?(?:[ \t]*[:=][ \t]*|[ \t]+)(?!audio\b)[\p{L}]{2,24}(?![\p{L}0-9])""",
+    )
+    private val explicitAudio = Regex("""(?i)(?<![a-z0-9])audio[ .:_=-]+$""")
+    internal fun dialogueTags(text: String): String {
+        if (!text.contains("sub", true) && !text.contains("commentary", true)) return text
+        val main = subtitleField.replace(text, " ")
+        return ancillaryLanguage.replace(main) {
+            if (explicitAudio.containsMatchIn(main.take(it.range.first))) it.value else " "
+        }
+    }
+
     /// Demote ONLY a release that clearly advertises a single foreign audio language (and not the viewer's).
     /// Priority is the viewer's SELECTED audio language; a release carrying that language, or any
     /// multi-language release, is never demoted. If NONE of the preferred codes are detectable by
@@ -1273,7 +1339,7 @@ object StreamRanking {
         if (preferred.none { langTokens[it] != null }) return 0
         // Single, clearly-foreign release: match the foreign token only in the technical-tags portion, which
         // also skips the title after an add-on name that carries only the quality (see streamTechnicalTags).
-        val tags = streamTechnicalTags(source)
+        val tags = dialogueTags(streamTechnicalTags(source))
         val foreign = langTokens.keys.filter { !preferred.contains(it) }
         return if (foreign.any { claimsAudioLanguage(tags, it) }) -5000 else 0
     }
@@ -1494,18 +1560,29 @@ object StreamRanking {
         return SourceType.DIRECT
     }
 
+    // A cache miss is not a direct link or a grant to start a provider transfer.
+    internal fun reportsCacheMiss(source: StreamSource) = cacheMiss(qualityText(source))
+
+    private fun cacheMiss(text: String) = "uncached" in text ||
+        boundedMatch(text, """(?:un|non)[ ._-]*cached|not[ ._-]+(?:cached|instant|ready|available)|cached[\s:=._()\[\]-]+false""") ||
+        matches(text, """❌|⏳|⬇|🎟|\[(?:rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
+
+    internal fun hasCachedBadge(source: StreamSource): Boolean {
+        val text = qualityText(source)
+        return !cacheMiss(text) && cachedBadge(text)
+    }
+
+    private fun cachedBadge(text: String) =
+        text.contains("⚡") || "+]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]""") ||
+        "instant" in text && matches(text, """instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])""") ||
+        "cached" in text && boundedMatch(technicalTags(text), "cached") || text.contains("🎫")
+
     /// Whether this stream plays instantly (debrid-cached / direct). Explicit add-on markers override the
     /// handle-shape heuristic. Order matters: "uncached" contains "cached", so negatives test first. Mirrors
     /// Apple `isCached`.
     private fun isCached(source: StreamSource, text: String): Boolean {
-        if (text.contains("⏳") || text.contains("⬇") || text.contains("uncached") ||
-            text.contains("not ready") || text.contains("🎟") ||
-            "download]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]""")
-        ) return false
-        if (text.contains("⚡") || "+]" in text && matches(text, """\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\+\]""") ||
-            "instant" in text && matches(text, """instant\s*(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)(?![a-z0-9])""") ||
-            "cached" in text && boundedMatch(technicalTags(text), "cached") || text.contains("🎫")
-        ) return true
+        if (cacheMiss(text)) return false
+        if (cachedBadge(text)) return true
         // Plain URL with no contrary marker = instant. EXACT Apple parity (StreamRanking.swift:1236
         // `s.url != nil && s.infoHash == nil`), replacing the earlier `!source.isTorrent` shorthand which
         // silently diverged three ways: a RESOLVED torrent (url + infoHash, no marker) read cached (+8000)
@@ -1628,12 +1705,34 @@ object StreamRanking {
     /// has its own year or resolution, the title words between the two are skipped too and
     /// "The.French.Harbor.2026" claims no French. Tags in the name after its quality still count. Otherwise
     /// it reads the whole text as [technicalTags] does. Matches Apple and the web, read by the shared vectors.
+    private val episodeAudioMember = Regex("""(?i)(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]*ep?[ ._-]*[0-9]{1,4}|[0-9]{1,2}x[0-9]{1,3})(?![0-9])""")
     private fun streamTechnicalTags(source: StreamSource): String {
         val name = cleanedText(listOf(source.title))
-        val rest = cleanedText(listOf(source.description, source.quality, source.filename))
+        // An add-on may put a complete pack description before the file.
+        // A second copy of the show name after the first quality tag would
+        // otherwise turn Russian Doll, for example, into a Russian audio claim.
+        val file = source.filename
+        val marker = file?.let { episodeAudioMember.find(it) }
+        val member = if (file == null || marker == null || marker.range.first == 0) file else {
+            val tail = file.drop(marker.range.last + 1)
+            val tags = technicalTags(tail)
+            if (tags != tail && EpisodeAudioText.titleWords(tail.dropLast(tags.length))) tags
+            else EpisodeAudioText.technicalLabels(file.drop(marker.range.first))
+        }
+        var echoed = false
+        val description = if (file == null || member == null || !source.description.orEmpty().contains(file)) source.description
+            else source.description?.lineSequence()?.joinToString("\n") { line ->
+                val trimmed = line.trimEnd()
+                if (!trimmed.endsWith(file)) line else {
+                    echoed = true
+                    trimmed.dropLast(file.length) + member
+                }
+            }
+        val rest = cleanedText(listOf(description, source.quality, member.takeUnless { echoed }))
         val nameStart = technicalTagsStart(name)
         val restStart = technicalTagsStart(rest)
-        if (nameStart == null || restStart == null) return technicalTags(qualityText(source))
+        if (nameStart == null || restStart == null) return technicalTags(
+            if (!echoed && file == member) qualityText(source) else "$name $rest")
         return name.substring(nameStart) + " " + rest.substring(restStart)
     }
 
@@ -1711,6 +1810,30 @@ object StreamRanking {
     private fun isDolbyVisionDisplayText(text: String): Boolean {
         if ("dv" !in text && "do" !in text && "rpu" !in text && "fel" !in text && "mel" !in text) return false
         return boundedMatch(positiveRangeText(text), DISPLAY_DOLBY_VISION)
+    }
+
+    internal enum class EpisodePicture(private val vision: Boolean, private val hdr: Boolean) {
+        SDR(false, false), HDR(false, true), DV(true, false), DV_HDR(true, true);
+
+        fun changesFrom(other: EpisodePicture) =
+            (if (vision == other.vision) 0 else 1) + (if (hdr == other.hdr) 0 else 1)
+    }
+
+    // signature() places the actual filename last. Ignore the add-on heading and the show name.
+    // An ordinary numbered release with a full technical suffix can identify SDR without an SDR tag.
+    internal fun episodePicture(text: String?): EpisodePicture? {
+        val marker = text?.let { episodeAudioMember.findAll(it).lastOrNull() } ?: return null
+        val tags = text.substring(marker.range.last + 1).lowercase()
+        val vision = isDolbyVisionDisplayText(tags)
+        val hdr = hdrTag(tags) != null
+        return when {
+            vision && hdr -> EpisodePicture.DV_HDR
+            vision -> EpisodePicture.DV
+            hdr -> EpisodePicture.HDR
+            boundedMatch(tags, "sdr") || knownResolution(tags) != null && sourceGrade(tags) != null &&
+                codecTag(tags) != null -> EpisodePicture.SDR
+            else -> null
+        }
     }
 
     private fun rangeTag(text: String): String? = if (isDolbyVisionDisplayText(text)) "DV" else hdrTag(text)

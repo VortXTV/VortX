@@ -315,6 +315,39 @@ class NativeProviderBatchTest {
         }
     }
 
+    @Test fun onlyTheWatchedStreamGetsFiftySecondsAndRetriesAServiceOutage() = runBlocking {
+        for (type in listOf("movie", "series")) {
+            val transport = Transport(slow = emptySet(), enteredCount = 0)
+            var calls = 0
+            val outage = object : VortxResourceTransport by transport {
+                override fun load(requestJson: String, cancellation: VortxResourceCancellation): String {
+                    val reply = JSONObject(transport.load(requestJson, cancellation))
+                    val group = reply.getJSONArray("groups").getJSONObject(0)
+                    if (reply.getJSONObject("request").getString("resource") == "stream" &&
+                        group.getString("addonId") == "p1" && ++calls == 1) {
+                        group.put("status", "error").put("error", JSONObject().put("code", "http").put("status", 503))
+                        group.remove("content")
+                    }
+                    return reply.toString()
+                }
+            }
+            open(outage).use { session ->
+                val chosen = NativeProviderLeg(stream.copy(type = type), addon(1), watchedEpisode = true)
+                val all = listOf(legs(1, true).single(), legs(1).single(), chosen)
+                var last: NativeProviderUpdate? = null
+                session.loadProviders("resume", session.read().owner, all, advanceStream = chosen.addon) { update, _ ->
+                    last = update
+                }
+                assertEquals(2, calls)
+                assertEquals(listOf(20_000L, 40_000L, 50_000L, 50_000L), transport.wires.map { it.getLong("budgetMs") }.sorted())
+                val receipt = requireNotNull(last)
+                assertEquals(3, receipt.settled)
+                assertFalse(receipt.waitingForWatchedEpisode)
+                assertEquals(listOf("ready", "ready", "ready"), receipt.pages.map { it.groups.single().status })
+            }
+        }
+    }
+
     @Test fun `actual native wires retain metadata deadline while stream aggregation gets forty seconds`() = runBlocking {
         val transport = Transport(slow = emptySet(), enteredCount = 0)
         open(transport).use { session ->
@@ -738,6 +771,40 @@ class NativeProviderBatchTest {
         assertEquals(0L, episodePeerWaitMs(2_000, 500))
     }
 
+    @Test fun pendingEpisodeMetadataUsesTheLatestLocalPolicyAcrossSameViewerSync() = runBlocking {
+        for (kids in listOf(false, true)) for (changeSource in listOf(false, true)) {
+            Details(detail(), episodes(row()), kids = kids).use { fixture ->
+                val original = fixture.session.read()
+                val previous = original.state.getJSONObject("hostProfilePreferences")
+                val pending = async(Dispatchers.IO) { fixture.load() }
+                fixture.awaitFirst()
+                val prefs = JSONObject(previous.toString()).put("owner",
+                    JSONObject().put("playback", if (changeSource) JSONObject().put("hdrOnly", true)
+                        else JSONObject().put("subSize", "large")))
+                fixture.session.dispatch(emptyList(), original.owner, hostProfiles = prefs, notifyMutation = false,
+                    baselineHostProfiles = previous)
+                fixture.release.countDown()
+                val reply = withTimeout(2_000) { pending.await() }
+                assertFalse(fixture.session.accepts(original.owner))
+                assertTrue(fixture.session.acceptsMediaOwner(original.owner))
+                if (changeSource) {
+                    assertFalse(fixture.session.acceptsSelectionOwner(original.owner))
+                    assertTrue(reply.isFailure)
+                    assertNull(fixture.cached())
+                } else {
+                    assertTrue(fixture.session.acceptsSelectionOwner(original.owner))
+                    assertEquals(1, reply.getOrThrow().supplementalEpisodes.size)
+                    assertNotNull(fixture.cached())
+                    val current = fixture.session.read()
+                    fixture.session.dispatch(emptyList(), current.owner, hostProfiles = JSONObject(prefs.toString()).also {
+                        it.getJSONObject("owner").put("avatar", "changed")
+                    }, notifyMutation = false, baselineHostProfiles = prefs)
+                    assertNotNull(fixture.cached())
+                }
+            }
+        }
+    }
+
     @Test fun ownerRevocationRemovesAlreadyReturnedEpisodeChoices() = runBlocking {
         Details(detail(), episodes(row())).use { fixture ->
             val result = async(Dispatchers.IO) { fixture.load() }
@@ -1133,7 +1200,6 @@ class NativeProviderBatchTest {
             val slot = PreparedEpisodeSlot<Int>({ it == 1 })
             val ticket = slot.begin(1)
             try {
-                ticket.requestAdvance()
                 val advance = PreparedEpisodeSlot.Advance(this) { it.settledEpisodeSources.isNotEmpty() }
                 assertTrue(slot.prepare(ticket, episode.id, preparation, { it.single().streams.single() },
                     timeoutMs = 3_000, advance = advance))

@@ -38,7 +38,6 @@ struct SettingsView: View {
     // Match Frame Rate: HDRDisplayMode owns both the key and the display-mode behavior it drives, so the key
     // string lives there rather than being duplicated as a literal across the Settings screens.
     @AppStorage(HDRDisplayMode.matchFrameRateKey) private var matchFrameRate = HDRDisplayMode.defaultMatchFrameRate
-    @State private var showRestartConfirm = false
     @State private var editingProfile: UserProfile?
     /// In-app UI language (tvOS had no picker before). "system" follows the Apple TV language.
     @State private var langSelection: String = AppLanguage.current ?? "system"
@@ -175,8 +174,8 @@ struct SettingsView: View {
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
     @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
-    // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
-    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
+    // Device-local (SettingsBackup.deviceLocalKeys). SAME key iOS/Mac and Android bind.
+    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = true
     /// Deterministic Down-chain insurance across the three top account rows so the spatial focus
     /// engine cannot skip Log Out (it stranded far-right before 80fb9d2 and the owner could not reach it).
     private enum AccountFocus: Hashable { case vortx, importStremio }
@@ -277,6 +276,9 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 Text("Settings").screenTitleStyle()
+                RestartAppButton()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .focusSection()
                 searchSection
                 SettingsSectionControls(layout: $sectionLayout, showAll: $showAllSettings, searching: isSearching)
                     .focusSection()
@@ -534,7 +536,15 @@ struct SettingsView: View {
 
     // Keep the live sync state with the backup actions, including changes still pending.
     @ViewBuilder private var backupStatus: some View {
-        if vortxSync.hasCompletedFirstSync {
+        if let warning = vortxSync.syncWarningMessage {
+            Label(warning, systemImage: "exclamationmark.icloud.fill")
+                .foregroundStyle(.orange)
+                .font(Theme.Typography.body.weight(.semibold))
+            NavigationLink { SyncSettingsView() } label: {
+                Text(vortxSync.accountSignInAgainRequired ? "Sign in again" : "Review sync")
+            }
+            .buttonStyle(PrimaryActionStyle())
+        } else if vortxSync.hasCompletedFirstSync {
             HStack(spacing: Theme.Space.md) {
                 Image(systemName: "checkmark.icloud.fill")
                     .font(.system(size: 40)).foregroundStyle(Theme.Palette.accent)
@@ -599,8 +609,16 @@ struct SettingsView: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    if let warning = vortxSync.syncWarningMessage {
+                        Label(warning, systemImage: "exclamationmark.icloud.fill")
+                            .font(Theme.Typography.label).foregroundStyle(.orange)
+                    }
                     NavigationLink { SyncSettingsView() } label: {
-                        Label("VortX account & sync", systemImage: "arrow.triangle.2.circlepath")
+                        if vortxSync.accountSignInAgainRequired {
+                            Label("Sign in again", systemImage: "person.crop.circle")
+                        } else {
+                            Label("VortX account & sync", systemImage: "arrow.triangle.2.circlepath")
+                        }
                     }
                     .buttonStyle(ChipButtonStyle(selected: false))
                     .focused($accountFocus, equals: .vortx)
@@ -848,7 +866,7 @@ struct SettingsView: View {
             .buttonStyle(ChipButtonStyle(selected: false))
             choiceRow(String(localized: "Community scrub previews"), [("0", "Off"), ("1", "On")],
                       selection: Binding(get: { communityTrickplay ? "1" : "0" }, set: { communityTrickplay = ($0 == "1") }))
-            Text("Contribute captured thumbnails and title timing to the community when sharing is enabled. This player only shows your own frames or verified previews from your server.")
+            Text("When sharing is enabled, use saved previews for the same movie or episode and contribute missing thumbnails and timing. Different cuts may vary.")
                 .font(Theme.Typography.label).foregroundStyle(Theme.Palette.textSecondary)
             PlayerSoundSettingsLink(core: core)
             // Default player volume (D5): the level a new playback starts at. The in-player volume slider
@@ -1081,20 +1099,7 @@ struct SettingsView: View {
                     #endif
                 }
                 // Offer an explicit app restart to reclaim process memory and restart the streaming server.
-                Button { showRestartConfirm = true } label: {
-                    Label("Restart App", systemImage: "arrow.clockwise.circle")
-                }
-                .buttonStyle(ChipButtonStyle())
-                .confirmationDialog("Restart VortX?", isPresented: $showRestartConfirm, titleVisibility: .visible) {
-                    Button("Quit Now", role: .destructive) {
-                        DiagnosticsLog.logSync("app", "user requested app restart from Settings")
-                        TerminationReceipt.markTerminating()
-                        exit(0)
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("The app quits immediately. Open it again from the Home Screen; the streaming server restarts with it.")
-                }
+                RestartAppButton()
                 NavigationLink {
                     ServerConfigView { Task { await refreshServerStatus() } }
                 } label: {
@@ -2164,5 +2169,27 @@ struct TVUpcomingScreen: View {
 
     var body: some View {
         UpcomingView(model: releaseCalendar)
+    }
+}
+
+/// At the top of Settings and beside the streaming server. Each asks before it quits.
+private struct RestartAppButton: View {
+    @State private var confirms = false
+
+    var body: some View {
+        Button { confirms = true } label: {
+            Label("Restart App", systemImage: "arrow.clockwise.circle")
+        }
+        .buttonStyle(ChipButtonStyle())
+        .confirmationDialog("Restart VortX?", isPresented: $confirms, titleVisibility: .visible) {
+            Button("Quit Now", role: .destructive) {
+                DiagnosticsLog.logSync("app", "user requested app restart from Settings")
+                TerminationReceipt.markTerminating()
+                exit(0)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The app quits immediately. Open it again from the Home Screen; the streaming server restarts with it.")
+        }
     }
 }

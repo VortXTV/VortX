@@ -57,7 +57,7 @@ private final class Controller {
              loadToken: owner)
         return true
     }
-    var seekEOFRecovery = SeekEOFRecoveryPolicy<PlayerLoadToken>()
+    var seekEOFRecovery = SeekEOFRecoveryPolicy<PlayerLoadToken>(), seekEOFTerminalPark = SeekEOFTerminalParkPolicy<PlayerLoadToken>()
     var startMuted = false, loopPlayback = false
     var previewSeekStorm = MPVPreviewSeekStormPolicy<PlayerLoadToken>()
     var bingePrefetch = Prefetch()

@@ -66,6 +66,11 @@ enum SeriesSourceSticky {
         var source: (addon: String?, bingeGroup: String?) { (addon, bingeGroup) }
         /// Automatic resolution requires a non-P2P transport for this series.
         var keepsInstantSource: Bool { watchedClass == .instant }
+
+        func matchesRelease(installation: String?, group: String?) -> Bool {
+            self.installation?.isEmpty == false && self.installation == installation
+                && bingeGroup?.isEmpty == false && bingeGroup == group
+        }
     }
 
     /// The class of the file that just rendered. A raw torrent row the debrid service resolved plays as a
@@ -291,7 +296,11 @@ enum SeriesSourceSticky {
             choice.addon = addon
             choice.bingeGroup = release
             choice.measuredResolution = decoded
-            choice.displayedHeight = displayedHeight.flatMap { $0 > 0 ? $0 : nil }
+            // A per-episode padding allowance must not ratchet the quality floor down.
+            choice.displayedHeight = displayedHeight.flatMap { height in
+                guard height > 0 else { return nil }
+                return sameEdition ? max(previous?.displayedHeight ?? 0, height) : height
+            }
         }
         guard previous?.installation != choice.installation || previous?.measuredResolution != choice.measuredResolution
                 || previous?.displayedHeight != choice.displayedHeight
@@ -389,17 +398,58 @@ struct BingeAudioInventoryAdmission<Owner: Equatable> {
     private(set) var owner: Owner?
     private var startedAt: TimeInterval = 0
     private var decision: Decision = .waiting
+    private var requestedID: Int?
+    private var resolvingMix = false
 
-    mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval) -> Decision {
+    func mixWaitElapsed(owner: Owner, now: TimeInterval) -> Bool {
+        self.owner == owner && (resolvingMix || now - startedAt >= Self.observationGraceSeconds)
+    }
+
+    mutating func requestSelection(owner: Owner, id: Int) -> Bool {
+        guard owner == self.owner, decision == .waiting, requestedID != id else { return false }
+        requestedID = id
+        return true
+    }
+
+    mutating func evaluate(owner: Owner, languages: [String], desired: String, now: TimeInterval,
+                           requireKnownMatch: Bool = false, selectedLanguage: String? = nil,
+                           verifiedMember: Bool = false, otherMain: Bool = false,
+                           selectingMix: Bool = false) -> Decision {
         if self.owner != owner {
             self.owner = owner
             startedAt = now
+            requestedID = nil
+            resolvingMix = false
+        } else if selectingMix, !resolvingMix, requestedID == nil, mixWaitElapsed(owner: owner, now: now) {
+            // A selection issued at the discovery deadline needs its own bounded
+            // confirmation period. Repeated track callbacks cannot restart it.
+            resolvingMix = true
+            startedAt = now
         }
-        if languages.isEmpty {
+        // For a provisional file, a language in the inventory or a dispatched
+        // selection command is insufficient. Wait for the decoder to select it.
+        let wanted = BingeAudioContinuityPolicy.canonical(desired)
+        let available = languages.compactMap { BingeAudioContinuityPolicy.canonical($0) }
+        let hasDesired = wanted.map(available.contains) ?? false
+        // A real track without a tag is playable on a proven member. When the
+        // desired track exists, continue waiting for that exact switch instead.
+        let unknown = verifiedMember && !languages.isEmpty && (wanted == nil ||
+            (!hasDesired && available.count < languages.count))
+        if unknown {
+            decision = .accepted
+        } else if BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired) {
+            if !otherMain {
+                decision = .mismatch
+            } else if let selected = BingeAudioContinuityPolicy.canonical(selectedLanguage), available.contains(selected) {
+                decision = .accepted
+            } else {
+                decision = now - startedAt >= Self.observationGraceSeconds ? .unavailable : .waiting
+            }
+        } else if languages.isEmpty || (requireKnownMatch && (!hasDesired ||
+            BingeAudioContinuityPolicy.canonical(selectedLanguage) != wanted)) {
             decision = now - startedAt >= Self.observationGraceSeconds ? .unavailable : .waiting
         } else {
-            decision = BingeAudioContinuityPolicy.inventoryLacksDesired(languages, desired: desired)
-                ? .mismatch : .accepted
+            decision = .accepted
         }
         return decision
     }

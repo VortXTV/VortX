@@ -98,16 +98,29 @@ function extract(label, start, end) {
 }
 const sections = {
   PRODUCTION_RELAY: extract("entire current native-retained relay",
-    "fileprivate final class WakeupRelay:", "/// Mutable Core Image"),
+    "fileprivate final class WakeupRelay:", "/// The only new unchecked boundary"),
+  PRODUCTION_HANDLE: extract("native handle lifecycle, C callback, installation and synchronous borrow",
+    "fileprivate final class MPVNativeHandle:", "    /// Bounded immutable normal-subtitle files"),
+  PRODUCTION_REPLIES: extract("pending reply types used by context destruction",
+    "    private struct OwnedPrepareReply:", "    /// The original context owns the identifier"),
+  PRODUCTION_RETIRE: extract("context admission, callback detachment, optional quit, queued destroy and release",
+    "    func retire(sendQuit: Bool, surface: String? = nil)", "/// One immutable request's cleanup witness."),
+  PRODUCTION_STATE: extract("current context storage layout",
+    "private final class MPVNativeState:", "        var loadProvenance = PlayerLoadProvenanceState()"),
+  PRODUCTION_CONTEXT: extract("native storage, command transaction, context reads, updates and detachment",
+    "    let transaction = NSRecursiveLock()", "    /// Engine transaction -> contribution scope"),
+  PRODUCTION_ACCESS: extract("controller native context access",
+    "    private nonisolated let native = MPVNativeState()", "    var metalLayer = MetalLayer()"),
+  PRODUCTION_TRANSACTION: extract("controller dequeue transaction",
+    "    private nonisolated var loadTokenLock: NSRecursiveLock", "    private nonisolated var loadProvenance:"),
   PRODUCTION_REGISTER: extract("current native registration and immutable eligibility",
-    "        let relay = Unmanaged.passRetained(WakeupRelay(self, handle:", "        setupNotification()"),
-  PRODUCTION_STOP: extract("actual stop retirement/unregister/quit/serial-destroy tail",
-    "        appliedDynamicRange = nil\n        // Fence every preview wake/continuation",
-    "    deinit {\n        // Safety net:"),
+    "        let context = MPVNativeHandle(handle: mpv, queue: queue)", "        setupNotification()"),
+  PRODUCTION_STOP: extract("actual stop tail detaches native owner then requests proper retirement",
+    "        // Retire the main-actor alias synchronously,", "    /// Exceptional active owned-ticket error only."),
   PRODUCTION_DEINIT: extract("complete actual deinit",
-    "    deinit {\n        // Safety net:", "    private func finishCacheFlushFlight("),
-  PRODUCTION_DRAIN_HEAD: extract("actual queue begin/defer/context guards and native dequeue",
-    "    func readEvents() {", "                let rawSeekOwner ="),
+    "    deinit {\n        retireSubtitleAlignment()", "    private func finishCacheFlushFlight("),
+  PRODUCTION_DRAIN_HEAD: extract("queue context check, begin/defer, exact owner borrow and locked dequeue",
+    "    nonisolated func readEvents() {", "                let rawSeekOwner ="),
   PRODUCTION_NONE: extract("actual NONE exit with drained-restart branch",
     "                if event?.pointee.event_id == MPV_EVENT_NONE {",
     "                switch event!.pointee.event_id {"),
@@ -115,8 +128,9 @@ const sections = {
     "                case MPV_EVENT_SHUTDOWN:", "                case MPV_EVENT_LOG_MESSAGE:")
 };
 extract("record-only omitted native event payload, NOT executed by these adapters",
-  "                // Command admission and dequeue share this boundary;",
-  "                case MPV_EVENT_SHUTDOWN:");
+  "                let rawSeekOwner =", "                if event?.pointee.event_id == MPV_EVENT_NONE {");
+extract("record-only omitted native payload handlers",
+  "                switch event!.pointee.event_id {", "                case MPV_EVENT_SHUTDOWN:");
 function replaceOnce(text, before, after, label) {
   if (text.split(before).length !== 2) throw new Error("Absent/ambiguous replacement: " + label);
   return text.replace(before, after);
@@ -129,40 +143,21 @@ function fill(template, parts) {
   if (/\/\/ PRODUCTION_[A-Z_]+/.test(text)) throw new Error("Unresolved production extraction marker");
   return text;
 }
-const fixtureCleanup = `    // TEST FIXTURE ONLY: production stop/deinit/destroy are excluded from this strict6 lane.
-    func releaseFixtureAfterQuiescence() {
-        precondition(queue.pending.isEmpty && !queue.running)
-        wakeupRelay?.takeUnretainedValue().retire()
-        if let handle = mpv { mpv_set_wakeup_callback(handle, nil, nil) }
-        mpv = nil
-        let relay = wakeupRelay
-        wakeupRelay = nil
-        relay?.release()
-    }
-`;
 function strictBody() {
-  // Remove markers BEFORE expansion: production teardown is not adapted or represented as tested.
-  let template = replaceOnce(fullTemplate,
-    "    func stopTail() {\n        // PRODUCTION_STOP\n    // PRODUCTION_DEINIT\n",
-    fixtureCleanup, "explicit strict6 teardown exclusion");
-  const testsStart = uniqueOffset(template, "@main\nprivate enum MPVWakeupAdapterTests {", "full lifecycle test entry");
-  template = template.slice(0, testsStart) + strictTemplate;
-  const parts = { ...sections };
-  delete parts.PRODUCTION_STOP;
-  delete parts.PRODUCTION_DEINIT;
-  return fill(template, parts);
+  // Both lanes exercise the current handle's retirement. The strict lane has independent scheduling tests.
+  const testsStart = uniqueOffset(fullTemplate, "@main\nprivate enum MPVWakeupAdapterTests {", "full lifecycle test entry");
+  return fill(fullTemplate.slice(0, testsStart) + strictTemplate, sections);
 }
 const outputs = [];
 function emit(name, body, lane, mutation = null, expectedAssertion = null, mutationReceipt = null) {
-  const excluded = lane === "strict6-scheduling" ? ["PRODUCTION_STOP", "PRODUCTION_DEINIT"] : [];
   const header = [
     `// Lane: ${lane}; mutation: ${mutation ?? "none"}`,
     "// CURRENT repository extraction. Not a full controller/native/thread/device proof.",
     "// legacy5: selected actual lifecycle in project Swift5/default concurrency + WAE.",
-    "// strict6-scheduling: new relay/scheduling in Swift6/complete/WAE; production teardown EXCLUDED.",
+    "// strict6-scheduling: relay, context, scheduling and selected teardown in Swift6/complete/WAE.",
     `// Controller sha256=${sha(controller)}`,
     "// Manifest records source inputs, exact selected excerpts, lane boundaries, and generated hashes.",
-    `// Excluded production sections: ${excluded.join(",") || "none of the selected lifecycle excerpts"}`,
+    "// Excluded: native event payload, subtitle preparation and UI teardown before native detachment.",
     ...(mutationReceipt ? ["// MUTATION " + JSON.stringify(mutationReceipt)] : [])
   ].join("\n") + "\n";
   const generated = header + body;
@@ -179,28 +174,40 @@ const mutants = [
     expected: "reentrant wake while dequeue lock is held produces one continuation"
   },
   {
-    id: "stop-retirement", section: "PRODUCTION_STOP",
-    before: "        wakeupRelay?.takeUnretainedValue().retire()",
-    after: "        // activated mutant: omitted stop retirement",
+    id: "stop-retirement", section: "PRODUCTION_RETIRE",
+    before: "        admission.1?.retire()",
+    after: "        if !sendQuit { admission.1?.retire() }",
     expected: "stop retires relay before native unregister"
   },
   {
-    id: "deinit-retirement", section: "PRODUCTION_DEINIT",
-    before: "        wakeupRelay?.takeUnretainedValue().retire()",
-    after: "        // activated mutant: omitted deinit retirement",
+    id: "deinit-retirement", section: "PRODUCTION_RETIRE",
+    before: "        admission.1?.retire()",
+    after: "        if sendQuit { admission.1?.retire() }",
     expected: "deinit retires relay before native unregister"
   },
   {
     id: "expected-context", section: "PRODUCTION_RELAY",
-    before: "        return !retired && phase == .draining && self.handle == handle",
-    after: "        return !retired && phase == .draining",
+    before: "        contextID == ObjectIdentifier(context)",
+    after: "        true",
     expected: "old relay's expected-context guard cannot poll a different context"
   },
   {
     id: "burst-admission", section: "PRODUCTION_RELAY",
-    before: "        guard phase == .idle else { lock.unlock(); return }",
+    before: "            guard state.phase == .idle else { return false }",
     after: "        // activated mutant: every pending signal schedules again",
     expected: "native callback burst queues one preview consumer"
+  },
+  {
+    id: "preview-audio", section: "PRODUCTION_REGISTER",
+    before: "coalescesPreviewWakeups: startMuted && (loopPlayback || previewAudio)",
+    after: "coalescesPreviewWakeups: startMuted && loopPlayback",
+    expected: "non-looping audio preview coalesces native callbacks"
+  },
+  {
+    id: "registration-order", section: "PRODUCTION_REGISTER",
+    before: "        native.update { $0.context = context }",
+    after: "        defer { native.update { $0.context = context } }",
+    expected: "synchronous registration wake sees its published owner"
   }
 ];
 for (const mutant of mutants) {
@@ -217,11 +224,11 @@ const manifest = {
   lanes: {
     legacy5: {
       swiftVersion: "5", concurrency: "app-default, NOT complete strict6", warningsAsErrors: true,
-      excluded: "unchanged native event payload; platform/native/thread/device behavior"
+      excluded: "native event payload, subtitle preparation, UI teardown before native detachment and platform/native/thread/device behavior"
     },
     "strict6-scheduling": {
       swiftVersion: "6", concurrency: "complete", warningsAsErrors: true,
-      excluded: "production stop/deinit/destruction and lifecycle assertions, plus native event payload/platform/native/thread/device behavior"
+      excluded: "native event payload, subtitle preparation, UI teardown before native detachment and platform/native/thread/device behavior"
     }
   },
   mutationRule: "Compile must succeed; only supervisor-confirmed normal child exit 1 plus the exact expected WAKEUP_ASSERTION_FAILED line is a kill. Compile failure, timeout, interruption, spawn failure, unconfirmed cleanup, or input drift is NEVER a kill."

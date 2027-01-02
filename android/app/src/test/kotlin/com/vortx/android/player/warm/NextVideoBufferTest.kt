@@ -1,5 +1,6 @@
 package com.vortx.android.player.warm
 
+import com.vortx.android.model.PlaybackContext
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -274,6 +275,77 @@ class NextVideoBufferTest {
         assertFalse(usable("X-Goog-Expires=600"))
         assertTrue(usable("X-Goog-Date=20260101T080000Z&X-Goog-Expires=600"))
         assertTrue(usable("token=opaque"))
+        assertTrue(usable("e=1750000121"))
+        assertFalse(usable("e=1750000120"))
+        assertFalse(usable("e=1750000120000"))
+    }
+
+    @Test fun aPlaceholderIdCannotDisproveTheShowButTheEpisodeStillHasToMatch() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "tt123", "six", "series", 2, 6,
+            "tt123", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val origin = EpisodeOrigin().apply { redirect = null }
+        val link = "https://media.example/Frieren%20S2%20-%2006%20(1080p).mkv"
+        var conflicts = 0
+        fun read(url: String) = NextVideoBuffer.load(origin.connection(), url, 128L, 32, 12, context,
+            onEpisodeConflict = { conflicts++ })
+        assertEquals(44, read(link).byteCount)
+        assertEquals(0, conflicts)
+        assertThrows(IOException::class.java) { read(link.replace("06", "07")) }
+        assertThrows(IOException::class.java) { read(link.replace("S2", "S1")) }
+        assertEquals(2, conflicts)
+    }
+
+    @Test fun animeSeasonLabelsAgreeAcrossRedirectsAndEveryNamedQueryField() {
+        val context = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "six", "series", 2, 6,
+            "Jujutsu Kaisen", null, PlaybackContext.Provenance(null, null, false, null, null))
+        fun encode(file: String) = java.net.URLEncoder.encode(file, "UTF-8").replace("+", "%20")
+        val file = "[ASW] Jujutsu Kaisen 2nd Season - 06 (1080p) [AB12CD34].mkv"
+        val source = "https://addon.example/m/" + encode(file)
+        val origin = EpisodeOrigin()
+        fun read(label: String) = NextVideoBuffer.load(origin.apply {
+            redirect = "https://media.example/file?filename=" + encode(file) + "&path=" + encode(label)
+        }.connection(), source, 128L, 32, 12, context)
+        assertEquals(44, read(file.replace("2nd Season", "S2")).byteCount)
+        for (bad in listOf(file.replace("2nd", "3rd"), file.replace("06", "07"), file.replace("06", "06-07"),
+            file.replace("Jujutsu Kaisen", "Other"), file.replace("2nd Season", "S02E01-10"),
+            file.replace(" 2nd Season", ""), file.replace("ASW", "Deleted Scene"), "S03E06/$file", "S03/$file",
+            file.replace("AB12CD34", "07"), file.replace("06", "05-06"), file.replace("2nd Season", "S1-S2"))) {
+            origin.requests.clear()
+            assertThrows(bad, IOException::class.java) { read(bad) }
+            assertEquals(bad, 1, origin.requests.size)
+        }
+    }
+
+    @Test fun theInitialRequestAndEveryRedirectMustNameTheSelectedEpisode() {
+        val target = PlaybackContext(PlaybackContext.Owner("viewer", true), "show", "second", "series", 1, 2,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val now = 1_750_000_000_000L
+        fun buffered(query: String, source: String = EpisodeOrigin.link, context: PlaybackContext? = target,
+                     origin: EpisodeOrigin = EpisodeOrigin()): NextVideoBuffer {
+            origin.redirect = "https://media.example/file?$query"
+            return NextVideoBuffer.load(origin.connection(), source, origin.data.size.toLong(), 32, 12, context)
+        }
+        assertTrue(buffered("s=1&e=2").canContinue(now))
+        assertTrue(buffered("s=abcXYZ", context = null).canContinue(now))
+        assertTrue(buffered("s=abcXYZ&e=4102444800", context = null).canContinue(now))
+        assertFalse(buffered("s=abcXYZ&e=1750000120", context = null).canContinue(now))
+        assertTrue(buffered("season=01&episode=02&e=1750000121", EpisodeOrigin.link + "&s=1&e=2").canContinue(now))
+        assertFalse(buffered("s=1&e=2&expires=1750000120").canContinue(now))
+        assertFalse(buffered("s=1&e=2&X-Amz-Expires=120").canContinue(now))
+        assertFalse(buffered("season=1&episode=2&e=1750000120").canContinue(now))
+        val denied = EpisodeOrigin()
+        assertThrows(IOException::class.java) { buffered("token=opaque", EpisodeOrigin.link + "&s=1&e=3", origin = denied) }
+        assertTrue(denied.requests.isEmpty())
+        for (conflict in listOf("s=1&e=3", "season=1&episode=3", "s=1&e=2&episode=2", "s=1", "s=1&e=two",
+            "s=abcXYZ&episode=2", "s=abcXYZ&s=1&e=2", "s=abcXYZ&season=1&episode=2", "s=abcXYZ&s=abcXYZ",
+            "s=1&e=2&filename=Show.S01E03.mp4")) {
+            val origin = EpisodeOrigin()
+            assertThrows(IOException::class.java) { buffered(conflict, origin = origin) }
+            assertEquals(1, origin.requests.size)
+        }
+        assertThrows(IOException::class.java) { buffered("s=1&e=2", context = null) }
+        assertThrows(IOException::class.java) { buffered("s=1&e=2", context = target.copy(type = "movie")) }
+        assertThrows(IOException::class.java) { buffered("s=1&e=2", context = target.copy(hasExplicitSeason = false)) }
     }
 
     @Test fun resolverIsRecheckedAfterConnectingAndOnlySentOnce() {

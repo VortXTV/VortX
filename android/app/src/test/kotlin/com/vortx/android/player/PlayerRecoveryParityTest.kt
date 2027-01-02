@@ -36,6 +36,79 @@ class PlayerRecoveryParityTest {
         assertNull(accepted.failedEpisode); assertEquals(1L, accepted.revision)
     }
 
+    @Test fun onlyAStillOpeningMeasuredEpisodeCanUseTheLongerStartupLimit() {
+        val context = PlaybackContext(PlaybackContext.Owner("p", true), "show", target.id, "series", 2, 4,
+            "Show", null, PlaybackContext.Provenance(null, null, false, null, null))
+        val episode = outgoing.copy(watchPartyVideoId = target.id, mountIdentity = Any(), playbackContext = context,
+            bingeMeasuredHeight = 1080, bingeQualityFloor = 1080)
+        val opening = PlayerState(startupEvidence = PlaybackStartupEvidence.AWAITING, isBuffering = true,
+            bufferedPositionMs = 500)
+        assertEquals(45_000L, opening.watchdogLimitMs(episode, everAdvanced = false))
+        assertEquals(20_000L, opening.watchdogLimitMs(episode, everAdvanced = true))
+        val waiting = opening.copy(bufferedPositionMs = 0)
+        assertEquals(45_000L, waiting.copy(metadata = PlaybackMetadata(width = 1920, height = 1080))
+            .watchdogLimitMs(episode, false))
+        assertEquals(45_000L, waiting.copy(durationMs = 1_800_000,
+            audioTracks = listOf(PlayerTrack(1, "Main", null, fileAudio = true))).watchdogLimitMs(episode, false))
+        for (other in listOf(outgoing, episode.copy(isTrailer = true), episode.copy(isLive = true),
+            episode.copy(mountIdentity = null), episode.copy(userForcedSource = true), episode.copy(playbackContext = null),
+            episode.copy(watchPartyVideoId = "elsewhere"), episode.copy(bingeMeasuredHeight = null),
+            episode.copy(playbackContext = context.copy(type = "movie"))))
+            assertEquals(30_000L, opening.watchdogLimitMs(other, false))
+        for (state in listOf(waiting, opening.copy(isBuffering = false), opening.copy(hasError = true),
+            opening.copy(hasEnded = true), opening.copy(isPaused = true), opening.copy(seekPending = true),
+            opening.copy(engineFallbackReason = EngineFallbackReason.AUDIO_OUTPUT_FAILED),
+            opening.copy(startupEvidence = PlaybackStartupEvidence.MEDIA3_RENDERED_FIRST_FRAME),
+            opening.copy(startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK),
+            opening.copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)))
+            assertEquals(30_000L, state.watchdogLimitMs(episode, false))
+    }
+
+    @Test fun remoteRetryRetainsOnlyTheFailedEpisodeDecisionAndNeverThePlayGrant() {
+        for (destination in listOf(Episode("show:1:5", "Five", 1, 5), Episode("show:1:1", "One", 1, 1))) {
+            for (action in listOf("pick", "automatic", "advance")) {
+                val coordinator = PlayerSourceSwitchCoordinator()
+                val original = PlayerSourceSwitchState(coordinator.replaceOuterSession(), outgoing, source)
+                var state = original
+                val pick = action == "pick"
+                repeat(3) { attempt ->
+                    val request = requireNotNull(coordinator.beginEpisodeRequest(state, destination))
+                    val resolving = if (attempt == 0)
+                        beginPlayerEpisodeSwitch(state, destination, request, automatic = action == "automatic",
+                            advance = action == "advance", providerGesture = { true })
+                    else beginPlayerEpisodeSwitch(state, requireNotNull(state.failedEpisode), request, retry = true)
+                    val pending = requireNotNull(resolving.pendingEpisodeSwitch)
+                    assertNull(coordinator.beginEpisodeRequest(resolving, destination))
+                    assertEquals(destination, pending.episode)
+                    if (attempt > 0 || action == "automatic") assertNull(pending.providerGesture)
+                    assertEquals(pick, pending.manualPick)
+                    if (attempt > 0) assertEquals(!pick, pending.automaticResolution)
+                    val result = when (attempt) {
+                        0 -> Result.failure(IllegalStateException("offline"))
+                        1 -> Result.success(resolved(PlayerSourceSwitchCommitGate().also { it.invalidate() }))
+                        else -> Result.success(resolved())
+                    }
+                    val ready = completePlayerEpisodeSwitch(resolving, pending, result)
+                    state = applyPlayerEpisodeSwitchCompletion(resolving, pending, ready) { coordinator.isCurrent(request) }
+                    if (attempt < 2) {
+                        assertEquals("$action $attempt", !pick, pending.deniedAdvance(resolving, state))
+                        assertEquals(destination, state.failedEpisode)
+                        assertSame(original.playable, state.playable)
+                        assertEquals(original.revision, state.revision)
+                        val another = beginPlayerEpisodeSwitch(state, destination.copy(id = "stale"), request,
+                            retry = true, providerGesture = { true })
+                        assertNull(another.pendingEpisodeSwitch?.providerGesture)
+                        assertTrue(requireNotNull(another.pendingEpisodeSwitch).automaticResolution)
+                    } else {
+                        assertNull(state.failedEpisode)
+                        assertFalse(pending.deniedAdvance(resolving, state))
+                        assertEquals(1L, state.revision)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun `A B A failed completion cannot restore old target or publish into newer request`() {
         val original = PlayerSourceSwitchState(1, outgoing, source)
         val first = beginPlayerEpisodeSwitch(original, target, PlayerSourceSwitchAuthority(1, 1))
@@ -58,6 +131,44 @@ class PlayerRecoveryParityTest {
         assertFalse(knownWrongAutomaticAudio(french + PlayerTrack(2, title = "English", lang = "eng"), prefs, false))
         assertFalse(knownWrongAutomaticAudio(listOf(PlayerTrack(1, title = "Unknown", lang = "und")), prefs, false))
         assertFalse(knownWrongAutomaticAudio(listOf(PlayerTrack(1, title = "Unknown", lang = "zzz")), prefs, false))
+    }
+
+    @Test fun media3RestoresTheOriginalPreferencesAndLeavesSubsequentChoicesAlone() {
+        val hint = Media3EpisodeAudio()
+        val original = listOf("ja", "fr")
+        assertNull(hint.onLoad(original, null))
+        assertEquals(listOf("en"), hint.onLoad(original, "en"))
+        assertNull(hint.onLoad(listOf("en"), "en"))
+        assertEquals(listOf("hi"), hint.onLoad(listOf("en"), "hi"))
+        assertEquals(original, hint.onLoad(listOf("hi"), null))
+        assertNull(hint.onLoad(original, null))
+        assertEquals(listOf("en"), hint.onLoad(emptyList(), "en"))
+        assertEquals(emptyList<String>(), hint.onLoad(listOf("en"), null))
+        assertEquals(listOf("en"), hint.onLoad(original, "en"))
+        assertNull(hint.onLoad(listOf("de"), null))
+    }
+
+    @Test fun openOnTheProvenLanguageWithoutTreatingTheHintAsASelectedTrack() {
+        val inherited = PlaybackAudioIntent("eng", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        val episode = outgoing.copy(bingeMeasuredHeight = 2160, inheritedAudioIntent = inherited,
+            mediaRef = MediaRef(isSeries = true, season = 1, episode = 2))
+        assertEquals("en", episode.episodeOpeningLanguage())
+        assertEquals("hi", episode.copy(inheritedAudioIntent = inherited.copy(language = "hin")).episodeOpeningLanguage())
+        assertEquals(MountedAudioVerdict.UNVERIFIED, inheritedAudioDecision(inherited, emptyList()).verdict)
+        assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(inherited,
+            listOf(PlayerTrack(2, "Main", "jpn", selected = true))).verdict)
+        assertNull(episode.copy(bingeMeasuredHeight = null).episodeOpeningLanguage())
+        assertNull(episode.copy(mediaRef = MediaRef(isSeries = false)).episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = null).episodeOpeningLanguage())
+        assertNull(episode.copy(audioUrl = "https://fixture.invalid/audio").episodeOpeningLanguage())
+        assertNull(episode.copy(url = "file:///fixture.mkv").episodeOpeningLanguage())
+        assertNull(episode.copy(isTrailer = true).episodeOpeningLanguage())
+        assertNull(episode.copy(isLive = true).episodeOpeningLanguage())
+        assertNull(episode.copy(userForcedSource = true).episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = inherited.copy(variant = "en-GB")).episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = inherited.copy(role = PlaybackAudioIntent.Role.COMMENTARY))
+            .episodeOpeningLanguage())
+        assertNull(episode.copy(inheritedAudioIntent = inherited.copy(language = "en,sid=2")).episodeOpeningLanguage())
     }
 
     @Test fun inheritedHindiMainRejectsWrongLanguageAndRoleDespiteEnglishPreference() {
@@ -228,6 +339,7 @@ class PlayerRecoveryParityTest {
     }
 
     @Test fun `automatic audio alternates are three total sources and cannot revisit ABA source`() {
+        val source = this.source.copy(title = "Fixture 1080p", bingeGroup = "release")
         val b = source.copy(id = "source-b"); val c = source.copy(id = "source-c"); val d = source.copy(id = "source-d")
         val ledger = AutomaticAudioAlternates()
         assertEquals(b, ledger.next(source, listOf(source, b, c)))
@@ -236,8 +348,18 @@ class PlayerRecoveryParityTest {
         val initial = PlayerSourceSwitchState(1, outgoing, source)
         val auto = beginPlayerSourceSwitch(initial, b, PlayerSourceSwitchAuthority(1, 1), automatic = true)
         val manual = beginPlayerSourceSwitch(initial, b, PlayerSourceSwitchAuthority(1, 2))
-        assertFalse(completePlayerSourceSwitch(auto, auto.pendingSwitch!!, Result.success(resolved()), 0).state.playable.userForcedSource)
-        assertTrue(completePlayerSourceSwitch(manual, manual.pendingSwitch!!, Result.success(resolved()), 0).state.playable.userForcedSource)
+        fun accepted(state: PlayerSourceSwitchState): Playable {
+            val pick = PlayerSourceSwitchResolution(Playable("https://fixture.invalid/new.mkv", "New"),
+                b, PlayerSourceSwitchCommitGate(), { true }, {})
+            val next = completePlayerSourceSwitch(state, state.pendingSwitch!!, Result.success(pick), 0).state
+            assertSame(b, next.currentSource)
+            return next.playable
+        }
+        assertFalse(accepted(auto).userForcedSource)
+        assertTrue(accepted(manual).userForcedSource)
+        // A reply for A no longer represents a successful switch to B.
+        assertSame(outgoing, completePlayerSourceSwitch(manual, manual.pendingSwitch!!,
+            Result.success(resolved()), 0).state.playable)
     }
 
     @Test fun `tiny cast duration cannot report a near end ratio including short metadata and manual file`() {

@@ -9,7 +9,7 @@ struct EpisodeDetailPage {
 
     private static let day = Date.ISO8601FormatStyle().year().month().day()
 
-    private static func airDate(_ video: CoreVideo) -> Date? {
+    static func airDate(_ video: CoreVideo) -> Date? {
         guard let raw = video.released?.trimmingCharacters(in: .whitespacesAndNewlines),
               raw.utf8.count >= 10, raw.utf8.count <= 48 else { return nil }
         let prefix = String(raw.prefix(10))

@@ -35,6 +35,10 @@ export interface Profile {
   badgeAccount?: string;
   /** Device-only identity of the local or bound viewer for hidden recommendations. */
   recommendationSlot?: string;
+  /** Last roster confirmed this device may play, even without a writable settings slot. */
+  playbackOnly?: true;
+  /** The remote main can change behind a fixed local ID. Contains no PIN or policy data. */
+  playbackMain?: string;
 }
 
 export const PROFILE_AVATARS = [
@@ -196,7 +200,7 @@ function retireNativeRecommendations(scope: string, roster: Profile[]) {
   const prefix = recommendationPrefix(scope);
   const session = sessionOwner().session;
   const keep = new Set(roster.flatMap(row => row.recommendationSlot
-    ? [row.recommendationSlot, nativeOfflineKey(row.recommendationSlot, session), row.recommendationSlot + ".sound", row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories", row.recommendationSlot + ".post-play", row.recommendationSlot + ".shortlist",
+    ? [row.recommendationSlot, nativeOfflineKey(row.recommendationSlot, session), row.recommendationSlot + ".sound", row.recommendationSlot + ".choices", row.recommendationSlot + ".advisories", row.recommendationSlot + ".post-play", row.recommendationSlot + ".shortlist", row.recommendationSlot + ".filters",
       row.recommendationSlot + ".up-next", row.recommendationSlot + ".cinema-intro", row.recommendationSlot + ".draws", row.recommendationSlot + ".tracks", row.recommendationSlot + ".posters", row.recommendationSlot + ".caption-presets", row.recommendationSlot + ".reading", row.recommendationSlot + ".scenes", nativeAgendaKey(row.recommendationSlot), nativeAgendaKey(row.recommendationSlot) + ".guide", nativeAgendaKey(row.recommendationSlot) + ".recordings", nativeAgendaKey(row.recommendationSlot) + ".stations",
       ...liveTimeKeys(nativeAgendaKey(row.recommendationSlot)), ...shortcutModes(row.recommendationSlot + ".shortcuts")] : []));
   try {
@@ -220,6 +224,50 @@ function retireNativeRecommendations(scope: string, roster: Profile[]) {
   } catch { /* The active roster still restricts access to its own live bindings. */ }
 }
 
+// The active id alone can outlive the roster that selected it. Keep a comparison
+// for an unrestricted viewer, never a copy of the roster or its permissions.
+const playbackKey = (scope: string) => "vortx.web.playback-viewer.v1." + scope;
+// A return to the same ID after a deliberate switch is a new viewer session.
+let playbackSelection = 0;
+export const playbackSelectionRevision = () => playbackSelection;
+if (typeof window !== "undefined") window.addEventListener?.("storage", (event: StorageEvent) => {
+  const account = sessionOwner().session?.account.id;
+  if (!event.key || event.key === activeKey() ||
+      account && event.key === ACTIVE_KEY + ".account." + account.toLowerCase()) playbackSelection++;
+});
+function rememberNativePlayback(implicitMain?: string) {
+  if (!nativeRoster || !nativeScope) return;
+  try {
+    const active = localStorage.getItem(activeKey());
+    const selected = nativeRoster.find(row => row.id === (active ?? implicitMain));
+    const key = playbackKey(nativeScope);
+    if (!selected || selected.restricted || selected.kids || !selected.nativeBinding || !selected.recommendationSlot) {
+      // A locked or unbound viewer cannot bridge a future reload.
+      try { if (localStorage.getItem(key) === null) return; }
+      catch { /* Still revoke an unreadable comparison if storage permits. */ }
+      localStorage.removeItem(key);
+      return;
+    }
+    // Compare the implicit main on restart without writing a selection.
+    const receipt = (active === null ? "main:" : "") +
+      nativePlaybackIdentity(nativeScope, selected.id, selected.nativeBinding);
+    if (localStorage.getItem(key) !== receipt) localStorage.setItem(key, receipt);
+  } catch { /* A missing comparison cannot confirm a secondary viewer. */ }
+}
+
+export function nativePlaybackIdentity(scope: string, id: string, binding: string) {
+  return canonicalJSONHashSync([scope, id, binding], "native-playback-v1");
+}
+
+export function savedNativePlayback(scope: string) {
+  try {
+    const id = localStorage.getItem(ACTIVE_KEY + "." + scope);
+    const identity = localStorage.getItem(playbackKey(scope));
+    if (id === null && identity?.startsWith("main:")) return { id: "", identity: identity.slice(5) };
+    return id && identity && !identity.startsWith("main:") ? { id, identity } : undefined;
+  } catch { return; }
+}
+
 /** Accepted native roster is authoritative, including deletions; legacy local profiles stay intact. */
 export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look: Partial<ProfileLook>; restricted: boolean; binding: string; [recommendationRestricted]?: true;
   [nativeLandscapeCards]?: boolean; badgeRevision?: number; pendingBadges?: Partial<BadgeSettings> })[] | null): boolean {
@@ -234,6 +282,7 @@ export function setNativeProfiles(scope: string, roster: (SyncedProfile & { look
   if (nativeRoster && (!nativeRoster.some((profile) => profile.id === activeProfileId() && !profile.restricted))) {
     try { localStorage.setItem(activeKey(), nativeRoster.find((profile) => !profile.restricted)?.id ?? nativeRoster[0].id); } catch { /* optional */ }
   }
+  rememberNativePlayback(roster?.[0]?.main ? roster[0].id : undefined);
   const changed = previous !== JSON.stringify(nativeRoster);
   if (roster && nativeRoster && scope.startsWith("account.")) {
     if (changed) {
@@ -424,7 +473,7 @@ export function temporaryGuestProfile(): Profile | null {
 
 /** Read the active key once. Navigation can fall back to Owner, but a failed or
  *  stale selection cannot authorise a library or progress edit. */
-export function selectedStorageProfile(initialise = false): {
+export function selectedStorageProfile(initialise = false, purpose: "storage" | "playback" = "storage"): {
   id: string; owner: boolean; kids: boolean; nativeScope: string; binding?: string;
 } | null {
   try {
@@ -433,7 +482,7 @@ export function selectedStorageProfile(initialise = false): {
     const raw = nativeRoster ? null : localStorage.getItem(KEY);
     if (initialise && !nativeRoster && !cache && selected === null && raw === null) {
       profiles(); // First visit only. Require the new roster to have persisted.
-      return selectedStorageProfile();
+      return selectedStorageProfile(false, purpose);
     }
     const live: Profile[] = nativeRoster ?? JSON.parse(raw ?? "null");
     if (!Array.isArray(live) || !live.length) return null;
@@ -441,10 +490,18 @@ export function selectedStorageProfile(initialise = false): {
     if (live[0]?.id !== roster[0]?.id || live[0]?.badgeAccount !== roster[0]?.badgeAccount) return null;
     const id = selected ?? roster[0]?.id;
     if (!id || typeof id !== "string") return null;
-    const kids = !!roster.find(row => row?.id === id)?.kids;
+    const cached = roster.find(row => row?.id === id);
+    const kids = !!cached?.kids;
     for (const rows of [roster, live]) {
       const matches = rows.filter(row => row?.id === id);
       if (matches.length !== 1 || !!matches[0].kids !== kids || matches[0].restricted || typeof matches[0].name !== "string") return null;
+      // Another tab can retire or replace a legacy account owner without
+      // changing the local id. A rename or appearance edit keeps the slot.
+      if (rows !== roster && cached && (matches[0].recommendationSlot !== cached.recommendationSlot ||
+          matches[0].playbackOnly !== cached.playbackOnly || matches[0].playbackMain !== cached.playbackMain)) return null;
+      // Unknown limits still apply after reload. An unchanged local Kids
+      // profile can play with temporary controls but gets no adult settings.
+      if (purpose === "playback" && !nativeRoster && !knownLocalFields(matches[0])) return null;
     }
     return { id, owner: roster[0].id === id, kids, nativeScope, binding: nativeRoster?.find(row => row.id === id)?.nativeBinding };
   } catch {
@@ -456,9 +513,15 @@ export function selectedStorageProfile(initialise = false): {
  *  main viewer without changing this browser's owner ID or its cached roster. */
 // The thin legacy profile omits remote limits. Validate both the local shape and the
 // latest admitted roster, and forget choices when the account reuses a local row.
+function knownLocalFields(row: Profile) {
+  return (row.playbackOnly === undefined || row.playbackOnly === true) &&
+    (row.playbackMain === undefined || /^[0-9a-f]{64}$/.test(row.playbackMain)) &&
+    Object.keys(row).every(key =>
+    ["id", "name", "avatar", "look", "kids", "restricted", "badgeAccount", "recommendationSlot", "playbackOnly", "playbackMain"].includes(key));
+}
+
 function unrestrictedLocal(row: Profile) {
-  return !row.kids && !row.restricted && Object.keys(row).every(key =>
-    ["id", "name", "avatar", "look", "kids", "restricted", "badgeAccount", "recommendationSlot"].includes(key));
+  return !row.kids && !row.restricted && knownLocalFields(row);
 }
 
 // An opaque account prefix lets sign-out clear saved words for every local profile.
@@ -486,10 +549,63 @@ function forgetCaptionPresets(key: string) {
 
 function preferenceKeys(account: string, id: string, owner: boolean): string[] {
   const slot = [account, id, null, owner ? "captions" : "captions." + id];
-  const keys = ["home.hidden", "night-sound", "playback-choices", "advisories", "up-next", "cinema-intro", "player-posters", "scene-care", "post-play", "source-shortlist", "caption-style", "track-preferences"].map(name =>
+  const keys = ["home.hidden", "night-sound", "playback-choices", "advisories", "up-next", "cinema-intro", "player-posters", "scene-care", "post-play", "source-shortlist", "source-filters", "caption-style", "track-preferences"].map(name =>
     "vortx.web." + name + "." + canonicalJSONHashSync(slot, name + "-v1"));
   return [...keys, keys[0] + ".draws", localAgendaKey(id, account, owner), localAgendaKey(id, account, owner) + ".guide", localAgendaKey(id, account, owner) + ".recordings", localAgendaKey(id, account, owner) + ".stations",
     ...liveTimeKeys(localAgendaKey(id, account, owner)), localGlossaryKey(account, id), localCaptionPresetsKey(account, id), ...movieCountKeys(account, id), ...localShortcutKeys(slot)];
+}
+
+// A browser-only account can have local viewers even when older versions retired
+// their recommendations. Scope playback and Up Next to the browser owner. A sparse
+// document cannot undo an app roster or a deletion.
+let browserOwner: { revision: number; id: string; key: string; slot: string } | undefined;
+const unavailableOwners = new Set<string>();
+export function observeBrowserOwner(webOnly: boolean): void {
+  const prior = browserOwner;
+  browserOwner = undefined;
+  const { session, revision } = sessionOwner();
+  if (!session || !captureSessionOwnership(session)()) return;
+  const account = session.account.id.toLowerCase();
+  const key = "vortx.web.up-next.owner." + canonicalJSONHashSync(account, "browser-owner-v1");
+  try {
+    const stamp = localStorage.getItem(key);
+    if (!webOnly) {
+      if (stamp !== "managed") localStorage.setItem(key, "managed");
+      return;
+    }
+    if (stamp === "managed" || unavailableOwners.has(key) || nativeRoster || nativeScope) return;
+    const rows = profiles();
+    if (!rows.length || !unrestrictedLocal(rows[0])) return;
+    const id = rows[0].id;
+    const slot = canonicalJSONHashSync([account, id], "browser-up-next-v1");
+    if (stamp === null) localStorage.setItem(key, slot);
+    if (localStorage.getItem(key) !== slot) return;
+    browserOwner = { revision, id, key, slot };
+    if (prior?.slot !== slot || prior.revision !== revision) queueMicrotask(() => {
+      if (typeof window !== "undefined" && browserOwner?.revision === revision && browserOwner.slot === slot &&
+          browserUpNextSlot(activeProfileId())) {
+        window.dispatchEvent(new CustomEvent("vortx:profile-changed", { detail: { fromSync: true } }));
+      }
+    });
+  } catch { unavailableOwners.add(key); }
+}
+
+export function browserUpNextSlot(id: string): string | null {
+  const owner = browserOwner;
+  if (!owner || nativeRoster || nativeScope) return null;
+  try {
+    const { session, revision } = sessionOwner();
+    if (!session || owner.revision !== revision || !captureSessionOwnership(session)() ||
+        localStorage.getItem(owner.key) !== owner.slot) return null;
+    const badge = canonicalJSONHashSync(session.account.id, "badge-account-v1");
+    const valid = (rows: Profile[]) => Array.isArray(rows) && rows[0]?.id === owner.id &&
+      rows[0].badgeAccount === badge && unrestrictedLocal(rows[0]) &&
+      rows.filter(row => row?.id === owner.id).length === 1;
+    const selected = selectedStorageProfile(false, "playback");
+    if (selected?.id !== id || selected.kids || !valid(profiles()) ||
+        !valid(JSON.parse(localStorage.getItem(KEY) ?? "null"))) return null;
+    return id === owner.id ? owner.slot : canonicalJSONHashSync([owner.slot, id], "browser-up-next-v1");
+  } catch { return null; }
 }
 
 export function localRecommendationSlot(id: string): string | null {
@@ -498,7 +614,7 @@ export function localRecommendationSlot(id: string): string | null {
     return key && !failedRetirements.has(key) && !failedRetirements.has(key + ".choices") && !failedRetirements.has(key + ".reading") && !failedRetirements.has(key + ".caption-presets") &&
       !failedRetirements.has(key + ".sound") && !failedRetirements.has(key + ".up-next") && !failedRetirements.has(key + ".cinema-intro") && !failedRetirements.has(key + ".scenes") && !failedRetirements.has(key + ".advisories") && !failedRetirements.has(key + ".draws") &&
       !failedRetirements.has(key + ".posters") && !failedRetirements.has(key + ".post-play") &&
-      !failedRetirements.has(key + ".tracks") && !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(nativeAgendaKey(key)) &&
+      !failedRetirements.has(key + ".tracks") && !failedRetirements.has(key + ".shortlist") && !failedRetirements.has(key + ".filters") && !failedRetirements.has(nativeAgendaKey(key)) &&
       !failedRetirements.has(nativeAgendaKey(key) + ".guide") && !failedRetirements.has(nativeAgendaKey(key) + ".recordings") &&
       !failedRetirements.has(nativeAgendaKey(key) + ".stations") &&
       !liveTimeKeys(nativeAgendaKey(key)).some(file => failedRetirements.has(file)) &&
@@ -525,6 +641,11 @@ export function movieCountSlot(id: string): string | null {
   return localRecommendationSlot(id);
 }
 
+/** The browser's own progress is independent of recommendation and history permissions. */
+export function ownProgressSlot(id: string): string | null {
+  return movieCountSlot(id) ?? browserUpNextSlot(id);
+}
+
 export function savedPosterProfile(scope: string) {
   const selected = selectedStorageProfile();
   return selected && !selected.kids && selected.nativeScope === scope ? selected : null;
@@ -535,7 +656,10 @@ export function setActiveProfile(id: string): void {
   const p = profiles().find((x) => x.id === id);
   if (!p || p.restricted) return;
   try {
+    const previous = activeProfileId();
     localStorage.setItem(activeKey(), id);
+    if (previous !== id) playbackSelection++;
+    rememberNativePlayback();
   } catch {
     /* best-effort */
   }
@@ -558,9 +682,15 @@ export function addProfile(name: string, avatar: string): Profile {
 
 let copyAccess: ((id: string) => (() => boolean) | null) | undefined;
 let localProfileCreated: ((id: string) => void) | undefined;
-export function registerProfileCopyAccess(check: typeof copyAccess, created: typeof localProfileCreated): void {
+// A local revision can only keep an already mounted playback control alive.
+// It is never a recommendation slot or a grant to read or write profile data.
+let playbackRevision: ((id: string) => number | undefined) | undefined;
+export const retainedPlaybackRevision = (id: string) => playbackRevision?.(id);
+
+export function registerProfileCopyAccess(check: typeof copyAccess, created: typeof localProfileCreated, held?: typeof playbackRevision): void {
   copyAccess = check;
   localProfileCreated = created;
+  playbackRevision = held;
 }
 
 /** A copy always appends a fresh local row. Keep the selected profile and live
@@ -792,6 +922,9 @@ function forgetLocalPlayback(id: string): void {
     const layout = "vortx.web.settings-order." + canonicalJSONHashSync(slot, "settings-order-v1");
     if (!owns()) return;
     try { localStorage.removeItem(layout); } catch { /* Continue with the remaining preferences. */ }
+    if (!owns()) return;
+    try { localStorage.removeItem("vortx.web.source-filters." + canonicalJSONHashSync(slot, "source-filters-v1")); }
+    catch { /* Continue with the other device preferences. */ }
     const shortlist = "vortx.web.source-shortlist." + canonicalJSONHashSync(slot, "source-shortlist-v1");
     if (!owns()) return;
     try { localStorage.removeItem(shortlist); } catch { /* Continue with the remaining preferences. */ }
@@ -836,7 +969,7 @@ export function bindBadgeAccount(id: string | undefined): { owner: BadgeSettings
   const rows = profiles();
   if (rows[0].badgeAccount !== account) {
     persist(rows.map((p, index) => ({
-      ...p, badgeAccount: index === 0 ? account : undefined, look: { ...p.look, ...BADGE_DEFAULTS },
+      ...p, badgeAccount: index === 0 ? account : undefined, playbackOnly: undefined, playbackMain: undefined, look: { ...p.look, ...BADGE_DEFAULTS },
     })));
   }
   return { owner: badgeSettings(profiles()[0].look), active: badgeSettings(activeProfile().look) };
@@ -899,7 +1032,7 @@ export interface SyncedProfile {
  *  line up. Names + avatars come from the roster; per-profile look sync is a later phase, so an existing
  *  profile keeps its local look and a new one is seeded from the current settings. Purely-local profiles
  *  not in the roster are preserved (a read-only sync never deletes them). Returns true if anything changed. */
-export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: ReadonlySet<string>): boolean {
+export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: ReadonlySet<string>, playbackOnly?: ReadonlySet<string>): boolean {
   const valid = (Array.isArray(roster) ? roster : []).filter(
     (p) => p && typeof p.id === "string" && typeof p.name === "string",
   );
@@ -937,8 +1070,20 @@ export function mergeSyncedProfiles(roster: SyncedProfile[], admitted?: Readonly
     for (const [index, row] of next.entries()) {
       const denied = !admitted.has(row.id) || !unrestrictedLocal(row);
       const replaced = index === 0 && owner.recommendationSlot !== row.recommendationSlot;
+      // A retired slot can also mean a restriction, a deleted viewer or a
+      // changed PIN. Only explicit playback confirmation survives a reload.
+      if (denied) {
+        const retained = playbackOnly?.has(row.id);
+        next[index] = { ...row, recommendationSlot: "retired", playbackOnly: retained || undefined,
+          playbackMain: retained && index === 0 && valid.length
+            ? canonicalJSONHashSync(JSON.stringify(main.id), "home-main-v1") : undefined };
+      } else if (row.playbackOnly || index === 0 && valid.length) {
+        // Equal remote and local IDs have no recommendation slot. Remember
+        // that observed main too, so a replacement cannot reuse its play.
+        next[index] = { ...row, playbackOnly: undefined, playbackMain: index === 0 && valid.length && !row.recommendationSlot
+          ? canonicalJSONHashSync(JSON.stringify(main.id), "home-main-v1") : undefined };
+      }
       if (!denied && !replaced && !failedRetirements.size) continue;
-      if (denied) next[index] = { ...row, recommendationSlot: "retired" };
       if ((denied || replaced) && owns()) {
         retireOffline(seriesLocalKey("offline", session, row.id));
         forgetSeasonSubtitles(row.id);

@@ -671,7 +671,9 @@ struct UpcomingCalendarLink: View {
             UpcomingView(model: model, opensMonth: true)
         } label: {
             Label("Calendar", systemImage: "calendar").font(Theme.Typography.label)
+                #if os(tvOS)
                 .frame(minHeight: 44)
+                #endif
         }
         .buttonStyle(ChipButtonStyle())
     }

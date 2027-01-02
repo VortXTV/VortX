@@ -1,5 +1,7 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.player.EngineFailureCoordinator
+import com.vortx.android.player.EngineFailureResolution
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -68,6 +70,29 @@ class MpvTerminalGateTest {
         val verdict = published.last()
         assertFalse(verdict.hasEnded)
         assertTrue(verdict.hasError)
+    }
+
+    @Test
+    fun `redirect leaves the real terminal for the failure coordinator`() {
+        for (reason in listOf(MpvTerminalReason.EOF, MpvTerminalReason.ERROR)) {
+            val coordinator = EngineFailureCoordinator<Pair<Boolean, Boolean>>()
+            val verdicts = mutableListOf<Pair<Boolean, Boolean>>()
+            val gate = MpvTerminalGate { ended, error, _, terminal ->
+                if (!terminal) coordinator.reset()
+                else {
+                    val result = coordinator.onTerminal(ended to error, endOfFile = ended)
+                    if (result is EngineFailureResolution.CommitTerminal) verdicts += result.terminal
+                }
+            }
+            gate.beginFirstLoad()
+            gate.onSourceStarted()
+            gate.onTerminal(MpvTerminalEvent(MpvTerminalReason.REDIRECT))
+            assertTrue(verdicts.isEmpty())
+            gate.onSourceStarted()
+            gate.onTerminal(MpvTerminalEvent(reason))
+            gate.onTerminal(MpvTerminalEvent(reason))
+            assertEquals(listOf((reason == MpvTerminalReason.EOF) to (reason == MpvTerminalReason.ERROR)), verdicts)
+        }
     }
 
     @Test

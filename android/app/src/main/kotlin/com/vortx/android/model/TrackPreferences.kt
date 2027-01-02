@@ -41,6 +41,8 @@ data class TrackPreferences(
     val preferSdh: Boolean = false,
     val followPlayingAudio: Boolean = false,
     val regional: RegionalTrackPreferences = RegionalTrackPreferences(),
+    /** One episode's opening request. It does not change the viewer's caption policy. */
+    @Transient internal val episodeAudio: com.vortx.android.player.PlaybackAudioIntent? = null,
 ) {
     enum class AudioRole { ANY, DESCRIPTION, HEARING_IMPAIRED }
 
@@ -313,7 +315,7 @@ class TrackPreferencesStore internal constructor(
         return titleSkips(title) == replacement
     }
 
-    // Keep sound consent and spoiler controls out of the device-wide backup. A retired screen must
+    // Keep sound choices and spoiler controls out of the device-wide backup. A retired screen must
     // neither read another viewer's preferences nor save its switches against a new mount.
     internal val trailerPrefs by lazy {
         context.applicationContext.getSharedPreferences(TRAILER_AUTOPLAY_FILE, Context.MODE_PRIVATE)
@@ -321,7 +323,7 @@ class TrackPreferencesStore internal constructor(
 
     internal var trailerAutoplay: TrailerAutoplay
         get() {
-            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return TrailerAutoplay()
+            val key = viewer?.takeIf { it == currentViewer() }?.key ?: return TrailerAutoplay.DISABLED
             return TrailerAutoplay.decode(trailerPrefs.getString(key, null))
         }
         set(value) {

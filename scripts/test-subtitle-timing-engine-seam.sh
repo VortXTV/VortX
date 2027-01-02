@@ -110,10 +110,21 @@ expect('the verdict goes through the request gate', report.includes('subtitleTim
 expect('a replaced attempt reports nothing', report.includes('end != .superseded'));
 expect('the reference is kept for its own load only', report.includes('activeLoadToken == load'));
 const local = body(mpv, '    private func prepareOriginalSubtitleAlignment(');
+expect('retry reuses the mounted subtitle and the original request',
+  local.includes('reason.waitMilliseconds(after: probeAttempt)') && local.includes('self.permitsOriginalSubtitleSelection(original)') &&
+  local.includes('Self.selectedExternalSubtitle(handle, localFile: normalMount.localFile) == normalMount.trackID') &&
+  local.includes('original: original, normalMount: normalMount, localSnapshot: localSnapshot') &&
+  local.includes('probeAttempt: probeAttempt + 1') && !local.includes('Thread.sleep'));
+expect('player support and a primary still settling have distinct outcomes',
+  local.includes('.primaryPending') && local.includes('hasEmbeddedSubtitle(handle) == false') &&
+  local.includes('verdict?.record(reason.verdict)'));
 expect('the local path records the typed refusal', local.includes('case .failure(.nativeRefused(let outcome, reference: let reference)):'));
 expect('the local path passes the reference facts',
   local.includes('referenceLanguage: capture.language, referenceForced: capture.forced'));
 const remote = body(mpv, '    private nonisolated func prepareAndMountRemoteSubtitle(');
+expect('a failed reference read cannot claim that a file has no subtitles',
+  remote.includes('case .rejected: .readRejected') && remote.includes('case .unconfirmed: .readUnconfirmed') &&
+  remote.includes('case .terminated: .readTerminated') && !remote.includes('record(.noReference)'));
 expect('the remote path records the typed refusal', remote.includes('case .failure(.nativeRefused(let outcome, reference: let kept)):'));
 expect('the remote facts ride on a copy, the commands keep the receipt as read',
   remote.includes('reference: factual,') && remote.includes('.prepare(reference)') && remote.includes('.commit(reference, ticket: ticket)'));

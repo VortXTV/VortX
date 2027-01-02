@@ -197,16 +197,23 @@ enum HomeCinemaCharacterTests {
                "hero keeps exactly its existing one average-color request site")
         expect(heroSource.contains(".task(id: heroTintKey)") && heroSource.contains("await MainActor.run { publishHeroTint"),
                "source task is keyed by exact title/artwork and publishes through MainActor")
+        // What stands between the last wait and the picture: a late answer passes both guards first.
+        let answer = preview.components(separatedBy: "await YouTubeDirectResolver.resolve(").last!
+            .components(separatedBy: "source = (")
+        let lateAnswer = answer[0]
         expect(heroSource.contains("if heroTrailerBlockReason == nil, let hero")
             && heroSource.contains("TrailerAutoplayView(metaID: hero.id, type: hero.type")
             && preview.contains("guard appeared, onScreen, isEnabled, !covered")
-            && preview.contains(".id(request)") && preview.contains(".task { await resolve() }")
-            && preview.contains("guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }\n            source ="),
+            && preview.contains(".id(request)") && preview.contains(".task(id: attempt) {\n                await resolve()")
+            && answer.count >= 2 && !lateAnswer.contains("await ")
+            && lateAnswer.contains("guard isCurrent() else { return }")
+            && lateAnswer.contains("guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }"),
                "the shared Home preview suspends the outer task and refuses a retired trailer lookup")
         expect(detailSource.contains("if detailTrailerBlockReason == nil, let m = meta")
             && detailSource.contains("if playbackGate.playerActive || presentation != nil")
             && detailSource.contains("TrailerAutoplayView(metaID: m.id, type: m.type")
-            && preview.contains("guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive, let fallback else { return }"),
+            && preview.contains("guard isCurrent(), !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }")
+            && preview.contains("guard let fallback else { return }"),
                "the shared Detail preview closes its outer gate before presentation and refuses late lookup completion")
         expect(homeChanges == 0 && modelChanges > 0 && tintChanges > 0,
                "Home is stable while banner rotation and tint changes reach their observers")

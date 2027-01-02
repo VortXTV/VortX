@@ -1,4 +1,4 @@
-"""Create-only asset attachment for an explicitly opted-in beta. Build 313 stages both platforms on a draft.
+"""Create-only asset attachment for an explicitly opted-in beta. Build 314 stages both platforms on a draft.
 
 The approval job downloads exactly this module at its trusted workflow revision
 and verifies its digest. Never import code from a build or extract a whole ZIP.
@@ -17,7 +17,8 @@ import tempfile
 import zipfile
 
 REPO = "VortXTV/VortX"
-STAGED_TAG = "v0.5.8-beta.4"
+FROZEN_TAG = "v0.5.8-beta.4"
+STAGED_TAG = "v0.5.8-beta.5"
 MARKER = "<!-- vortx-distribution: incremental-beta -->"
 WORKFLOWS = {"apple": ".github/workflows/release-tvos.yml", "android": ".github/workflows/android-release.yml"}
 MAX_ARCHIVE = 5 * 1024**3
@@ -73,12 +74,14 @@ def release_build(row):
 def validate_release(row, rid, tag, source, *, staging=False):
     if staging:
         require(tag == STAGED_TAG and row.get("draft") is True and
-                "published_at" in row and row["published_at"] is None, "expected the unpublished Beta 4 draft")
+                "published_at" in row and row["published_at"] is None, "expected the unpublished Beta 5 draft")
     else:
         require(row.get("draft") is False and isinstance(row.get("published_at"), str) and row["published_at"],
                 "expected a published release")
-    if tag == STAGED_TAG:
+    if tag == FROZEN_TAG:
         require(release_build(row) == "313", "wrong Beta 4 build")
+    if tag == STAGED_TAG:
+        require(release_build(row) == "314", "wrong Beta 5 build")
     version(tag)
     require(positive(row["id"]) == positive(rid) and row["tag_name"] == tag and
             re.fullmatch("[0-9a-f]{40}", source) and row["target_commitish"] == source and
@@ -270,6 +273,7 @@ def draft_readback(asset, file):
 
 def attach(plan, directory):
     validate_plan(plan)
+    require(plan["tag"] != FROZEN_TAG, "Beta 4 attachments are frozen")
     tag, lane = plan["tag"], plan["lane"]
     roster = packages(tag, lane)
     checksums, proof = metadata(lane)

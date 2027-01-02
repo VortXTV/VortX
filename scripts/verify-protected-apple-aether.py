@@ -65,6 +65,7 @@ TRAIT_GATED = {"libtruehd": "TrueHDObjectAudio"}
 CURRENT_PACKAGES = AETHER_7_85
 BETA3_REF = "refs/tags/v0.5.8-beta.3"
 BETA4_REF = "refs/tags/v0.5.8-beta.4"
+BETA5_REF = "refs/tags/v0.5.8-beta.5"
 BETA3_RECOVERY = BETA3_REF + "-candidate.1"
 PACKAGES_BY_REF = {
     "refs/tags/v0.5.6-beta.12-candidate.3": AETHER_7_53,
@@ -85,6 +86,7 @@ PACKAGES_BY_REF = {
     "refs/tags/v0.5.8-beta.2-candidate.6": AETHER_7_82,
     BETA3_REF: AETHER_7_82,
     BETA4_REF: AETHER_7_85,
+    BETA5_REF: AETHER_7_85,
     BETA3_RECOVERY: AETHER_7_82,
 }
 # A release, beta or candidate tag. Operational tags (v0.5.7-ops-*, v0.5.5-publication.1) do not match.
@@ -158,6 +160,8 @@ def checked_release_tag(ref):
     tag = os.environ.get("RELEASE_TAG", "")
     supplied = "refs/tags/" + tag
     require(not tag or BETA3_RECOVERY not in (ref, supplied), "Apple recovery is artifact-only")
+    if tag and BETA5_REF in (ref, supplied):
+        require(ref == supplied, "Beta 5 release tag does not match the build ref")
     if tag and BETA4_REF in (ref, supplied):
         require(ref == supplied, "Beta 4 release tag does not match the build ref")
     if tag and BETA3_REF in (ref, supplied):
@@ -276,6 +280,29 @@ def admit_provider(args, architecture, map_text):
             "upstreamSha256": sha256(upstream), "processedSha256": sha256(processed), "arm64Sha256": digests[0]}
 
 
+def verify_shipping_kit(ref, binary, map_text=None):
+    """Verify the selected public kit at build time and again in each reopened package."""
+    require(ref in PACKAGES_BY_REF, "unreviewed Aether build ref")
+    # Beta 4 has the same dependency revisions but predates the dual-layer release.
+    if ref == BETA4_REF or PACKAGES_BY_REF[ref] != AETHER_7_85:
+        return
+    # Every kit names all possible traits. Empty object files can appear even for
+    # disabled components. Inspect implementations in the image and live symbols only.
+    image = read_bounded(binary, BITCODE_BINARY_LIMIT)
+    live = None
+    if map_text is not None:
+        symbols = map_text.partition("# Symbols:")[2].partition("# Dead Stripped Symbols:")[0]
+        live = "\n".join(line for line in symbols.splitlines() if LINK_MAP_SYMBOL.match(line))
+        require(live, "missing live Aether symbols")
+    for marker in ("TrueHDObjectAudioDecoder", "_truehd_atmos_"):
+        require(marker.encode() not in image and (live is None or marker not in live),
+                "unapproved TrueHD implementation in Aether: " + marker)
+    for marker in ("FelCurveLookahead", "DolbyVisionStillConverter", "DTSXObjectAudioDecoder",
+                   "DoviFelComposer", "DualLayerVideoDecoder"):
+        require(marker.encode() in image and (live is None or marker in live),
+                "missing release Aether implementation: " + marker)
+
+
 def inspect_link_map(args):
     intermediate = (args.derived / "Build/Intermediates.noindex").resolve(strict=True)
     maps = [path for path in intermediate.rglob("VortXAetherKit-LinkMap-*-arm64.txt")
@@ -330,6 +357,7 @@ def inspect_app(args, resolved, resolution_bytes):
                           "normalizedSha256": normalized}
 
     link_map, map_bytes, map_text = inspect_link_map(args)
+    verify_shipping_kit(resolved["ref"], kit.resolve(strict=True), map_text)
     product, linked = link_output(args, link_map, map_text)
     if args.key == "macos":
         verify_macos_signing(args, resolution_bytes, link_map, map_bytes, product, linked, normalize,

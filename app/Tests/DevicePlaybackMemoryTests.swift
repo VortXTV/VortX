@@ -23,6 +23,7 @@
 //      a purge that stops part way, as a process that dies in it does, is never taken for memory from
 //      before the update: the next launch forgets what it left, whichever session it restores.
 
+import CryptoKit
 import Foundation
 
 // MARK: - Minimal dependency stubs (the real symbols live in files not compiled into this test)
@@ -37,6 +38,12 @@ enum VXProbeRedaction {
 
 /// The guide's schedule request signs through the edge (the Live TV memory compiles beside it, unused here).
 enum VortXEdgeAuth { static func sign(_ request: inout URLRequest) {} }
+
+/// The device key that seals the links Continue Watching reopens (the Keychain is not compiled into this test).
+@MainActor enum SavedLinkKey {
+    static let value = SymmetricKey(size: .bits256)
+    static func current() -> SymmetricKey? { value }
+}
 
 /// The active profile the per-series subtitle memory reads and writes under (the real store lives in a file
 /// not compiled into this test).
@@ -204,6 +211,24 @@ private enum Fixture {
             fileIdx: 3, linkSavedAt: preparedAt)
     }
 
+    /// A direct add-on link, the one kind whose address outlives the launch (sealed).
+    static var linkedEntry: LastStreamStore.Entry {
+        var linked = entry("linked")
+        linked.debridService = nil
+        linked.infoHash = nil
+        linked.debridFileId = nil
+        linked.debridTorrentId = nil
+        linked.fileIdx = nil
+        linked.linkSavedAt = nil
+        return linked
+    }
+
+    /// The link another launch would reopen.
+    static func reopenedLink(_ profile: UUID) -> String? {
+        LastStreamStore.invalidateCache()
+        return LastStreamStore.entry(for: "tt0009", profileID: profile, at: preparedAt)?.url
+    }
+
     static func savedEntry(_ title: String) -> LastStreamStore.Entry {
         var saved = entry(title)
         saved.url = ""
@@ -240,6 +265,7 @@ private enum Fixture {
         for profile in [owner, second] {
             LastStreamStore.record(libraryId: "tt0001", entry: entry("first"), profileID: profile)
             LastStreamStore.record(libraryId: "tt0002", entry: entry("second"), profileID: profile)
+            LastStreamStore.record(libraryId: "tt0009", entry: linkedEntry, profileID: profile)
             PreparedEpisodePickStore.record(pick("tt0001"), profileID: profile, defaults: defaults)
             defaults.set(chips, forKey: chipsKey(profile))
             defaults.set("night", forKey: soundKey(profile))
@@ -291,14 +317,21 @@ private enum Fixture {
             && (!sharedStores || UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == nil)
             && (!sharedStores || !hasVerifiedFacts)
             && LastStreamStore.entry(for: "tt0001", profileID: owner) == nil
+            && SavedLinkVault.link(title: "tt0009", video: linkedEntry.videoId, presentedAt: preparedAt,
+                                   profile: owner, at: preparedAt) == nil
             && subtitleChoice(owner) == nil && subtitleChoice(second) == nil
             && liveEmpty
     }
 
     /// True when the owner profile still reads everything `populate()` wrote.
-    static func isIntact() -> Bool {
-        LastStreamStore.entry(for: "tt0001", profileID: owner) == savedEntry("first")
-            && PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults) == pick("tt0001")
+    static func isIntact(afterRestart: Bool = false) -> Bool {
+        let next = PreparedEpisodePickStore.pick(for: "tt0001", profileID: owner, defaults: defaults)
+        let expected = pick("tt0001")
+        let kept = afterRestart ? (next?.videoID == expected.videoID && next?.originVideoID == expected.originVideoID
+            && next?.preparedAt == expected.preparedAt && next?.url == "" && next?.headers == nil) : next == expected
+        return LastStreamStore.entry(for: "tt0001", profileID: owner) == savedEntry("first")
+            && reopenedLink(owner) == linkedEntry.url
+            && kept
             && defaults.data(forKey: InfuseReturnPolicy.storeKey) == handoffs
             && UsenetReleaseMemory.shared.verdict(forNZBURLs: [releaseLink]) == .dead
             && VerifiedTrackFactsStore.shared.facts(for: verifiedFile)?.hasAtmos == true
@@ -348,6 +381,26 @@ struct DevicePlaybackMemoryTests {
         let defaults = Fixture.defaults
         let owner = Fixture.owner
         let second = Fixture.second
+        let account = UUID()
+        func previewScope(_ unrestricted: Bool = true) -> String? {
+            DevicePreviewSlot.namespace(for: account, unrestricted: unrestricted, defaults: defaults)
+        }
+        Fixture.removeEverything()
+        expect(previewScope() == nil, "an unclaimed installation has no account picture namespace")
+        DevicePlaybackMemory.claim(accountID: account.uuidString.lowercased(), defaults: defaults)
+        let scope = previewScope()
+        expect(scope != nil && previewScope(false) == nil, "PIN and restricted viewers cannot use account pictures")
+        expect(DevicePreviewSlot.namespace(for: UUID(), unrestricted: true, defaults: defaults) == nil,
+               "another account cannot consult this installation")
+        DevicePlaybackMemory.purge(profileID: second, defaults: defaults)
+        expect(previewScope() == scope, "a roster edit does not retire the account picture namespace")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        expect(previewScope() == nil && defaults.object(forKey: DevicePreviewSlot.generationKey) == nil,
+               "sign-out retires the local picture namespace")
+        DevicePlaybackMemory.claim(accountID: account.uuidString.lowercased(), defaults: defaults)
+        expect(previewScope() != scope, "signing in again cannot resurrect retired pictures")
+        DevicePlaybackMemory.purgeForSignOut(defaults: defaults)
+        Fixture.removeEverything()
         let classPrefixes = [
             LastStreamStore.keyPrefix, PreparedEpisodePickStore.keyPrefix, SubtitleTimingContract.MEMORY_KEY_PREFIX,
             Fixture.subtitleMemoryPrefix, SourceQuickFilterMemoryKeys.savedPrefix, DeviceAudioPresetSlot.audioPresetPrefix,
@@ -538,6 +591,9 @@ struct DevicePlaybackMemoryTests {
             expect(LastStreamStore.entry(for: "tt0001", profileID: profile) == nil
                     && LastStreamStore.entry(for: "tt0002", profileID: profile) == nil,
                    "the account purge forgets every last stream of \(name)")
+            expect(Fixture.reopenedLink(profile) == nil
+                    && defaults.object(forKey: SavedLinkVault.storageKey(profile)) == nil,
+                   "the account purge forgets the sealed links of \(name)")
             expect(PreparedEpisodePickStore.pick(for: "tt0001", profileID: profile, defaults: defaults) == nil,
                    "the account purge forgets the prepared pick of \(name)")
             expect(Fixture.subtitleChoice(profile) == nil,
@@ -760,7 +816,7 @@ struct DevicePlaybackMemoryTests {
         accountMemory()
         DevicePlaybackMemory.purge(defaults: StoppingDefaults(budget: 1))
         LastStreamStore.invalidateCache()
-        expect(Fixture.stamp == DevicePlaybackMemory.unclaimedOwner && Fixture.isIntact(),
+        expect(Fixture.stamp == DevicePlaybackMemory.unclaimedOwner && Fixture.isIntact(afterRestart: true),
                "the first thing a purge writes is the memory recorded as nobody's, before it forgets anything")
         // Stopped after the owner write and after each removal, the next launch restores no session, the account
         // the memory was purged for, or another account. Whatever is left is never adopted as that session's.

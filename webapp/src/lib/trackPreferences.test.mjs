@@ -30,6 +30,27 @@ test("full tags, script compatibility, aliases and restrained track labels", () 
   ]) assert.equal(trackLanguage(tag, label), expected, tag + " " + label);
 });
 
+test("a short rewind borrows captions by default without changing the dialogue language or a saved Off", () => {
+  globalThis.localStorage = new Storage();
+  let live = true;
+  const viewer = { key: "viewer", current: () => live };
+  const initial = trackEditor(viewer);
+  assert.equal(initial.rewind(), true);
+  assert.equal(localStorage.getItem(viewer.key), null);
+  assert.equal(initial.save("rewindCaptions", "off"), true);
+  assert.equal(trackEditor(viewer).rewind(), false);
+  assert.equal(initial.save("audioVariant", "en-GB"), true);
+  assert.equal(trackEditor(viewer).rewind(), false);
+  assert.equal(trackEditor({ ...viewer, key: "other" }).rewind(), true);
+  localStorage.setItem(viewer.key, JSON.stringify({ subtitleVariant: "fr-CA" }));
+  assert.equal(initial.rewind(), undefined);
+  assert.equal(trackEditor(viewer).rewind(), true, "an unrelated dialect is not an opt-out");
+  localStorage.setItem(viewer.key, JSON.stringify({ rewindCaptions: 1 }));
+  assert.equal(trackEditor(viewer), null);
+  live = false;
+  assert.equal(trackEditor(viewer), null);
+});
+
 test("the profile editor rejects stale writes and keeps only approved local choices", () => {
   globalThis.localStorage = new Storage();
   let live = true;

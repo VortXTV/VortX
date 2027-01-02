@@ -66,7 +66,7 @@ internal fun rememberHomeReleaseRows(
 ): List<HomeRowItem> {
     val access = rememberReleaseLayout(layoutAccess) ?: return rows
     val watch = LocalHomeWatch.current
-    val releases = access.layout.releaseSources.isNotEmpty() && watch != null && watch.current() &&
+    val releases = access.layout.releasesEnabled && watch != null && watch.current() &&
         access.owner.admitsNative(watch.owner.principal, watch.owner.profileId)
     val edits = LocalHomeRecommendations.current
     if (!releases && edits == null) return rows

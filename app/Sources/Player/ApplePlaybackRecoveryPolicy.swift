@@ -266,6 +266,7 @@ enum AppleTrackRecoveryPolicy {
         case retain
         case selectEmbedded(Int)
         case applyImmediately
+        case automatic
     }
 
     static func audioAction(
@@ -312,23 +313,60 @@ enum AppleTrackRecoveryPolicy {
         var id: Int?
         var restoredID: Int?
         var waitingForMix = false
+        var otherMain = false
     }
 
     /// The first-frame callback must not replace a restored mix with row zero.
     /// An unresolved manual choice uses the inventory's existing grace period
     /// rather than admitting a different language or guessing between dubs.
     static func admissionAudio(
-        desired: String, tracks: [MPVTrack], pending: PlayerRecoveryAudioChoice?, issuedID: Int? = nil
+        desired: String, tracks: [MPVTrack], pending: PlayerRecoveryAudioChoice?, issuedID: Int? = nil,
+        allowOtherMain: Bool = false, mixWaitElapsed: Bool = false
     ) -> AdmissionAudioAction {
         let language = PlayerRecoveryAudioChoice.identity(desired)
         guard !language.isEmpty else { return .init() }
         let matches = tracks.filter { $0.isSelectable && PlayerRecoveryAudioChoice.identity($0.lang) == language }
-        guard !matches.isEmpty else { return .init() } // The language gate owns missing and untagged inventories.
+        if matches.isEmpty {
+            guard allowOtherMain else { return .init() }
+            var main = tracks.filter { $0.type == "audio" && $0.isSelectable && $0.id >= 0 &&
+                !PlayerRecoveryAudioChoice.requiresTitle($0.title) }
+            // After a player change the saved mix may be the alternate audio
+            // that was actually playing on this admitted file.
+            if let pending {
+                guard !PlayerRecoveryAudioChoice.requiresTitle(pending.title) else { return .init() }
+                let saved = PlayerRecoveryAudioChoice.identity(pending.language)
+                main = main.filter { PlayerRecoveryAudioChoice.identity($0.lang) == saved }
+                if case let .reapply(id) = audioAction(choice: pending, tracks: main, automaticID: nil) {
+                    main = main.filter { $0.id == id }
+                }
+            } else if let issuedID {
+                main = main.filter { $0.id == issuedID }
+            }
+            guard let track = main.first(where: \.selected) ?? main.first else { return .init() }
+            let settled = track.selected && tracks.filter(\.selected).count == 1
+            return .init(id: settled ? nil : track.id, restoredID: pending == nil ? nil : track.id,
+                         otherMain: true)
+        }
         if let pending {
-            guard case let .reapply(id) = audioAction(choice: pending, tracks: matches, automaticID: nil)
-            else { return .init(waitingForMix: true) }
-            let selected = matches.contains { $0.id == id && $0.selected }
-            return .init(id: selected ? nil : id, restoredID: id)
+            if case let .reapply(id) = audioAction(choice: pending, tracks: matches, automaticID: nil) {
+                let selected = matches.contains { $0.id == id && $0.selected }
+                return .init(id: selected ? nil : id, restoredID: id)
+            }
+            // A second ordinary mix does not mean the requested language is missing.
+            // Identically labelled mixes are interchangeable. Give distinct dubs
+            // time to resolve, but never substitute an ordinary mix for commentary.
+            guard PlayerRecoveryAudioChoice.identity(pending.language) == language,
+                  !PlayerRecoveryAudioChoice.requiresTitle(pending.title) else { return .init(waitingForMix: true) }
+            let ordinary = matches.filter {
+                $0.type == "audio" && $0.id >= 0 && !PlayerRecoveryAudioChoice.requiresTitle($0.title)
+            }
+            let equivalent = ordinary.filter {
+                $0.title.caseInsensitiveCompare(pending.title) == .orderedSame &&
+                    TrackLanguage($0.lang)?.code == TrackLanguage(pending.language)?.code
+            }
+            let pool = equivalent.isEmpty && mixWaitElapsed ? ordinary : equivalent
+            guard let track = pool.first(where: \.selected) ?? pool.first else { return .init(waitingForMix: true) }
+            return .init(id: track.selected ? nil : track.id, restoredID: track.id)
         }
         guard !matches.contains(where: { $0.selected || $0.id == issuedID }) else { return .init() }
         return .init(id: (matches.first { !PlayerRecoveryAudioChoice.requiresTitle($0.title) } ?? matches.first)?.id)
@@ -337,23 +375,31 @@ enum AppleTrackRecoveryPolicy {
     static func subtitleAction(
         choice: SubtitleChoice,
         tracks: [MPVTrack],
-        pooledChoiceAvailable: Bool
+        pooledChoiceAvailable: Bool,
+        playbackStarted: Bool = false
     ) -> SubtitleAction {
         switch choice {
         case .off, .external:
             return .applyImmediately
         case .pooled:
             return pooledChoiceAvailable ? .applyImmediately : .retain
-        case let .embedded(lang, title):
+        case let .embedded(lang, title), let .label(lang, title):
             let language = TrackLanguage.resolve(lang, title: title)?.code ?? lang.lowercased()
             let matches = tracks.filter {
-                $0.isSelectable && $0.id >= 0 &&
+                $0.type == "sub" && $0.isSelectable && !$0.isAddedSubtitle && $0.id >= 0 &&
                     (TrackLanguage.resolve($0.lang, title: $0.title)?.code ?? $0.lang.lowercased()) == language
             }
-            if let match = matches.first(where: { $0.title.lowercased() == title.lowercased() }) ?? matches.first {
-                return .selectEmbedded(match.id)
+            let exact = matches.first { $0.title.caseInsensitiveCompare(title) == .orderedSame }
+            if case .label = choice {
+                // Never infer a language from the first unlabelled row. Split inventories may publish
+                // audio first, so give the actual subtitle inventory a chance before releasing Auto.
+                let untagged = ["", "und", "unknown"].contains(language)
+                if let match = untagged ? (title.isEmpty ? nil : exact) : (exact ?? matches.first) {
+                    return .selectEmbedded(match.id)
+                }
+                return tracks.isEmpty && !playbackStarted ? .retain : .automatic
             }
-            return .retain
+            return (exact ?? matches.first).map { .selectEmbedded($0.id) } ?? .retain
         }
     }
 }

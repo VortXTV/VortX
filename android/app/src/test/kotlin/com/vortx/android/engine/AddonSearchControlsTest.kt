@@ -284,6 +284,25 @@ class AddonSearchControlsTest {
         }
     }
 
+    @Test fun normalizedEmptyResourceListsRetainExplicitMovieAndSeriesSearch() = runBlocking {
+        val transport = Recording().apply {
+            searchRows = { type, _ ->
+                val name = if (type == "series") "FROM" else "Spider-Man: Far From Home"
+                JSONArray().put(JSONObject().put("id", type).put("type", type).put("name", name))
+            }
+        }
+        open(transport, listOf(first), normalizedManifest = true).use { session ->
+            val repo = NativeCatalogRepository(addonSearch = settings()) { session }
+            val snapshot = repo.addonManagementSnapshot().getOrThrow()
+            val edit = repo.editAddonSearch(snapshot, snapshot.addons.single()).getOrThrow()
+            assertEquals(AddonSearchChoice(true, true), edit.supported)
+            val results = repo.search("From").getOrThrow()
+            assertEquals(listOf("Spider-Man: Far From Home", "FROM"), results.map { it.name })
+            assertEquals(setOf(first to "movie", first to "series"), transport.calls.toSet())
+            assertEquals(2, transport.calls.size)
+        }
+    }
+
     @Test fun brokenSearchDeclarationsDoNotEscapeThroughAnotherValidProvider() = runBlocking {
         val transport = Recording()
         open(transport, listOf(first, second), malformed = first).use { session ->
@@ -409,7 +428,7 @@ class AddonSearchControlsTest {
 
     private fun open(transport: Recording, urls: List<String>, disabled: List<String> = emptyList(),
         onlySeries: Boolean = false, kids: Boolean = false, malformed: String? = null, saves: JSONArray = JSONArray(),
-        ageLimit: Boolean = false): VortxNativeSession {
+        ageLimit: Boolean = false, normalizedManifest: Boolean = false): VortxNativeSession {
         val scope = VortxAccountScope("search-fixture", "owner")
         val store = NativeSearchBatchTest.Store()
         val runtime = NativeSearchBatchTest.Runtime()
@@ -422,6 +441,13 @@ class AddonSearchControlsTest {
                 .put("catalogs", JSONArray(listOf("movie", "series").map { type ->
                     JSONObject().put("type", type).put("id", "top").put("extraSupported", JSONArray(listOf("skip", "search")))
                 }))
+            if (normalizedManifest) manifest.put("resources", JSONArray()).put("types", JSONArray())
+                .put("catalogs", JSONArray("""[
+                    {"type":"movie","id":"top","extra":[{"name":"search","isRequired":true}]},
+                    {"type":"series","id":"top","extraRequired":["search"]},
+                    {"type":"series","id":"browse-only"},
+                    {"type":"series","id":"limited","extra":[{"name":"search","options":["Another title"]}]}
+                ]"""))
             if (onlySeries) manifest.put("resources", JSONArray().put(JSONObject().put("name", "catalog")
                 .put("types", JSONArray(listOf("series")))))
             if (url == malformed) manifest.put("catalogs", JSONArray("""[

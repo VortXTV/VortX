@@ -150,6 +150,19 @@ struct PreparedEpisodeRetentionPolicyTests {
             "after its re-warm a ready target stays quiet"
         )
 
+        // A late resume can arrive with less time than the ordinary backoff.
+        var late = PreparedEpisodeAttemptPolicy()
+        let resumed = late.evaluate(targetEpisodeID: "show:1:2", position: 971, duration: 1_000, now: 0)!
+        _ = late.complete(resumed, succeeded: false, now: 12)
+        let lastChance = late.evaluate(targetEpisodeID: "show:1:2", position: 984, duration: 1_000, now: 13)
+        expect(lastChance?.nearCredits == true && lastChance?.sequence == 2,
+               "the final lookup starts before the normal backoff would outlast the episode")
+        if let lastChance {
+            _ = late.complete(lastChance, succeeded: false, now: 14)
+            expect(late.evaluate(targetEpisodeID: "show:1:2", position: 999, duration: 1_000, now: 100) == nil,
+                   "an early final attempt cannot rearm ordinary retries")
+        }
+
         var exhausted = PreparedEpisodeAttemptPolicy()
         let exhaustedFirst = exhausted.evaluate(
             targetEpisodeID: "show:1:2", position: 500, duration: 1000, now: 0
@@ -362,6 +375,56 @@ struct PreparedEpisodeRetentionPolicyTests {
             ),
             "a wall clock that moved backwards cannot vouch for a value"
         )
+        func renewSigned(after age: Double, remaining: Double, lifetime: Double) -> Bool {
+            PreparedEpisodeAttemptPolicy.needsSignedRenewal(
+                preparedAt: preparedAt, now: preparedAt.addingTimeInterval(age),
+                position: 1000 - remaining, duration: 1000, sourceExpiry: preparedAt.addingTimeInterval(lifetime))
+        }
+        expect(!renewSigned(after: 180, remaining: 360, lifetime: 300),
+               "a five-minute link would expire again if replaced six minutes out")
+        expect(renewSigned(after: 380, remaining: 160, lifetime: 300),
+               "refresh the signed selection in time to prepare and sustain playback")
+        expect(!renewSigned(after: 25, remaining: 150, lifetime: 350),
+               "a signed link that survives the switch and first reads is retained")
+        expect(renewSigned(after: 660, remaining: 90, lifetime: 700),
+               "a pause can consume the remaining lifetime before the 30 minute age limit")
+        expect(!renewSigned(after: 660, remaining: 361, lifetime: 700),
+               "a paused selection does not cause media work early")
+        expect(renewSigned(after: 60, remaining: 25, lifetime: 70),
+               "a very short link gets one late metadata refresh even if buffering is unsafe")
+        var signed = PreparedEpisodeAttemptPolicy()
+        let initial = signed.evaluate(targetEpisodeID: "show:1:2", position: 1_440, duration: 3_600, now: 0)!
+        _ = signed.complete(initial, succeeded: true, now: 5)
+        let aged = signed.evaluate(targetEpisodeID: "show:1:2", position: 3_240, duration: 3_600,
+                                   now: 1_800, replaceForAdvance: true)!
+        _ = signed.complete(aged, succeeded: true, now: 1_810)
+        let renewal = signed.evaluate(targetEpisodeID: "show:1:2", position: 3_450, duration: 3_600,
+                                   now: 2_010, renewSignedLink: true)
+        expect(renewal?.refreshesReadyValue == false && renewal?.nearCredits == true,
+               "a signed link issued at the 30-minute age refresh gets one timely renewal")
+        if let renewal { _ = signed.complete(renewal, succeeded: true, now: 2_020) }
+        expect(signed.evaluate(targetEpisodeID: "show:1:2", position: 3_455, duration: 3_600,
+                               now: 2_021, renewSignedLink: true) == nil,
+               "a repeated, expiring result cannot launch another signed-link renewal")
+        // A viewer can leave a refreshed episode paused long enough for that replacement
+        // to expire too. Re-warming the same old link cannot turn it into a fresh selection.
+        var paused = PreparedEpisodeAttemptPolicy()
+        let early = paused.evaluate(targetEpisodeID: "show:1:2", position: 600, duration: 1_500, now: 0)!
+        _ = paused.complete(early, succeeded: true, now: 11)
+        for (index, elapsed) in [2_000.0, 4_000.0].enumerated() {
+            paused.preparedValueExpired()
+            let selection = paused.evaluate(targetEpisodeID: "show:1:2", position: 1_250, duration: 1_500,
+                                            now: elapsed, replaceForAdvance: true)
+            expect(selection?.refreshesReadyValue == false && selection?.nearCredits == true,
+                   "a real pause expiry gets one new selection, including a second long pause")
+            if let selection {
+                _ = paused.complete(selection, succeeded: index == 0, now: elapsed + 10)
+            }
+        }
+        expect(paused.evaluate(targetEpisodeID: "show:1:2", position: 1_450, duration: 1_500,
+                               now: 4_060, replaceForAdvance: true) == nil,
+               "an unsuccessful pause replacement does not keep issuing lookups")
+
         // A source picked 40% into a long episode must still be current when the decoder opens it.
         for minutes in [23, 45, 50, 52, 60, 90] {
             let runtime = Double(minutes * 60)

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Remember filters: with the setting on, the source list's last chips (Cache, Reported range, Reported
-/// codec) carry to the next title for the same profile on this device. Off by default. The search is never
+/// codec) carry to the next title for the same profile on this device. The search is never
 /// stored, so a new title always opens with an empty search.
 ///
 /// Each profile's chips are their own saved value (`storageKey`), so an entry this build cannot read costs only
@@ -22,7 +22,7 @@ enum SourceQuickFilterMemory {
     static func storageKey(_ profile: UUID?) -> String { keyPrefix + (profile?.uuidString ?? "default") }
 
     static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: enabledKey)
+        defaults.object(forKey: enabledKey) as? Bool ?? true
     }
 
     /// The chips to start a new title with: the remembered ones when the setting is on, otherwise none. An

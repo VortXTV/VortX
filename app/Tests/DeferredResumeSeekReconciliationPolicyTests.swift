@@ -96,6 +96,17 @@ private enum DeferredResumeSeekReconciliationPolicyTests {
         }
         typealias Policy = DeferredResumeSeekReconciliationPolicy
         let a = Policy.OwnedAbandonment(owner: "A", decision: stalled!)
+        check(a.decision.untriedOnCopy == nil, "a seek that failed after the first frame stays retired")
+        let waiting = Policy.OwnedAbandonment(owner: "A", decision: .init(
+            presentationSeconds: 0, persistenceFloorSeconds: 1800, untriedOnCopy: 900))
+        let cold = Policy.afterAdmission(current: waiting, retiringOwner: "A", acceptedOwner: "B",
+            preservingSourceChain: true, recoveryOriginSeconds: 0)
+        check(cold?.decision.untriedOnCopy == 900 && cold?.decision.presentationSeconds == 0,
+              "same link starts at zero and keeps the untried request separate from the higher progress floor")
+        check(Policy.afterAdmission(current: cold, retiringOwner: "B", acceptedOwner: "C",
+            preservingSourceChain: false, recoveryOriginSeconds: 0) == nil,
+              "a new source cannot inherit the previous decoder's fallback")
+
         let refused = Policy.afterAdmission(current: a, retiringOwner: "A", acceptedOwner: nil,
             preservingSourceChain: true, recoveryOriginSeconds: 1.12)
         check(refused == a, "refused replacement retains the old owner and exact retirement")

@@ -42,6 +42,8 @@ on:
       - "scripts/test-addon-selfhosted.sh"
       - "scripts/test-addon-mutation-failure-presentation.sh"
       - "scripts/test-apple-parity-contracts.sh"
+      - "scripts/test-top-shelf-wide-pass.sh"
+      - "scripts/test-tv-backdrop-continuity.sh"
       - "scripts/test-source-title-match.sh"
       - "scripts/test-aether-playback-boundary.sh"
       - "scripts/test-aether-engine-picker.sh"
@@ -127,6 +129,8 @@ on:
       - "scripts/test-source-row-views.sh"
       - "scripts/test-source-search.sh"
       - "scripts/test-sync-main-actor-budget.sh"
+      - "scripts/test-sync-backup-upload-transport.mjs"
+      - "app/Tests/SyncBackupUploadTransportTests.swift"
       - "scripts/test-theme-file.sh"
       - "scripts/test-torbox-usenet-recovery.sh"
       - "scripts/test-torbox-usenet-wait-presentation.sh"
@@ -220,6 +224,7 @@ on:
       - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-episode-audio-selection.sh"
       - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
@@ -315,6 +320,8 @@ on:
       - "scripts/test-addon-selfhosted.sh"
       - "scripts/test-addon-mutation-failure-presentation.sh"
       - "scripts/test-apple-parity-contracts.sh"
+      - "scripts/test-top-shelf-wide-pass.sh"
+      - "scripts/test-tv-backdrop-continuity.sh"
       - "scripts/test-source-title-match.sh"
       - "scripts/test-aether-playback-boundary.sh"
       - "scripts/test-aether-engine-picker.sh"
@@ -400,6 +407,8 @@ on:
       - "scripts/test-source-row-views.sh"
       - "scripts/test-source-search.sh"
       - "scripts/test-sync-main-actor-budget.sh"
+      - "scripts/test-sync-backup-upload-transport.mjs"
+      - "app/Tests/SyncBackupUploadTransportTests.swift"
       - "scripts/test-theme-file.sh"
       - "scripts/test-torbox-usenet-recovery.sh"
       - "scripts/test-torbox-usenet-wait-presentation.sh"
@@ -493,6 +502,7 @@ on:
       - "scripts/test-apple-detail-sources.sh"
       - "scripts/test-native-preference-acknowledgement.sh"
       - "scripts/test-binge-language-continuity.sh"
+      - "scripts/test-episode-audio-selection.sh"
       - "scripts/test-series-subtitle-continuity.sh"
       - "scripts/test-ranking-cache-concurrency.sh"
       - "test/mpv-bounded-child.mjs"
@@ -825,6 +835,8 @@ jobs:
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-binge-language-continuity.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: bash scripts/test-episode-audio-selection.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-series-subtitle-continuity.sh
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: python3 scripts/tests/test_embed_aether_permissions.py
@@ -878,6 +890,8 @@ jobs:
       - run: python3 -B scripts/tests/test_player_time_label_twins.py
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: bash scripts/test-sync-main-actor-budget.sh
+        if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
+      - run: node scripts/test-sync-backup-upload-transport.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}
       - run: node scripts/test-native-provider-rollback.mjs
         if: ${{ !cancelled() && steps.apple_prerequisites.outcome == 'success' }}

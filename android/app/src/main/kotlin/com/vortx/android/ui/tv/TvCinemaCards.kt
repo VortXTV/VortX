@@ -81,6 +81,7 @@ internal fun TvCinemaCard(
     val card = if (continueWatching) continueCard(item, tv = true) else null
     val hasMenu = continueWatching || canOfferCardTrailer(item)
     var menuOpen by remember(item) { mutableStateOf(false) }
+    val trailerTrigger = focusRequester ?: remember(item) { FocusRequester() }
     val continueWatchingWidth = if (continueWatching) {
         if (viewportWidth == null) {
             TvPosterLayoutPolicy.continueWatchingWidth()
@@ -105,6 +106,7 @@ internal fun TvCinemaCard(
                 menu = if (continueWatching) PosterCardMenu.CONTINUE_WATCHING else PosterCardMenu.TRAILER_ONLY,
                 expanded = menuOpen,
                 onDismiss = { menuOpen = false },
+                trailerTrigger = trailerTrigger,
                 onDetails = onDetails,
                 onRemoveFromContinueWatching = onRemoveFromContinueWatching,
                 repository = { (appContext as? VortXApplication)?.catalogRepository },
@@ -120,7 +122,7 @@ internal fun TvCinemaCard(
                         listOfNotNull(item.name.displayLabel(), cinemaCardFacts(item)?.displayLabel(), item.resumeLabel).joinToString(". ")
                 }
                 .onFocusChanged { if (it.isFocused) onFocused() else onBlurred() }
-                .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
+                .focusRequester(trailerTrigger),
             shape = ClickableSurfaceDefaults.shape(shape = VortXShapes.card),
             colors = ClickableSurfaceDefaults.colors(
                 containerColor = colors.control,

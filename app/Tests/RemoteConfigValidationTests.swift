@@ -92,6 +92,8 @@ let escapeHatches: [(key: String, bakedDefault: Bool, site: String)] = [
     ("dvRemuxSubtitles",          true,  "VortXMKVRemuxStream.swift:518"),
     ("plainRemux",                true,  "PlayerEngineRouter.swift:326"),
     ("avPlayerDefault",           true,  "PlayerEngineRouter.swift:346"),
+    ("aetherEngine",              true,  "PlayerEngineRouter.swift"),
+    ("aetherDolbyVision",         true,  "PlayerEngineRouter.swift"),
     // The ambient screen (AmbientScreen.swift, rules in AmbientIdleController.swift). Baked ON; false stops it
     // on every Apple TV without shipping a build, whatever the viewer chose in Settings.
     ("ambientScreen",             true,  "AmbientScreen.swift"),
@@ -245,6 +247,13 @@ struct RemoteConfigValidationTests {
                    "\(hatch.key): an explicit null is treated as ABSENT, not as false")
         }
 
+        expect(RemoteConfigDefaults.featureAetherEngine && RemoteConfigDefaults.featureAetherDolbyVision,
+               "the Apple player and its Auto Dolby Vision preference ship enabled")
+        let rollback = resolved(#"{"features":{"aetherDolbyVision":false}}"#)
+        expect(rollback.isFeatureOn("aetherEngine", default: RemoteConfigDefaults.featureAetherEngine) &&
+               !rollback.isFeatureOn("aetherDolbyVision", default: RemoteConfigDefaults.featureAetherDolbyVision),
+               "the Auto rollback leaves the explicit AetherEngine choice available")
+
         let enabledPolicies = [
             "sourceOrderPolicy", "directMediaWarm", "ownedResolution", "playbackRepair", "sourceSettlement",
             "localFirstOpen", "serverSelection", "homeProjection", "subtitleChoice", "verifiedArchiveRepair",
@@ -296,6 +305,7 @@ struct RemoteConfigValidationTests {
         let allOff = #"""
         {"features":{"tvosSpdif":false,"dvWindowConsumptionAnchor":false,"dvRemuxMultiAudio":false,
         "ambientScreen":false,
+        "aetherEngine":false,"aetherDolbyVision":false,
         "dvRemuxSubtitles":false,"plainRemux":false,"avPlayerDefault":false,"subtitleUpload":false,
         "languageIndexContribute":false,
         "bingeFinalTransport":false,"bingePrefetchHandoff":false,"sourceOrderComparison":false,"sourceGradeComparison":false,"usenetSegmentHealth":false,"protectedUsenetControl":false,"releaseOutcomes":false}}
@@ -311,6 +321,7 @@ struct RemoteConfigValidationTests {
         let allOn = #"""
         {"features":{"tvosSpdif":true,"dvWindowConsumptionAnchor":true,"dvRemuxMultiAudio":true,
         "ambientScreen":true,
+        "aetherEngine":true,"aetherDolbyVision":true,
         "dvRemuxSubtitles":true,"plainRemux":true,"avPlayerDefault":true,"subtitleUpload":true,
         "languageIndexContribute":true,
         "bingeFinalTransport":true,"bingePrefetchHandoff":true,"sourceOrderComparison":true,"sourceGradeComparison":true,"usenetSegmentHealth":true,"protectedUsenetControl":true,"releaseOutcomes":true}}

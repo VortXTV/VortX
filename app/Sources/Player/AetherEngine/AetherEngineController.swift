@@ -17,7 +17,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     #if os(iOS) || os(tvOS)
     let pictureInPicture = AetherPictureInPicture()
     var continuityGeneration: UInt64 { mount }
-    var permitsContinuity: Bool { ownsMount(mount) && player != nil }
+    var permitsContinuity: Bool { ownsMount(mount) && terminalMount != mount && player != nil }
     private(set) var continuityOrigin: URL?
     #endif
     #if os(tvOS)
@@ -33,37 +33,214 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private(set) var activeLoadToken: PlayerLoadToken? {
         didSet {
             if activeLoadToken == nil {
+                cancelStepSeek()
+                retireRefill()
                 issuedAudioDelay = nil
                 nextAudioRecoveryOwner = nil
+                nextAudioLanguages = nil
+                nextCacheHint = nil
             }
         }
     }
     private var resumeOriginSeconds = 0.0
     private var loadedResumeOriginSeconds: Double?
     private var settledProgressPosition: Double?
+    /// A rebuild that comes back paused keeps the SDK clock at zero until it plays again.
+    private var rebuiltFrom: Double?
     // A logical playback token may survive a retry. Callbacks belong to one physical load.
     private var mount: UInt64 = 0
     private var terminalMount: UInt64?
     private var seekRevision: UInt64 = 0
+    private var stepSeekTask: Task<Void, Never>?
+    private(set) var stepPreviewTarget: Double?
+
+    private func cancelStepSeek() {
+        stepSeekTask?.cancel()
+        stepSeekTask = nil
+        stepPreviewTarget = nil
+    }
     private var trace: AetherPlaybackTrace?
     private var pendingInput: AetherPlaybackTrace.Input?
 
     func noteSeekInput(_ reason: String, since start: UInt64) {
         pendingInput = .init(start: start, reason: reason)
     }
+    // This is a transport hold, not a viewer pause. Only a remote VOD mount can opt in.
+    var ownsRefillSurface: (@MainActor () -> Bool)?
+    var permitsRefill: (@MainActor () -> Bool)?
+    private var refillVOD = false
+    private var viewerPaused = false
+    private var engineWaiting = false
+    private var observedStop = false
+    private var needsMotionAfterRefill = false
+    private var preSeekRange: ClosedRange<Double>?
+    private final class Refill {
+        let deadline = DispatchTime.now() + .seconds(4)
+        let mount: UInt64
+        let seek: UInt64
+        var loading: Bool
+        var held = false
+        init(_ mount: UInt64, _ seek: UInt64, loading: Bool) {
+            self.mount = mount
+            self.seek = seek
+            self.loading = loading
+        }
+    }
+    private var refill: Refill?
+
+    private var canRefill: Bool {
+        guard refillVOD, hasFirstFrame, lastPaused == false, !viewerPaused,
+              terminalMount != mount, ownsRefillSurface?() == true, permitsRefill?() == true else { return false }
+        #if os(iOS) || os(tvOS)
+        guard UIApplication.shared.applicationState == .active,
+              !pictureInPicture.state.isActive, !pictureInPicture.state.isTransitioning else { return false }
+        #endif
+        #if os(tvOS)
+        guard !displayHold.isHolding, pendingDisplayPause != true else { return false }
+        #endif
+        return true
+    }
+
+    /// A decoded-frame frontier or cached byte count does not prove a continuous playable range.
+    private func refillReading() -> (range: ClosedRange<Double>, ahead: Double)? {
+        guard canRefill, let player, !player.isSeeking, player.positionIsSettled, player.canSeek,
+              let sample = player.playbackReadings, let start = sample["bufferStart"] as? Double,
+              let end = sample["bufferEnd"] as? Double, let ahead = sample["contiguousBuffer"] as? Double else { return nil }
+        let now = player.currentTime, duration = player.duration
+        guard now.isFinite, duration.isFinite, duration - now > 8, start.isFinite, start >= 0,
+              start <= now, end.isFinite, now < end, ahead.isFinite, ahead > 0 else { return nil }
+        return (start...end, min(ahead, end - now))
+    }
+
+    @discardableResult
+    private func retireRefill(clear: Bool = false) -> Bool {
+        preSeekRange = nil
+        observedStop = false
+        guard let wait = refill else { return false }
+        refill = nil
+        if clear && wait.loading && !engineWaiting { publishBuffering(false) }
+        return wait.held
+    }
+
+    /// A sound change rebuilds in the transport it finds, so our own wait ends before one is asked for.
+    private func endRefillBeforeRebuild() {
+        if retireRefill(clear: true), !viewerPaused, lastPaused == false { player?.play() }
+    }
+
+    private func refillIntent(paused: Bool) {
+        viewerPaused = paused
+        // If the SDK is already paused it need not echo the user's command.
+        if retireRefill(clear: true), paused { emitPause(true) }
+    }
+
+    private func observeBuffering(_ waiting: Bool) {
+        let recovered = observedStop
+        engineWaiting = waiting
+        observedStop = waiting && refill == nil && !awaitingSeekCompletion && !needsMotionAfterRefill
+            && settledProgressPosition != nil && canRefill
+        if let wait = refill {
+            if waiting && !wait.loading {
+                wait.loading = true
+                publishBuffering(true)
+            }
+            return
+        }
+        if !waiting, recovered, canRefill, !awaitingSeekCompletion {
+            queueRefill(loading: true)
+        } else {
+            publishBuffering(waiting)
+        }
+    }
+
+    private func queueRefill(loading: Bool) {
+        let wait = Refill(mount, seekRevision, loading: loading)
+        refill = wait
+        // Buffer notifications originate in the SDK's willSet. Never control transport from that stack.
+        scheduleRefill(wait, at: .now())
+    }
+
+    private func scheduleRefill(_ wait: Refill, at time: DispatchTime) {
+        DispatchQueue.main.asyncAfter(deadline: time) { [weak self, weak wait] in
+            guard let self, let wait, self.refill === wait else { return }
+            self.pollRefill(wait)
+        }
+    }
+
+    private func pollRefill(_ wait: Refill) {
+        guard ownsMount(wait.mount), terminalMount != wait.mount, ownsRefillSurface?() == true else {
+            retireRefill()
+            return
+        }
+        guard wait.seek == seekRevision, !awaitingSeekCompletion, !engineWaiting, DispatchTime.now() < wait.deadline,
+              let sample = refillReading(), sample.ahead < 6 else {
+            let resume = retireRefill(clear: true)
+            if resume, ownsMount(wait.mount), terminalMount != wait.mount, ownsRefillSurface?() == true,
+               !viewerPaused, lastPaused == false {
+                player?.play()
+            }
+            return
+        }
+        if !wait.held {
+            if !wait.loading {
+                wait.loading = true
+                publishBuffering(true)
+            }
+            guard refill === wait else { return }
+            guard ownsMount(wait.mount), wait.seek == seekRevision, canRefill else {
+                retireRefill(clear: ownsMount(wait.mount))
+                return
+            }
+            wait.held = true
+            needsMotionAfterRefill = true
+            player?.pause()
+        }
+        if refill === wait { scheduleRefill(wait, at: min(wait.deadline, .now() + .milliseconds(100))) }
+    }
+
     private var awaitingSeekCompletion = false
     private var speed = 1.0
     private var subtitleDelay = 0.0
     private var userVolume = 100.0
     private var isMuted = false
     private var lastPaused: Bool?
+    #if os(tvOS)
+    private let displayHold = TVDisplayPlaybackHold()
+    private var displayOnDemand = false
+    private var displayPlayDeferred = false
+    // An explicit command can predate its bridge acknowledgement.
+    private var pendingDisplayPause: Bool?
+    #endif
+    // The engine publishes changes only. A fast load can stay at false from
+    // before the bridge was attached, while the player chrome starts at true.
+    private var awaitingPlaybackMotion = true
+    private var motionOrigin: Double?
     /// Position ticks count as settled only once this load has shown a frame and no seek is running. The
     /// engine's clock can sit on a resume or seek target before any frame, and the chrome treats a settled
     /// position above zero as "playback started", which retires its no-frame watchdogs.
     private var hasFirstFrame = false
+    private var openingRemoteVOD = false
+
+    /// Only consulted at the full start deadline. A probe can be blocked
+    /// before the SDK has a route or even a byte counter. A known track,
+    /// buffer or completed load still deserves the normal decoder fallback.
+    var waitingForInitialMedia: Bool {
+        guard openingRemoteVOD, !hasFirstFrame, ownsMount(mount), terminalMount != mount,
+              let player, player.videoRoute == "none", !player.canSeek,
+              player.duration == 0, player.bufferedPosition == 0,
+              let readings = player.playbackReadings else { return false }
+        for key in ["inputBytes", "sourceBytes", "cachedBytes", "contiguousBuffer"] {
+            if let value = readings[key] as? NSNumber, value.doubleValue > 0 { return false }
+        }
+        // rangeConfirmed also describes the reset SDR state before the first byte.
+        return readings["container"] == nil && readings["videoCodec"] == nil && readings["pixels"] == nil &&
+            readings["audioID"] == nil
+    }
+
     private var lastSeekable: Bool?
     /// One-shot: the next load mounts paused (the surface was asked to start paused).
     var holdsNextLoadPaused = false
+    var nextAudioLanguages: [String]?
+    var nextCacheHint: VortXAetherCacheHint?
     /// The local copy of the selected add-on subtitle, and the request allowed to replace it.
     private var sidecarFile: URL?
     private var sidecarFiles: Set<URL> = []
@@ -94,6 +271,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
             startError = error.localizedDescription
         }
         super.init()
+        player?.installEngineLog? { @Sendable event in
+            if VXProbe.enabled { VXProbe.log("aether", "stage=engine event=" + event) }
+        }
     }
 
     private func emit(_ name: String, _ data: Any?) {
@@ -108,6 +288,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
         let generation = mount
         guard terminalMount != generation else { return }
         terminalMount = generation
+        cancelStepSeek()
+        retireRefill()
         Task { @MainActor [weak self] in
             guard let self, ownsMount(generation) else { return }
             emit(error == nil ? MPVProperty.endFileEof : MPVProperty.endFileError, error)
@@ -143,22 +325,41 @@ final class AetherEngineController: NSObject, PlayerEngine {
             guard let self, ownsMount(generation) else { return }
             switch state {
             case .playing, .paused:
+                if state == .paused, refill?.held == true { return }
                 if audioCaptions?.phase == .loading { audioCaptions?.phase = .settled }
                 restoreAudioCaptions()
+                #if os(tvOS)
+                if interceptDisplayTransport(paused: state == .paused, generation: generation) { return }
+                #endif
                 emitPause(state == .paused)
             case .ended: audioCaptions = nil; trace?.retire("ended"); scheduleTerminal()
             case .failed: audioCaptions = nil; trace?.retire("failed"); scheduleTerminal(error: message ?? "AetherEngine stopped")
-            case .loading: audioCaptions?.phase = .loading; trace?.retire("reload")
-            case .idle, .seeking: break
+            case .loading:
+                motionOrigin = nil
+                needsMotionAfterRefill = true // the first filling after a rebuild is no stall
+                if !awaitingSeekCompletion, let last = settledProgressPosition, last > 1 { rebuiltFrom = last }
+                // A same-mount audio rebuild can inherit our pause. Keep its
+                // bounded poll alive to restore play outside this callback.
+                if refill?.held != true { retireRefill() }
+                audioCaptions?.phase = .loading; trace?.retire("reload")
+            case .idle, .seeking: motionOrigin = nil
             }
         }
         player.onFirstFrame = { [weak self] in
             guard let self, ownsMount(generation) else { return }
             hasFirstFrame = true
             trace?.firstFrame(route: self.player?.videoRoute ?? "")
+            if terminalMount != generation, let current = self.player {
+                trace?.samplePicture(current)
+                trace?.sampleCache(current)
+            }
         }
         player.onTime = { [weak self] (seconds: Double) in
             guard let self, ownsMount(generation) else { return }
+            if let trace, terminalMount != generation, !awaitingSeekCompletion, let current = self.player {
+                trace.samplePicture(current)
+                trace.sampleCache(current)
+            }
             publishTime(seconds)
         }
         player.onDuration = { [weak self] (seconds: Double) in
@@ -168,8 +369,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
         player.onBuffering = { [weak self] (buffering: Bool) in
             guard let self, ownsMount(generation) else { return }
-            trace?.buffering(buffering)
-            emit(MPVProperty.pausedForCache, buffering)
+            observeBuffering(buffering)
         }
         player.onBufferedPosition = { [weak self] (seconds: Double) in
             guard let self, ownsMount(generation), seconds.isFinite else { return }
@@ -186,15 +386,63 @@ final class AetherEngineController: NSObject, PlayerEngine {
         }
     }
 
+    private func publishBuffering(_ waiting: Bool) {
+        if !waiting { engineWaiting = false; observedStop = false }
+        motionOrigin = nil
+        awaitingPlaybackMotion = waiting
+        trace?.buffering(waiting)
+        if let player { trace?.sampleCache(player, waiting: waiting) }
+        VXProbeState.shared.setPlayer(engine: "aether", buffering: waiting)
+        emit(MPVProperty.pausedForCache, waiting)
+    }
+
     private func publishTime(_ seconds: Double) {
+        if let wait = refill, wait.held, wait.seek == seekRevision { return }
         guard let token = activeLoadToken, seconds.isFinite, seconds >= 0 else { return }
+        if rebuiltFrom != nil {
+            if seconds < 0.05 { return }
+            if player?.positionIsSettled == true { rebuiltFrom = nil }
+        }
         let generation = mount
         emitSeekability()
         guard generation == mount else { return }
         let settled = hasFirstFrame && !awaitingSeekCompletion && player?.positionIsSettled == true
+        if awaitingPlaybackMotion && refill == nil {
+            if settled, lastPaused == false, terminalMount != generation {
+                if let origin = motionOrigin, seconds >= origin, seconds - origin <= 3 {
+                    // Accumulate small clock ticks. A single resume/seek position
+                    // or an unmoving clock must never dismiss a real wait.
+                    if seconds - origin >= 0.08 {
+                        VXProbe.log("aether", "stage=buffer-cleared reason=settled-motion")
+                        publishBuffering(false)
+                        guard ownsMount(generation) else { return }
+                    }
+                } else {
+                    motionOrigin = seconds
+                }
+            } else {
+                motionOrigin = nil
+            }
+        }
         if settled {
+            stepPreviewTarget = nil
+            if needsMotionAfterRefill, let last = settledProgressPosition, seconds > last, seconds - last <= 3 {
+                needsMotionAfterRefill = false
+            }
             settledProgressPosition = seconds
+            if let range = preSeekRange {
+                preSeekRange = nil
+                if !range.contains(seconds), canRefill, refill == nil {
+                    if engineWaiting { observedStop = true }
+                    else { queueRefill(loading: false) }
+                }
+            }
             if lastPaused == false { trace?.advancing(seconds) }
+            if seconds < Double(Int.max) {
+                let duration = player?.duration ?? 0
+                let length = duration.isFinite && duration > 0 && duration < Double(Int.max) ? Int(duration) : nil
+                VXProbeState.shared.setPlayer(pos: Int(seconds), dur: length, engine: "aether")
+            }
         }
         playDelegate?.propertyChange(propertyName: MPVProperty.timePos,
             data: PlayerTimePositionEvent(seconds: seconds, loadToken: token, positionSettled: settled),
@@ -212,6 +460,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
     private func emitPause(_ paused: Bool) {
         guard paused != lastPaused else { return }
         lastPaused = paused
+        VXProbeState.shared.setPlayer(state: paused ? "paused" : "playing", engine: "aether")
+        motionOrigin = nil
         emit(MPVProperty.pause, paused)
     }
 
@@ -225,6 +475,10 @@ final class AetherEngineController: NSObject, PlayerEngine {
                   reusing loadToken: PlayerLoadToken?) -> PlayerLoadToken {
         let admission = nextNativeMediaAdmission
         nextNativeMediaAdmission = nil
+        let languages = nextAudioLanguages ?? []
+        let cache = nextCacheHint
+        nextAudioLanguages = nil
+        nextCacheHint = nil
         let audioOwner = nextAudioRecoveryOwner
         nextAudioRecoveryOwner = nil
         guard admission?() != false else { return PlayerLoadToken() }
@@ -239,6 +493,12 @@ final class AetherEngineController: NSObject, PlayerEngine {
         resumeOriginSeconds = 0
         let autoplay = !holdsNextLoadPaused
         holdsNextLoadPaused = false
+        #if os(tvOS)
+        displayHold.invalidate()
+        displayOnDemand = !live
+        displayPlayDeferred = false
+        pendingDisplayPause = autoplay ? nil : true
+        #endif
         mount &+= 1
         #if os(iOS) || os(tvOS)
         pictureInPicture.invalidate()
@@ -254,6 +514,11 @@ final class AetherEngineController: NSObject, PlayerEngine {
         player?.cancelLoad()
         replaceSidecarFile(with: nil); externalRecords.removeAll()
         activeLoadToken = token
+        openingRemoteVOD = false
+        refillVOD = !live && cache != nil
+        viewerPaused = !autoplay
+        needsMotionAfterRefill = false
+        engineWaiting = false
         #if os(iOS) || os(tvOS)
         continuityOrigin = nil
         if url.scheme == "http", url.host == "127.0.0.1", let port = url.port {
@@ -263,10 +528,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
         nativeMediaAdmission = admission
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
+        rebuiltFrom = nil
         seekRevision &+= 1
         awaitingSeekCompletion = false
         contributionLoad = .init(token: token)
         lastPaused = nil
+        awaitingPlaybackMotion = true
+        motionOrigin = nil
         hasFirstFrame = false
         lastSeekable = nil
         subtitleOverlay.setText(nil)
@@ -291,7 +559,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
             authorise(admission)
         }
         // A fresh load resets the options. Supply the offset at opening so a retry needs no extra seek.
-        if let request = retryDelay, let current = request.current, current(),
+        if !live, audioDelayAtOpen != nil, let prepare = player.prepareAudioDelayForNextLoad {
+            prepare { [weak self] in
+                guard let self, activeLoadToken == token, let seconds = audioDelayAtOpen?(),
+                      seconds.isFinite, (-2...2).contains(seconds) else { return 0 }
+                return seconds
+            }
+        } else if let request = retryDelay, let current = request.current, current(),
            let prepare = player.prepareAudioDelayForNextLoad {
             issuedAudioDelay = request
             prepare { [weak self] in
@@ -299,8 +573,16 @@ final class AetherEngineController: NSObject, PlayerEngine {
                 return request.seconds
             }
         }
+        player.prepareAudioLanguagesForNextLoad?(languages)
+        if let cache {
+            player.prepareVODForNextLoad?(cache.bytes.map { NSNumber(value: $0) }, seconds: cache.seconds.map { NSNumber(value: $0) },
+                                         disc: cache.disc, dolbyVision: cache.dolbyVision, dualDisk: cache.dualDisk)
+        }
+        VXProbeState.shared.setPlayer(state: "buffering", pos: 0, dur: 0, source: "-", engine: "aether", buffering: false)
+        openingRemoteVOD = !live && (url.scheme == "https" || url.scheme == "http")
         player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay) { [weak self] (error: NSError?) in
             guard let self, ownsMount(generation), terminalMount != generation else { return }
+            openingRemoteVOD = false
             guard let error else {
                 emitSeekability()
                 if ownsMount(generation) { self.player?.setRate(speed) }
@@ -327,6 +609,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
 
     func invalidateLoadToken() {
+        #if os(tvOS)
+        displayHold.invalidate()
+        #endif
         mount &+= 1
         #if os(iOS) || os(tvOS)
         pictureInPicture.invalidate()
@@ -339,6 +624,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         nativeMediaAdmission = nil
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
+        rebuiltFrom = nil
         seekRevision &+= 1
         awaitingSeekCompletion = false
         sidecarRevision &+= 1
@@ -361,24 +647,82 @@ final class AetherEngineController: NSObject, PlayerEngine {
         return settledProgressPosition
     }
 
-    func play() { player?.play() }
-    func pause() { player?.pause() }
-    func togglePause() { lastPaused == true ? player?.play() : player?.pause() }
+    func play() {
+        refillIntent(paused: false)
+        #if os(tvOS)
+        pendingDisplayPause = false
+        if displayHold.updateIntent(paused: false) {
+            displayPlayDeferred = true
+            emitPause(false)
+            return
+        }
+        #endif
+        player?.play()
+    }
+    func pause() {
+        refillIntent(paused: true)
+        #if os(tvOS)
+        pendingDisplayPause = true
+        if displayHold.updateIntent(paused: true) { emitPause(true) }
+        #endif
+        player?.pause()
+    }
+    func togglePause() {
+        #if os(tvOS)
+        if let paused = displayHold.requestedPause ?? pendingDisplayPause {
+            paused ? play() : pause()
+            return
+        }
+        #endif
+        lastPaused == true ? play() : pause()
+    }
     func seek(to seconds: Double) { seek(to: seconds, exact: false) }
     /// A skip past an intro or credits, or a chapter jump: lands on the boundary itself even on the AV1
     /// software route, where an ordinary seek lands on a nearby keyframe.
     func seekExactly(to seconds: Double) { seek(to: seconds, exact: true) }
-    private func seek(to seconds: Double, exact: Bool) {
+    /// Only the solo player's step controls opt in. The host already accumulated and clamped the target.
+    func seekStep(to seconds: Double) {
+        noteSeekInput("relative", since: DispatchTime.now().uptimeNanoseconds)
+        seek(to: seconds, exact: false, joiningSteps: true)
+    }
+
+    private func seek(to seconds: Double, exact: Bool, joiningSteps: Bool = false) {
         let input = pendingInput
         pendingInput = nil
-        let admission = nativeMediaAdmission
-        guard seconds.isFinite, let player, let token = activeLoadToken, admission?() != false else { return }
+        guard seconds.isFinite, player != nil, ownsMount(mount) else { return }
+        cancelStepSeek()
         // Fence immediately, before the bridge's queued seek enters the engine. A preceding
         // clock publication cannot consume a manual seek's pending progress receipt.
         loadedResumeOriginSeconds = nil
         seekRevision &+= 1
-        let revision = seekRevision
         awaitingSeekCompletion = true
+        motionOrigin = nil
+        preSeekRange = nil
+        observedStop = false
+        if let wait = refill { scheduleRefill(wait, at: .now()) }
+        guard joiningSteps else {
+            sendSeek(to: seconds, exact: exact, input: input)
+            return
+        }
+        let generation = mount, revision = seekRevision
+        stepPreviewTarget = seconds
+        stepSeekTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            guard let self, seekRevision == revision, ownsMount(generation), terminalMount != generation else { return }
+            stepSeekTask = nil
+            sendSeek(to: seconds, exact: false, input: input)
+        }
+    }
+
+    private func sendSeek(to seconds: Double, exact: Bool, input: AetherPlaybackTrace.Input?) {
+        guard let player, let token = activeLoadToken else { return }
+        rebuiltFrom = nil
+        let admission = nativeMediaAdmission
+        let revision = seekRevision
+        if refill == nil, !engineWaiting, input?.reason.hasPrefix("watch-party") != true,
+           let sample = refillReading(), !sample.range.contains(max(0, seconds)) {
+            preSeekRange = sample.range
+        }
         let complete: () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
                 // The wrapper settles its @Published mutation on the next actor turn.
@@ -410,7 +754,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
     }
     func seek(by seconds: Double) {
         noteSeekInput("relative", since: DispatchTime.now().uptimeNanoseconds)
-        seek(to: (player?.currentTime ?? 0) + seconds)
+        seek(to: playbackPositionSeconds + seconds)
     }
     func setSpeed(_ speed: Double) {
         self.speed = speed
@@ -418,6 +762,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
         emit(MPVProperty.speed, speed)
     }
     func stop() {
+        #if os(tvOS)
+        displayHold.invalidate()
+        #endif
         mount &+= 1
         #if os(iOS) || os(tvOS)
         pictureInPicture.invalidate()
@@ -433,6 +780,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         hasFirstFrame = false
         loadedResumeOriginSeconds = nil
         settledProgressPosition = nil
+        rebuiltFrom = nil
         seekRevision &+= 1
         awaitingSeekCompletion = false
         resumeOriginSeconds = 0
@@ -537,6 +885,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
                                       credential: CredentialScopeRegistry.shared.capture(), epoch: epoch)
             }
         }
+        endRefillBeforeRebuild()
         player.selectAudioTrack(id: id)
         restoreAudioCaptions()
     }
@@ -859,6 +1208,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         subtitleDelay = seconds
         player?.setSubtitleDelay(seconds)
     }
+    var audioDelayAtOpen: (() -> Double?)?
     private var issuedAudioDelay: (seconds: Double, current: (() -> Bool)?)?
     private var nextAudioRecoveryOwner: PlayerLoadToken?
 
@@ -883,6 +1233,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
               audioDelayReading(for: activeLoadToken) != nil else { return false }
         let requested = min(2, max(-2, seconds))
         issuedAudioDelay = requested == 0 ? nil : (requested, current)
+        endRefillBeforeRebuild()
         player.setAudioDelay(requested)
         return true
     }
@@ -956,7 +1307,8 @@ final class AetherEngineController: NSObject, PlayerEngine {
             add("Video codec", PlaybackInfo.videoCodec(sample["videoCodec"] as? String))
             add("Frame rate", PlaybackInfo.fps(containerFrameRate()))
             add("Input range", PlaybackInfo.range(player.sourceVideoFormat))
-            add("Renderer range", PlaybackInfo.range(player.videoFormat))
+            let sentOnly = sample["rangeConfirmed"] as? Bool == false
+            add(sentOnly ? "Renderer request" : "Renderer range", PlaybackInfo.range(player.videoFormat))
             if let profile = player.sourceDolbyVisionProfile?.intValue, (1...10).contains(profile) {
                 add("Dolby Vision profile", String(profile))
             }
@@ -1008,13 +1360,11 @@ final class AetherEngineController: NSObject, PlayerEngine {
             }
             if let path {
                 var input = PlaybackMeterInput(path: path, revision: seekRevision, running: lastPaused == false)
-                if path == .sampleBuffer {
-                    let ahead = player.bufferedPosition - player.currentTime
-                    if ahead > 0 { input.ahead = ahead }
-                } else {
-                    input.ahead = sample["contiguousBuffer"] as? Double
-                    if let start = sample["bufferStart"] as? Double, let end = sample["bufferEnd"] as? Double,
-                       start.isFinite, end.isFinite, start < end { input.cached = start...end }
+                input.ahead = sample["contiguousBuffer"] as? Double
+                if let start = sample["bufferStart"] as? Double, let end = sample["bufferEnd"] as? Double,
+                   start.isFinite, end.isFinite, start < end { input.cached = start...end }
+                if input.ahead == nil, let bytes = sample["cachedBytes"] as? Int64, bytes > 0 {
+                    add("Cached", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
                 }
                 if let readMeter {
                     if player.positionIsSettled {
@@ -1045,8 +1395,13 @@ final class AetherEngineController: NSObject, PlayerEngine {
     var hardwareDecoding: Bool { true }
     func setAudioOutputMode(_ mode: AudioOutputMode) {}
 
-    /// Local, user-initiated requests stay separate from the periodic community capture path.
-    func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
+    var needsConservativePreviewCadence: Bool {
+        guard let player, player.videoWidth > 0, player.videoHeight > 0 else { return true }
+        return player.videoWidth >= 3_840 || player.videoHeight >= 2_160
+    }
+
+    /// Both paths are local only. An older kit may service a drag, never a periodic capture.
+    func requestScrubImage(at seconds: Double, periodic: Bool = false, current: @escaping () -> Bool,
                            completion: @escaping (VortXAetherBridgeImage) -> Void) {
         let generation = mount
         let valid = { [weak self] in
@@ -1054,9 +1409,14 @@ final class AetherEngineController: NSObject, PlayerEngine {
             return hasFirstFrame && ownsMount(generation) && current()
         }
         guard seconds.isFinite, seconds >= 0, valid() else { return }
-        player?.requestScrubImage?(at: seconds, current: valid) { image in
+        let deliver: (VortXAetherBridgeImage) -> Void = { image in
             guard valid() else { return }
             completion(image)
+        }
+        if periodic {
+            player?.requestPlaybackStill?(at: seconds, current: valid, completion: deliver)
+        } else {
+            player?.requestScrubImage?(at: seconds, current: valid, completion: deliver)
         }
     }
 
@@ -1065,7 +1425,7 @@ final class AetherEngineController: NSObject, PlayerEngine {
         guard activeLoadToken != nil, let player else { return false }
         return ["pq", "hlg", "dolbyVision"].contains(player.videoDynamicRange)
     }
-    var playbackPositionSeconds: Double { player?.currentTime ?? 0 }
+    var playbackPositionSeconds: Double { rebuiltFrom ?? player?.currentTime ?? 0 }
 
     var replayMediaEligible: Bool {
         activeLoadToken != nil && hasFirstFrame && nativeMediaAdmission?() != false && player?.canSeek == true
@@ -1136,4 +1496,43 @@ private final class AetherSubtitlePublication: @unchecked Sendable {
     }
 }
 
+#if os(tvOS)
+extension AetherEngineController: TVDisplayPlaybackParticipant {
+    private func interceptDisplayTransport(paused: Bool, generation: UInt64) -> Bool {
+        guard displayHold.isHolding else {
+            // A real system pause after playback wins over an older Play.
+            // A repeated observation of the previous paused state does not.
+            if paused == pendingDisplayPause || (paused && lastPaused == false) {
+                pendingDisplayPause = nil
+            }
+            return false
+        }
+        if !paused {
+            // The bridge can publish during its own state change. Pause
+            // after it returns, never re-enter that callback.
+            Task { @MainActor [weak self] in
+                guard let self, ownsMount(generation), terminalMount != generation,
+                      displayHold.isHolding else { return }
+                displayPlayDeferred = true
+                self.player?.pause()
+            }
+        }
+        return true
+    }
+
+    func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
+        let generation = mount
+        guard displayOnDemand, ownsMount(generation), terminalMount != generation,
+              !displayHold.isHolding else { return }
+        let alreadyHeld = retireRefill(clear: true)
+        displayPlayDeferred = lastPaused == false
+        displayHold.begin(paused: pendingDisplayPause ?? (lastPaused == true), until: settled) { [weak self] requestedPause in
+            guard let self, self.ownsMount(generation), self.terminalMount != generation,
+                  !requestedPause, self.displayPlayDeferred else { return }
+            self.player?.play()
+        }
+        if displayPlayDeferred && !alreadyHeld { player?.pause() }
+    }
+}
+#endif
 #endif

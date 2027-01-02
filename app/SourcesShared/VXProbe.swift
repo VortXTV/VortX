@@ -84,6 +84,29 @@ enum VXProbe {
         return Double(info.resident_size) / (1024.0 * 1024.0)
     }
 
+    /// The memory the system charges to this process, in MB: its physical footprint, which is what the kill limit is
+    /// compared with. It leaves out freed pages that `residentMemoryMB()` still counts, and works on macOS too.
+    static func chargedMemoryMB() -> Double? {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return Double(info.phys_footprint) / (1024.0 * 1024.0)
+    }
+
+    /// Writes the charged memory as a page opens and once more after its first pictures are decoded.
+    static func logChargedMemory(opening page: String) {
+        @Sendable func write(_ moment: String) {
+            DiagnosticsLog.log("memory", "\(page) \(moment) charged=\(Int(chargedMemoryMB() ?? 0))MB")
+        }
+        write("opening")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { write("after 3s") }
+    }
+
     /// Remaining memory this process may allocate before the OS kills it, in MB, or nil where the platform
     /// cannot answer. THIS is the number that predicts a jetsam kill; `residentMemoryMB()` alone does not.
     /// A resident figure has no meaning without the limit it is measured against, and that limit is not a
@@ -256,6 +279,7 @@ final class VXProbeState: Sendable {
 
     private struct State {
         var route = "-"
+        var playerScreen: UUID?
         var playerState = "idle"
         var posSec = 0
         var durSec = 0
@@ -267,8 +291,21 @@ final class VXProbeState: Sendable {
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func setRoute(_ value: String) {
-        state.withLock { $0.route = value }
+    func setRoute(_ value: String, playerScreen: UUID? = nil) {
+        state.withLock { state in
+            state.route = value
+            state.playerScreen = playerScreen
+        }
+    }
+
+    /// A terminal AVPlayer stop removes the observers before they can report a final state.
+    /// Keep the last position for the error panel, but ignore a retired screen's callback.
+    func failPlayer(_ screen: UUID) {
+        state.withLock { state in
+            guard state.playerScreen == screen else { return }
+            state.playerState = "failed"
+            state.buffering = false
+        }
     }
 
     func setPlayer(state playerState: String? = nil, pos: Int? = nil, dur: Int? = nil,
@@ -285,6 +322,7 @@ final class VXProbeState: Sendable {
 
     func clearPlayer() {
         state.withLock { state in
+            state.playerScreen = nil
             state.playerState = "idle"
             state.posSec = 0
             state.durSec = 0

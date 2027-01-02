@@ -48,17 +48,20 @@ struct InHeroTrailerView: View {
     var allowSound = true
     var timing = TrailerTiming("auto")
     var isCurrent: @MainActor () -> Bool = { true }
+    var playbackFailed: @MainActor () -> Void = {}
     @Environment(\.homeTrailerFocus) private var trailerFocus
+    @Environment(\.playerPreviewSound) private var previewSound
     @StateObject private var presentation = TrailerPresentation()
     @State private var displayedLoad: PlayerLoadToken?
 
     private var soundAllowed: Bool { presentation.soundAllowed(inline: allowSound) }
 
     private var expandAction: TrailerExpandAction? {
-        guard showClip, !presentation.expanded, let displayedLoad else { return nil }
+        guard showClip, bufferingGrace.ticket == nil, !presentation.expanded, let displayedLoad else { return nil }
         return TrailerExpandAction(owner: ObjectIdentifier(presentation), audible: soundEnabled) {
             presentation.expand(focus: trailerFocus, audible: soundEnabled) {
-                guard showClip, !failed, serverReady, isCurrent(), let player = coordinator.player else { return false }
+                guard showClip, bufferingGrace.ticket == nil, !failed, serverReady, isCurrent(),
+                      let player = coordinator.player else { return false }
                 return player.activeLoadToken == displayedLoad && coordinator.playUrl == url
                     && coordinator.playAudioSidecar == audioSidecar && !FullscreenPlaybackGate.shared.playerActive
             }
@@ -66,6 +69,7 @@ struct InHeroTrailerView: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     /// A dedicated looping libmpv instance for the ambient clip. Created and torn down with
     /// the view, never shared with the main player's coordinator.
@@ -83,6 +87,8 @@ struct InHeroTrailerView: View {
     /// loads (offline server, resolver miss) simply never appears, leaving the still art.
     @State private var showClip = false
     @State private var trailerVideoProgress = TrailerVideoProgress<PlayerLoadToken>()
+    @State private var pausedLoad: PlayerLoadToken?
+    @State private var bufferingGrace = TrailerBufferingGrace<PlayerLoadToken>()
     @State private var firstOutputAt: TimeInterval?
     @State private var soundEnabled = false
     @State private var soundRequested = false
@@ -115,18 +121,25 @@ struct InHeroTrailerView: View {
                     .videoFill(true)   // fill the WHOLE hero band, never a small letterboxed box (owner ask)
                     .probeChannel("trailer")   // diag-21: the hero trailer must not impersonate [player] in the diag log
                     .onPropertyChange { engine, name, data, owner in
-                        guard serverReady, engine === coordinator.player, engine.activeLoadToken == owner else { return }
-                        handleProperty(engine, name, data)
+                        guard serverReady, !failed, scenePhase == .active, !FullscreenPlaybackGate.shared.playerActive,
+                              engine === coordinator.player, engine.activeLoadToken == owner else { return }
+                        if let displayedLoad, displayedLoad != owner { hidePreview() }
+                        handleProperty(engine, name, data, owner: owner)
                     }
+                    // The viewport creates a hosting controller with a fresh environment.
+                    .environment(\.playerPreviewSound, previewSound)
                     .trailerViewport(presentation)
                     .allowsHitTesting(false)   // ambient: never in the tap path
+                    .overlay(scrim.trailerChrome())
                     .opacity(showClip ? 1 : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: Self.fadeDuration), value: showClip)
-                    .overlay(scrim.trailerChrome())
                     .preference(key: TrailerExpandKey.self, value: expandAction)
                     .preference(key: TrailerExpandedKey.self, value: presentation.expanded)
-                    .preference(key: TrailerBackdropMovingKey.self, value: showClip)
-                    .preference(key: TrailerBackdropPlayingKey.self, value: showClip && soundAllowed && soundEnabled)
+                    .preference(key: TrailerBackdropMovingKey.self, value: showClip && volume != nil && bufferingGrace.ticket == nil)
+                    .preference(key: TrailerBackdropPlayingKey.self,
+                                value: showClip && soundAllowed && soundEnabled && bufferingGrace.ticket == nil)
+                    .preference(key: TrailerBackdropBufferingHoldKey.self,
+                                value: bufferingGrace.ticket?.holdsRotation == true)
             }
         }
         .frame(height: height)
@@ -138,6 +151,26 @@ struct InHeroTrailerView: View {
         .onValueChange(of: soundAllowed) { allowed in
             if !allowed { mutePreview() }
         }
+        .onValueChange(of: scenePhase) { phase in
+            if phase != .active { hidePreview() }
+        }
+        .task(id: bufferingGrace.ticket == nil ? displayedLoad : nil) {
+            guard let owner = displayedLoad, bufferingGrace.ticket == nil,
+                  await trailerVideoProgress.waitForPreviewStall(owner: owner),
+                  !Task.isCancelled, displayedLoad == owner, bufferingGrace.ticket == nil else { return }
+            // Decode can resume on this same load, but the still art and controls own a stalled hero.
+            hidePreview(finished: !isCurrent())
+        }
+        .task(id: bufferingGrace.ticket) {
+            guard let ticket = bufferingGrace.ticket else { return }
+            do { try await Task.sleep(until: ticket.expires, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, scenePhase == .active, !playbackGate.playerActive,
+                  displayedLoad == ticket.owner,
+                  bufferingGrace.expire(ticket, owner: ticket.owner) else { return }
+            DiagnosticsLog.log("trailer", "preview returned to artwork reason=cache_wait")
+            // The same decoder may still recover. Only a terminal event retires it.
+            hidePreview(finished: !isCurrent(), preservingCachePause: true)
+        }
         .onDisappear {
             serverReady = false
             hidePreview()
@@ -145,16 +178,16 @@ struct InHeroTrailerView: View {
         .task(id: url) {
             guard !Task.isCancelled else { return }
             serverReady = false
-            showClip = false
-            firstOutputAt = nil
-            mutePreview()
+            hidePreview()
+            pausedLoad = nil
             failed = false
+            guard isCurrent() else { return }
             // A REMOTE url (the public trailer.vortx.tv/yt resolver or a direct CDN stream) does NOT need the
             // embedded server, so mount it IMMEDIATELY. Only a loopback /yt URL (resolved by the in-process
             // server) waits on the reachability probe. iOS previously gated even remote clips on the localhost probe, adding 0-4s of
             // start latency; tvOS already scopes this to loopback - this ports that fix (owner: start < 1s).
             if isLoopbackURL {
-                if await StremioServer.isOnline(), !Task.isCancelled { serverReady = true }
+                if await StremioServer.isOnline(), !Task.isCancelled, isCurrent() { serverReady = true }
             } else {
                 serverReady = true
             }
@@ -196,11 +229,12 @@ struct InHeroTrailerView: View {
 
     /// Start and finish the reveal on video activity. A sleeping task must never
     /// unmute a frozen frame or a preview that has already ended.
-    private func handleProperty(_ engine: any PlayerEngine, _ name: String, _ data: Any?) {
+    private func handleProperty(_ engine: any PlayerEngine, _ name: String, _ data: Any?, owner: PlayerLoadToken) {
         switch name {
         case MPVProperty.timePos:
             guard !failed, !FullscreenPlaybackGate.shared.playerActive,
-                  let event = data as? PlayerTimePositionEvent,
+                  let event = data as? PlayerTimePositionEvent, event.loadToken == owner,
+                  pausedLoad != owner, !bufferingGrace.isCachePaused(owner),
                   let mpv = engine as? MPVMetalViewController,
                   let count = mpv.trailerDrawableCount(for: event.loadToken) else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -209,7 +243,8 @@ struct InHeroTrailerView: View {
             case .waiting:
                 return
             case .moving:
-                if let displayedLoad, displayedLoad != event.loadToken { hidePreview(); return }
+                guard isCurrent() else { hidePreview(finished: true); return }
+                if bufferingGrace.ticket?.owner == owner { bufferingGrace.rendered(owner: owner) }
                 // Never unmute from an idle callback alone. The current load must still be rendering.
                 if TrailerPreviewAudio.mayReveal(visible: showClip, allowed: soundAllowed, volume: volume,
                                                  covered: FullscreenPlaybackGate.shared.playerActive), let volume {
@@ -226,7 +261,6 @@ struct InHeroTrailerView: View {
                 }
                 if let firstOutputAt {
                     if !showClip, now - firstOutputAt >= timing.revealDelay(tv: false) {
-                        guard isCurrent() else { hidePreview(finished: true); return }
                         let facts = mpv.mediaSummary()
                         presentation.videoSize = CGSize(width: facts.width, height: facts.height)
                         displayedLoad = event.loadToken
@@ -241,13 +275,37 @@ struct InHeroTrailerView: View {
                 }
             case .recover:
                 hidePreview()
+                guard engine.activeLoadToken == owner else { return }
+                guard isCurrent() else { failed = true; return }
                 engine.seek(to: event.seconds)
             case .stop:
+                if isCurrent() { playbackFailed() }
+                DiagnosticsLog.log("trailer", "preview returned to artwork reason=video_stalled")
                 hidePreview(finished: true)
             }
-        case MPVProperty.pause, MPVProperty.pausedForCache:
-            if data as? Bool == true { hidePreview() }
-        case MPVProperty.endFileError, MPVProperty.endFileEof:
+        case MPVProperty.pause:
+            guard let paused = data as? Bool else { return }
+            pausedLoad = paused ? owner : nil
+            if paused {
+                trailerVideoProgress.interrupted(owner: owner)
+                hidePreview()
+            }
+        case MPVProperty.pausedForCache:
+            guard let paused = data as? Bool else { return }
+            if paused { trailerVideoProgress.interrupted(owner: owner) }
+            bufferingGrace.cachePauseChanged(paused, owner: owner,
+                revealed: showClip && displayedLoad == owner, audible: soundAllowed && soundEnabled)
+            // Retain the title first. Only a new moving frame can restore sound.
+            if paused && soundRequested { mutePreview() }
+        case MPVProperty.endFileError:
+            if isCurrent() { playbackFailed() }
+            DiagnosticsLog.log("trailer", "preview returned to artwork reason=engine_error")
+            hidePreview(finished: true)
+        case MPVProperty.endFileEof:
+            // An address that stops short of its clip must not be offered to the next preview.
+            if isCurrent(), let reached = trailerVideoProgress.reachedPosition(owner: owner),
+               YouTubeDirectResolver.endedEarly(url, at: reached) { playbackFailed() }
+            DiagnosticsLog.log("trailer", "preview returned to artwork reason=eof")
             hidePreview(finished: true)
         default:
             break
@@ -255,15 +313,19 @@ struct InHeroTrailerView: View {
     }
 
     private func mutePreview() {
-        coordinator.player?.setMuted(true)
+        // Retire stale artwork even if the player has already advanced to another load.
+        if displayedLoad == nil || displayedLoad == coordinator.player?.activeLoadToken {
+            coordinator.player?.setMuted(true)
+        }
         soundRequested = false
         soundEnabled = false
     }
 
-    private func hidePreview(finished: Bool = false) {
+    private func hidePreview(finished: Bool = false, preservingCachePause: Bool = false) {
+        if !preservingCachePause { bufferingGrace = .init() }
         presentation.close()
-        displayedLoad = nil
         mutePreview()
+        displayedLoad = nil
         firstOutputAt = nil
         showClip = false
         if finished { failed = true }

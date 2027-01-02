@@ -66,6 +66,129 @@ struct CaptionOffers {
         case folder(NetworkShareSubtitle)
     }
 
+    /// The decoder exposes an added file as a numeric track. A language or display
+    /// name cannot tell two files apart. Ask the current engine for the exact mount.
+    static func mountedChoice(player: any PlayerEngine, track: MPVTrack,
+                              addons: [AddonSubtitle], pooled: [SubtitlePoolClient.PooledSubtitle]) -> Choice? {
+        guard track.isSelectable, track.isAddedSubtitle, track.type == "sub",
+              let load = player.activeLoadToken else { return nil }
+        var match: Choice?
+        for sub in addons {
+            guard let url = URL(string: sub.url),
+                  matches(track, on: player, load: load, url: url, key: SubtitleTimingCoordinator.addonKey(url: sub.url)) else { continue }
+            guard match == nil else { return nil }
+            match = .addon(sub)
+        }
+        for sub in pooled where matches(track, on: player, load: load, url: sub.url,
+                                        key: SubtitleTimingCoordinator.poolKey(id: String(sub.id))) {
+            guard match == nil else { return nil }
+            match = .community(sub)
+        }
+        return match
+    }
+
+    private static func matches(_ track: MPVTrack, on player: any PlayerEngine, load: PlayerLoadToken,
+                                url: URL, key: @autoclosure () -> String) -> Bool {
+        if let mpv = player as? MPVMetalViewController {
+            return mpv.isMountedAddonSubtitle(track: track.id, load: load, url: url, key: key())
+        }
+        if let av = player as? AVPlayerEngineController {
+            return track.id == AVPlayerEngineController.externalSubtitleTrackID && av.externalLocalSubtitleID == url
+        }
+        #if VORTX_AETHER_ENGINE
+        return (player as? AetherEngineController)?.isDownloadSubtitle(track: track.id, file: url) == true
+        #else
+        return false
+        #endif
+    }
+
+    /// Check the visible primary both when an offset is captured and when the debounce expires.
+    /// An unrecognized added track has no authority to contribute, even if its label matches.
+    static func communityTimingKey(_ key: String?, player: (any PlayerEngine)?, addons: [AddonSubtitle],
+                                   pooled: [SubtitlePoolClient.PooledSubtitle]) -> String? {
+        guard let key, let player, player.activeLoadToken != nil else { return nil }
+        let primary = player.supportsSecondarySubtitles ? player.primarySubtitleID : nil
+        let selected = player.tracks(ofType: "sub").filter {
+            $0.selected && $0.isSelectable && $0.id >= 0 && (primary == nil || primary == $0.id)
+        }
+        guard selected.count == 1, let track = selected.first else { return nil }
+        let expected: String
+        if track.isAddedSubtitle {
+            switch mountedChoice(player: player, track: track, addons: addons, pooled: pooled) {
+            case .addon(let sub): expected = SubtitleTimingCoordinator.addonKey(url: sub.url)
+            case .community(let sub): expected = SubtitleTimingCoordinator.poolKey(id: String(sub.id))
+            default: return nil
+            }
+        } else {
+            expected = SubtitleTimingCoordinator.embeddedKey(language: track.lang, title: track.title)
+        }
+        return key == expected ? key : nil
+    }
+
+    /// Keep the original key and guarded cues through Off on this physical load only.
+    @MainActor
+    struct MountedViewerFiles {
+        private var owner: ObjectIdentifier?
+        private var token: PlayerLoadToken?
+        private var files: [ViewerSubtitleFile.Loaded] = []
+
+        mutating func remember(_ file: ViewerSubtitleFile.Loaded, player: any PlayerEngine, load: PlayerLoadToken) {
+            guard load == player.activeLoadToken, file.source.permitsUse(),
+                  file.source.data.count <= SubtitleFileBudget.maximumBytes else { return }
+            if token != load || owner != ObjectIdentifier(player) {
+                files.removeAll()
+                owner = ObjectIdentifier(player)
+                token = load
+            }
+            files.removeAll { $0.subtitleKey == file.subtitleKey || !$0.source.permitsUse() }
+            files.append(file)
+            while files.count > 4 || files.reduce(0, { $0 + $1.source.data.count }) > SubtitleFileBudget.maximumBytes {
+                files.removeFirst()
+            }
+        }
+
+        func file(_ track: MPVTrack, on player: any PlayerEngine) -> ViewerSubtitleFile.Loaded? {
+            guard track.isSelectable, track.isAddedSubtitle, track.type == "sub",
+                  owner == ObjectIdentifier(player), let token, player.activeLoadToken == token else { return nil }
+            return files.first {
+                $0.source.permitsUse() && CaptionOffers.matches(track, on: player, load: token,
+                    url: $0.source.identityURL, key: $0.subtitleKey)
+            }
+        }
+    }
+
+    /// Only the current player load may reuse the parsed file's guarded bytes.
+    /// All files together fit in the existing single-file budget.
+    @MainActor
+    struct MountedAddons {
+        private var owner: ObjectIdentifier?
+        private var token: PlayerLoadToken?
+        private var files: [(AddonSubtitle, PlayerLocalSubtitleSource)] = []
+
+        mutating func remember(_ sub: AddonSubtitle, source: PlayerLocalSubtitleSource,
+                               player: any PlayerEngine, load: PlayerLoadToken) {
+            guard load == player.activeLoadToken, source.permitsUse(),
+                  source.identityURL.absoluteString == sub.url,
+                  source.data.count <= SubtitleFileBudget.maximumBytes else { return }
+            if token != load || owner != ObjectIdentifier(player) {
+                files.removeAll()
+                owner = ObjectIdentifier(player)
+                token = load
+            }
+            files.removeAll { $0.0.url == sub.url || !$0.1.permitsUse() }
+            files.append((sub, source))
+            while files.count > 4 || files.reduce(0, { $0 + $1.1.data.count }) > SubtitleFileBudget.maximumBytes {
+                files.removeFirst()
+            }
+        }
+
+        func source(for sub: AddonSubtitle, player: any PlayerEngine, load: PlayerLoadToken) -> PlayerLocalSubtitleSource? {
+            guard owner == ObjectIdentifier(player), token == load, player.activeLoadToken == load,
+                  let saved = files.first(where: { $0.0 == sub })?.1, saved.permitsUse() else { return nil }
+            return saved
+        }
+    }
+
     struct Row {
         var accessibilityID: String?
         let label: String

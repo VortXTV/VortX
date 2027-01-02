@@ -577,6 +577,11 @@ private enum TrickplayEndToEndCorrectionTests {
         expect(fetch.contains("guard isEnabled else { return .unavailable(.metadataUnavailable) }")
                 && fetch.components(separatedBy: "guard isEnabled else").count >= 4,
                "give-to-get consent must prevent both new fetches and later community asset consumption")
+        expect(fetch.contains("TrickplayDurableReadbackWitness.workerAsset(meta.sprite")
+                && fetch.contains("TrickplayDurableReadbackWitness.workerAsset(rawVTT")
+                && fetch.contains("fetchAssets(spriteURL: spriteURL, vttURL: vttURL, readback: true)")
+                && fetch.contains("fetchMetadata(at: url, rejectRedirects: true)"),
+               "only same-origin signed metadata and indexed assets with redirects denied can supply thumbnails")
         expect(fetch.contains("session.bytes(for: request)") && !fetch.contains(".data(for:")
                 && fetch.contains("defer { session.invalidateAndCancel() }")
                 && fetch.contains("TrickplayDownloadBody(maximumBytes: maximumBytes")
@@ -656,7 +661,7 @@ private enum TrickplayEndToEndCorrectionTests {
               let clearEnd = store.range(of: "private func previewStateForRemoteState", range: clearStart.upperBound..<store.endIndex),
               let deinitStart = store.range(of: "    deinit {"),
               let deinitEnd = store.range(of: "\n    }", range: deinitStart.upperBound..<store.endIndex),
-              let uiStart = tv.range(of: "private var trickplayControls"), let bubbleStart = tv.range(of: "private func trickplayBubble", range: uiStart.upperBound..<tv.endIndex) else {
+              let uiStart = tv.range(of: "private var trickplayControls"), let bubbleStart = tv.range(of: "private func trickplayStatusBubble", range: uiStart.upperBound..<tv.endIndex) else {
             fatalError("cannot inspect trickplay completion boundaries")
         }
         let show = store[showStart.lowerBound..<clearStart.lowerBound]; let clear = store[clearStart.lowerBound..<clearEnd.lowerBound]
@@ -672,29 +677,57 @@ private enum TrickplayEndToEndCorrectionTests {
                "the store must own the hosted request, authorization, state and pending read")
         expect(leaseCancellation.lowerBound < fetchCancellation.lowerBound && !teardown.contains("Task {"),
                "deinit must synchronously retire the lease before cancelling the fetch")
-        let memoryAt = show.range(of: "exactMemoryImage")!.lowerBound
-        expect(show.range(of: "cancelPendingLocalRead()")!.lowerBound < memoryAt
+        let memoryAt = show.range(of: "if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }")!.lowerBound
+        let warmPath = show[show.range(of: "private func displayReadyPreview(")!.lowerBound...]
+        expect(warmPath.range(of: "Self.localFrameCache.exactMemoryImage(")!.lowerBound
+                < warmPath.range(of: "return true")!.lowerBound
+                && memoryAt < show.range(of: "if !displaySavedPreview(at: time)")!.lowerBound
+                && show.range(of: "if !displaySavedPreview(at: time)")!.lowerBound < show.range(of: "imageAsync")!.lowerBound
+                && show.range(of: "cancelPendingLocalRead()")!.lowerBound < memoryAt
                 && show.contains("self.pendingLocalReadLease === lease")
                 && clear.contains("cancelPendingLocalRead()") && clear.contains("delayGate.cancel()"),
                "a newer warm preview or hidden scrub must retire the old lease and delay")
-        expect(!store.contains("CommunityTrickplay.fetch(") && !store.contains("communitySheet")
+        expect(store.contains("CommunityTrickplay.fetch(key: key, endpoint: endpoint,")
+                && store.contains("bucket: readBucket, current: stillCurrent)")
+                && store.contains("metadata.matchesPreviewTimeline") && store.contains("!visit.window.hasHiddenScenes")
+                && store.contains("let measured = captureDurations.duration(for: owner.source)")
+                && store.contains("SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured, episode: communityEpisode != nil)")
+                && store.contains("claim.matches(now, measured: self.captureDurations.duration(for: owner.source))")
+                && store.contains("savedVisit.matches(visit, measured: captureDurations.duration(for: visit.owner.source))")
+                && store.contains("self.savedVisit == claim, self.savedEpoch == epoch")
+                && store.contains("canReadSavedPreviews") && store.contains("now.owner == owner")
+                && show.contains("displaySavedPreview(at: time)")
                 && !store.contains(".nearestCrop(") && !store.contains("CommunityTrickplay.resolveIMDbID(")
                 && show.contains("activeScrubTime = time") && show.contains("image = nil")
                 && memoryAt < show.range(of: "imageAsync")!.lowerBound,
-               "the shared title bucket has no proof of cut or timeline, even for a covering cue")
-        expect(store.contains("self.hostedClaim == claim") && store.contains("self.activeScrubTime == time")
-                && store.contains("self.previewCurrent?() == true")
-                && store.contains("guard !Task.isCancelled, let self, admitted()")
-                && store.contains("window.permits($0, through: $1)"),
+               "a verified episode, measured duration and a current unprotected visit are all required for shared previews")
+        expect(store.contains("guard !Task.isCancelled, let self, self.hostedClaim == claim")
+                && store.contains("self.previewCurrent?() == true && self.hostedClaim == claim")
+                && store.contains("guard admitted(), let latest = self.activeScrubTime")
+                && store.contains("self.previewWindow?.permits(latest) == true")
+                && store.contains("self.showHostedCrop(at: latest)")
+                && store.contains("if end <= window.duration { return window.permits(start, through: end) }")
+                && store.contains("!window.hasHiddenScenes && end == last.end")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor, episode: visit.isEpisode)")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: window.duration, episode: visit.isEpisode)")
+                && store.contains("window.permits(start, through: window.duration)"),
                "hosted completion must recheck the claim, position, viewer and protected cue boundaries")
         expect(clear.contains("showToken &+= 1") && clear.contains("activeScrubTime = nil")
                 && clear.contains("previewState = .hidden") && show.contains("else if self.image == nil")
                 && show.contains("self.previewState = self.previewStateForRemoteState()")
-                && store.contains("hostedTask == nil ? .unavailable : .loading"),
-               "clear must hide, while a local miss remains loading only for an active hosted fetch")
-        expect(ui.contains("Loading previews…") && ui.contains("Previews unavailable") && ui.contains("previewState")
-            && ui.contains("scrubThumbnails.previewState != .hidden") && ui.contains("value: scrubThumbnails.previewState") && !ui.contains("image != nil || scrubThumbnails.previewStatus"),
-               "the TV scrubber must use PreviewState for text-only states and height")
+                && store.contains("hostedTask == nil && savedPreviewTask == nil ? .unavailable : .loading"),
+               "clear must hide, while a local miss remains loading only for an active remote fetch")
+        expect(ui.contains("trickplayStatusBubble(timeString(shown))") && !ui.contains("Previews unavailable")
+            && ui.contains(".frame(height: 28)") && ui.contains(".overlay(alignment: .bottomLeading)") &&
+               ui.contains("TVSeekPreviewBubble(store: scrubThumbnails, visit: seekPreviewVisit"),
+               "a missing thumbnail still gives an exact seek time without expanding an empty preview")
+        expect(tv.contains("store.visibleImage(at: target, for: visit)") &&
+               source("app/Sources/PlayerScreen.swift").contains("visibleImage(at: time, for: seekPreviewVisit)") &&
+               show.contains("current.owner == visit.owner") && show.contains("current.isEpisode == visit.isEpisode") &&
+               show.contains("current.window.permits(time)") &&
+               show.contains("current.window.sameSceneRules(as: visit.window)") &&
+               show.contains("savedFrameToken == showToken && !canReadSavedPreviews"),
+               "the live render validates the current player and scene instead of the previous press")
     }
 
     private static func testProtectedUHDHDRCaptureContract() {

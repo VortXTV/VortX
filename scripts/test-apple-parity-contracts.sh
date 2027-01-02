@@ -44,6 +44,17 @@ swiftc -strict-concurrency=complete -warnings-as-errors \
   app/SourcesShared/TraktArtworkPolicy.swift app/SourcesTV/TopShelfWideArtFetcher.swift \
   app/Tests/TopShelfWideArtFetcherTests.swift -o "$build_dir/top-shelf-wide-art"
 "$build_dir/top-shelf-wide-art"
+bash scripts/test-top-shelf-wide-pass.sh
+# The decoded picture caches: their budgets, and what stays on screen when they are emptied.
+swiftc -D POSTER_NEGATIVE_CACHE_POLICY_TESTING -parse-as-library -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/PosterImageLoader.swift app/SourcesShared/HeroArtworkQualityPolicy.swift \
+  app/Tests/HeroArtworkQualityPolicyTests.swift -o "$build_dir/hero-artwork"
+"$build_dir/hero-artwork"
+bash scripts/test-tv-backdrop-continuity.sh
+swiftc -strict-concurrency=complete -warnings-as-errors \
+  app/SourcesShared/TopShelfSnapshot.swift app/SourcesTV/TopShelfPreviewFetcher.swift \
+  app/Tests/TopShelfPreviewFetcherTests.swift -o "$build_dir/top-shelf-preview"
+"$build_dir/top-shelf-preview"
 swiftc -parse-as-library -strict-concurrency=complete -warnings-as-errors \
   app/Tests/BecauseYouWatchedOwnerBoundaryContractTests.swift -o "$build_dir/watch-owner"
 "$build_dir/watch-owner" "$repo_root"

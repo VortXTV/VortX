@@ -44,6 +44,14 @@ internal class PlaybackSeekReceipt {
     // Native relative seeks can land on a keyframe. Read the settled clock, never the request.
     fun needsMpvClock(state: PlayerState) = owns(state) && restarted
 
+    // A successful mpv command can be ignored outside the available cache. Only its own
+    // deadline can release the pending cursor. Neither the target nor a landing is evidence.
+    fun expireMpvSeek(state: PlayerState, command: Long): PlayerState {
+        if (!owns(state) || revision != command || moved || state.hasError || state.hasEnded ||
+            state.engineFallbackReason != null) return state
+        return state.copy(seekPending = false, seekTargetMs = null, seekLandingMs = null)
+    }
+
     fun media3Ready(state: PlayerState, positionMs: Long, rendered: Boolean = false, poll: Boolean = false): Boolean {
         val target = targetMs ?: return false
         if (!owns(state) || positionMs < 0L) return false

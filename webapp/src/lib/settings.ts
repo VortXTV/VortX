@@ -55,8 +55,8 @@ export interface Settings extends BadgeSettings {
   subtitleLang: string; // ISO 639-1, "" = none
   subtitlesMode: SubtitlesMode;
   autoplayTrailers: boolean;
-  // The account switch predates web previews and defaults on. Only an explicit local opt-in
-  // can start a preview here. These choices stay on this browser like trailerLanguage.
+  // The account switch and this browser must both allow previews. Sound and the local
+  // switch never travel in a profile, a synced account snapshot or an exported backup.
   trailerAutoplayAllowed: boolean;
   trailerAutoplaySound: boolean;
   trailerAutoplayOrder: "any" | "oldest" | "latest";
@@ -445,7 +445,12 @@ export function getSettings(refresh?: "permissions" | "episode-preview"): Settin
     // keeping ordinary rendering on the existing in-memory fast path.
     if (refresh === "permissions") {
       let raw: string | null = null;
-      try { raw = localStorage.getItem(KEY); } catch { /* Unavailable storage grants nothing. */ }
+      try { raw = localStorage.getItem(KEY); } catch {
+        // A failed read must revoke a fresh browser's defaults even when the last read was null.
+        lastSettingsJSON = undefined;
+        reconcilePermissions(null);
+        return cache;
+      }
       if (raw !== lastSettingsJSON) {
         lastSettingsJSON = raw;
         reconcilePermissions(raw);
@@ -456,7 +461,11 @@ export function getSettings(refresh?: "permissions" | "episode-preview"): Settin
   try {
     const raw = localStorage.getItem(KEY);
     lastSettingsJSON = raw;
-    cache = canonicalizeSettings(raw ? { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) } : { ...DEFAULTS });
+    // Only a confirmed first use gets the new defaults. Missing keys in a previous
+    // installation or a restored backup retain the old silent, artwork-only behaviour.
+    cache = canonicalizeSettings(raw === null
+      ? { ...DEFAULTS, trailerAutoplayAllowed: true, trailerAutoplaySound: true }
+      : { ...DEFAULTS, ...(JSON.parse(raw) as Partial<Settings>) });
   } catch {
     cache = { ...DEFAULTS };
   }
@@ -465,15 +474,19 @@ export function getSettings(refresh?: "permissions" | "episode-preview"): Settin
 
 /** Account and profile snapshots can outlive the browser choices they captured. Only
  *  an explicit local edit can change those choices, even if a snapshot contains them. */
-export function applySettingsSnapshot(snapshot: Partial<Settings>): Settings {
+export function applySettingsSnapshot(snapshot: Partial<Settings>, afterMerge?: (publish: () => void) => void): Settings {
   const patch = { ...snapshot };
   for (const key of browserPermissions) delete patch[key];
   for (const key of Object.keys(browseChoices({})) as (keyof Settings)[]) delete patch[key];
-  return updateSettings(patch);
+  return writeSettings(patch, afterMerge);
 }
 
 /** Patch + persist + apply + notify. Returns the new settings. */
 export function updateSettings(patch: Partial<Settings>): Settings {
+  return writeSettings(patch);
+}
+
+function writeSettings(patch: Partial<Settings>, afterMerge?: (publish: () => void) => void): Settings {
   const previous = getSettings("permissions");
   const next = { ...previous, ...patch };
   if (previous.mdblistKey !== next.mdblistKey) forgetMDBListHealth();
@@ -491,7 +504,11 @@ export function updateSettings(patch: Partial<Settings>): Settings {
   }
   applySettings(next);
   if (Object.keys(patch).some(key => !browserPermissions.some(field => field === key))) {
-    listeners.forEach((fn) => fn(next));
+    // New profiles inherit the current look immediately. Player listeners need
+    // the matching roster too, and a reentrant edit supersedes this snapshot.
+    const publish = () => listeners.forEach((fn) => fn(next));
+    if (afterMerge) afterMerge(() => { if (cache === next) publish(); });
+    else publish();
   }
   return next;
 }

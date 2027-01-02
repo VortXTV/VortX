@@ -66,7 +66,7 @@ struct HostedPreviewSettings: View {
                 Text("Your preview server").screenTitleStyle()
                 if let viewer, viewer.profileID == profiles.activeID, viewer == HostedPreviewConsent.Viewer.current() {
                     Text("When you scrub or hover over the seek bar, this server can see your IP address, the IMDb ID and any season and episode numbers. It receives no account details or video links. Community previews have a separate setting.")
-                    Text("Use a server you trust. Permission ends when you switch profiles, sign out or quit the app. On expensive networks and in Low Data Mode, the player uses its usual previews.")
+                    Text("Use a server you trust. Permission ends when you switch profiles, sign out or quit the app. Previews can use Wi-Fi or mobile data.")
                     Text("Older indexes need the VORTX-EDITION-V1 note below. If the stream has no matching file information, VortX uses its usual previews.")
                     if let grant = consent.grant, grant.viewer == viewer {
                         Text(verbatim: grant.origin.absoluteString).privacySensitive()

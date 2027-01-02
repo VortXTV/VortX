@@ -273,6 +273,7 @@ READER = (
     "private static func inspectPayload(from",
     DISPLAYABLE,
     WIDE_CHECK,
+    "static func previewVideoURL(",
     "private static func entryType(",
     "private static func isRealDirectory(",
     "private static func isDirectChild(",
@@ -972,7 +973,7 @@ HOPS = ("Task", "DispatchQueue", "OperationQueue", "Thread", "RunLoop", "Timer",
         "detached", "asyncAfter", "DispatchGroup", "DispatchSemaphore", "DispatchWorkItem", "NotificationCenter",
         "withCheckedContinuation", "withUnsafeContinuation", "performSelector")
 EARLY_EXITS = ("return", "throw", "try", "guard", "fatalError", "preconditionFailure", "exit", "abort")
-NEVER_SET = ("previewVideoURL", "cinemagraphURL", "mediaOptions", "namedAttributes", "duration", "creationDate",
+NEVER_SET = ("cinemagraphURL", "mediaOptions", "namedAttributes", "duration", "creationDate",
              "expirationDate")
 NEVER_USED = ("URLSession", "UserDefaults")
 CAROUSEL = re.compile(r"TVTopShelfCarouselContent\(")
@@ -1046,9 +1047,9 @@ def callback_contract(provider: str) -> None:
 def rendering_contract(provider: str) -> None:
     """A spotlight is the actions carousel over still art, and rows are sectioned content.
 
-    Nothing that plays or claims a fact the shelf cannot vouch for is set: no video, media option, named
-    attribute, duration or date. The provider reads no preference and opens no connection. A spotlight item
-    shows only wide images. Rows keep posters first and fit validated fallback art to its own shape.
+    Each carousel item keeps its wide art. Only the private, local preview reader can supply video.
+    The provider reads no preference and opens no connection. Rows keep posters first and fit validated
+    fallback art to its own shape.
     """
     code = scan(provider, keep_literals=False)
     for name in NEVER_SET + NEVER_USED:
@@ -1060,6 +1061,9 @@ def rendering_contract(provider: str) -> None:
         raise ValueError("the provider does not build exactly one sectioned content")
     slot = block(code, CAROUSEL_ITEM)
     poster = block(code, SECTIONED_ITEM)
+    expected = "if item.preview != nil { shelf.previewVideoURL = TopShelfSnapshot.previewVideoURL(for: item) }"
+    if squeeze(slot).count(expected) != 1 or uses(code, "previewVideoURL") != 2:
+        raise ValueError("only one local, checked preview may be handed to the carousel item")
     if not mentions(slot, "setImageURL") or not mentions(slot, "wide") or mentions(slot, "poster"):
         raise ValueError("a spotlight item does not take its image from the wide file alone")
     for mapping in ("switch item.rowArtwork",
@@ -1212,15 +1216,18 @@ def _() -> None:
     rejects(callback_contract, changed(read(PROVIDER), LOAD_END, after))
 
 
-@check("the provider sets no video, media option, named attribute, duration or date and uses the actions style")
+@check("the actions carousel uses only verified previews and keeps branded stills and row posters")
 def _() -> None:
     rendering_contract(read(PROVIDER))
 
 
-@check("a provider that sets a preview, a media option, a duration or a date is refused")
+@check("a missing, unchecked or duplicate preview and unsupported carousel claims are refused")
 def _() -> None:
     provider = read(PROVIDER)
-    values = {"previewVideoURL": "nil", "cinemagraphURL": "nil", "mediaOptions": "[.videoResolutionHD]",
+    preview = "            shelf.previewVideoURL = TopShelfSnapshot.previewVideoURL(for: item)\n"
+    for bad in ("", preview * 2, "            shelf.previewVideoURL = URL(string: item.wide ?? \"\")\n"):
+        rejects(rendering_contract, changed(provider, preview, bad))
+    values = {"cinemagraphURL": "nil", "mediaOptions": "[.videoResolutionHD]",
               "namedAttributes": "[]", "duration": "0", "creationDate": "nil", "expirationDate": "nil"}
     if sorted(values) != sorted(NEVER_SET):
         raise ValueError("the broken copies no longer cover every field the provider must not set")
@@ -1354,6 +1361,70 @@ def _() -> None:
     rejects(provider_log_contract, changed(provider, LOAD_END, printed + LOAD_END))
 
 
+PREVIEWS = ROOT / "app/SourcesTV/TopShelfPreviews.swift"
+PREVIEW_FETCHER = ROOT / "app/SourcesTV/TopShelfPreviewFetcher.swift"
+
+
+def preview_handoff_contract(home: str, writer: str, store: str, fetcher: str) -> None:
+    """Only the admitted Home poster can trigger a transfer. The current shelf and permissions guard every handoff."""
+    def requires(source: str, anchor: str, *checks: str) -> None:
+        body = squeeze(block(scan(source, keep_literals=True), anchor))
+        for part in checks:
+            if part not in body:
+                raise ValueError(f"{anchor} no longer checks {part}")
+            body = body.split(part, 1)[1]
+
+    requires(home, "func fetchTrailer(for hero:", "title.preview(sources: sources", "guard let found, current() else",
+             "found.request.flatMap { TopShelfPreviews.offer($0, for: title, sources: sources, stillFocused: current) }")
+    requires(home, "private func restartPreview()", "TopShelfPreviews.cancel(ticket)", "resolvedSources = nil")
+    requires(writer, "static func previewItem(", "publishedSpotlight, isPrivateGroup, requestedLayout == .spotlight",
+             "remoteSpotlightOn", "parts.continueWatchingIsLocal, ownsComposition(parts)", "$0.id == title.id",
+             "$0.type == title.type", "storedWide(")
+    requires(writer, "private static func publish(_ content:", "TopShelfPreviews.attaching(to: content)",
+             "TopShelfSnapshot.writeOutcome(content)")
+    requires(store, "private static var enabled:", "TopShelfPlan.permitsPreview(", '"stremiox.autoplayTrailers"',
+             "savesData: networkUse.pausesAutomaticTrailers", "isVideoAutoplayEnabled", "!UIAccessibility.isReduceMotionEnabled")
+    requires(store, "private static var mayTransfer:", "guard !networkUse.pausesAutomaticTrailers",
+             "case .offline, .unknown: return false")
+    requires(store, "var valid:", "access.isCurrent", "PosterTrailerSession.permitted(.shared)",
+             "!LiveStationPrivacy.membership.withholds(title.id)", "PosterTrailerSession.sources(title) == sources")
+    requires(store, "static func offer(", "trailer.directURL, trailer.playableURL == direct",
+             "TopShelfSnapshotWriter.previewItem(for: title)", "Task.sleep(", "pending?.ticket == ticket",
+             "stillFocused() && mayTransfer && grant.valid", "current(), await AddonURLGuard.validate(direct,",
+             "access: .publicNetwork) == nil, current()", "TopShelfPreviewFetcher.fetch(direct, to: temporary), current()",
+             "commit(temporary", "ready.append", "TopShelfSnapshotWriter.publishCurrent()")
+    requires(fetcher, "static func playable(", "file.isFileURL", "AVAssetReferenceRestrictions.forbidAll",
+             ".isPlayable, .hasProtectedContent", ".video", ".audio")
+    requires(fetcher, "static func fetch(", "URLSessionConfiguration.ephemeral", "config.httpCookieStorage = nil",
+             "config.urlCredentialStorage = nil", "config.networkServiceType = .background",
+             "withTaskCancellationHandler", "await playable(temporary)", "onCancel:")
+    if re.search(r"allows(?:Expensive|Constrained)NetworkAccess\s*=\s*false", scan(fetcher, keep_literals=False)):
+        raise ValueError("network cost bypasses the active Save Data choice")
+    requires(fetcher, "willPerformHTTPRedirection response:", "completionHandler(nil)")
+
+
+@check("only the verified, still-focused, public direct movie can reach a private spotlight")
+def _() -> None:
+    preview_handoff_contract(read(HOME), read(WRITER), read(PREVIEWS), read(PREVIEW_FETCHER))
+
+
+@check("dropping current ownership, Save Data, provider admission or AV validation is refused")
+def _() -> None:
+    home, writer, store, fetcher = read(HOME), read(WRITER), read(PREVIEWS), read(PREVIEW_FETCHER)
+    for gate in ("savesData: networkUse.pausesAutomaticTrailers", "guard !networkUse.pausesAutomaticTrailers",
+                 "PosterTrailerSession.sources(title) == sources",
+                 "stillFocused() && mayTransfer && grant.valid", "trailer.playableURL == direct",
+                 "AddonURLGuard.validate(direct, access: .publicNetwork) == nil",
+                 "TopShelfPreviewFetcher.fetch(direct, to: temporary), current()"):
+        rejects(preview_handoff_contract, home, writer, changed(store, gate, "true"), fetcher)
+    rejects(preview_handoff_contract, home, changed(writer, "publishedSpotlight, isPrivateGroup,", ""), store, fetcher)
+    for cost in ("Expensive", "Constrained"):
+        rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "config.urlCache = nil",
+                f"config.urlCache = nil\n        config.allows{cost}NetworkAccess = false"))
+    rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "await playable(temporary)", "true"))
+    rejects(preview_handoff_contract, home, writer, store, changed(fetcher, "completionHandler(nil)", "completionHandler(request)"))
+
+
 # The wide-art fetcher: one session, one temporary file, nothing else
 
 FETCHER = ROOT / "app/SourcesTV/TopShelfWideArtFetcher.swift"
@@ -1378,7 +1449,8 @@ REDIRECT_CLASS = "final class RedirectDelegate"
 REDIRECT_HOP = "willPerformHTTPRedirection"
 REDIRECT_END = "didCompleteWithError"
 FETCHER_IMPORT = "import ImageIO\n"
-FETCH = "    static func fetch(_ address: String, to temporary: URL, maxPixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {\n"
+FETCH = ("    static func fetch(_ address: String, to temporary: URL, maxPixelWidth: Int,\n"
+         "                      measured: (@Sendable (Int) -> Void)? = nil) async -> TopShelfPlan.WideFetchEnd {\n")
 FETCH_WRITE = "            try jpeg.write(to: temporary, options: .atomic)\n"
 FETCH_REQUEST = "            let (bytes, response) = try await session.bytes(for: request)\n"
 HOP_SECURE = "guard let url = request.url, TopShelfWideArtFetcher.isSecure(url),\n"
@@ -3279,6 +3351,7 @@ SHELF_PLAY_BODY = ("guard let claim = shelfTrailerClaim, let m = fencedMeta, has
                    "await playFullTrailerInApp(m)")
 SHELF_TASK = ".task(id: shelfTrailerTaskID) { await playShelfTrailerIfClaimed() }"
 TRAILER_RESOLVERS = ("YouTubeDirectResolver", "resolveFullTrailerURL", "preferredTrailerYouTubeID", "directTrailerURL",
+                     "DirectTrailerSource",
                      "PlaybackRequest", "StremioServer", "presenter", "openTrailerInYouTubeApp")
 LEDGER_READ = ("let ledger = UserDefaults.standard.stringArray(forKey: trailerLedgerKey) ?? [] "
                "return ledger.prefix(TopShelfSnapshot.maxSpotlightPool).contains(trailerLedgerEntry(type: type, id: id))")
@@ -3960,6 +4033,8 @@ SIGNER_PRUNE_GUARD = ("TopShelfSnapshot.appGroupSource == .signer", "wideTask ==
 PASS_GUARD = "guard requested == .spotlight,"
 NAMED_PRUNE = "pruneSignerWideFolder(keeping: TopShelfSnapshot.wideArtworkNamed(by: written))"
 UNKNOWN_OWNER = "if wideFolderOwner == nil {"
+HELD_PASS = "guard !holdsWidePass() else {"
+HELD_PRUNE = "pruneSignerWideFolder(keeping: wideFilesNamed(by: parts.slots))"
 
 
 def signer_prune_contract(writer: str) -> None:
@@ -3968,7 +4043,8 @@ def signer_prune_contract(writer: str) -> None:
     A pass prunes the folder when it commits. A publication that runs no pass (the rows the viewer chose, the remote
     switch off, a service part or no slots) cancels any pass and then prunes the folder to the wide files the
     content just written names. The first composition of a process, which does not know whose files the folder
-    holds, prunes it to the files its slots can name before anything is published. Both go through one helper that
+    holds, prunes it to the files its slots can name before anything is published. A publication whose pass has to
+    wait prunes it to the files its slots can name, because the wait can last hours. All go through one helper that
     acts only on a signer group and only while no pass runs, so nothing a running pass could still store is lost.
     """
     code = scan(writer, keep_literals=False)
@@ -3992,8 +4068,10 @@ def signer_prune_contract(writer: str) -> None:
         raise ValueError("a folder of unknown owner is not pruned on the first composition")
     if not rows.find("let slots =") < rows.find(UNKNOWN_OWNER) < rows.find("composeAndPublish(parts"):
         raise ValueError("a folder of unknown owner is pruned before its slots are known or after the publication")
-    if len(calls(code, "pruneSignerWideFolder")) != 2:
-        raise ValueError("the signer prune is called somewhere other than these two places")
+    if HELD_PASS not in parts or HELD_PRUNE not in squeeze(block(parts, HELD_PASS)):
+        raise ValueError("a publication whose pass waits leaves the pictures of titles that left the shelf")
+    if len(calls(code, "pruneSignerWideFolder")) != 3:
+        raise ValueError("the signer prune is called somewhere other than these three places")
 
 
 @check("on a signer group a publication that runs no pass, or a first composition, prunes the wide folder")
@@ -4011,9 +4089,102 @@ def _() -> None:
     rejects(signer_prune_contract, changed(writer, "            " + NAMED_PRUNE + "\n", ""))
     rejects(signer_prune_contract, changed(writer, "            pruneSignerWideFolder(keeping: wideFilesNamed(by: slots))\n",
                                            ""))
+    rejects(signer_prune_contract, changed(writer, "            " + HELD_PRUNE + "\n", ""))
     rejects(wide_fence_contract, changed(writer, "            " + NAMED_PRUNE + "\n",
                                          "            " + NAMED_PRUNE + "\n            TopShelfSnapshot.pruneWideArtwork("
                                          "keeping: [], inContainer: URL(fileURLWithPath: \"/\"))\n"))
+
+
+# Wide pictures of a shared group wait in the app's own storage, for one holder only
+
+SHELTER = ROOT / "app/SourcesTV/TopShelfWideShelter.swift"
+SHELTER_LEAVE = "shelterWide(onEmpty: reason)"
+SHELTER_RETURN = "            returnShelteredWide(to: holder, slots: slots)\n"
+SHELTER_START = "TopShelfSnapshotWriter.removeLeftoverWideArt()"
+HOLDER_KEPT = "        wideFolderOwner = owner\n        wideHolder = holder\n"
+HOLDER_PARTS = ("mark.epoch", "mark.scope.storageNamespace", "profiles.activeID", "gateInput(profiles: profiles)")
+
+
+def wide_shelter_contract(writer: str, shelter: str, app: str) -> None:
+    """Pictures leave the shared folder before it is wiped, and return only before the first prune of a composition.
+
+    Every empty publication passes the shelter, so a reason that keeps nothing also empties the app's own storage.
+    The holder is read when titles are composed and names profile, account stay and gate. A new process starts with
+    an empty storage. The shelter moves whole folders only: it never opens, copies or lists a picture itself.
+    """
+    code = scan(writer, keep_literals=False)
+    empty = squeeze(block(code, PUBLISH_EMPTY))
+    if not 0 <= empty.find(SHELTER_LEAVE) < empty.find("cancelWide(clear:"):
+        raise ValueError("an empty publication wipes the shared folder before its pictures could move")
+    rows = block(code, COMPOSE_ROWS)
+    if not 0 <= rows.find("returnShelteredWide(") < rows.find("pruneSignerWideFolder("):
+        raise ValueError("kept pictures do not return before the shared folder is pruned")
+    if HOLDER_KEPT not in writer or "wideHolder = nil" not in block(code, CANCEL_WIDE):
+        raise ValueError("the holder does not begin with a composition and end with the wipe")
+    holder = squeeze(block(writer, "private static func currentWideHolder("))
+    for part in HOLDER_PARTS:
+        if part not in holder:
+            raise ValueError(f"the holder does not name {part}")
+    if SHELTER_START not in block(scan(app, keep_literals=False), "init() {"):
+        raise ValueError("a new process does not delete what an earlier one kept")
+    kept = scan(shelter, keep_literals=False)
+    for name in ("Data", "FileManager", "copyItem", "contentsOfDirectory", "UserDefaults", "UIImage"):
+        if mentions(kept, name):
+            raise ValueError(f"the shelter reaches {name}")
+
+
+@check("wide pictures of a shared group wait in the app's own storage for one profile, account stay and gate")
+def _() -> None:
+    wide_shelter_contract(read(WRITER), read(SHELTER), read(APP_SHELL))
+
+
+@check("a shelter that is skipped, keeps for a holder that names less, or survives a new process is refused")
+def _() -> None:
+    writer, shelter, app = read(WRITER), read(SHELTER), read(APP_SHELL)
+    rejects(wide_shelter_contract, changed(writer, "        " + SHELTER_LEAVE + "\n", ""), shelter, app)
+    rejects(wide_shelter_contract, changed(writer, SHELTER_RETURN, ""), shelter, app)
+    rejects(wide_shelter_contract, changed(writer, "        wideHolder = nil\n", ""), shelter, app)
+    rejects(wide_shelter_contract, changed(writer, "\\(mark.epoch):", ""), shelter, app)
+    rejects(wide_shelter_contract, writer, shelter, changed(app, "        " + SHELTER_START + "\n", ""))
+
+
+# No pass beside a full player, a moving preview or an account merge
+
+HELD_CLAIM = "if slots != nil, holdsWidePass() { return .held }"
+WAIT_READS = ("FullscreenPlaybackGate.shared.playerActive", "movingPreviews.isEmpty", "hasPendingTopShelfSync")
+
+
+def wide_wait_contract(writer: str) -> None:
+    """A pass asks before it starts and before each picture, and nothing polls for the end of the wait."""
+    code = scan(writer, keep_literals=False)
+    parts = block(code, COMPOSE_PARTS)
+    if not 0 <= parts.find(HELD_PASS) < parts.find("startWidePass("):
+        raise ValueError("a pass starts without asking whether it has to wait")
+    claim = squeeze(block(code, CLAIM_WIDE))
+    if not 0 <= claim.find("return .stored") < claim.find(HELD_CLAIM) < claim.find(CLAIM_HOLD):
+        raise ValueError("a running pass does not ask before each picture it would make")
+    wait = squeeze(block(code, "private static var widePassWait:"))
+    for name in WAIT_READS:
+        if name not in wait:
+            raise ValueError(f"the wait does not read {name}")
+    for anchor in ("private static func holdsWidePass()", "private static func resumeWidePass()"):
+        for name in ("Timer", "sleep", "asyncAfter", "while"):
+            if mentions(block(code, anchor), name):
+                raise ValueError("the wait polls")
+
+
+@check("a wide-art pass asks before it starts and before each picture whether it has to wait")
+def _() -> None:
+    wide_wait_contract(read(WRITER))
+
+
+@check("a pass that does not ask, or a wait that ignores one of its three causes, is refused")
+def _() -> None:
+    writer = read(WRITER)
+    rejects(wide_wait_contract, changed(writer, "        " + HELD_CLAIM + "\n", ""))
+    rejects(wide_wait_contract, changed(writer, HELD_PASS, "guard true else {"))
+    for name in WAIT_READS:
+        rejects(wide_wait_contract, changed(writer, name, "ignored"))
 
 
 # A wide image is encoded at the width of this Apple TV's display

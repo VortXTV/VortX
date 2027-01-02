@@ -13,7 +13,8 @@ import org.junit.Test
  */
 class MpvPrefetchHandoffWiringTest {
     private val player = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
-    private val load = player.substringAfter("override fun load(playable: Playable) {")
+    private val load = player.substringAfter("override fun load(playable: Playable) = load(playable, null)", "")
+        .substringAfter("private fun load(playable: Playable, check: MpvEndCheck?) {", "")
         .substringBefore("\n    /// Apply the deferred resume seek")
 
     private val current = Playable(url = "https://addon.example/resolve/e1", title = "E1")
@@ -60,7 +61,7 @@ class MpvPrefetchHandoffWiringTest {
 
     @Test fun `the advance opens the frozen armed URL, then completes the replace before restoring its cap`() {
         assertTrue(load.contains("val target = prefetchTarget(playable)"))
-        val replace = load.substringAfter("val metadataEntryID = mpv.loadFileWithEntryID(target)")
+        val replace = load.substringAfter("val metadataEntryID = mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())")
         assertTrue(replace.contains("prefetchHandoff.completeReplace(target, prefetchCommands)"))
         assertTrue(replace.indexOf("completeReplace") < replace.indexOf("reapplyDemuxerMaxBytes()"))
         val targetFn = player.substringAfter("private fun prefetchTarget(playable: Playable): String")
@@ -100,8 +101,12 @@ class MpvPrefetchHandoffWiringTest {
 
     @Test fun `the kept-open file's end is synthesized once from eof-reached`() {
         assertTrue(player.contains("mpv.observeProperty(PROP_EOF_REACHED, MPVLib.Format.FLAG)"))
-        assertTrue("the flag's value reaches the pure decision",
-            player.contains("PROP_EOF_REACHED -> synthesizeKeptOpenEof(eofReached = value)"))
+        val eof = player.substringAfter("PROP_EOF_REACHED -> {", "").substringBefore("\n                }")
+            .lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        assertEquals("measure a pending seek at the end, then forward both values of the flag", listOf(
+            "if (value) withPlaybackClock { measurePendingSeek(_state.value) }",
+            "synthesizeKeptOpenEof(eofReached = value)",
+        ), eof)
         val synth = player.substringAfter("private fun synthesizeKeptOpenEof(eofReached: Boolean) {").substringBefore("\n    }\n")
         assertTrue(synth.contains("eofDedupe.keptOpenEnd(eofReached, keptOpenOwner = prefetchHandoff.armed?.owner, owner = owner)"))
         assertTrue(synth.contains("terminalGate.onTerminal(MpvTerminalEvent(MpvTerminalReason.EOF))"))

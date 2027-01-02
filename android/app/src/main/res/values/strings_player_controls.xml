@@ -46,6 +46,8 @@
         <item quantity="other">Forward %1$d seconds</item>
     </plurals>
 
+    <string name="player_match_frame_rate">Match frame rate</string>
+    <string name="player_match_frame_rate_detail">Match the display refresh rate to the video when supported.</string>
     <string name="player_auto_retry">Retry failed sources automatically</string>
     <string name="player_auto_retry_detail">Retry the stream first, then try another matching source. Turn off to choose manually.</string>
 

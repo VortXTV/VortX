@@ -73,6 +73,31 @@ class TraktPersonalTest {
         }
     }
 
+    @Test fun trackingRechecksTheLiveOwnerWithoutBindingPlaybackToOneRosterPublication() {
+        val mount = Any()
+        val account = SessionOwnerSnapshot.Account("account", 1)
+        val original = UserProfile("A", "Original", "a", isOwner = true)
+        val first = AdmittedPickerRoster(mount, account, listOf(original), original.id, false, false)
+        val updated = original.copy(name = "Edited", accentID = "blue")
+        val guest = UserProfile("B", "Guest", "b")
+        val profiles = listOf(guest, updated)
+        fun live(session: Any = mount, owner: SessionOwnerSnapshot.Account = account,
+                 rows: List<UserProfile> = profiles, id: String = updated.id, pending: Boolean = false) =
+            AdmittedPickerRoster(session, owner, rows, id, pending, false, viewerContinues = true)
+        assertTrue(first.retainsTrackerOwner(live(), profiles, updated, false))
+        assertFalse(first.retainsTrackerOwner(live(), profiles, original, false))
+        assertFalse(first.retainsTrackerOwner(live(), profiles, updated, true))
+        assertFalse(first.retainsTrackerOwner(live(pending = true), profiles, updated, false))
+        assertFalse(first.retainsTrackerOwner(live(Any()), profiles, updated, false))
+        assertFalse(first.retainsTrackerOwner(live(owner = account.copy(generation = 2)), profiles, updated, false))
+        assertFalse(first.retainsTrackerOwner(live(owner = account.copy(id = "other")), profiles, updated, false))
+        for (changed in listOf(updated.copy(isKids = true), updated.copy(isOwner = false),
+            updated.copy(usesOwnAccount = true), guest.copy(isOwner = true))) {
+            val rows = listOf(changed)
+            assertFalse(first.retainsTrackerOwner(live(rows = rows, id = changed.id), rows, changed, false))
+        }
+    }
+
     @Test fun phoneAndTvReachExplicitOwnerScopedActionsWithoutAutomaticSubmissionOrImport() {
         val root = File("src/main/kotlin/com/vortx/android")
         fun source(name: String) = File(root, name + ".kt").readText()

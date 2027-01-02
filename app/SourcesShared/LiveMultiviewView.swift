@@ -353,7 +353,10 @@ private struct LiveMultiviewScreen: View {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(1...4, id: \.self) { number in
                         Button { proposed = number } label: {
-                            Text(verbatim: String(number)).frame(minWidth: 44, minHeight: 44)
+                            Text(verbatim: String(number))
+                                #if os(tvOS)
+                                .frame(minWidth: 44, minHeight: 44)
+                                #endif
                         }
                         .buttonStyle(ChipButtonStyle(selected: proposed == number))
                         .accessibilityAddTraits(proposed == number ? .isSelected : [])

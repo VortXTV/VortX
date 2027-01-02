@@ -6,7 +6,7 @@ cd "$repo_root"
 # Keep the ordinary project and the local decoder experiment separate.
 ruby --disable-gems -ryaml <<'RUBY'
 spec = YAML.safe_load(File.read("app/project.yml"))
-approved = %w[DolbyVisionFelCurves DolbyVisionStillReshaping DTSXObjectAudio]
+approved = %w[DolbyVisionFelCurves DolbyVisionStillReshaping DTSXObjectAudio DualLayerDolbyVision]
 abort("Unexpected shipping Aether components") unless spec.dig("packages", "AetherEngine", "traits") == approved
 abort("Optional decoder cannot be part of the ordinary project") if spec["packages"].key?("LibTrueHD")
 lab = YAML.safe_load(File.read("app/project-aether-lab.yml"))
@@ -24,7 +24,7 @@ abort("Unexpected experiment package list") unless lab["packages"].keys.sort == 
 %w[FFmpegBuild LibDovi SMBClient].each do |key|
   abort("Unexpected lab pin for #{key}") unless lab.dig("packages", key) == spec.dig("packages", key)
 end
-optional = approved + %w[DualLayerDolbyVision TrueHDObjectAudio]
+optional = approved + %w[TrueHDObjectAudio]
 abort("Unexpected optional decoders") unless lab.dig("packages", "AetherEngine") == spec.dig("packages", "AetherEngine").merge("traits" => optional)
 abort("Unexpected TrueHD dependency") unless lab.dig("packages", "LibTrueHD") == {
   "url" => "https://github.com/superuser404notfound/LibTrueHD", "exactVersion" => "3.2.1"

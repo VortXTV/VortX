@@ -10,7 +10,7 @@ import org.json.JSONObject
 
 /**
  * Remember filters: with the setting on, the source list's last chips (Cache, Reported range, Reported codec)
- * carry to the next title for the same profile on this device. Off by default. The search is never stored, so
+ * carry to the next title for the same profile on this device. The search is never stored, so
  * a new title always opens with an empty search.
  *
  * Each profile's chips are their own saved value ([storageKey]), so an entry this build cannot read costs only
@@ -95,7 +95,7 @@ internal class SourceQuickFilterMemory(
     /** The settings file refuses edits while an account Restore holds it; the chips then stay as they were. */
     private class PreferencesStore(private val prefs: SharedPreferences) : Store {
         override var enabled: Boolean
-            get() = prefs.getBoolean(ENABLED_KEY, false)
+            get() = prefs.getBoolean(ENABLED_KEY, true)
             set(value) { edit { putBoolean(ENABLED_KEY, value) } }
         override fun read(key: String): String? = prefs.getString(key, null)
         override fun write(key: String, value: String?) { edit { if (value == null) remove(key) else putString(key, value) } }

@@ -62,6 +62,41 @@ beforeEach(() => {
   renderSettings(host);
 });
 
+test("Remember filters follows this viewer on the browser and TV, leaving Compact rows off", async t => {
+  const { viewerLocal } = await import("./viewerLocal.ts");
+  const original = profiles.activeProfileId();
+  const key = viewerLocal("source-filters").key;
+  const second = profiles.addProfile("Guest", profiles.PROFILE_AVATARS[1]);
+  t.after(() => { profiles.setActiveProfile(original); profiles.deleteProfile(second.id); values.delete(key); });
+  for (const platform of ["browser", "webOS", "Tizen"]) {
+    document.documentElement.classList.toggle("tv", platform !== "browser");
+    profiles.setActiveProfile(original);
+    values.delete(key);
+    renderSettings(host);
+    const toggle = () => action("toggle-remember-filters");
+    assert.equal(toggle()?.getAttribute("aria-checked"), "true");
+    assert.equal(scope('[data-action="toggle-remember-filters"]'), "This profile on this browser");
+    assert.equal(action("toggle-compact-rows")?.getAttribute("aria-checked"), "false");
+    assert.equal(action("toggle-source-explanations")?.getAttribute("aria-checked"), "false");
+    apply("remember filters");
+    assert.ok(visible().includes("Streams"));
+    toggle().click();
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
+    assert.match(values.get(key), /"filters":false/);
+    const stale = toggle();
+    profiles.setActiveProfile(second.id);
+    stale.click();
+    renderSettings(host);
+    assert.equal(toggle().getAttribute("aria-checked"), "true");
+    profiles.setActiveProfile(original);
+    renderSettings(host);
+    assert.equal(toggle().getAttribute("aria-checked"), "false");
+    toggle().click();
+    assert.equal(toggle().getAttribute("aria-checked"), "true");
+    apply("");
+  }
+});
+
 test("night sound and volume limits stay with the selected viewer on browser, webOS and Tizen", async t => {
   const { viewerLocal } = await import("./viewerLocal.ts");
   const original = profiles.activeProfileId();
@@ -496,11 +531,13 @@ test("Up next switches save independently for this viewer, retain keyboard focus
   }
 });
 
-test("after credits suggestions are an explicit profile choice and a stale switch cannot opt a viewer in", async () => {
+test("after credits suggestions default on and a stale switch cannot change another viewer", async () => {
   const button = () => action("toggle-post-play");
   const owner = profiles.activeProfileId();
   const before = JSON.stringify(getSettings());
-  assert.equal(button()?.getAttribute("aria-checked"), "false");
+  assert.equal(button()?.getAttribute("aria-checked"), "true");
+  button().click();
+  assert.equal(button().getAttribute("aria-checked"), "false");
   assert.equal(scope('[data-action="toggle-post-play"]'), "This profile on this browser");
   apply("after credits");
   assert.deepEqual(visible(), ["Playback"]);
@@ -516,11 +553,11 @@ test("after credits suggestions are an explicit profile choice and a stale switc
   const second = profiles.addProfile("Other credits viewer", "moon").id;
   try {
     renderSettings(host);
-    assert.equal(button().getAttribute("aria-checked"), "false");
-    handleSettingsClick(stale);
-    assert.equal(button().getAttribute("aria-checked"), "false");
-    button().click();
     assert.equal(button().getAttribute("aria-checked"), "true");
+    handleSettingsClick(stale);
+    assert.equal(button().getAttribute("aria-checked"), "true");
+    button().click();
+    assert.equal(button().getAttribute("aria-checked"), "false");
     const otherKey = (await import("./viewerLocal.ts")).viewerLocal("post-play").key;
     profiles.setActiveProfile(owner);
     profiles.deleteProfile(second);
@@ -1239,6 +1276,8 @@ test("a protected sibling does not mask the selected adult's watch clock warning
 
 test("Playback saves independent browser-only trailer sound, order and teaser choices", () => {
   const sound = "toggle-trailer-sound", teasers = "toggle-trailer-teasers";
+  updateSettings({ trailerAutoplayAllowed: false, trailerAutoplaySound: false });
+  renderSettings(host);
   assert.equal(action("toggle-autoplay").getAttribute("aria-checked"), "false");
   action("toggle-autoplay").click();
   assert.equal(getSettings().autoplayTrailers, true);
@@ -1921,7 +1960,9 @@ test("network controls keep TV focus, show live cost and stay out of account pre
     assert.equal(document.activeElement, option);
     const status = get("[data-network-status]");
     assert.match(status.textContent, /metered/i);
-    assert.match(status.textContent, /paused/i);
+    assert.match(status.textContent, /automatic trailers paused/i);
+    assert.doesNotMatch(status.textContent, /preload|preview/i);
+    assert.doesNotMatch(host.textContent, /pause automatic previews and next episode preloading/i);
     link.type = "wifi";
     link.dispatchEvent(new Event("change"));
     assert.doesNotMatch(status.textContent, /paused/i);

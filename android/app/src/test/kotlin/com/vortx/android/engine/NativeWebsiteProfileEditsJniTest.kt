@@ -49,7 +49,10 @@ class NativeWebsiteProfileEditsJniTest {
                     .put("observedNativeClock", 1000).put("observedHostClock", 0)
                     .put("hostBases", JSONObject().put("owner", JSONObject().put("avatar", JSONObject().put("absent", true).put("valueHash", hash("null")))))
                     .put("roster", JSONArray().put(JSONObject().put("id", "owner").put("settings", JSONObject().put("avatar", "🍿")))).put("libraryAdds", JSONObject())
+                val playing = session.read().owner
                 assertTrue(session.applyWebsiteProfileEdit(first))
+                assertFalse(session.accepts(playing))
+                assertTrue(session.acceptsMediaOwner(playing))
                 val sync = session.read().state.getJSONObject("nativeSync")
                 assertEquals(2, sync.getInt("schemaVersion"))
                 val receipts = sync.getJSONObject("legacyProfileEditReceipts")

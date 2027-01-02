@@ -62,8 +62,7 @@ final class ConnectivityMonitor: ObservableObject {
 
     var permitsSourceFocus: Bool {
         let path = monitor.currentPath
-        return firstVerdictSeen && !lastRawOffline && path.status == .satisfied &&
-            !path.isExpensive && !path.isConstrained && !path.usesInterfaceType(.cellular)
+        return firstVerdictSeen && !lastRawOffline && path.status == .satisfied
     }
 
     /// Fires on the main thread when the debounced state transitions from offline to online.
@@ -91,16 +90,15 @@ final class ConnectivityMonitor: ObservableObject {
     /// current truth rather than the 2-second-old one. Main-thread only.
     private var lastRawOffline = false
 
-    private static let networkModeKey = "vortx.networkUse.v1"
     @Published private(set) var networkUse: NetworkUse
 
     private init() {
-        networkUse = NetworkUse(mode: .init(stored: UserDefaults.standard.string(forKey: Self.networkModeKey)))
+        networkUse = NetworkUse(mode: .deviceChoice(in: .standard, domain: Bundle.main.bundleIdentifier))
     }
 
     func setNetworkMode(_ mode: NetworkUse.Mode) {
         guard mode != networkUse.mode else { return }
-        UserDefaults.standard.set(mode.rawValue, forKey: Self.networkModeKey)
+        UserDefaults.standard.set(mode.rawValue, forKey: NetworkUse.settingKey)
         networkUse.mode = mode
     }
 

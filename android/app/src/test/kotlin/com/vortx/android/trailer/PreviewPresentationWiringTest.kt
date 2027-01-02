@@ -21,6 +21,17 @@ class PreviewPresentationWiringTest {
         assertTrue("previewFrame(" in surface && "onVideoSizeChanged" in surface)
     }
 
+    @Test fun onlyHomeAndDiscoverFadeTheirPage() {
+        for (screen in listOf("ui/screens/HomeScreen", "ui/tv/TvHomeScreen", "ui/tv/TvDiscoverScreen")) {
+            assertTrue(screen, "fadesPage = true" in source(screen))
+        }
+        for (screen in listOf("ui/tv/TvLibraryScreen", "ui/tv/TvDetailScreen", "ui/screens/DetailScreen", "ui/tv/TvAmbientHero")) {
+            assertFalse(screen, "fadesPage = true" in source(screen))
+        }
+        assertTrue("fadesPage: Boolean = false" in source("ui/tv/TvAmbientHero"))
+        assertTrue("PreviewExpansion(player, chrome.fadesPage)" in source("ui/tv/TvHeroAmbientTrailer"))
+    }
+
     @Test fun optionsDriveTheSharedPipelineAndMissingFocusRetiresIt() {
         val screen = source("ui/screens/PlaybackSettingsScreen")
         val hero = source("ui/tv/TvAmbientHero")

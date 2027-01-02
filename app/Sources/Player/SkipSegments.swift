@@ -17,6 +17,12 @@ struct SkipSegment: Equatable, Identifiable {
 
     func contains(_ position: Double) -> Bool { position >= start && position < end }
 
+    func endsEpisode(duration: Double, automatic: Bool = true) -> Bool {
+        kind == .credits && (!automatic || !manualOnly) && duration.isFinite && duration > 60
+            && start.isFinite && start >= 0 && start < duration && end > start
+            && end.isFinite && abs(duration - end) <= 10
+    }
+
     // Each action is a complete phrase. Word order and the case of the segment name vary by language.
     var label: String {
         switch kind {
@@ -239,6 +245,16 @@ struct AutoSkipCountdownState: Equatable {
     var completedSegments: Set<AutoSkipSegmentKey> = []
 
     init(mediaID: String? = nil) { self.mediaID = mediaID }
+
+    /// The transport uses the same exact seek for every automatic skip. Only
+    /// the closing cue that just fired, credits or the preview behind them, can
+    /// explain an EOF without another frame.
+    func completionReason(for reason: String) -> String {
+        guard reason == "automatic-skip", let activeSegment,
+              [SkipSegment.Kind.credits, .preview].contains(where: { $0.rawValue == activeSegment.kind }),
+              completedSegments.contains(activeSegment) else { return reason }
+        return "automatic-credits"
+    }
 
     func isCompleted(for segment: SkipSegment) -> Bool {
         let key = AutoSkipSegmentKey(segment: segment)

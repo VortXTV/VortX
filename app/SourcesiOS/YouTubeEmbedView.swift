@@ -35,7 +35,7 @@ import WebKit
 /// `SourcesiOS/` (iOS / iPad / Mac only) and is never built for tvOS (which uses the libmpv `/yt` route).
 struct YouTubeEmbedView: View {
     let youTubeID: String
-    var mode: Mode = .interactive
+    var mode: Mode = .interactive(startSeconds: 0)
     /// Called once if the embed cannot play (owner disabled embedding, removed/private video, or any
     /// IFrame API error). Always delivered on the main actor. Lets the hero hide the clip and the
     /// Trailer button hand off to YouTube instead of leaving an error card on screen.
@@ -43,7 +43,7 @@ struct YouTubeEmbedView: View {
 
     enum Mode: Equatable {
         /// Tappable player with native YouTube controls; autoplays on open.
-        case interactive
+        case interactive(startSeconds: Int)
         /// Muted, looping, controls-less full-trailer background clip for the hero.
         case background
         /// Muted, chromeless SHORT clip: plays a `windowSeconds` window starting `startSeconds` in and
@@ -228,12 +228,15 @@ private enum YouTubeEmbedHTML {
         let origin = embedOrigin
         let videoIDLiteral = WebEmbeddingSafety.javaScriptStringLiteral(id)
         // Mode -> player vars + the onReady body (clip windowing vs plain autoplay).
+        let interactive: Bool
+        if case .interactive = mode { interactive = true } else { interactive = false }
         let vars: String
         let onReady: String
         let onStateChange: String
         switch mode {
-        case .interactive:
+        case let .interactive(seconds):
             vars = "autoplay: 1, controls: 1, playsinline: 1, rel: 0, modestbranding: 1, fs: 1"
+                + (seconds > 0 ? ", start: \(seconds)" : "")
             onReady = "e.target.playVideo();"
             onStateChange = ""
         case .background:
@@ -263,6 +266,7 @@ private enum YouTubeEmbedHTML {
                 """
         }
         let (start, win): (Int, Int) = {
+            if case let .interactive(s) = mode { return (max(0, s), 0) }
             if case let .clip(s, w) = mode { return (s, w) }
             return (0, 0)
         }()
@@ -283,9 +287,10 @@ private enum YouTubeEmbedHTML {
         </head>
         <body>
           <div id="player"></div>
-          <script src="https://www.youtube.com/iframe_api"></script>
           <script>
+            var interactive = \(interactive ? "true" : "false");
             var START = \(start), WIN = \(win), loop, failed = false, started = false, player = null;
+            var ready = false, sawBuffering = false;
             function log(m) {
               try { window.webkit.messageHandlers.\(YouTubeEmbedConfig.handlerName).postMessage('log:' + m); } catch (err) {}
             }
@@ -294,22 +299,28 @@ private enum YouTubeEmbedHTML {
               log('fail');
               try { window.webkit.messageHandlers.\(YouTubeEmbedConfig.handlerName).postMessage('failed'); } catch (err) {}
             }
+            function scriptFailed() {
+              if (!ready && !started) { fail(); }
+            }
             function onYouTubeIframeAPIReady() {
+              if (failed) { return; }
               player = new YT.Player('player', {
                 videoId: \(videoIDLiteral),
                 playerVars: { \(vars), enablejsapi: 1, origin: '\(origin)' },
                 events: {
                   onReady: function (e) {
-                    // A removed / region-blocked video reports 0 duration on ready: treat as a failure so
-                    // the caller can fall back even when no onError fires.
-                    if (!e.target.getDuration || e.target.getDuration() === 0) { /* may still load; guarded by watchdog */ }
+                    if (failed || ready) { return; }
+                    ready = true;
+                    if (interactive) { setTimeout(function () { checkStart(true); }, 7000); }
                     \(onReady)
                   },
                   // Record that playback actually began so the watchdog can distinguish a real start from a
                   // stuck player that never errors (e.g. an embedder-verification block that shows the 152
-                  // card without firing onError). PLAYING (1) or BUFFERING (3) both count as a live start.
+                  // card without firing onError). Buffering can precede the first actual frame.
                   onStateChange: function (e) {
-                    if (e.data === YT.PlayerState.PLAYING || e.data === YT.PlayerState.BUFFERING) { started = true; }
+                    if (failed) { return; }
+                    if (e.data === YT.PlayerState.BUFFERING) { sawBuffering = true; }
+                    if (e.data === YT.PlayerState.PLAYING || (!interactive && sawBuffering)) { started = true; }
                     \(onStateChange)
                   },
                   // 2 invalid param, 5 HTML5 error, 100 removed/private, 101 & 150 embedding disabled,
@@ -327,17 +338,32 @@ private enum YouTubeEmbedHTML {
                 }
               });
             }
-            // Watchdog: if the API never loads, OR the player loaded but never actually started playing
-            // within the window (the embedder-verification 152 card can sit there WITHOUT firing onError),
-            // fail soft so the caller restores the still backdrop / hands off to the YouTube app instead of
-            // leaving the error card on screen. A non-zero getCurrentTime() also counts as a real start.
-            setTimeout(function () {
-              if (!window.YT || !window.YT.Player) { fail(); return; }
-              var playing = started;
-              try { if (player && player.getCurrentTime && player.getCurrentTime() > 0) { playing = true; } } catch (err) {}
-              if (!playing) { fail(); }
-            }, 7000);
+            // The iframe can take longer to arrive than a loaded player takes to start.
+            // Remember short buffering events even when the next state is "unstarted".
+            function checkStart(allowBuffering) {
+              if (started || failed) { return; }
+              try {
+                // A restored playhead alone does not establish that decoding resumed.
+                if (player && player.getCurrentTime && player.getCurrentTime() > (interactive ? START : 0)) { return; }
+                if (interactive && player && player.getPlayerState && YT.PlayerState) {
+                  var state = player.getPlayerState();
+                  if (state === YT.PlayerState.PLAYING || state === YT.PlayerState.PAUSED || state === YT.PlayerState.CUED) { return; }
+                  if (state === YT.PlayerState.BUFFERING) { sawBuffering = true; }
+                }
+              } catch (err) {}
+              if (allowBuffering && sawBuffering) {
+                setTimeout(function () { checkStart(false); }, 20000);
+                return;
+              }
+              fail();
+            }
+            if (interactive) {
+              setTimeout(scriptFailed, 15000);
+            } else {
+              setTimeout(function () { checkStart(false); }, 7000);
+            }
           </script>
+          <script async src="https://www.youtube.com/iframe_api" onerror="scriptFailed()"></script>
         </body>
         </html>
         """

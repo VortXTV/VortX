@@ -485,14 +485,14 @@ private fun PhoneHeroHeader(
     }
     val index = selectedIndex.toInt().coerceIn(0, candidates.lastIndex)
     val selected = candidates[index]
-    val chrome = remember(selected.type, selected.id) { HeroTrailerChrome() }
+    val chrome = remember(selected.type, selected.id) { HeroTrailerChrome(fadesPage = true) }
     var trailerMenu by remember(selected) { mutableStateOf(false) }
     val covered = trailerMenu || !trailerVisible || !LocalWindowInfo.current.isWindowFocused
     val animate = com.vortx.android.ui.prefs.currentVisualEffects().ambientMotion
-    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing, covered, animate) {
-        if (covered || !animate || chrome.playing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
+    LaunchedEffect(selectedIdentity, candidateIds, interactionHeld, reducedMotion, chrome.playing, chrome.preparing, covered, animate) {
+        if (covered || !animate || chrome.playing || chrome.preparing || !PhoneHeroPolicy.shouldRotate(candidates.size, reducedMotion, interactionHeld)) return@LaunchedEffect
         delay(PhoneHeroPolicy.ROTATION_INTERVAL_MS)
-        if (chrome.playing) return@LaunchedEffect
+        if (chrome.playing || chrome.preparing) return@LaunchedEffect
         val next = PhoneHeroPolicy.nextIndex(index, candidates.size, forward = true)
         selectedIndex = next.toLong()
         selectedIdentity = PhoneHeroPolicy.identity(candidates[next])

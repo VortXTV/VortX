@@ -22,6 +22,7 @@ export interface HomeLayout {
   genres?: Record<string, string>;
   rowStyles?: Record<string, RowStyle>;
   hideRepeats?: boolean;
+  freshDefaults?: true;
 }
 
 export const blankLayout = (): HomeLayout => ({ order: [], names: {}, folders: [], pinned: [], hidden: [] });
@@ -80,7 +81,8 @@ export function readLayout(raw: string | null): HomeLayout | null {
         (style.order === "latest" || style.order === "earliest" || style.order === undefined) &&
         (style.artwork === "portrait" || style.artwork === "landscape" || style.artwork === undefined)))) return null;
   if (value.hideRepeats !== undefined && typeof value.hideRepeats !== "boolean") return null;
-  const fields = 5 + Number(!!genres) + Number(!!styles) + Number(value.hideRepeats !== undefined);
+  if (value.freshDefaults !== undefined && value.freshDefaults !== true) return null;
+  const fields = 5 + Number(!!genres) + Number(!!styles) + Number(value.hideRepeats !== undefined) + Number(!!value.freshDefaults);
   if (Object.keys(value).length !== fields || !Array.isArray(value.folders) || value.folders.length > 128) return null;
   const ids = new Set<string>(), rows = new Set<string>();
   for (const folder of value.folders) {

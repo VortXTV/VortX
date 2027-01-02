@@ -48,6 +48,7 @@ import com.vortx.android.ui.search.SearchResultSection
 import com.vortx.android.ui.search.isSearchQueryEligible
 import com.vortx.android.ui.search.searchCollectionTiles
 import com.vortx.android.ui.search.searchEmptyMessage
+import com.vortx.android.ui.search.exactTitleFirst
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.textResourceId
 import com.vortx.android.ui.search.titleResourceId
@@ -102,8 +103,10 @@ internal fun SearchResultRails(
     val access = rememberSearchTitleRefinement(query, controls, items)
     val refinement = access.state
     val saved = access.saved
-    val sections = if (refinement.applied.active) searchResultSections(refinement.display(access.eligible, saved.visibleTitles()))
-        else searchResultSections(items)
+    val sections = if (refinement.applied.active) {
+        searchResultSections(refinement.display(access.eligible, saved.visibleTitles()))
+            .exactTitleFirst(refinement.applied.title.ifBlank { query })
+    } else searchResultSections(items).exactTitleFirst(query)
     val openTitle: (MetaItem) -> Unit = { item ->
         if ((!refinement.applied.active || access.current()) && controls.acceptsTitle(item, saved)) {
             refinement.activate(item, controls.unfilteredTitles(saved), onItem)
@@ -133,18 +136,6 @@ internal fun SearchResultRails(
                 if (controls.acceptsPeople()) personTarget = PersonSeed(person.id, person.name, person.profileUrl)
             }, tv = false)
         }
-        if (people.isNotEmpty()) {
-            item("search-people") {
-                Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
-                    Text(
-                        text = stringResource(R.string.search_people_title),
-                        style = VortXTheme.type.sectionTitle,
-                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
-                    )
-                    CastRail(people) { if (controls.acceptsPeople()) personTarget = it }
-                }
-            }
-        }
         if (liveRow != null) item("search-live-stations") { liveRow() }
         items(sections.filter { it.kind != SearchResultSectionKind.OTHER }, key = { "search-rail:${it.kind}" }) { section ->
             if (refinement.applied.active) RefinedTitleRail(section, query, refinement.applied, tv = false, openTitle)
@@ -164,6 +155,18 @@ internal fun SearchResultRails(
         items(sections.filter { it.kind == SearchResultSectionKind.OTHER }, key = { "search-rail:${it.kind}" }) { section ->
             if (refinement.applied.active) RefinedTitleRail(section, query, refinement.applied, tv = false, openTitle)
             else SearchPosterResultRail(section, isLoading, openTitle)
+        }
+        if (people.isNotEmpty()) {
+            item("search-people") {
+                Column(verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.sm)) {
+                    Text(
+                        text = stringResource(R.string.search_people_title),
+                        style = VortXTheme.type.sectionTitle,
+                        modifier = Modifier.padding(horizontal = VortXTheme.spacing.edge),
+                    )
+                    CastRail(people) { if (controls.acceptsPeople()) personTarget = it }
+                }
+            }
         }
         if (pageActions.isNotEmpty()) item("catalog-page-actions") {
             LazyRow(

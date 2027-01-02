@@ -16,13 +16,28 @@ private enum PauseEpisodeRegressionContractTests {
         let player = try String(contentsOf: app.appendingPathComponent("SourcesTV/TVPlayerView.swift"), encoding: .utf8)
         let root = try String(contentsOf: app.appendingPathComponent("SourcesTV/RootTabView.swift"), encoding: .utf8)
 
-        check("cache clearing and exact reanchor share one player command",
-              controller.contains("let commandResult = mpv_command_string(")
-                && controller.contains("no-osd drop-buffers; no-osd seek \\(flight.targetArgument) absolute+exact"))
-        check("real EOF reaches the UI instead of being hidden as cache recovery",
+        // A drop-buffers command can manufacture EOF. The current low-level path
+        // disables the seekable cache and issues the exact seek under the same lock.
+        let reanchor = controller.components(separatedBy: "private func issueCacheReanchorSeek(").last?
+            .components(separatedBy: "\n    }").first ?? ""
+        let guardedSeek = reanchor.components(separatedBy: "loadTokenLock.lock()").last?
+            .components(separatedBy: "let optionStatus = ").last ?? ""
+        check("only issue the exact reanchor when the cache setting was accepted",
+              !controller.contains("no-osd drop-buffers")
+                && reanchor.contains("loadTokenLock.lock()")
+                && guardedSeek.hasPrefix("mpv_set_property_string(handle, \"demuxer-seekable-cache\", \"no\")")
+                && guardedSeek.contains("let commandResult = optionStatus < 0 ? optionStatus : mpv_command_string(\n            handle, \"no-osd seek \\(flight.targetArgument) absolute+exact\")")
+                && guardedSeek.contains("seekSettlement.completeIssue(settlementLease, accepted: commandResult >= 0)"))
+        let terminal = controller.components(separatedBy: "private func emitEndFileEOF(").last?
+            .components(separatedBy: "\n    }").first ?? ""
+        check("a real owned EOF retires cache maintenance and reaches the UI",
               !controller.contains("consumeSyntheticEOF")
                 && !controller.contains("synthetic EOF suppressed")
-                && controller.contains("self.emitEndFileEOF(loadToken: loadToken)"))
+                && controller.contains("emitEndFileEOF(loadToken: loadToken, seekEvidence: seekEvidence)")
+                && terminal.contains("self.acceptsCurrentTerminalSeekEvent(seekEvidence, owner: loadToken)")
+                && terminal.contains("self.finishCacheFlushFlight(self.cacheFlushFlight.reset(owner: loadToken))")
+                && terminal.contains("propertyName: MPVProperty.endFileEof,")
+                && terminal.contains("data: exhaustion, loadToken: loadToken"))
 
         check("exact pending episode reentry preserves the active resolution",
               player.contains("pending.meta.videoId == v.id")

@@ -1,5 +1,86 @@
 import Foundation
 
+/// Which kind of title a search page shows first when no name matches exactly.
+enum SearchRowOrder {
+    /// A show and the films made from it share the start of their names. Part of that name means
+    /// the show, so its row must not wait below a row of films ("Demon Slayer"). A film that
+    /// carries the show's whole name itself keeps the films first ("Spider-Man").
+    static func showLeads(_ shows: [String], over films: [String], for query: String) -> Bool {
+        let term = words(query), films = films.map(words)
+        guard let film = films.first, !term.isEmpty, film != term, !shows.isEmpty else { return false }
+        let typed = term.joined(separator: " ")
+        if term.count > 1, let kind = term.last, ["anime", "series"].contains(kind) {
+            // "Divergent series" and "Your Name anime" ask for films that carry those words, unless a show has that very name.
+            func named(_ name: [String]) -> Bool { name.drop { $0 == "the" } == term.dropLast().drop { $0 == "the" } }
+            return !films.contains { $0.joined(separator: " ").contains(typed) }
+                && (!films.contains(where: named) || shows.map(words).contains(where: named))
+        }
+        return shows.prefix(3).map(words).contains { show in
+            !show.isEmpty && show.count < film.count && film.starts(with: show)
+                && show.joined(separator: " ").contains(typed) && !films.contains(show)
+        }
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+}
+
+/// Titles the current viewer can already see. Keep this local and bounded while
+/// the provider search is debounced, then retain the provider's richer card.
+struct LiveTitleMatches {
+    private let query: String
+    private var seen = Set<[String]>()
+    private var exact: [CoreMeta] = [], prefixes: [CoreMeta] = [], others: [CoreMeta] = []
+    var items: [CoreMeta] { exact + prefixes + others }
+
+    init(query: String) {
+        self.query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private enum Rank { case exact, prefix, contains, other }
+    private static func rank(_ title: String, _ term: String) -> Rank {
+        guard !term.isEmpty, let range = title.range(of: term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) else {
+            return .other
+        }
+        if range.lowerBound == title.startIndex { return range.upperBound == title.endIndex ? .exact : .prefix }
+        return .contains
+    }
+
+    mutating func include(_ item: CoreMeta) {
+        guard item.type == "movie" || item.type == "series",
+              !item.id.isEmpty, !item.indicatesLive, !item.hiddenFromTitleResults else { return }
+        insert(type: item.type, id: item.id, name: item.name) { item }
+    }
+
+    mutating func includeSaved(_ item: CoreCWItem) {
+        guard item.type == "movie" || item.type == "series", !item.id.isEmpty,
+              item.removed != true, item.temp != true, item.previouslyWatched != true, !item.indicatesLive else { return }
+        insert(type: item.type, id: item.id, name: item.name) {
+            CoreMeta(id: item.id, type: item.type, name: item.name, poster: item.poster,
+                     posterShape: nil, logo: nil, background: nil, description: nil, releaseInfo: nil, links: nil)
+        }
+    }
+
+    private mutating func insert(type: String, id: String, name: String, card: () -> CoreMeta) {
+        let rank = Self.rank(name, query)
+        guard rank != .other, rank != .contains || query.count > 1, seen.insert([type, id]).inserted else { return }
+        switch rank {
+        case .exact: if exact.count < 12 { exact.append(card()) }
+        case .prefix: if prefixes.count < 60 { prefixes.append(card()) }
+        case .contains: if others.count < 30 { others.append(card()) }
+        case .other: break
+        }
+    }
+
+    /// Preserve provider order inside each band and keep alternate-language or fuzzy hits.
+    static func ranked(_ items: [CoreMeta], for query: String) -> [CoreMeta] {
+        let bands = Dictionary(grouping: items) { rank($0.name, query) }
+        return [Rank.exact, .prefix, .contains, .other].flatMap { bands[$0] ?? [] }
+    }
+}
+
 /// Disposable, local projection. Each row belongs to its own source slot, including when
 /// two providers use the same opaque ID for different cuts or episode numbering.
 struct TitleSearchRefinement: Sendable {
@@ -80,7 +161,7 @@ struct TitleSearchRefinement: Sendable {
             if Task.isCancelled { break }
             guard let key = entry.listingProvider, let provider = providers[key], provider.types.contains(entry.type),
                   let catalog = entry.listingCatalog, !hidden.contains(catalog),
-                  admitted(entry.type, entry.id), !entry.indicatesLive, !entry.excludesTitleSearch else { continue }
+                  admitted(entry.type, entry.id), !entry.indicatesLive, !entry.hiddenFromTitleResults else { continue }
             // A malformed year is unknown. Keep the existing visibility, rating and region checks.
             var card = entry
             if card.previewYear?.value == nil { card.previewYear = nil }

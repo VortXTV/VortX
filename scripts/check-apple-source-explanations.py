@@ -25,7 +25,12 @@ for path in ["SourcesTV/DetailView.swift", "SourcesiOS/iOSDetailView.swift"]:
         if "sourceReasons?.recommendation(" in line and "showSourceExplanations" not in line:
             missing.append(f"{path} needs opt-in Watch explanations")
 for path in ["Sources/PlayerScreen.swift", "SourcesTV/TVPlayerView.swift"]:
-    terminal = (app / path).read_text().split("private func presentTerminalLoadFailure() {", 1)[1].split("TerminalLoadFailurePolicy.presentTerminal(", 1)[0]
+    terminal, presentation = (app / path).read_text().split("private func presentTerminalLoadFailure() {", 1)[1].split("TerminalLoadFailurePolicy.presentTerminal(", 1)
+    native = presentation.split("publish:", 1)[0].partition("coordinator.player?.stop()")[2]
+    screen = "progressUploadHoldToken" if path.startswith("SourcesTV/") else "playbackGateToken"
+    require(path, f'VXProbeState.shared.setRoute("player", playerScreen: {screen})')
+    if f"VXProbeState.shared.failPlayer({screen})" not in native:
+        missing.append(f"{path} must mark the current heartbeat failed after stopping AVPlayer")
     if terminal.count("observeSourceFailure()") != 1 or terminal.index("observeSourceFailure()") > terminal.index("autoRetryTask?.cancel()"):
         missing.append(f"{path} must record the terminal failure before cancelling the retry task")
     require(path, "privatePlayback == nil", "observeSourceStart()", "observeSourceFailure()",

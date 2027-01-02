@@ -16,12 +16,13 @@ function method(source, marker) {
 }
 // Settings > Sync now and the slot bookkeeping it shares with the upload worker.
 const manualMarkers = [
+  'private func rememberAcceptedUpload(', 'private func acceptJoinedUpload(',
   'func pushThisDeviceForSyncNow(', 'private func activeSyncOperation(',
   'private func awaitSyncCompletion(_ operationID: UUID, upTo ',
   'nonisolated private static func value<Value: Sendable>(of task: Task<Value, Never>, upTo ',
 ];
 // One-line declarations Sync now's own bounded upload uses.
-const manualDeclarations = ['private struct ManualUploadResult:', '@MainActor private final class ManualUploadCoverage {'].map(marker => {
+const manualDeclarations = ['private var acceptedSyncUp:', 'private struct ManualUploadResult:', '@MainActor private final class ManualUploadCoverage {'].map(marker => {
   const declaration = manager.split('\n').find(line => line.startsWith(`    ${marker}`));
   assert(declaration, marker);
   return declaration;
@@ -41,12 +42,14 @@ for (const marker of ['enum ConflictResolutionOutcome:', 'enum SignInReconcile:'
   methods.push(declaration);
 }
 // The real upload worker; only its clock is replaced so the checks decide when it wakes.
-const worker = method(manager, 'func requestSyncSoon(progressOnly: Bool = false) {')
+const worker = method(manager, 'func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) {')
   .replaceAll('Task.sleep(nanoseconds:', 'FixtureSleep.sleep(nanoseconds:');
 assert.equal(worker.split('FixtureSleep.sleep(nanoseconds:').length, 2, 'the worker has one clock dependency');
 const workerMethods = [
-  ...slotMarkers, ...manualMarkers,
+  ...slotMarkers, ...manualMarkers, 'private func preserveUnreportedWrites(', 'private func flushBackgroundSync(',
   'func confirmOwnerAddonUpload(',
+  'private func bindNativePushQueue(to capture: CredentialScopeRegistry.Capture) {',
+  'private func drainNativeMutationPush() {',
   'func nativeMutationDidCommit(credentialCapture capture: CredentialScopeRegistry.Capture, progressOnly: Bool = false) {',
 ].map(marker => method(manager, marker)).concat(manualDeclarations, worker);
 const pushQueue = method(policy, 'struct PushQueue: Equatable {');
@@ -65,7 +68,17 @@ for (const marker of ['private enum Status:', 'private enum BackupDecision']) {
   assert(declaration, marker);
   tvMethods.push(declaration.replace('private enum', 'enum'));
 }
+const accepted = 'rememberAcceptedUpload(operationID, generation: coveredGeneration)';
+const seed = manager.indexOf(accepted);
+const pushed = manager.indexOf('let pushed = await pushDerivedDoc(initial');
+const normal = manager.indexOf(accepted, seed + 1);
+const initial = manager.indexOf('guard let initial = await mergeLocalIntoDoc(');
+const start = manager.indexOf('let coveredGeneration = nativePushQueue.generation');
+assert(start >= 0 && start < initial && initial < seed && seed < pushed && pushed < normal);
+assert(manager.lastIndexOf('guard isCurrent(capture), frozen.sourceIsCurrent()', seed) > initial);
+assert(manager.lastIndexOf('guard self.isCurrent(capture), sent.sourceIsCurrent()', normal) > pushed);
 const fixture = readFileSync('app/Tests/AppleSyncRecoveryTests.swift', 'utf8')
+  .replaceAll('        /* PRODUCTION_ACCEPTED_UPLOAD */', '        ' + accepted)
   .replace('    /* PRODUCTION_PUSH_QUEUE */', pushQueue)
   .replace('    /* PRODUCTION_METHODS */', methods.join('\n'))
   .replace('    /* PRODUCTION_WORKER_METHODS */', workerMethods.join('\n'))

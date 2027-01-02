@@ -1,9 +1,9 @@
 import Foundation
+import os
 
-// Deterministic scheduler/native doubles. No real native context or threads are used.
-// Real relay, registration, dispatch head, NONE/SHUTDOWN exits and teardown bodies
-// below are extracted verbatim. Only the unchanged event-processing payload is omitted.
-// Queue doubles deliberately do not claim Dispatch @Sendable or platform actor proof.
+// Deterministic serial queue and native API doubles. Actual relay, callback,
+// context ownership / borrow, drain gates, NONE / SHUTDOWN and teardown tail
+// are extracted below. No UI, native payload parsing or real mpv calls.
 
 private let MPV_EVENT_NONE = 0
 private let MPV_EVENT_SHUTDOWN = 1
@@ -14,25 +14,22 @@ private struct NativeEvent {
 }
 private final class Hooks: @unchecked Sendable {
     static let shared = Hooks()
-    var afterUnlock: ((NSLock) -> Void)?
     var trace: [String] = []
 }
-private final class NSLock: @unchecked Sendable {
-    private(set) var held = false
-    func lock() { precondition(!held, "recursive test lock"); held = true }
-    func unlock() {
-        precondition(held)
-        held = false
-        Hooks.shared.afterUnlock?(self)
-    }
+private enum QueuePredicate { case onQueue(DispatchQueue) }
+private func dispatchPrecondition(condition: QueuePredicate) {
+    switch condition { case .onQueue(let queue): precondition(queue.running, "work outside native serial queue") }
 }
 private final class DispatchQueue: @unchecked Sendable {
     static let main = DispatchQueue()
-    var pending: [() -> Void] = []
+    var pending: [@Sendable () -> Void] = []
+    var afterWork: (() -> Void)?
+    // No synchronous subtitle cleanup work uses queue-specific values in this fixture.
+    func setSpecific(key: DispatchSpecificKey<UInt8>, value: UInt8) {}
     var beforeEnqueue: (() -> Void)?
     private(set) var running = false
     private(set) var enqueues = 0
-    func async(execute: @escaping () -> Void) {
+    func async(execute: @escaping @Sendable () -> Void) {
         beforeEnqueue?()
         enqueues += 1
         pending.append(execute)
@@ -43,6 +40,7 @@ private final class DispatchQueue: @unchecked Sendable {
         let work = pending.removeFirst()
         running = true
         work()
+        afterWork?()
         running = false
     }
     func drain() {
@@ -56,9 +54,10 @@ private final class DispatchQueue: @unchecked Sendable {
 }
 private final class Native: @unchecked Sendable {
     let handle: OpaquePointer
-    var callback: ((UnsafeMutableRawPointer?) -> Void)?
+    var callback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?
     var context: UnsafeMutableRawPointer?
     var events: [Int] = []
+    var wakeAtRegistration = false
     var onWait: (() -> Void)?
     var onUnregister: (() -> Void)?
     var destroyed = false
@@ -67,6 +66,7 @@ private final class Native: @unchecked Sendable {
     var commands: [String] = []
     init(_ value: Int) { handle = OpaquePointer(bitPattern: value)! }
     func wake() { callback?(context) }
+    var relay: WakeupRelay { Unmanaged<WakeupRelay>.fromOpaque(context!).takeUnretainedValue() }
 }
 private final class NativeRegistry: @unchecked Sendable {
     static let shared = NativeRegistry()
@@ -76,13 +76,14 @@ private final class NativeRegistry: @unchecked Sendable {
     }
 }
 private func mpv_set_wakeup_callback(_ handle: OpaquePointer?,
-    _ callback: ((UnsafeMutableRawPointer?) -> Void)?, _ context: UnsafeMutableRawPointer?) {
+    _ callback: (@convention(c) (UnsafeMutableRawPointer?) -> Void)?, _ context: UnsafeMutableRawPointer?) {
     let native = NativeRegistry.shared.native(handle)
     precondition(!native.destroyed)
     native.callback = callback
     native.context = context
     Hooks.shared.trace.append(callback == nil ? "unregister" : "register")
     if callback == nil { native.onUnregister?() }
+    else if native.wakeAtRegistration { native.wake() }
 }
 @discardableResult
 private func mpv_command_string(_ handle: OpaquePointer?, _ command: String) -> Int32 {
@@ -119,16 +120,36 @@ private struct Recovery {
     mutating func observeSeek(owner: Int) -> Bool { true }
 }
 
+// No subtitle replies are registered. Retain their production storage / retirement shape.
+private enum MPVOwnedSubtitleTransport { enum PreparationResult: Sendable { case terminated } }
+private enum MPVRemoteReferenceTransport {
+    enum Operation: Sendable {}
+    enum Reply: Sendable { case terminated }
+}
+private struct MPVRemoteReferenceCancellation: Sendable {
+    func clear(_ identifier: UInt64) { preconditionFailure("unexpected subtitle reply") }
+}
+
 // PRODUCTION_RELAY
+
+// PRODUCTION_HANDLE
+    // PRODUCTION_REPLIES
+    // PRODUCTION_RETIRE
+
+// PRODUCTION_STATE
+    }
+    // PRODUCTION_CONTEXT
+    func retireContributionLoad() {}
+}
 
 private final class MPVMetalViewController: @unchecked Sendable {
     var mpv: OpaquePointer!
-    var wakeupRelay: Unmanaged<WakeupRelay>?
-    let queue: DispatchQueue
-    let loadTokenLock = NSLock()
+    // PRODUCTION_ACCESS
+    nonisolated let queue: DispatchQueue
+    // PRODUCTION_TRANSACTION
     var startMuted = true
     var loopPlayback = true
-    var appliedDynamicRange: Int?
+    var previewAudio = false
     var isFullPlayerPresentation = false
     var probeChannel = "trailer"
     var activeLoadToken = 1
@@ -139,9 +160,17 @@ private final class MPVMetalViewController: @unchecked Sendable {
         self.queue = queue
         NativeRegistry.shared.contexts[native.handle] = native
     }
-    func register() {
+    @MainActor func register() {
         // PRODUCTION_REGISTER
     }
+    // Replace just the published context, as the dequeue no longer reads the UI pointer.
+    func swapContext(_ next: MPVNativeHandle?) -> MPVNativeHandle? {
+        native.update { state in
+            defer { state.context = next }
+            return state.context
+        }
+    }
+    func retireSubtitleAlignment() {}
     func stopTail() {
         // PRODUCTION_STOP
     // PRODUCTION_DEINIT
@@ -161,6 +190,7 @@ private final class MPVMetalViewController: @unchecked Sendable {
                     self.payloadOwners.append(self.activeLoadToken)
                 }
             }
+            }
         }
     }
 }
@@ -172,7 +202,7 @@ private final class WeakRelayProbe {
 
 @main
 private enum MPVWakeupAdapterTests {
-    static func main() {
+    @MainActor static func main() {
         var checks = 0
         func check(_ condition: @autoclosure () -> Bool, _ message: String) {
             checks += 1
@@ -181,14 +211,12 @@ private enum MPVWakeupAdapterTests {
                 exit(1)
             }
         }
-        func fixture(_ body: (MPVMetalViewController, Native) -> Void) {
-            Hooks.shared.afterUnlock = nil
+        @MainActor func fixture(_ body: (MPVMetalViewController, Native) -> Void) {
             Hooks.shared.trace = []
             let native = Native(0x100)
             let controller = MPVMetalViewController(native: native)
             controller.register()
             body(controller, native)
-            Hooks.shared.afterUnlock = nil
             controller.queue.beforeEnqueue = nil
             native.onWait = nil
             native.onUnregister = nil
@@ -241,17 +269,10 @@ private enum MPVWakeupAdapterTests {
                   "last wake after NONE selection survives finish handoff")
         }
         fixture { c, n in
-            var installed = false
-            n.onWait = {
-                if !installed {
-                    installed = true
-                    Hooks.shared.afterUnlock = { lock in
-                        guard lock !== c.loadTokenLock else { return }
-                        Hooks.shared.afterUnlock = nil
-                        n.events.append(MPV_EVENT_TEST_PAYLOAD)
-                        n.wake() // finish already made the gate idle; it must enqueue itself
-                    }
-                }
+            c.queue.afterWork = {
+                c.queue.afterWork = nil
+                n.events.append(MPV_EVENT_TEST_PAYLOAD)
+                n.wake() // the production finishDrain defer has already returned to idle
             }
             n.wake()
             c.queue.drain()
@@ -278,7 +299,7 @@ private enum MPVWakeupAdapterTests {
         }
         fixture { c, n in
             n.wake()
-            let relay = c.wakeupRelay!.takeUnretainedValue()
+            let relay = n.relay
             var retiredBeforeUnregister = false
             n.onUnregister = { retiredBeforeUnregister = !relay.beginDrain() }
             c.stopTail()
@@ -322,10 +343,10 @@ private enum MPVWakeupAdapterTests {
         }
         fixture { c, n in
             n.wake()
-            c.mpv = nil // adversarially exercise the actual nil-handle retirement path
+            let original = c.swapContext(nil)
             c.queue.drain()
-            check(n.waitCalls == 0, "queued preview drain never polls after losing its handle")
-            c.mpv = n.handle // restore ownership only for fixture destruction
+            check(n.waitCalls == 0, "queued preview drain never polls a detached context")
+            _ = c.swapContext(original) // restore the original solely for teardown
         }
         fixture { c, n in
             n.events = [MPV_EVENT_SHUTDOWN]
@@ -335,15 +356,22 @@ private enum MPVWakeupAdapterTests {
             check(n.waitCalls == 1 && c.queue.enqueues == 1,
                   "actual shutdown return retires pending continuation")
         }
-        fixture { c, n in
-            let successor = Native(0x200)
-            NativeRegistry.shared.contexts[successor.handle] = successor
-            n.wake()
-            c.mpv = successor.handle // adversarial mismatch without a normal stop
-            c.queue.drain()
-            check(n.waitCalls == 0 && successor.waitCalls == 0,
-                  "old relay's expected-context guard cannot poll a different context")
-            c.mpv = n.handle // restore fixture teardown ownership only
+        for queuedBeforeSwap in [false, true] {
+            fixture { c, n in
+                let successor = Native(0x200)
+                NativeRegistry.shared.contexts[successor.handle] = successor
+                let replacement = MPVNativeHandle(handle: successor.handle, queue: c.queue)
+                if queuedBeforeSwap { n.wake() }
+                let original = c.swapContext(replacement)
+                if !queuedBeforeSwap { n.wake() }
+                c.queue.drain()
+                check(n.waitCalls == 0 && successor.waitCalls == 0,
+                      queuedBeforeSwap ? "queued relay revalidates its owner before polling"
+                          : "old relay's expected-context guard cannot poll a different context")
+                _ = c.swapContext(original)
+                replacement.retire(sendQuit: false)
+                c.queue.drain()
+            }
         }
         fixture { c, n in
             var once = false
@@ -362,12 +390,11 @@ private enum MPVWakeupAdapterTests {
         }
         weak var releasedOldRelay: WakeupRelay?
         do {
-            Hooks.shared.afterUnlock = nil
             let queue = DispatchQueue()
             let oldNative = Native(0x300)
             var controller: MPVMetalViewController? = MPVMetalViewController(native: oldNative, queue: queue)
             controller!.register()
-            let oldRelay = controller!.wakeupRelay!.takeUnretainedValue()
+            let oldRelay = oldNative.relay
             releasedOldRelay = oldRelay
             oldNative.wake()
             controller!.stopTail()
@@ -394,7 +421,7 @@ private enum MPVWakeupAdapterTests {
             let native = Native(0x400)
             var controller: MPVMetalViewController? = MPVMetalViewController(native: native, queue: queue)
             controller!.register()
-            let relay = WeakRelayProbe(controller!.wakeupRelay!.takeUnretainedValue())
+            let relay = WeakRelayProbe(native.relay)
             var retiredBeforeUnregister = false
             native.onUnregister = { retiredBeforeUnregister = relay.value.map { !$0.beginDrain() } ?? false }
             native.wake()
@@ -405,15 +432,34 @@ private enum MPVWakeupAdapterTests {
                   "deinit invalidates queued weak-controller drain and serializes destruction")
             check(relay.value == nil, "native +1 and queued strong relay retains are both released")
         }
-        for (muted, looping) in [(false, true), (true, false), (false, false)] {
+        do {
+            let native = Native(0x450)
+            native.wakeAtRegistration = true
+            let controller = MPVMetalViewController(native: native)
+            controller.loopPlayback = false
+            controller.previewAudio = true
+            controller.register()
+            check(controller.queue.pending.count == 1, "synchronous registration wake sees its published owner")
+            controller.previewAudio = false // eligibility is fixed at registration
+            for _ in 0..<10 { native.wake() }
+            check(controller.queue.pending.count == 1, "non-looping audio preview coalesces native callbacks")
+            controller.queue.drain()
+            check(native.waitCalls == 1, "non-looping audio preview consumes one wake burst")
+            controller.stopTail()
+            controller.queue.drain()
+            check(native.destroyCalls == 1, "audio preview retires its handle exactly once")
+        }
+        for (muted, looping, audio) in [(false, true, false), (true, false, false),
+                                         (false, false, false), (false, false, true)] {
             let native = Native(0x500)
             let controller = MPVMetalViewController(native: native)
             controller.startMuted = muted
             controller.loopPlayback = looping
+            controller.previewAudio = audio
             controller.register()
             for _ in 0..<10 { native.wake() }
             check(controller.queue.pending.count == 10,
-                  "non-full-muted native callback scheduling is unchanged")
+                  "non-coalescing native callback scheduling is unchanged")
             controller.queue.drain()
             check(native.waitCalls == 10, "main/windowed preview keeps one drain per callback")
             controller.stopTail()

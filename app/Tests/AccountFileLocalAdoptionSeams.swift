@@ -85,6 +85,9 @@ enum VortxNativeStorage {
             sessionGeneration: session, accountGeneration: accountGeneration))
     }
     func nativePlaybackTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { hasNativeSession && target == captureNativePlaybackTarget() }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> PlaybackMutationTarget { captureNativePlaybackTarget() }
+    func nativeViewerTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { nativePlaybackTargetIsCurrent(target) }
     func hasCertifiedNativeSession(capture: CredentialScopeRegistry.Capture, profileID: UUID?) -> Bool {
         hasNativeSession && capture == CredentialScopeRegistry.shared.capture() && profileID == ProfileStore.shared.activeID && profileID != nil
     }
@@ -204,7 +207,7 @@ struct CredentialProviderRetryOutcome {
     }
 }
 enum DiagnosticsLog { static func log(_ category: String, _ message: String) {} }
-enum SyncBackupUploadFailure { case upgradeRequired, other
+enum SyncBackupUploadFailure { case upgradeRequired, authorization, other
     static func classify(status: Int, serverCode: String?) -> Self { .other }
     var diagnosticCode: String { "synthetic" }
 }

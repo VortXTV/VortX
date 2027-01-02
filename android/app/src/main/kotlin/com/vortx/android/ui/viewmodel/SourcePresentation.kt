@@ -27,6 +27,7 @@ internal class SourcePresentation(
         return true
     }
 
+    private var shownAtMs = 0L
     var progressOwner: String? = null
         private set
     var pendingSize: Pair<Int, Int>? = null
@@ -41,8 +42,17 @@ internal class SourcePresentation(
     fun confirms(video: Playable, owner: String): Boolean {
         if (owner.isBlank() || progressOwner != null || !accepts(video)) return false
         progressOwner = owner
+        shownAtMs = System.nanoTime() / 1_000_000L
         return true
     }
+
+    // A retry that immediately fails in the decoder must not start a loop.
+    // A long pause can expire a working address without moving the playhead.
+    fun mayRenewAgain(video: Playable, nowMs: Long = System.nanoTime() / 1_000_000L): Boolean =
+        progressOwner != null && nowMs - shownAtMs >= 60_000L && accepts(video)
+
+    /** Only the current, already presented file can supply an alternate series title. */
+    fun presentedSource() = source.takeIf { progressOwner != null && accepts(expected) }
 
     /** Failure may precede the first playback receipt. It must still belong to this mount. */
     fun failedRow(video: Playable): StreamSource? = source.takeIf { accepts(video) }

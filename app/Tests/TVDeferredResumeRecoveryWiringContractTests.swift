@@ -46,6 +46,27 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
         precondition(manual.range(of: "retireAbandonedResumeForUserSeek()")!.lowerBound
                      < manual.range(of: "guard let oldTarget else")!.lowerBound,
                      "an explicit user destination must retire abandonment even after its timer is gone")
+        let late = body("private func maybeResume()", "private func holdsSeekProgress(")
+        let progress = body("private func holdsSeekProgress(", "private func admittedStopPosition(")
+        precondition(late.contains("else if hasStartedPlaying, let player = coordinator.player, let owner = player.activeLoadToken")
+                     && late.contains("player.seekForResume(to: target)")
+                     && late.contains("armPostFrameResumeSeekWatchdog(target: target, owner: owner)")
+                     && manual.contains("appliedResume = true"),
+                     "duration can arrive after episode commit, and a prior user seek must win")
+        precondition(progress.contains("!appliedResume && (resumeSeconds ?? 0) > 5")
+                     && progress.contains("postFrameResumeSeekWatchdogOwner == owner")
+                     && progress.contains("pendingLibmpvResumeSeek != nil"),
+                     "the first ticks cannot replace a saved spot before its jump settles")
+        for client in [tv, apple] {
+            precondition(client.components(separatedBy: "nextButton: intent.direction == .next").count == 3
+                         && client.contains("inheritedBudget: resolutionBudget, nextButton: nextButton")
+                         && client.contains("episodeStart.shouldResume(resolutionBudget, nextButton: nextButton)"),
+                         "Next and Previous retain distinct starts across both inventory and preload waits")
+        }
+        precondition(tv.contains("pendingAdvance?.resumeEpisode == true ? localPreparedResumeOffset(for: newMeta) : 0")
+                     && tv.contains("if pendingAdvance?.resumeEpisode == true {")
+                     && tv.components(separatedBy: "resumeSeconds = resolvedResume").count == 3,
+                     "prepared and freshly resolved episodes use the selected start")
         let seekability = body("case MPVProperty.seekable:", "case MPVProperty.videoParamsSigPeak:")
         precondition(seekability.contains("loadToken == coordinator.player?.activeLoadToken"),
                      "an old source cannot change the new mount's runtime seekability")
@@ -99,7 +120,9 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
         check(failure.contains("recoveryResumeTarget(confirmedPositionOverride: resumeOverride)"),
               "mid-play failure uses the same authority, with proven EOF position overrides retained")
         let retry = body("private func retryLoad(", "private func handleLiveStreamEOF()")
-        check(retry.contains("let resume = recoveryResumeTarget()") && retry.contains("preservingAbandonedResume: true"),
+        check(retry.contains("let resume = replayingEpisode ? 0 : (trailerRetry?.position ?? recoveryResumeTarget())")
+              && retry.contains("resumeOrigin: resume, preservingAbandonedResume: true")
+              && retry.contains("recoveryOwner: recoveryOwner, audioRecoveryOwner: recoveryOwner"),
               "repeated pre-frame retries cannot revive the saved floor")
         let foreground = body("private func healLoopbackMountOnForeground(", "private func resumeSurfaceContext(")
         check(foreground.contains("let resume = recoveryResumeTarget()")
@@ -158,6 +181,85 @@ private enum TVDeferredResumeRecoveryWiringContractTests {
         check(retire.contains("retiredResumePersistenceFloor = nil")
               && tv.contains("let unresolvedResumeTarget = sameEpisode ? inFlightSeekTarget : nil"),
               "manual intent retires media-only protection and a new episode never inherits the old seek")
+        check(tv.contains("defer { if initialResumeLookup?.id == lookup { initialResumeLookup = nil } }")
+              && tv.contains("initialResumeLookup?.id == lookup, awaitingAccountResume")
+              && tv.contains("session == playbackSessionID, curURL == initialResumeLookup?.route, curMeta == m")
+              && tv.contains("persistenceBlockedForExit = hasUncommittedIssuedMedia || awaitingAccountResume")
+              && tv.contains("if !downloadHandoffProgressFlushed, !persistenceBlockedForExit"),
+              "an older account lookup must neither release the new hold nor save the opening tick on Back")
+        let earlySeek = body("private func handleDeferredResumeUserSeek(", "let decision = DeferredResumeUserSeekPolicy.decision(")
+        check(earlySeek.contains("initialResumeLookup?.step = step")
+              && earlySeek.contains("startLoadTimeout()")
+              && earlySeek.contains("resumeSeconds = max(0, value)")
+              && tv.contains("let step = initialResumeLookup?.step ?? 0")
+              && tv.contains("let stopped = initialResumeLookup?.interruptedAt ?? 0")
+              && tv.contains("let requested = origin + step"),
+              "before AV or Aether mounts, taps need an origin and a fresh load timeout")
+        check(accepted.contains("bindInitialResume(to: url, live: live, continuing: continuingInitialPlayback || preservingAbandonedResume)")
+              && tv.contains("continuingInitialPlayback: sameEpisode && !userInitiated && edition != .restart")
+              && tv.contains("if !live, pendingAdvance == nil, continuing, awaitingAccountResume")
+              && tv.contains("else if live || pendingAdvance != nil || initialResumeLookup?.route != url")
+              && !accepted.contains("cancelEmptySourceRecovery()\n            initialResumeLookup = nil"),
+              "only same-episode recovery may transfer the lookup to a new address")
+        check(tv.contains("else if startFromZero || isCurrentLiveStream")
+              && tv.contains("!loadFailed, !isCurrentLiveStream,")
+              && tv.contains("session == playbackSessionID, curURL == initialResumeLookup?.route, curMeta == m,")
+              && !tv.contains("!loadFailed, pendingAdvance == nil, !switchingEpisode, !isCurrentLiveStream")
+              && tv.contains("resumeSeconds == 0 && ((hasStartedPlaying && (step != 0 || stopped > currentTime)) || isReplacingDeadLink)")
+              && tv.contains("max(currentTime, stopped)")
+              && tv.contains("initialResumeLookup?.interruptedAt = resume")
+              && tv.contains("issueSeek(to: target, reason: \"relative\")"),
+              "a running title without a saved spot applies the accumulated taps to the playhead")
+        check(earlySeek.contains("case .relative(let delta) = intent, !isCurrentLiveStream, pendingLibmpvResumeSeek == nil")
+              && earlySeek.contains("let target = max(0, saved + delta)")
+              && earlySeek.contains("resumeSeconds = target")
+              && earlySeek.contains("assetSanityAttempt.owner == owner")
+              && earlySeek.contains("assetSanityRequestedResume = target"),
+              "a relative tap before duration moves the unissued saved spot for this load")
+        check(earlySeek.contains("let mountedOrigin = isAetherEngineActive")
+              && earlySeek.contains("remuxStartupSignal.pendingOrMounted == true")
+              && earlySeek.contains("mountedOrigin && appliedResume && !hasStartedPlaying")
+              && earlySeek.contains("if mountedOrigin {\n                appliedResume = true")
+              && earlySeek.contains("coordinator.player?.seek(to: target)"),
+              "relative taps retarget the mounted origin before the first frame, even when repeated")
+        let cold = body("private func startLibmpvResumeWatchdog(", "private func retireAbandonedResumeForUserSeek(")
+        let copy = body("private func untriedResume(", "/// The shared mid-play same-engine reload")
+        check(cold.contains("guard earlySeekOwner != armedToken else { return }")
+              && tv.contains("if !hasStartedPlaying { earlySeekOwner = coordinator.player?.activeLoadToken }"),
+              "the cold timer must not discard a jump made before the first picture")
+        check(cold.contains("currentTime = 0") && cold.contains("inFlightSeekTarget = nil")
+              && cold.contains("untriedOnCopy: currentTarget"),
+              "the fallback measures incoming data from zero and keeps the untried position")
+        check(copy.contains("link != (curURL ?? url)") && copy.contains("fallback.owner == owner")
+              && copy.contains("media == resumeMediaIdentity(sourceTargetMeta)")
+              && copy.contains("retiredResumePersistenceFloor?.media == media"),
+              "only another link for the same item can try the unopened position")
+        check(tv.contains("untriedResume(on: fresh.url)") && tv.contains("untriedResume(on: newURL)"),
+              "both a fresh address and a different release can reach the untried position")
+        let watchdog = body("private func armPostFrameResumeSeekWatchdog(", "private func stopTrailerResume(")
+        check(watchdog.contains("postFrameResumeSeekWatchdogTarget == target")
+              && watchdog.contains("postFrameResumeSeekWatchdogOwner == owner")
+              && watchdog.contains("let position = confirmedRawPosition(owner: owner)")
+              && watchdog.contains("delay = 0.5")
+              && watchdog.components(separatedBy: "finishUnconfirmedResume(target: target, position: position)").count == 3
+              && watchdog.contains("!position.isFinite || position < target - inFlightSeekSnapRadius")
+              && tv.contains("d >= target - inFlightSeekSnapRadius"),
+              "late arrival and expired tickets release the current hold without losing an unproven spot")
+        let leave = body("private func leavePlayback()", "private func maybeResume()")
+        let settled = body("private func settlePostFrameResumeSeekIfOwned(", "private var permitsDecoderResumeSeek")
+        let releaseSnap = "if inFlightSeekTarget == target { inFlightSeekTarget = nil }"
+        check(settled.contains(releaseSnap) && watchdog.contains(releaseSnap),
+              "both a late tick and the watchdog must unblock stall recovery for that seek")
+        let disappear = body("private func handlePlayerDisappear()", "private func flushExitProgress(")
+        check(watchdog.contains("postFrameResumeSeekWatchdogOwner == owner, let target = postFrameResumeSeekWatchdogTarget")
+              && watchdog.contains("suppressedResumeFloor = max(suppressedResumeFloor ?? 0, target)")
+              && watchdog.contains("preserveUnsettledResume(owner: owner)")
+              && disappear.contains("preserveUnsettledResume(owner: integrityOwner)")
+              && leave.range(of: "preserveUnsettledResume(owner: exitLoadToken)")!.lowerBound
+              < leave.range(of: "clearPostFrameResumeSeekWatchdog()")!.lowerBound
+              && leave.range(of: "clearPostFrameResumeSeekWatchdog()")!.lowerBound
+              < leave.range(of: "let exitStopPosition = admittedStopPosition(")!.lowerBound,
+              "Back protects the active unlanded target before retiring it and saving the stop position")
         print("TVDeferredResumeRecoveryWiringContractTests: \(11 + additionalChecks)/\(11 + additionalChecks) passed")
     }
 }

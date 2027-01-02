@@ -71,8 +71,13 @@ if (process.argv[2] === '--extract') {
     '    static func receivedProviderSettingsExclusions(', '    private func receivedProviderSettingsAreCovered(',
     '    private func settleReceivedProviders(', '    private func fileRestoreStatusOwnerIsCurrent(',
     '    private func openSyncDocument(', '    nonisolated private static func decodeDecryptedSyncDocument(', '    private static func documentVersion(',
+    '    private actor LegacyArchiveWorker {', '    private func checkedLegacyRead<Value: Sendable>(',
+    '    nonisolated private static func nativeWebsiteEvents(', '    nonisolated private static func nativeWebsiteAddonEvents(',
+    '    private func checkedWebsiteEdits(',
     '    private func pullDocVersionedResult(', '    private func pullDocVersionedRetrying(',
-    '    private func pushSyncDocAt(', '    private func commitNativePulledDocument(', '    private func applyNativeGlobals(',
+    '    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+    '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()',
+    '    private struct UploadRejection {', '    private func pushSyncDocAt(', '    private func commitNativePulledDocument(', '    private func applyNativeGlobals(',
     '    static func ownedAddons(', '    func syncDown(', '    private func handle(', '    private func startPoll()'];
   let combined = await readFile('app/Tests/AppleSyncReceivePublicationPeer.swift', 'utf8');
   // Keep fileprivate mirror publishers and their exact production namespace in Combined.swift.
@@ -108,9 +113,14 @@ if (process.argv[2] === '--extract') {
     private func authorizedWebsiteAccountAdoption(_ document: [String: Any], plaintext: Data, revision: Int,
         capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }
     private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
-        websiteAdoption: NativeWebsiteAccountAdoption?) async throws -> NativeLegacyPreparation {
-        precondition(websiteAdoption == nil)
-        return try await prepareNativeLegacyMaterial(document, capture: capture)
+        sourcePlaintext: Data, cloudAuthority: ReceivedProviderCloudAuthority,
+        carriers: VortxNativeOwnerHistoryIngress.Carriers?) async throws -> NativeLegacyPreparation {
+        try cloudAuthority.withActive {}
+        guard let carriers else { throw VortxNativeError.invalidSnapshot }
+        let strict = try Self.decodeDecryptedSyncDocument(sourcePlaintext)
+        precondition((carriers.native != nil) == (strict["nativeSync"] != nil))
+        precondition((carriers.host != nil) == (strict["nativeHostPreferences"] != nil))
+        return try await prepareNativeLegacyMaterial(document, capture: capture, sourcePlaintext: sourcePlaintext)
     }`);
   }
   if (manager.text.includes('private func promoteUnpublishedWebsiteRoster(')) {
@@ -192,11 +202,20 @@ if (process.argv[2] === '--extract') {
     receipts.push({path:core.path, marker, sourceSHA256:sha256(core.text), sliceSHA256:sha256(selected)});
     return selected;
   }
+  // The real loadLibrary debouncer belongs to the fixture bridge as stored state.
+  const bridgeDeclaration = 'final class CoreBridge: @unchecked Sendable {';
+  assert.equal(combined.split(bridgeDeclaration).length, 2);
+  combined = combined.replace(bridgeDeclaration, bridgeDeclaration + '\n'
+    + currentMember('private struct LibraryLoadIdentity:') + '\n'
+    + slice(core, '    @MainActor private var libraryLoadInFlight:', '\n'));
   const coreMembers = ['func hasCertifiedNativeSession(', 'func captureNativePlaybackTarget(',
     'func nativePlaybackTargetIsCurrent(', 'private func currentNativePlaybackBinding(',
+    'func captureNativeViewerTarget(', 'func nativeViewerTargetIsCurrent(', 'private func currentNativeViewerBinding(', 'private func nativeViewerBinding(',
     'private func nativePlaybackBinding(', 'func mergeNativeAccountDocument(', 'func mergeNativeAccountDocumentReceipt(',
-    'private func refreshNativeProfiles(',
+    'private func refreshNativeProfiles(', 'private func retainedLibraryRead(', 'private func nativeInstalledSourceOrigin(', 'func loadLibrary()',
     '@MainActor func nativeWatchlist()', 'struct NativeWatchlistTarget:', 'private func captureNativeWatchlistTarget()',
+    'struct NativeNavigationTarget:', 'func captureNativeNavigationTarget()', 'func nativeWatchlistTargetIsCurrent(',
+    'func nativeNavigationTargetIsCurrent(', 'struct NativeLibraryOwner:', 'private func currentLibraryOwner(',
     'struct NativeOwnerHistoryRead {', 'struct NativeSubtitleOwnerProof:', '@MainActor var hasOwnerHistorySession:',
     '@MainActor func cancelNativeOwnerHistoryRead(', 'private var enginePublicationBlocked:', 'private func capturePublicationToken()',
     'private func publicationStillCurrent(', 'private func publicationEpochMatches(',
@@ -213,11 +232,15 @@ if (process.argv[2] === '--extract') {
   const lifetime = currentMember('private struct NativeCallbackLifetime:');
   combined += '\n' + lifetime + '\nextension CoreBridge {\n'
     + coreMembers.map(currentMember).join('\n')
+    + '\n' + slice(core, '    @MainActor private var currentSearchLibrary:', '\n    }', true)
     + '\n' + slice(core, '    @MainActor static let decoder:', '\n    }()', true)
     + '\n' + slice(core, '    @MainActor\n    func rebuildContinueWatching()', '\n    /// Record an owner-tagged history receipt')
     + '\n    @MainActor func refreshProfilesForFixture() throws { try refreshNativeProfiles() }\n}\n';
   const historyFixture = await source('app/Tests/AppleHistoryFixture.swift');
   combined += '\n' + historyFixture.text;
+  const stations = await source('app/SourcesShared/LiveStationLocks.swift');
+  combined += '\n' + slice(stations, 'extension Array where Element == CoreCWItem {', '\n}', true)
+    + '\n' + slice(stations, 'extension CoreLibrary {', '\n}', true) + '\n';
   receipts.push({path:historyFixture.path,marker:'whole explicit fixture source-event/host plumbing',
     sourceSHA256:sha256(historyFixture.text),sliceSHA256:sha256(historyFixture.text)});
   const [traktProducer, traktConsumer, traktShadow, simklReader, simklShadow] = await Promise.all([
@@ -264,6 +287,7 @@ if (process.argv[2] === '--extract') {
     + slice(target, '    static func capture(core: CoreBridge)', '\n    func stillOwnsAccountContext(') + '\n}\n';
   // Full typed projection declarations; unrelated player/source models are excluded.
   await writeFile(join(output, 'Models.swift'), slice(models, 'import Foundation', '// MARK: Continue-Watching exact-source resume')
+    + '\nenum CoreMeta {\n' + member(models, '    struct LiveAllowance: ') + '\n}\n'
     + slice(models, 'struct CoreLibrary:', '// MARK: round-trippable requests')
     + slice(models, 'struct CoreLibraryRequest:', '// MARK: - VortX account-owned add-on')
     + slice(models, 'struct CoreCtx:', '// MARK: assembled UI row')
@@ -378,6 +402,7 @@ try {
   check(received.receivedViewer === 'Received Viewer' && received.accountGenerationAdvanced && received.accountGenerationCertified,
     'actual bridge refresh publishes remote roster and certifies advanced facade account generation');
   check(received.library.includes('tt-receive-fixture'), 'actual NewState main-queue publication exposes received Library title');
+  assert(received.searchableLibrary, 'published Library is available to title search for the same acknowledged viewer');
   check(received.watchlist.includes('tt-receive-fixture'), 'actual bridge/native-host projection exposes received profile Watchlist membership');
   check(received.watchlistAddedAt === 200.5, 'received Watchlist preserves fractional membership timestamp');
   check(received.cw.includes('tt-receive-fixture'), 'actual CW publication exposes received in-progress title');
@@ -414,6 +439,7 @@ try {
       const sent = await peer(`sequence-a-v${stage}`, 'upload-sequence', { stage, version: stage }, 'sequence-a');
       check(sent.accepted && sent.version === stage && sent.stamped === 1, `revision ${stage} acknowledged by actual encrypted uploader`);
       const pulled = await receiver.send(stage === 2 ? 'broadcast-while-pending' : 'pull'); revisions.push(pulled);
+      assert(pulled.searchableLibrary, 'revision ' + stage + ' has an acknowledged searchable Library');
       if (stage === 2) {
         check(pulled.broadcastDeferredDuringUpload && pulled.pollDeferredWhileQueued,
           'actual updated handler and poll refuse receive while upload is busy and while local push remains pending');
@@ -486,6 +512,10 @@ try {
         if (stage === 4) check(pulled.pendingPush, 'newer relay revision carrying older native/host state arms actual causal repair after retained join');
       }
     }
+    const roster = await receiver.send('edit-other-viewer');
+    assert(roster.add_profileAccount && roster.add_profileRetired && roster.delete_profileRetired, 'a roster edit must retire the old Library identity');
+    assert(roster.add_profileCurrent && roster.delete_profileCurrent, 'unchanged saved titles return after adding and deleting another viewer');
+    assert(roster.ownerRestored && roster.otherIsolated, 'switch restores the saved Library and keeps the empty viewer isolated');
     stale = await receiver.send('stale');
     await writeFile(join(root, 'sequence-b-stale-result.json'), JSON.stringify(stale, null, 2));
     check(stale.staleLibraryRejected && stale.staleCWRejected && stale.staleReceiptRejected && stale.staleAddonsRejected,
@@ -565,8 +595,26 @@ try {
     const newer = await receiveConditional();
     check(wire.at(-1).validator === '"1"' && wire.at(-1).status === 200 && newer.version === 2
       && newer.selection[0].offset === 678000 && newer.outcome === 'completed', 'newer 200 still decrypts, commits and publishes exact peer progress');
+    const edited = await conditional.send('dirty-appearance');
+    assert(edited.dirty && edited.width === 'comfort');
+    await conditional.send('pause-uploads');
+    await peer('conditional-a-v3', 'upload-sequence', { stage: 3, version: 3 }, 'conditional-a');
+    const changedDuringPause = await receiveConditional();
+    check(changedDuringPause.outcome === 'completed' && changedDuringPause.version === 3
+      && changedDuringPause.pendingPush && changedDuringPause.pendingWidthEdit && changedDuringPause.visiblePosterWidth === 'comfort'
+      && changedDuringPause.visibleHomeLayout === 'rails' && changedDuringPause.selection[0].offset === 345000,
+      'paused uploads allow peer progress and other settings through while retaining the queued local edit');
+    const sameDuringPause = await receiveConditional();
+    check(sameDuringPause.outcome === 'completed' && wire.at(-1).status === 304 && wire.at(-1).validator === '"3"'
+      && sameDuringPause.stamped === changedDuringPause.stamped && sameDuringPause.historyReceipts === changedDuringPause.historyReceipts
+      && sameDuringPause.pendingPush && sameDuringPause.pendingWidthEdit && sameDuringPause.visiblePosterWidth === 'comfort',
+      'a paused upload does not invalidate a complete receive or acknowledge an unsent edit');
     await conditional.close();
   } catch (error) { conditional.abort(); throw error; }
+  const beforeWebsiteCheck = wire.length;
+  const website = await peer('website-source', 'website-source');
+  check(website.mismatch && website.invalid && wire.length === beforeWebsiteCheck,
+    'validated website edits reject a byte-different source and malformed profile queues before publication');
   const baselineChecks = baseline.checks;
   await writeFile(join(root, 'receipt.json'), JSON.stringify({ result: 'PASS', checks, baselineChecks, extendedChecks: checks - baselineChecks,
     baseline, wire: sequenceWire, conditionalWire: wire, conditionalResults, revisions, stale, receiverActor: receiver.ready.actor,

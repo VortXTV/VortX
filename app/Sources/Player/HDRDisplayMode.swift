@@ -18,7 +18,7 @@ enum ContentDynamicRange: String {
 }
 
 /// Drives the Apple TV's HDMI display-mode switch so HDR content lights the TV's
-/// HDR mode instead of being tone-mapped to SDR, and (opt-in) so SDR content is sent
+/// HDR mode instead of being tone-mapped to SDR, and so SDR content is sent
 /// at its own frame rate instead of the panel's default.
 ///
 /// tvOS has no extended-dynamic-range flag on CAMetalLayer (that API is iOS and
@@ -47,7 +47,7 @@ enum HDRDisplayMode {
     /// iOS/Mac Settings screens bind the same key so the preference exists identically on every app (and the
     /// account restores one key, not one per platform).
     static let matchFrameRateKey = "vortx.player.matchFrameRate"
-    static let defaultMatchFrameRate = false
+    static let defaultMatchFrameRate = true
 
     private static func note(_ message: String) {
         log.log("\(message, privacy: .public)")
@@ -62,17 +62,15 @@ enum HDRDisplayMode {
         var settled = true
         #if os(tvOS)
         var epoch: UInt64 = 0
-        var pendingTimerEpoch: UInt64?
-        var timeout: Task<Void, Never>?
+        var pendingTimer: SwitchTimerReason?
         #endif
     }
     private static let switchState = OSAllocatedUnfairLock(initialState: SwitchState())
 
-    /// False from the instant a Dolby Vision / HDR display-mode switch is requested until the HDMI
-    /// renegotiation ends. The HLS master answer holds until this reads true (bounded, fail-open) so
-    /// AVFoundation parses the master AFTER the pipeline is provably HDR, not mid-switch where it would drop
-    /// the explicit-PQ DV variant for the whole session. Always true on iOS/macOS and whenever no switch was
-    /// requested (Match Dynamic Range OFF, or an SDR request that resets instead of switching).
+    /// False from a display request or a system-reported HDMI switch through
+    /// the post-switch dwell. The bounded wait keeps AVFoundation from
+    /// dropping the explicit-PQ DV variant while the pipeline changes and
+    /// holds the viewer's playback clock. Always true on iOS and macOS.
     static var isSwitchSettled: Bool {
         switchState.withLock { $0.settled }
     }
@@ -107,15 +105,16 @@ enum HDRDisplayMode {
     private static let modeSwitchSettleDwellSeconds: TimeInterval = 0.3
 
     @MainActor
-    private static func installModeSwitchObservers() {
+    static func installModeSwitchObservers() {
         guard !observersInstalled else { return }
         observersInstalled = true
         let center = NotificationCenter.default
         center.addObserver(forName: .AVDisplayManagerModeSwitchStart, object: nil, queue: .main) { _ in
-            // A real HDMI renegotiation is underway: drop the no-switch timer and keep the gate closed until
-            // ModeSwitchEnd, exactly as before. When the panel is already in the target mode no Start posts,
-            // and the no-switch timer settles the gate instead.
-            cancelNoSwitchTimeout()
+            // Aether can negotiate HDMI without a prior app request or
+            // criteria manager. Every Start closes the gate and supersedes
+            // all older timers atomically. Bound a missing End even if the
+            // requesting player retires during the blackout.
+            scheduleSwitchTimer(.missingEnd, delay: 6)
             DiagnosticsLog.logSync("hdr", "display mode switch STARTED (system notification)")
         }
         center.addObserver(forName: .AVDisplayManagerModeSwitchEnd, object: nil, queue: .main) { _ in
@@ -125,74 +124,59 @@ enum HDRDisplayMode {
             // latched the range-less lifeboat -> -12927 on ~7/9 DV titles (#148). Hold the gate a short DWELL
             // past ModeSwitchEnd instead, reusing the SAME epoch/timer machinery as the no-switch settle so a
             // newer request() (or reset()) supersedes this pending settle by advancing the epoch.
-            // beginNoSwitchWindow() cancels any lingering no-switch timer and advances the epoch exactly as
-            // the old cancelNoSwitchTimeout() did; the gate stays false (set in request) until the
-            // dwell fires, and the 6s serveMaster fail-open still bounds the total wait.
-            let epoch = beginNoSwitchWindow()
-            armNoSwitchTimer(epoch: epoch, delay: modeSwitchSettleDwellSeconds, afterSwitchEnd: true)
+            // A late End after reset or timeout leaves an already-settled gate open.
+            scheduleSwitchTimer(.dwell, delay: modeSwitchSettleDwellSeconds)
             DiagnosticsLog.logSync("hdr", "display mode switch ENDED (system notification); settling master gate in \(modeSwitchSettleDwellSeconds)s")
         }
     }
 
-    /// Retire the prior timer and advance the epoch in the same transaction that closes a new request's
-    /// gate. Cancellation happens after releasing the state lock: the epoch already rejects a timer that is
-    /// running, and cancellation never introduces another lock order inside the state transaction.
-    private static func beginNoSwitchWindow(unsettled: Bool = false) -> UInt64 {
-        let retired = switchState.withLock { state in
-            let timeout = state.timeout
-            state.timeout = nil
-            state.epoch &+= 1
-            state.pendingTimerEpoch = state.epoch
-            if unsettled { state.settled = false }
-            return (epoch: state.epoch, timeout: timeout)
-        }
-        retired.timeout?.cancel()
-        return retired.epoch
-    }
+    private enum SwitchTimerReason: Sendable { case noSwitch, dwell, missingEnd }
 
-    private static func armNoSwitchTimer(epoch: UInt64, delay: TimeInterval, afterSwitchEnd: Bool = false) {
-        // Capture the deadline at the producer event, rather than when the main-actor task first runs.
-        // Like DispatchTime's uptime deadline, SuspendingClock does not advance during system sleep.
-        let deadline = SuspendingClock.now.advanced(by: .seconds(delay))
-        let timer = Task { @MainActor in
-            do {
-                try await Task.sleep(until: deadline, clock: SuspendingClock())
-            } catch { return }
-            guard !Task.isCancelled else { return }
-            if afterSwitchEnd {
-                settleSwitchEndIfCurrent(epoch: epoch)
-            } else {
-                settleNoSwitchIfCurrent(epoch: epoch)
+    /// AVKit can post Start inside the criteria setter. A fallback for an
+    /// absent Start must never replace that real switch, a newer dwell or
+    /// an earlier switch still waiting for End. Check this while advancing
+    /// the epoch so the HLS master and the renderer see the same state.
+    private static func scheduleSwitchTimer(_ reason: SwitchTimerReason, delay: TimeInterval,
+                                            assignmentEpoch: UInt64? = nil) {
+        let admitted = switchState.withLock { state -> UInt64? in
+            if let assignmentEpoch, state.epoch != assignmentEpoch || state.pendingTimer == .missingEnd {
+                return nil
+            }
+            state.epoch &+= 1
+            state.pendingTimer = reason
+            if reason != .dwell { state.settled = false }
+            return state.epoch
+        }
+        guard let epoch = admitted else { return }
+        // A main queue timer, never `Task.sleep`: that wakes through the shared background pool, and a busy
+        // pool fired this one 6.45 s late on device. A superseded timer finds a newer epoch and does nothing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            switch reason {
+            case .noSwitch: settleNoSwitchIfCurrent(epoch: epoch)
+            case .dwell: settleSwitchEndIfCurrent(epoch: epoch)
+            case .missingEnd:
+                if settleIfCurrent(epoch: epoch) {
+                    note("display switch End missing after 6s, releasing display gate")
+                }
             }
         }
-        let admitted = switchState.withLock { state in
-            guard state.epoch == epoch, state.pendingTimerEpoch == epoch else { return false }
-            state.timeout = timer
-            return true
-        }
-        if !admitted { timer.cancel() }
     }
 
-    /// Cancel and forget any pending timer and advance the epoch. Reset also settles the gate in this same
+    /// Forget any pending timer by advancing the epoch. Reset also settles the gate in this same
     /// transaction, so a background HLS reader never observes half of a reset.
-    private static func cancelNoSwitchTimeout(settled: Bool = false) {
-        let retired = switchState.withLock { state in
-            let timeout = state.timeout
-            state.timeout = nil
-            state.pendingTimerEpoch = nil
+    private static func cancelNoSwitchTimeout(settled: Bool) {
+        switchState.withLock { state in
+            state.pendingTimer = nil
             state.epoch &+= 1
-            if settled { state.settled = true }
-            return timeout
+            state.settled = settled
         }
-        retired?.cancel()
     }
 
     private static func settleIfCurrent(epoch: UInt64) -> Bool {
         switchState.withLock { state in
-            guard state.epoch == epoch, state.pendingTimerEpoch == epoch else { return false }
+            guard state.epoch == epoch, state.pendingTimer != nil else { return false }
             state.settled = true
-            state.timeout = nil
-            state.pendingTimerEpoch = nil
+            state.pendingTimer = nil
             return true
         }
     }
@@ -225,15 +209,58 @@ enum HDRDisplayMode {
     @MainActor
     private static var displayRequestLedger = DVPlaybackPolicy.DisplayRequestLedger()
     @MainActor
-    private static weak var nativeCriteriaManager: AVDisplayManager?
+    private static weak var criteriaManager: AVDisplayManager?
     @MainActor
     private static weak var nativeCriteriaSource: AVDisplayCriteria?
+    // Other renderers, including Aether, own their display changes. Remember the
+    // copy tvOS actually accepted, never the object we passed to its setter.
+    @MainActor
+    private static weak var storedCriteria: AVDisplayCriteria?
+
+    // AVPlayer and mpv can use the same window, manager and even the same mode.
+    // SwiftUI can dismantle an outgoing controller after its explicit stop.
+    @MainActor
+    private static weak var displayOwner: AnyObject?
+
+    @MainActor
+    static func claimDisplay(for renderer: AnyObject) {
+        displayOwner = renderer
+        notedWish = nil
+    }
+
+    @MainActor
+    static func releaseDisplay(for renderer: AnyObject, in window: UIWindow?) {
+        guard displayOwner === renderer else { return }
+        displayOwner = nil
+        reset(in: window)
+    }
+
+    /// What the television says it can show, beside what this playback wants from it. Log only: the answer has to
+    /// prove itself on real televisions before anything is decided on it. A player claims the display for each
+    /// playback, so this writes one line for it, and another only when the wish itself changes.
+    @MainActor
+    private static var notedWish: String?
+    @MainActor
+    private static func noteTelevision(wanted wish: String, on manager: AVDisplayManager) {
+        guard notedWish != wish else { return }
+        notedWish = wish
+        let modes = AVPlayer.availableHDRModes
+        let names = [modes.contains(.hdr10) ? "hdr10" : nil, modes.contains(.hlg) ? "hlg" : nil,
+                     modes.contains(.dolbyVision) ? "dolbyVision" : nil].compactMap { $0 }
+        note("television lists \(names.isEmpty ? "no HDR" : names.joined(separator: "+")) raw=\(modes.rawValue), wanted \(wish), match content \(manager.isDisplayCriteriaMatchingEnabled ? "on" : "off")")
+    }
+
+    @MainActor
+    private static func ownsCriteria(on manager: AVDisplayManager) -> Bool {
+        guard manager === criteriaManager, let storedCriteria else { return false }
+        return manager.preferredDisplayCriteria === storedCriteria
+    }
 
     /// Cover a switch already in progress when the criteria setter returns. A synchronous
     /// mode-start notification can precede the timer that bounds an absent notification.
     @MainActor
     static var nativeDisplaySwitchSettled: Bool {
-        isSwitchSettled && nativeCriteriaManager?.isDisplayModeSwitchInProgress != true
+        isSwitchSettled && criteriaManager?.isDisplayModeSwitchInProgress != true
     }
 
     /// Apply the exact criteria Apple derived from the native asset. Custom AVPlayer hosts are expected to
@@ -249,6 +276,7 @@ enum HDRDisplayMode {
             return false
         }
         guard let manager = displayManager(of: window) else { return false }
+        noteTelevision(wanted: "the file's own criteria", on: manager)
         guard manager.isDisplayCriteriaMatchingEnabled else {
             note("native display criteria skipped: Match Dynamic Range is OFF (tvOS Settings > Video and Audio > Match Content)")
             if !matchRangeHintPosted {
@@ -259,13 +287,12 @@ enum HDRDisplayMode {
             }
             return false
         }
-        if nativeCriteriaManager === manager,
-           nativeCriteriaSource === criteria,
-           manager.preferredDisplayCriteria != nil {
+        if nativeCriteriaSource === criteria, ownsCriteria(on: manager) {
             note("native display criteria skipped: same loaded criteria already applied to this manager")
             return true
         }
         let previousCriteria = manager.preferredDisplayCriteria
+        let assignmentEpoch = switchState.withLock { $0.epoch }
         manager.preferredDisplayCriteria = criteria
         let readbackCriteria = manager.preferredDisplayCriteria
         let applied = readbackCriteria != nil && readbackCriteria !== previousCriteria
@@ -273,10 +300,11 @@ enum HDRDisplayMode {
             note("native display criteria failed: display manager rejected the asset-owned criteria")
             return false
         }
-        nativeCriteriaManager = manager
+        displayRequestLedger.reset()
+        criteriaManager = manager
+        storedCriteria = readbackCriteria
         nativeCriteriaSource = criteria
-        let epoch = beginNoSwitchWindow(unsettled: true)
-        armNoSwitchTimer(epoch: epoch, delay: noSwitchSettleSeconds)
+        scheduleSwitchTimer(.noSwitch, delay: noSwitchSettleSeconds, assignmentEpoch: assignmentEpoch)
         note("native asset-owned display criteria applied before AVPlayerItem attach; switchInProgress=\(manager.isDisplayModeSwitchInProgress)")
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             note("native display criteria +2.5s: switchInProgress=\(manager.isDisplayModeSwitchInProgress) criteriaStillSet=\(manager.preferredDisplayCriteria != nil)")
@@ -305,16 +333,20 @@ enum HDRDisplayMode {
         // 2026-06-10, .ips on file). Real hardware has it since tvOS 11.2. Guard at
         // runtime too in case some device variant ever lacks it.
         guard let manager = displayManager(of: window) else { return false }
+        // Every request we build ourselves passes here, so this is the one place that turns a file rate into one
+        // the television has. The ledger below compares the result: two spellings of one rate stay one request.
+        let displayRate = DVPlaybackPolicy.displayRate(for: fps)
         // SDR: historically an unconditional reset (clear the criteria, let the panel sit in its default
         // mode). With Match Frame Rate ON and a KNOWN frame rate we instead fall through to the criteria
         // path below, which builds an SDR criteria carrying `fps` so 24p films stop juddering. Toggle OFF,
         // or an unknown/absent frame rate (nothing to match), keeps the historical reset unchanged: there is
         // no rate to ask for, and defaulting to 60 like the HDR path does would be a made-up request.
         let isFrameRateMatch = (range == .sdr)
-        if isFrameRateMatch, !(matchFrameRateEnabled && fps > 0) {
+        if isFrameRateMatch, !(matchFrameRateEnabled && displayRate != nil) {
             reset(in: window)
             return true
         }
+        noteTelevision(wanted: "\(range.rawValue) @\(displayRate.map { "\($0)" } ?? "unknown rate") (file \(fps))", on: manager)
         guard manager.isDisplayCriteriaMatchingEnabled else {
             // Same silent-refusal guardrail for both kinds of request, but the actionable setting differs, so
             // the hint names the one the user actually has to turn on. tvOS exposes ONE combined flag here
@@ -347,8 +379,8 @@ enum HDRDisplayMode {
         }
         // Never manufacture 60Hz for an unknown track. The remux master carries the classifier's authoritative
         // session rate, and AVPlayerEngine preserves that value when its local HLS asset exposes no track rate.
-        guard let resolvedRate = DVPlaybackPolicy.frameRate(classified: fps, assetTrack: 0) else {
-            note("display switch deferred: frame rate is unknown")
+        guard let resolvedRate = displayRate else {
+            note("display switch deferred: no usable frame rate (\(fps))")
             return false
         }
         let rate = Float(resolvedRate)
@@ -361,6 +393,9 @@ enum HDRDisplayMode {
         // manager replacements remain eligible.
         let thisRequest = DVPlaybackPolicy.DisplayRequest(
             range: range.rawValue, rate: rate, width: width, height: height)
+        if displayRequestLedger.isApplied(thisRequest, manager: manager), !ownsCriteria(on: manager) {
+            displayRequestLedger.reset()
+        }
         if !displayRequestLedger.begin(thisRequest, manager: manager) {
             note("display switch skipped: already asking for \(range.rawValue) @\(rate)fps \(width)x\(height)")
             return displayRequestLedger.isApplied(thisRequest, manager: manager)
@@ -369,6 +404,7 @@ enum HDRDisplayMode {
         // rejected setter that leaves an old non-nil criterion in place cannot masquerade as this request's
         // success; an accepted copy has a distinct manager readback even when it is not identical to `criteria`.
         let previousCriteria = manager.preferredDisplayCriteria
+        let assignmentEpoch = switchState.withLock { $0.epoch }
         manager.preferredDisplayCriteria = criteria
         let readbackCriteria = manager.preferredDisplayCriteria
         let applied = readbackCriteria != nil && readbackCriteria !== previousCriteria
@@ -377,19 +413,10 @@ enum HDRDisplayMode {
             note("display switch failed: display manager rejected preferred criteria")
             return false
         }
-        // Close the master-parse race at its earliest point: a switch is now pending but the ModeSwitchStart
-        // notification has not necessarily fired yet, so mark unsettled here rather than waiting on Start. The
-        // early returns above (no window, SDR reset, Match Dynamic Range OFF, criteria build failure) never
-        // reach this line, so the gate stays a no-op whenever no switch is actually requested.
-        let epoch = beginNoSwitchWindow(unsettled: true)
-        // tvOS posts ModeSwitchStart/End only when it actually renegotiates the HDMI link. When the panel is
-        // already in the target mode (a second Dolby Vision play in a row, or a TV already in Dolby Vision
-        // mode) it renegotiates nothing and posts neither, so the flag set false just above would never
-        // return to true and every later master fetch would eat the full serveMaster fail-open. Arm a short
-        // timer: if Start has not posted within the window no switch is needed and the gate settles; if Start
-        // does post it cancels this timer and the ModeSwitchEnd path settles the gate as before, so the
-        // pre-Start race stays closed either way.
-        armNoSwitchTimer(epoch: epoch, delay: noSwitchSettleSeconds)
+        criteriaManager = manager
+        storedCriteria = readbackCriteria
+        nativeCriteriaSource = nil
+        scheduleSwitchTimer(.noSwitch, delay: noSwitchSettleSeconds, assignmentEpoch: assignmentEpoch)
         note("display switch requested: \(range.rawValue) @\(rate)fps \(width)x\(height) criteriaRange=\(encoded) switchInProgress=\(manager.isDisplayModeSwitchInProgress)")
         // The HDMI renegotiation takes a beat; record whether tvOS actually started one.
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
@@ -503,6 +530,8 @@ enum HDRDisplayMode {
     /// Return the TV to its default display mode. Safe to call repeatedly.
     @MainActor
     static func reset(in window: UIWindow?) {
+        // A detached surface can finish retiring after the new window takes over.
+        if let window, let manager = criteriaManager, displayManager(of: window) !== manager { return }
         // Teardown or an SDR request must never leave the master gate closed for the next playback. Cancel any
         // pending no-switch timer and settle the flag up front, ahead of the window/manager guards below that
         // can return early (the player view is often already detached from its window during teardown).
@@ -510,14 +539,15 @@ enum HDRDisplayMode {
         // Clear request memory even when teardown has already detached the window. The ledger is manager-owned,
         // so a replacement manager can never inherit a stale successful or pending request.
         displayRequestLedger.reset()
-        nativeCriteriaManager = nil
+        let manager = criteriaManager
+        let previous = storedCriteria
+        criteriaManager = nil
+        storedCriteria = nil
         nativeCriteriaSource = nil
-        guard let window = window ?? fallbackWindow,
-              let manager = displayManager(of: window) else { return }
-        if manager.preferredDisplayCriteria != nil {
-            manager.preferredDisplayCriteria = nil
-            note("display criteria cleared, back to default mode")
-        }
+        // A late stop must never clear a replacement renderer's HDMI request.
+        guard let manager, let previous, manager.preferredDisplayCriteria === previous else { return }
+        manager.preferredDisplayCriteria = nil
+        note("display criteria cleared, back to default mode")
     }
 
     /// The display manager, only where the runtime actually implements it.

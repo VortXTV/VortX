@@ -40,6 +40,8 @@ enum SettingsBackup {
     /// streaming server is per-device (one device may point at a custom/local server). A device that pulls a
     /// peer's settings keeps its own cache/server choice; its own choice is never pushed up to overwrite others.
     static let deviceLocalKeys: Set<String> = [
+        "stremiox.watchSignalSent", // Marks signals already sent by this installation.
+        "stremiox.trickplay.tmdb2tt", // Local lookup cache for preview images.
         "stremiox.notifyNewEpisodes", // Legacy seed for this device's notification preference.
         "vortx.watchParty.enabled", // Opting out on one device must not change a different player.
         "vortx.addons.tmdbMetaInstalled", // descriptor-derived resolver cache, not a user preference;
@@ -162,6 +164,7 @@ enum SettingsBackup {
     /// shared add-on order's real carrier is the doc's own top-level `addonOrder` key, which
     /// VortXSyncManager writes on push and applies on pull. The blob was never its transport.
     static let deviceLocalKeyPrefixes: [String] = [
+        "vortx.remoteConfig.", // Fetch timestamps, validators and local health counters.
         "vortx.local.updateNotices.v1.", // Public beta notices are a choice for this installation.
         "vortx.episodeReminders.", // Per-viewer alert choices, schedules and spent local-day slots.
         "vortx.sync.",
@@ -232,8 +235,8 @@ enum SettingsBackup {
         "vortx.streams.savedQuickFilters.",
         // Pattern consent and exceptions belong to this device and viewer, even on file restore.
         "vortx.streams.sourceLimits.",
-        // Explicitly saved sound preset for a profile on this device only.
-        "vortx.audio.savedPreset.",
+        // Profile sound presets and shared speaker timing belong to this device.
+        "vortx.audio.savedPreset.", "vortx.outputDelay.",
         "vortx.preferAddonSDH.", "vortx.local.trackOptions.v1.",
         "vortx.autoSkipIntro.", "vortx.autoSkipRecap.", "vortx.wholeEpisodes.",
         "vortx.local.episodeEnd.v1.",

@@ -1,6 +1,6 @@
 @main
 private enum MPVWakeupStrictSchedulingTests {
-    static func main() {
+    @MainActor static func main() {
         var checks = 0
         func check(_ condition: @autoclosure () -> Bool, _ message: String) {
             checks += 1
@@ -9,18 +9,18 @@ private enum MPVWakeupStrictSchedulingTests {
                 exit(1)
             }
         }
-        func fixture(_ body: (MPVMetalViewController, Native) -> Void) {
-            Hooks.shared.afterUnlock = nil
+        @MainActor func fixture(_ body: (MPVMetalViewController, Native) -> Void) {
             let native = Native(0x100)
             let controller = MPVMetalViewController(native: native)
             controller.register()
             body(controller, native)
-            Hooks.shared.afterUnlock = nil
             controller.queue.beforeEnqueue = nil
             native.onWait = nil
             controller.queue.drain()
             DispatchQueue.main.drain()
-            controller.releaseFixtureAfterQuiescence()
+            controller.stopTail()
+            controller.queue.drain()
+            check(native.destroyCalls == 1, "strict teardown retires a native owner once")
         }
 
         fixture { c, n in
@@ -63,17 +63,10 @@ private enum MPVWakeupStrictSchedulingTests {
                   "wake after native selected NONE survives finish")
         }
         fixture { c, n in
-            var installed = false
-            n.onWait = {
-                if !installed {
-                    installed = true
-                    Hooks.shared.afterUnlock = { lock in
-                        guard lock !== c.loadTokenLock else { return }
-                        Hooks.shared.afterUnlock = nil
-                        n.events.append(MPV_EVENT_TEST_PAYLOAD)
-                        n.wake()
-                    }
-                }
+            c.queue.afterWork = {
+                c.queue.afterWork = nil
+                n.events.append(MPV_EVENT_TEST_PAYLOAD)
+                n.wake() // the production finishDrain defer has already returned to idle
             }
             n.wake()
             c.queue.drain()
@@ -100,7 +93,7 @@ private enum MPVWakeupStrictSchedulingTests {
         }
         fixture { c, n in
             n.wake()
-            c.wakeupRelay!.takeUnretainedValue().retire()
+            n.relay.retire()
             n.wake()
             c.queue.drain()
             check(n.waitCalls == 0, "actual relay retirement rejects queued/late admission")
@@ -115,20 +108,27 @@ private enum MPVWakeupStrictSchedulingTests {
         }
         fixture { c, n in
             n.wake()
-            c.mpv = nil
+            let original = c.swapContext(nil)
             c.queue.drain()
-            check(n.waitCalls == 0, "actual nil-context guard rejects polling")
-            c.mpv = n.handle
+            check(n.waitCalls == 0, "queued preview drain never polls a detached context")
+            _ = c.swapContext(original) // restore the original solely for teardown
         }
-        fixture { c, n in
-            let successor = Native(0x200)
-            NativeRegistry.shared.contexts[successor.handle] = successor
-            n.wake()
-            c.mpv = successor.handle
-            c.queue.drain()
-            check(n.waitCalls == 0 && successor.waitCalls == 0,
-                  "actual expected-context guard rejects a different native lifetime")
-            c.mpv = n.handle
+        for queuedBeforeSwap in [false, true] {
+            fixture { c, n in
+                let successor = Native(0x200)
+                NativeRegistry.shared.contexts[successor.handle] = successor
+                let replacement = MPVNativeHandle(handle: successor.handle, queue: c.queue)
+                if queuedBeforeSwap { n.wake() }
+                let original = c.swapContext(replacement)
+                if !queuedBeforeSwap { n.wake() }
+                c.queue.drain()
+                check(n.waitCalls == 0 && successor.waitCalls == 0,
+                      queuedBeforeSwap ? "queued relay revalidates its owner before polling"
+                          : "old relay's expected-context guard cannot poll a different context")
+                _ = c.swapContext(original)
+                replacement.retire(sendQuit: false)
+                c.queue.drain()
+            }
         }
         fixture { c, n in
             var once = false
@@ -145,18 +145,39 @@ private enum MPVWakeupStrictSchedulingTests {
             check(c.payloadOwners == [2] && c.queue.enqueues == 2,
                   "logical source replacement preserves the context's pending wake")
         }
-        for (muted, looping) in [(false, true), (true, false), (false, false)] {
+        do {
+            let native = Native(0x450)
+            native.wakeAtRegistration = true
+            let controller = MPVMetalViewController(native: native)
+            controller.loopPlayback = false
+            controller.previewAudio = true
+            controller.register()
+            check(controller.queue.pending.count == 1, "synchronous registration wake sees its published owner")
+            controller.previewAudio = false // eligibility is fixed at registration
+            for _ in 0..<10 { native.wake() }
+            check(controller.queue.pending.count == 1, "non-looping audio preview coalesces native callbacks")
+            controller.queue.drain()
+            check(native.waitCalls == 1, "non-looping audio preview consumes one wake burst")
+            controller.stopTail()
+            controller.queue.drain()
+            check(native.destroyCalls == 1, "audio preview retires its handle exactly once")
+        }
+        for (muted, looping, audio) in [(false, true, false), (true, false, false),
+                                         (false, false, false), (false, false, true)] {
             let native = Native(0x500)
             let controller = MPVMetalViewController(native: native)
             controller.startMuted = muted
             controller.loopPlayback = looping
+            controller.previewAudio = audio
             controller.register()
             for _ in 0..<10 { native.wake() }
-            check(controller.queue.pending.count == 10, "non-full-muted scheduling stays unchanged")
+            check(controller.queue.pending.count == 10, "non-coalescing scheduling stays unchanged")
             controller.queue.drain()
             check(native.waitCalls == 10, "main/windowed previews keep all scheduled drains")
-            controller.releaseFixtureAfterQuiescence()
+            controller.stopTail()
+            controller.queue.drain()
+            check(native.destroyCalls == 1, "strict teardown retires a native owner once")
         }
-        print("PASS: \(checks) strict-Swift6 NEW scheduling adapter assertions; production teardown/native/thread/device EXCLUDED")
+        print("PASS: \(checks) strict-Swift6 scheduling and retirement adapter assertions; native/thread/device EXCLUDED")
     }
 }

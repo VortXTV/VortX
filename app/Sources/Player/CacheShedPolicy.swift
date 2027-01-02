@@ -142,6 +142,9 @@ enum CacheFlushDisposition: Equatable {
     case started
     case coalesced
     case skipped
+
+    /// A skipped flush freed nothing, so it must not use up the one flush a pressure episode allows.
+    var freesMemory: Bool { self != .skipped }
 }
 
 /// One controller-local forced-low-level-seek operation. `Owner` is the exact loaded-file token in production; the

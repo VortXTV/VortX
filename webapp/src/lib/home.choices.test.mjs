@@ -404,8 +404,13 @@ test("native choices follow the authenticated binding and never the matching loc
   f.pin(2).click();
   assert.equal(f.hero(), "three");
   const stale = f.pin(0);
-  const writes = f.local.writes.length;
+  const beforeChange = f.local.writes.length;
   bind("second");
+  assert.equal(f.local.getItem("vortx.web.playback-viewer.v1." + scope),
+    "main:" + profiles.nativePlaybackIdentity(scope, "owner", "second"));
+  assert.equal(f.local.getItem(active + "." + scope), null);
+  assert.equal(f.local.writes.length, beforeChange + 1, "only the implicit main comparison changed");
+  const writes = f.local.writes.length;
   stale.click();
   assert.equal(f.local.writes.length, writes);
   await f.load();
@@ -422,6 +427,26 @@ test("native choices follow the authenticated binding and never the matching loc
   bind("first");
   await f.load();
   assert.equal(f.hero(), "three");
+});
+
+test("locking the selected native viewer revokes even an unreadable playback comparison", async () => {
+  const f = await setup();
+  const profiles = await import("./profiles.ts?auth-fixture=home" + realm);
+  const user = session("account-a");
+  seedOwned(user);
+  storageEvent();
+  const scope = "account." + user.account.id;
+  const key = "vortx.web.playback-viewer.v1." + scope;
+  const bind = restricted => profiles.setNativeProfiles(scope, [
+    { ...roster[0], main: true, binding: "first", look: {}, restricted },
+  ]);
+  f.local.values.set(active + "." + scope, "owner");
+  bind(false);
+  assert.equal(f.local.getItem(key), profiles.nativePlaybackIdentity(scope, "owner", "first"));
+  f.local.fault = (op, name) => { if (op === "get" && name === key) throw Error("unreadable"); };
+  bind(true);
+  f.local.fault = undefined;
+  assert.equal(f.local.getItem(key), null);
 });
 
 test("an unusable catalogue cannot prevent a neighbouring row from loading or becoming featured", async () => {
@@ -633,11 +658,15 @@ test("received discovery order and visibility are read-only, bound to the exact 
   assert.equal(f.requests.length, 2);
   assert.equal(f.el("rail-body-1"), null);
   f.el("edit-catalogs").click();
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "false");
+  assert.equal(f.el("release-all").getAttribute("aria-pressed"), "false");
   f.el("catalog-up-0").click();
   assert.deepEqual(profile.catalogLayout.order, [key(2), key(0)]);
   assert.doesNotMatch(JSON.stringify(f.local.writes), /private-|test\.invalid/);
 
   f.el("catalog-reset").click();
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "false");
+  assert.equal(f.el("release-all").getAttribute("aria-pressed"), "false");
   f.pin(0).click();
   const spotlight = [...f.local.values.keys()].find(key => key.startsWith("vortx.web.home.v1."));
   assert.ok(spotlight);
@@ -2660,10 +2689,12 @@ test("Catalogue presentation gives only visible movie and series rows priority, 
   const second = () => f.el("rail-body-1");
   const original = ["B", "Series", "live", "A"];
   await f.load();
-  assert.deepEqual(visiblePosters(second()), original);
+  assert.deepEqual(visiblePosters(second()), original.slice(1));
   editHome(f);
-  f.el("catalog-repeats").click();
   assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "true");
+  f.el("catalog-repeats").click();
+  assert.deepEqual(visiblePosters(second()), original);
+  f.el("catalog-repeats").click();
   assert.deepEqual(visiblePosters(second()), original.slice(1));
   assert.deepEqual(visiblePosters(viewingTitle(f, "rail-cw")), ["A"]);
   f.el("catalog-pin-1").click();
@@ -2685,8 +2716,8 @@ test("Catalogue presentation gives only visible movie and series rows priority, 
   assert.equal(document.activeElement, f.el("rail-body-0").querySelector("a.poster"));
   editHome(f);
   f.el("catalog-reset").click();
-  assert.deepEqual(visiblePosters(second()), original);
-  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "false");
+  assert.deepEqual(visiblePosters(second()), original.slice(1));
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "true");
   assert.equal(f.requests.length, 4);
 });
 
@@ -2697,7 +2728,7 @@ test("Catalogue presentation ignores pending titles, keeps duplicate-only paging
   f.replies.set("two", { metas: [item("pending")] });
   await f.load();
   editHome(f);
-  f.el("catalog-repeats").click();
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "true");
   f.el("catalog-latest-1").click();
   editHome(f);
   const second = f.el("rail-body-1");
@@ -2734,7 +2765,7 @@ test("Catalogue presentation folder art uses admitted covers only and collapsed 
   f.replies.set("two", { metas: [duplicate] });
   await f.load();
   editHome(f);
-  f.el("catalog-repeats").click();
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "true");
   f.el("catalog-landscape-0").click();
   f.el("folder-new").value = "Weekend";
   f.el("folder-add").click();
@@ -2881,7 +2912,7 @@ test("Catalogue presentation cancels stale artwork fallback and ignores old genr
   await f.load();
   editHome(f);
   f.el("catalog-landscape-0").click();
-  f.el("catalog-repeats").click();
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "true");
   f.el("folder-new").value = "First";
   f.el("folder-add").click();
   f.el("catalog-folder-0").click();
@@ -2908,6 +2939,7 @@ test("Catalogue presentation restores the exact ranked Home card after Detail wi
   const f = await setup(["one", "two"]);
   const first = { ...item("one", "Twins"), year: 1983 }, latest = { ...item("two", "Twins"), year: 2022 };
   f.replies.set("one", { metas: [first, latest] });
+  f.replies.set("two", { metas: [item("other")] });
   await f.load();
   editHome(f);
   f.el("catalog-latest-0").click();
@@ -2941,7 +2973,7 @@ test("Catalogue presentation skips denied, conflicting and ambiguous previews be
   f.replies.set("two", { metas: [...denied.map(({ id }) => item(id)), clear] });
   await f.load();
   editHome(f);
-  f.el("catalog-repeats").click();
+  assert.equal(f.el("catalog-repeats").getAttribute("aria-pressed"), "true");
   const expected = denied.map(m => m.id);
   assert.deepEqual(visiblePosters(f.el("rail-body-1")), expected);
   assert.deepEqual(visiblePosters(f.el("rail-body-0")), [...expected, "clear"], "normal catalogue remains intact");
@@ -2956,6 +2988,22 @@ test("Catalogue presentation skips denied, conflicting and ambiguous previews be
   folder.click();
   assert.deepEqual(visiblePosters(f.el("rail-body-1")), expected);
   assert.equal(f.requests.length, 2);
+});
+
+test("Back follows a restored duplicate to its visible winner without moving to a different title", async () => {
+  const f = await setup(["one", "two"]);
+  f.replies.set("one", { metas: [item("two", "Twins")] });
+  await f.load();
+  const origin = f.el("rail-body-0").querySelector("a.poster");
+  origin.click();
+  await f.load([...f.addons].reverse());
+  assert.equal(f.el("rail-body-1").querySelector("a.poster").hidden, true);
+  assert.equal(document.activeElement, f.el("rail-body-0").querySelector("a.poster"));
+  assert.equal(document.activeElement.getAttribute("href"), "#/detail/movie/two");
+  document.activeElement.click();
+  f.replies.set("two", { metas: [item("new", "Twins")] });
+  await f.load();
+  assert.equal(document.activeElement, f.el("edit-catalogs"), "with no originating title there is no focus target");
 });
 
 test("Catalogue presentation folder collage rejects landscape, episode, other stills and unsafe poster links", async () => {

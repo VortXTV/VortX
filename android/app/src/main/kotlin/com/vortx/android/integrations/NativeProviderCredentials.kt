@@ -38,6 +38,9 @@ internal class NativeProviderCredentials(val scope: String, sealed: String? = nu
         keys.sorted().forEach { key -> (fields().optJSONObject(key) ?: local.getJSONObject("baseline").optJSONObject(key))?.let { result.put(key, JSONObject(it.toString())) } }
     }
 
+    // The same synced fields restored into a new local vault are a different delivery authority.
+    fun deliveryEvents(): JSONObject = events(DELIVERY).put("actor", local.getString("actor"))
+
     fun edit(values: Map<String, String?>, auxiliary: Map<String, String?> = emptyMap()) {
         require(values.isNotEmpty() && values.keys.all { it in KEYS })
         GROUPS.forEach { require(values.keys.intersect(it).let { touched -> touched.isEmpty() || touched == it }) }
@@ -146,7 +149,8 @@ internal class NativeProviderCredentials(val scope: String, sealed: String? = nu
         private const val ZERO_ACTOR = "00000000-0000-0000-0000-000000000000"
         val METADATA = setOf("tmdb", "mdblist", "fanart")
         val GROUPS = listOf(setOf("traktAccess", "traktRefresh", "traktExpiry"), setOf("simklAccess", "simklExpiry"))
-        val KEYS = METADATA + setOf("realDebrid", "allDebrid", "premiumize", "torBox") + GROUPS.flatten()
+        val DELIVERY = setOf("realDebrid", "allDebrid", "premiumize", "torBox")
+        val KEYS = METADATA + DELIVERY + GROUPS.flatten()
         private fun emptyDocument(scope: String) = JSONObject().put("schemaVersion", 1).put("scope", scope).put("fields", JSONObject())
         private fun validActor(value: String) = runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
         private fun validExpiry(value: String) = value.toLongOrNull()?.let { it in 0..MAX_CLOCK && it.toString() == value } == true

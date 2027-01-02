@@ -8,6 +8,10 @@ private struct PlaybackMutationTarget: Equatable {
     static let shared = CoreBridge()
     var generation = 1
     var hasNativeSession = true
+
+    func nativePlaybackTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool {
+        hasNativeSession && target.stillOwnsCurrentContext(core: self)
+    }
 }
 @MainActor private final class ThemeManager {
     static let shared = ThemeManager()
@@ -15,7 +19,9 @@ private struct PlaybackMutationTarget: Equatable {
 }
 private enum TabBarPrefs { static let hideLive = "hideLive", hideDiscover = "hideDiscover", hideLibrary = "hideLibrary", hideSearch = "hideSearch" }
 private enum ContinueWatchingPreferences { static let sourceKey = "source", windowKey = "window" }
-private enum ProfileDiscoveryPreferencesStore { static let activeProjectionKeys: Set<String> = ["stremiox.catalog.order"] }
+private enum ProfileDiscoveryPreferencesStore {
+    static let activeProjectionKeys: Set<String> = ["stremiox.catalog.order", "vortx.home.showCollectionsHub", "vortx.discover.showCollectionsHub"]
+}
 private enum TraktAuth { static let storedSessionID: String? = nil }
 private struct NativePlaybackProjectionSource: Equatable {
     let playback: UserProfile.PlaybackPrefs?
@@ -179,7 +185,16 @@ private typealias ManagerNativeDiscoveryProjectionSource = NativeDiscoveryProjec
         check(!p.nativePreferenceIsAcknowledged("theme"), "retired account/profile projection cannot acknowledge matching theme values")
         CoreBridge.shared.generation = 1
         let retry = PreferenceHarness(); retry.establishBaselines(); retry.activeSharesMainAddons = true
-        retry.flatPlayback.audioLang = "hi"; retry.failSave = true
+        retry.flatPlayback.audioLang = "hi"
+        CoreBridge.shared.generation = 2
+        check(!(await retry.retryNativePreferenceProjection(keys: ["audio"])) && retry.saves == 0,
+              "a retired viewer cannot retry a preference save")
+        CoreBridge.shared.generation = 1
+        CoreBridge.shared.hasNativeSession = false
+        check(!(await retry.retryNativePreferenceProjection(keys: ["audio"])) && retry.saves == 0,
+              "no native preference retry after session loss")
+        CoreBridge.shared.hasNativeSession = true
+        retry.failSave = true
         check(!(await retry.retryNativePreferenceProjection(keys: ["audio"])) && retry.saves == 1
               && !retry.nativePreferenceIsAcknowledged("audio"), "failed native preference transaction retains dirty projection for retry")
         retry.failSave = false

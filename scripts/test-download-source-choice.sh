@@ -18,8 +18,11 @@ batch=app/SourcesiOS/iOSBatchDownloadCoordinator.swift
   echo 'enum DebridResolve {'
   sed -n '/^    private static func fileComponents(/,/^    }/p; /^    static func episodeMatches(/,/^    }/p' "$shared/DebridResolver.swift"
   echo '}'
+  echo 'enum CWInstalledSource {'
+  sed -n '/^    private static let labels = /p; /^    static func label(/,/^    }/p; /^    private static func readLabel(/,/^    }/p' "$shared"/AppleCWSourceResolver.swift
+  echo '}'
   echo 'enum AppleCWCard {'
-  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' "$shared/AppleCWStart.swift"
+  sed -n '/^    static func isMovieLabel(/,/^    }/p; /^    static func permitsMediaLocation(/,/^    }/p; /^    static func withoutCodes(/,/^    }/p; /^    static func permitsMedia(/,/^    }/p' "$shared/AppleCWStart.swift"
   echo '}'
   sed '/^\/\/ MARK: - Episode source owner/,$d' "$shared/EpisodePreparationSelection.swift"
   sed -n '/^@MainActor$/,$p' app/SourcesiOS/DownloadQualityPickerView.swift
@@ -36,7 +39,7 @@ nice -n 15 xcrun swiftc -swift-version 6 -strict-concurrency=complete -j 1 -num-
   app/Sources/Player/{AudioLanguagePolicy,StreamRequestHeaderPolicy}.swift \
   "$shared"/{ReleaseAgenda,DetailMetaRecoveryPolicy,CatalogRowResolution,SubtitleReleaseFingerprint,UsenetStreamValidation}.swift \
   "$shared"/{DiagnosticPlaybackIntegrityPolicy,ProfileAddonPreferences,InstalledDebridAccess,CoreModels}.swift \
-  "$shared"/{SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
+  "$shared"/{SourceIndexContract,SourceSettlementPolicy,RankingMemo,StreamRanking,UsenetReleaseMemory,SourceTitleMatch}.swift \
   "$shared"/{NextEpisodePreparationWork,PreparedEpisodeRetentionPolicy,PreparedEpisodePickStore}.swift \
   "$shared/DownloadSourcePolicy.swift" app/SourcesiOS/BatchDownloadMirror.swift "$out/Choices.swift" app/Tests/DownloadSourceChoiceTests.swift \
   -o "$out/choices"

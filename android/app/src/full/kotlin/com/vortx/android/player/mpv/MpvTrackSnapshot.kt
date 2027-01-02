@@ -54,18 +54,20 @@ internal fun parseMpvTrackSnapshot(json: String?, selectedVideoId: Int? = null):
                 duplicates.add(type to id)
                 continue
             }
+            val language = (track.opt("lang") as? String)?.takeIf(String::isNotEmpty)
             val entry = PlayerTrack(
                 id = id,
                 title = track.optString("title").ifEmpty {
-                    track.optString("lang").ifEmpty { "$type $id" }
+                    language ?: "$type $id"
                 },
-                lang = track.optString("lang").ifEmpty { null },
-                selected = track.optBoolean("selected", false),
+                lang = language,
+                selected = if (type == "audio") track.opt("selected") == true else track.optBoolean("selected", false),
                 inspection = if (type == "sub") SubtitleInspection.of(
                     track.opt("codec") as? String, external = track.opt("external") as? Boolean,
                 ) else null,
+                // All internal tracks are candidates. Playback evidence separately requires selection.
                 fileAudio = type == "audio" && track.opt("external") == false &&
-                    track.opt("selected") == true && track.opt("lang") is String && track.opt("id") == id,
+                    (track.isNull("lang") || track.opt("lang") is String) && track.opt("id") == id,
                 forced = track.optBoolean("forced", false),
                 channels = if (type == "audio") track.optInt("demux-channel-count", 0) else 0,
                 disposition = TrackDisposition(

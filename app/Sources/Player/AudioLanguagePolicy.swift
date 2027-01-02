@@ -23,6 +23,19 @@ enum AudioLanguagePolicy {
         return String(base.prefix(2))
     }
 
+    /// mpv resets these options at the end of the file. Preselecting the language
+    /// avoids a demuxer refresh just as an unwarmed episode begins to play.
+    static func mpvFileOptions(start: Double?, episodeAudio: String?) -> String? {
+        var options: [String] = []
+        if let start { options.append(String(format: "start=%.3f", start)) }
+        if let raw = episodeAudio, (2...3).contains(raw.utf8.count),
+           raw.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }),
+           !["und", "mul", "zxx", "mis"].contains(raw.lowercased()) {
+            options.append("alang=\(canonical(raw))")
+        }
+        return options.isEmpty ? nil : options.joined(separator: ",")
+    }
+
     /// Explicit stable mappings for common metadata plus legacy OpenSubtitles aliases. Locale handles the
     /// remaining standard ISO 639 identities, including `gla` -> `gd` and `srd` -> `sc`.
     private static let alpha3To2: [String: String] = [

@@ -43,16 +43,10 @@ import kotlin.concurrent.thread
 /// listener that will not start.
 object VXTrailerProxy {
 
-    /// Upstream fetch window. googlevideo 403s a full-file `&range=0-(clen-1)`, so the body is pulled in windows
-    /// no larger than this. 1 MiB is the size proven end to end against ffmpeg in the Apple prototype.
-    private const val WINDOW_SIZE = 1_048_576
+    private val windows = TrailerWindowReader()
 
-    /// Per-window upstream retry budget: a single window failure must NOT truncate the fixed-length 206 (a
-    /// trailer streams video + audio as TWO independent proxied connections, so one unretried hiccup ends just
-    /// that track mid-clip). Each idempotent `&range=` window is re-requested up to this many times with backoff.
-    private const val MAX_WINDOW_ATTEMPTS = 4
-    private const val WINDOW_RETRY_BASE_DELAY_MS = 300L
-    private const val WINDOW_TIMEOUT_MS = 20_000
+    internal fun denied(track: String): Boolean = windows.denial(track) != null
+    internal fun track(track: String) = windows.track(track)
 
     /// How long a client has to send a complete request header before its socket is dropped, so a client that
     /// connects then stalls cannot pin a worker thread forever.
@@ -73,6 +67,7 @@ object VXTrailerProxy {
     /// [userAgent] is the minting client's UA the proxy replays upstream (UA/URL lockstep). Returns null (caller
     /// falls back to the raw URL) when the host is not googlevideo (SSRF gate) or the listener cannot start.
     fun proxied(upstream: String, mime: String, userAgent: String): String? {
+        if (isTrailerPlaylist(upstream)) return null
         val host = runCatching { URL(upstream).host }.getOrNull() ?: return null
         if (!host.contains("googlevideo")) return null
         val boundPort = ensureListening() ?: return null
@@ -159,7 +154,7 @@ object VXTrailerProxy {
         val upstream = query["u"]?.let { base64UrlDecode(it) } ?: run { close(client, "400 Bad Request"); return }
         val upstreamHost = runCatching { URL(upstream).host }.getOrNull()
         // SSRF gate: refuse anything that is not a googlevideo URL.
-        if (upstreamHost == null || !upstreamHost.contains("googlevideo")) { close(client, "400 Bad Request"); return }
+        if (upstreamHost == null || !upstreamHost.contains("googlevideo") || isTrailerPlaylist(upstream)) { close(client, "400 Bad Request"); return }
         val userAgent = query["ua"]?.let { base64UrlDecode(it) }?.let { sanitizeUa(it) }.orEmpty()
 
         // `clen` (total content length) is always present on a googlevideo URL.
@@ -167,6 +162,7 @@ object VXTrailerProxy {
         if (clen <= 0L) { close(client, "404 Not Found"); return }
 
         val (start, end) = parseRange(lines, clen) ?: run { close(client, "416 Range Not Satisfiable"); return }
+        windows.denial(upstream)?.let { close(client, "$it Unavailable"); return }
         val length = end - start + 1
         val out = client.getOutputStream()
         val head = buildString {
@@ -179,7 +175,9 @@ object VXTrailerProxy {
         }
         out.write(head.toByteArray(Charsets.UTF_8))
         out.flush()
-        streamWindows(out, upstream, userAgent, start, end)
+        streamWindows(out, upstream, userAgent, start, end, clen, audio = mime == "audio/mp4") {
+            it.openConnection() as HttpURLConnection
+        }
     }
 
     // MARK: - Windowed streaming
@@ -187,57 +185,24 @@ object VXTrailerProxy {
     /// Fetch `[start, end]` from googlevideo one <=1 MiB `&range=` window at a time, writing each to the client
     /// before requesting the next (backpressure keeps memory bounded to a single window). Advances by the bytes
     /// ACTUALLY delivered so a short upstream read cannot skip bytes and truncate the fixed-length 206.
-    private fun streamWindows(out: OutputStream, upstream: String, userAgent: String, start: Long, end: Long) {
+    internal fun streamWindows(
+        out: OutputStream, upstream: String, userAgent: String, start: Long, end: Long, length: Long, audio: Boolean,
+        open: (URL) -> HttpURLConnection,
+    ) {
         var pos = start
+        var previous: TrailerWindowReader.Window? = null
         while (pos <= end) {
-            val stop = minOf(pos + WINDOW_SIZE - 1, end)
-            val data = fetchWindow(upstream, userAgent, pos, stop) ?: return // gave up -> close (truncated)
-            if (data.isEmpty()) return
-            val requested = (stop - pos + 1).toInt()
-            val payload = if (data.size > requested) data.copyOf(requested) else data
-            try {
-                out.write(payload)
-                out.flush()
-            } catch (_: IOException) {
-                return // client went away
-            }
-            pos += payload.size
-        }
-    }
-
-    /// Fetch ONE `[start, stop]` window with a bounded retry (transient network error / non-2xx / empty body).
-    /// Returns the window bytes, or null once the retry budget is exhausted (the caller then closes the socket,
-    /// truncating that one track rather than hanging). Sends NO Range header -- the bounded `&range=` query is a
-    /// plain 200 -- and the minting [userAgent].
-    private fun fetchWindow(upstream: String, userAgent: String, start: Long, stop: Long): ByteArray? {
-        val windowUrl = appendRange(upstream, start, stop) ?: return null
-        var attempt = 1
-        while (attempt <= MAX_WINDOW_ATTEMPTS) {
-            var connection: HttpURLConnection? = null
-            try {
-                connection = (URL(windowUrl).openConnection() as HttpURLConnection).apply {
+            val stop = pos + minOf(end - pos, TrailerWindowReader.requestSize(audio, previous) - 1L)
+            previous = windows.transfer(upstream, pos, stop, length, out) { next ->
+                val windowUrl = appendRange(upstream, next, stop)
+                open(URL(windowUrl)).apply {
                     requestMethod = "GET"
-                    connectTimeout = WINDOW_TIMEOUT_MS
-                    readTimeout = WINDOW_TIMEOUT_MS
                     useCaches = false
                     if (userAgent.isNotEmpty()) setRequestProperty("User-Agent", userAgent)
                 }
-                val status = connection.responseCode
-                if (status in 200..299) {
-                    val bytes = connection.inputStream.readBytes()
-                    if (bytes.isNotEmpty()) return bytes
-                }
-            } catch (_: IOException) {
-                // fall through to retry
-            } finally {
-                connection?.disconnect()
-            }
-            attempt += 1
-            if (attempt <= MAX_WINDOW_ATTEMPTS) {
-                runCatching { Thread.sleep(WINDOW_RETRY_BASE_DELAY_MS * (attempt - 1)) }
-            }
+            } ?: return
+            pos = previous.next
         }
-        return null
     }
 
     // MARK: - Helpers
@@ -276,7 +241,7 @@ object VXTrailerProxy {
     private fun sanitizeUa(raw: String): String = raw.filter { it >= ' ' && it != '\u007F' }
 
     /// Append (or replace) the bounded `&range=start-stop` window on a googlevideo URL.
-    private fun appendRange(url: String, start: Long, stop: Long): String? {
+    private fun appendRange(url: String, start: Long, stop: Long): String {
         val hashIdx = url.indexOf('#')
         val fragment = if (hashIdx >= 0) url.substring(hashIdx) else ""
         val beforeFragment = if (hashIdx >= 0) url.substring(0, hashIdx) else url

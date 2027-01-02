@@ -221,6 +221,8 @@ data class MetaItem(
     @Transient internal val groupPreview: com.vortx.android.home.GroupPreview? = null,
     @Transient internal val discoverFacts: DiscoverFacts? = null,
     @Transient internal val searchFacts: SearchTitleFacts? = null,
+    /** A provider can allow a Home card while withholding it from typeahead search. */
+    @Transient internal val searchDenied: Boolean = false,
     @Transient internal val continueTiming: ContinueTiming? = null,
     @Transient internal val liveEvidence: Boolean = LiveTypes.contains(type.id),
     @Transient internal val liveAliases: Set<String> = emptySet(),
@@ -956,7 +958,14 @@ data class Playable(
     @Transient val liveProgramme: com.vortx.android.iptv.LiveProgrammeAccess? = null,
     /** Bound once before launch and retained across decoder changes. Never serialized or restored. */
     @Transient val privateSession: com.vortx.android.player.PrivatePlaybackSession? = null,
+    /** Recheck only when publishing a new selection. A playing file outlives a ranking change. */
+    @Transient private val selectionAdmission: (() -> Boolean)? = null,
+    @Transient internal val torrentFile: com.vortx.android.debrid.TorrentPlayback? = null,
 ) {
+    internal val existingTorrent get() = torrentFile?.existing
+    internal fun selectionIsCurrent(): Boolean =
+        runCatching { selectionAdmission?.invoke() != false }.getOrDefault(false)
+
     internal fun providerIsCurrent(): Boolean =
         privateSession?.alive != false && runCatching { providerAdmission?.invoke() != false }.getOrDefault(false)
 

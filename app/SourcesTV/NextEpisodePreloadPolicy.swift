@@ -21,6 +21,7 @@ struct NextEpisodePreloadPolicy: Equatable {
         let target: Target
         let sequence: Int
         let kind: AttemptKind
+        let startedInVideoWindow: Bool
         let startedAt: TimeInterval
         let deadline: TimeInterval
     }
@@ -79,6 +80,7 @@ struct NextEpisodePreloadPolicy: Equatable {
     private(set) var nextRetryAt: TimeInterval?
     private var nextSequence = 0
     private var replacingExpiredPick = false
+    private var renewedSignedLink = false
 
     mutating func evaluate(
         target requestedTarget: Target,
@@ -92,17 +94,18 @@ struct NextEpisodePreloadPolicy: Equatable {
         guard !ready else { return nil }
         guard Self.isCommitted(position: position, duration: duration) else { return nil }
 
-        // A slow add-on/debrid owner cannot monopolize the policy through the credits. Credits preempt an
-        // ordinary attempt immediately; otherwise every attempt has one total wall-clock deadline.
+        let videoWindow = Self.isTransportWarmEligible(position: position, duration: duration)
+        // A jump from early playback to the credits can replace an old lookup. An attempt just
+        // launched in the final minutes must have time to answer, even across the credits boundary.
         if let active = activeAttempt {
             if Self.isNearCredits(position: position, duration: duration),
-               active.kind == .regular,
+               active.kind == .regular, !active.startedInVideoWindow,
                !nearCreditsAttempted {
                 activeAttempt = nil
                 nearCreditsAttempted = true
                 nextRetryAt = nil
                 regularAttempts = Self.maxRegularAttempts
-                return launch(kind: .nearCredits, now: now)
+                return launch(kind: .nearCredits, now: now, inVideoWindow: videoWindow)
             }
             guard now >= active.deadline else { return nil }
             activeAttempt = nil
@@ -116,22 +119,22 @@ struct NextEpisodePreloadPolicy: Equatable {
         // Always give the ordinary halfway preload its first attempt. If playback is already in the credits
         // window and that attempt fails, the next tick gets the separate final attempt.
         if regularAttempts == 0 {
-            return launchRegular(now: now)
+            return launchRegular(now: now, inVideoWindow: videoWindow)
         }
 
-        let expiredAndDue = replacingExpiredPick && Self.isTransportWarmEligible(position: position, duration: duration)
+        let expiredAndDue = replacingExpiredPick && videoWindow
         if !nearCreditsAttempted && (expiredAndDue || Self.isNearCredits(position: position, duration: duration)) {
             replacingExpiredPick = false
             nearCreditsAttempted = true
             nextRetryAt = nil
             regularAttempts = Self.maxRegularAttempts
-            return launch(kind: .nearCredits, now: now)
+            return launch(kind: .nearCredits, now: now, inVideoWindow: videoWindow)
         }
 
         guard regularAttempts < Self.maxRegularAttempts,
               let retryAt = nextRetryAt,
               now >= retryAt else { return nil }
-        return launchRegular(now: now)
+        return launchRegular(now: now, inVideoWindow: videoWindow)
     }
 
     mutating func complete(_ attempt: Attempt, success: Bool, now: TimeInterval) -> Completion {
@@ -173,8 +176,12 @@ struct NextEpisodePreloadPolicy: Equatable {
     /// viewer paused, or the box slept. It is never consumed. Exactly one replacement attempt is reopened, the
     /// final attempt, early enough to start loading the actual video in the last six minutes.
     @discardableResult
-    mutating func preparedValueExpired(for requestedTarget: Target) -> Bool {
+    mutating func preparedValueExpired(for requestedTarget: Target, renewSignedLink: Bool = false) -> Bool {
         guard target == requestedTarget, ready, activeAttempt == nil else { return false }
+        if renewSignedLink {
+            guard !renewedSignedLink else { return false }
+            renewedSignedLink = true
+        }
         ready = false
         regularAttempts = Self.maxRegularAttempts
         nearCreditsAttempted = false
@@ -208,6 +215,7 @@ struct NextEpisodePreloadPolicy: Equatable {
         nextRetryAt = nil
         nextSequence = 0
         replacingExpiredPick = false
+        renewedSignedLink = false
     }
 
     private mutating func reset(for requestedTarget: Target) {
@@ -219,21 +227,23 @@ struct NextEpisodePreloadPolicy: Equatable {
         nextRetryAt = nil
         nextSequence = 0
         replacingExpiredPick = false
+        renewedSignedLink = false
     }
 
-    private mutating func launchRegular(now: TimeInterval) -> Attempt? {
+    private mutating func launchRegular(now: TimeInterval, inVideoWindow: Bool) -> Attempt? {
         regularAttempts += 1
         nextRetryAt = nil
-        return launch(kind: .regular, now: now)
+        return launch(kind: .regular, now: now, inVideoWindow: inVideoWindow)
     }
 
-    private mutating func launch(kind: AttemptKind, now: TimeInterval) -> Attempt? {
+    private mutating func launch(kind: AttemptKind, now: TimeInterval, inVideoWindow: Bool) -> Attempt? {
         guard let target else { return nil }
         nextSequence &+= 1
         let attempt = Attempt(
             target: target,
             sequence: nextSequence,
             kind: kind,
+            startedInVideoWindow: inVideoWindow,
             startedAt: now,
             deadline: now + Self.attemptTimeout
         )

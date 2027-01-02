@@ -70,7 +70,8 @@ function contract(s) {
     'static func storageKey(_ profile: UUID?) -> String { keyPrefix + (profile?.uuidString ?? "default") }',
     'guard isEnabled(defaults: defaults), let saved = load(storageKey(profile), defaults)', 'guard isEnabled(defaults: defaults) else { return }',
     'let pills = selection.pills', 'defaults.removeObject(forKey: key)', 'defaults.set(text, forKey: key)',
-    'where key.hasPrefix(keyPrefix)', 'try? JSONDecoder().decode(Saved.self, from: data)'], 'remembered chips are opt-in, one saved value per profile and chips only');
+    'where key.hasPrefix(keyPrefix)', 'try? JSONDecoder().decode(Saved.self, from: data)',
+    'defaults.object(forKey: enabledKey) as? Bool ?? true'], 'remembered chips default on, one saved value per profile and chips only');
   need(!/\.search\b|\[String: Saved\]/.test(s.memory), 'the search text is never stored, and no profile shares another profile\'s saved value');
   // Every account has the same owner profile id: the account boundary and a profile deletion forget the chips.
   has(between(s.playbackMemory, 'static let profileKeyPrefixes = [', '    ]'), ['SourceQuickFilterMemoryKeys.savedPrefix'],

@@ -40,6 +40,7 @@ import com.vortx.android.ui.search.isSearchQueryEligible
 import com.vortx.android.ui.search.searchCollectionTiles
 import com.vortx.android.ui.search.searchEmptyMessage
 import com.vortx.android.ui.search.indexedSearchResultKey
+import com.vortx.android.ui.search.exactTitleFirst
 import com.vortx.android.ui.search.searchResultSections
 import com.vortx.android.ui.search.textResourceId
 import com.vortx.android.ui.search.titleResourceId
@@ -93,8 +94,10 @@ internal fun TvSearchResultRails(
     val access = rememberSearchTitleRefinement(query, controls, items)
     val refinement = access.state
     val saved = access.saved
-    val sections = if (refinement.applied.active) searchResultSections(refinement.display(access.eligible, saved.visibleTitles()))
-        else searchResultSections(items)
+    val sections = if (refinement.applied.active) {
+        searchResultSections(refinement.display(access.eligible, saved.visibleTitles()))
+            .exactTitleFirst(refinement.applied.title.ifBlank { query })
+    } else searchResultSections(items).exactTitleFirst(query)
     val openTitle: (MetaItem) -> Unit = { item ->
         if ((!refinement.applied.active || access.current()) && controls.acceptsTitle(item, saved)) {
             refinement.activate(item, controls.unfilteredTitles(saved), onItem)

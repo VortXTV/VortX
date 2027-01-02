@@ -90,6 +90,9 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
     private let publicationLock = NSLock()
     private var startupMediaList: (window: VortXHLSWindow, ended: Bool)?
     private var publishedVideoWindow: VortXHLSWindow?
+    // An audio/subtitle request can advance publishedVideoWindow before the player
+    // has fetched its final video playlist. Only a delivered video body counts.
+    private var deliveredFinalVideoID: Int?
     private var advertisedAudioPlan: MultiAudioPolicy.RenditionPlan?
     private var advertisedPrimaryAudioTag: String?
     /// Last aligned alternate-audio window + init actually published, retained so an ADVERTISED alternate
@@ -628,6 +631,24 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
             recoveryInitAvailable: snapshot.initDataHDR != nil)
     }
 
+    /// Fetch a single closed, HDR10-compatible base picture from this mount.
+    /// No remote read or alternate playlist request. An eviction is a missed tick.
+    func previewKeyframe(at playerSeconds: Double) -> (configuration: Data, sample: Data)? {
+        let snapshot = stream.hlsSnapshot()
+        guard playerSeconds.isFinite, playerSeconds >= 0,
+              let signal = snapshot.signaling, signal.dolbyVision, signal.videoRange == "PQ",
+              signal.supplementalCodec?.hasSuffix("/db1p") == true,
+              snapshot.hdrRecoveryInitSettled, let initialization = snapshot.initDataHDR,
+              let segment = snapshot.segments.last(where: { $0.start <= playerSeconds }),
+              playerSeconds < segment.end, playerSeconds - segment.start <= 10,
+              let lease = stream.openHLSResource(.video(segmentID: segment.id)) else { return nil }
+        defer { lease.close() }
+        guard lease.length == segment.byteLength else { return nil }
+        return VortXFMP4FragmentParser.previewKeyframe(
+            initialization: initialization, segmentLength: lease.length,
+            read: { try lease.read(maxLength: $0) })
+    }
+
     /// The classifier's published signalling, or nil before classify finishes.
     ///
     /// Exposed for one reason: a HOSTED session's client has to fire its own Dolby Vision panel switch. The
@@ -677,6 +698,12 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
               first.start >= 0,
               last.end >= first.start else { return nil }
         return first.start...last.end
+    }
+
+    func hasServedFinalVideoWindow(endingAt edge: Double) -> Bool {
+        publicationLock.lock(); defer { publicationLock.unlock() }
+        guard let last = publishedVideoWindow?.segments.last else { return false }
+        return deliveredFinalVideoID == last.id && last.end == edge
     }
 
     /// Receipt observers capture this revision rather than reading the current one when a queued tick arrives.
@@ -2025,7 +2052,14 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
                 + "segs=\(publication.videoWindow.segments.count) ended=\(publication.ended) "
                 + "\(body.count)B elapsedMs=\(stream.startupElapsedMilliseconds)")
         countServeResponse(path, bytes: body.count)
-        respond(connection, body: body, contentType: "application/vnd.apple.mpegurl", delivery: delivery)
+        // Publication.ended already checks the aligned tail against the producer.
+        let lastID = publication.ended ? publication.videoWindow.segments.last?.id : nil
+        respond(connection, body: body, contentType: "application/vnd.apple.mpegurl", delivery: delivery) { [weak self] in
+            guard let self else { return }
+            self.publicationLock.lock()
+            self.deliveredFinalVideoID = lastID
+            self.publicationLock.unlock()
+        }
     }
 
     /// Pure rendering of the exact immutable storage window used for request lookup.
@@ -2297,11 +2331,13 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
     /// an init segment a few hundred bytes, and no HLS client partial-fetches either. HEAD is honoured because
     /// it costs one branch and a hosted client may legitimately probe.
     private func respond(_ connection: NWConnection, body: Data, contentType: String,
-                         delivery: Delivery = .legacy) {
+                         delivery: Delivery = .legacy, bodySent: (@Sendable () -> Void)? = nil) {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: \(contentType)\r\nCache-Control: no-cache\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var payload = Data(head.utf8)
         if delivery.wantsBody { payload.append(body) }
-        connection.send(content: payload, completion: .contentProcessed { _ in
+        let sentBody = delivery.wantsBody
+        connection.send(content: payload, completion: .contentProcessed { error in
+            if sentBody, error == nil { bodySent?() }
             connection.cancel()
         })
     }

@@ -52,6 +52,7 @@ declarations.push(block(read('app/SourcesShared/ProfileSync.swift'), 'struct Wat
 declarations.push(block(root, 'struct RailItem:'));
 declarations.push(block(core, 'final class CoreSearchPublicationFence:'));
 declarations.push(block(root, 'final class AppleSearchPresentation:'));
+declarations.push(block(read('app/SourcesShared/TitleSearchRefinement.swift'), 'enum SearchRowOrder'));
 declarations.push(offlineTargetStub, resumeCard);
 writeFileSync(`${dir}/ProductionDeclarations.swift`, 'import Foundation\nimport Combine\n' + declarations.join('\n'));
 writeFileSync(`${dir}/ProductionOverlay.swift`, `import Foundation
@@ -81,6 +82,7 @@ for (const start of ['private struct iOSCWProducerProvenance:', 'private struct 
                      'private struct iOSCWPresentationSnapshot', 'private func cinemaHistoryRailItem(']) {
   cacheDeclarations.push(block(root, start).replace('private ', ''));
 }
+cacheDeclarations.push(block(read('app/SourcesShared/TitleSearchRefinement.swift'), 'enum SearchRowOrder'));
 cacheDeclarations.push(offlineTargetStub, resumeCard);
 writeFileSync(`${dir}/HomeCacheDeclarations.swift`, 'import Foundation\n' + cacheDeclarations.join('\n'));
 const fixtureStubs = read('app/Tests/HomeContinueWatchingFixtureStubs.swift')

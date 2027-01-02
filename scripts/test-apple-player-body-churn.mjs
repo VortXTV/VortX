@@ -126,7 +126,7 @@ check(/static let minimumLogInterval: TimeInterval = \d/.test(hangPolicy), 'stal
 const pushQueue = slice(policy, '    struct PushQueue: Equatable {', '\n    }\n\n');
 check(/func waitsForPlayback\(at now: Date, foreground: Bool\) -> Bool/.test(pushQueue),
   'PushQueue exposes the playback hold, for a foreground app only');
-const worker = slice(sync, '    func requestSyncSoon(progressOnly: Bool = false) {', '\n    }\n');
+const worker = slice(sync, '    func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) {', '\n    }\n');
 // Backgrounded playback (audio, Picture in Picture) keeps the ordinary progress windows: realtimeActive is
 // false between the scene's background and its next activation.
 const waits = worker.split('self.nativePushQueue.waitsForPlayback(at: Date(), foreground: self.realtimeActive)').length - 1;
@@ -185,7 +185,7 @@ check(warm.includes('var evaluated = nextEpisodeAttemptPolicy')
   'warmNextIfNeeded asks the attempt policy before it builds the source owner');
 check(warm.split('EpisodeSourceOwner(').length - 1 === 1 && !/nextEpisodeAttemptPolicy\.(evaluate|preparedValueExpired)\(/.test(warm),
   'warmNextIfNeeded builds one source owner and changes the attempt policy only under a current owner');
-check(/guard sourceOwner\.isCurrent else \{ return \}\s*nextEpisodeAttemptPolicy = evaluated\s*guard let attempt else \{ return \}/.test(warm),
+check(/guard sourceOwner\.isCurrent else \{ reportPreparationHold\(\.registry\); return \}\s*nextEpisodeAttemptPolicy = evaluated\s*guard let attempt else \{ return \}/.test(warm),
   'a retired source owner leaves the attempt policy untouched');
 
 if (failures.length) {

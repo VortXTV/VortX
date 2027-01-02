@@ -31,3 +31,17 @@ import UIKit
         }
     }
 }
+
+extension TrailerOpening {
+    /// The step between the lookup of a clip and its player. An address that is no YouTube pair passes at once.
+    @MainActor static func choose(_ clip: URL?, youTubeID: String?, current: @MainActor () -> Bool) async -> Self {
+        guard let clip, let youTubeID else { return current() ? .whole : .abandoned }
+        return await choose(stopsEarly: { await YouTubeDirectResolver.stopsEarly(clip) }, openApp: {
+            let opened = await withCheckedContinuation { answer in
+                YouTubeAppOpener.openTrailer(youTubeID: youTubeID) { answer.resume(returning: $0) }
+            }
+            DiagnosticsLog.log("trailer", "the clip ends early, YouTube app opened=\(opened ? "yes" : "no")")
+            return opened
+        }, current: current)
+    }
+}

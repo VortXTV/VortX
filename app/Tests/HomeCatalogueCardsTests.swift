@@ -166,7 +166,7 @@ enum HomeCatalogueCardsTests {
                                           row("b", [item("mixed"), item("mixed", type: "series")])])
         precondition(mixed.rows[b]?.map(\.type) == ["movie"])
         let reset = layout.resetKeepingReleaseSources
-        precondition(!reset.hideRepeats && reset[style: a] == .init())
+        precondition(reset.hideRepeats && reset[style: a] == .init())
     }
 
     private static func filteredRows() {

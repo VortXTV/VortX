@@ -42,7 +42,7 @@ import {
 } from "./subtitleTiming";
 
 // The web player's subtitle timing surfaces (design S2, S3 and S5): the "Timing" group of the Subtitles menu,
-// the frame rate list and the "Match a line I heard" picker shown inside that menu, and the "Time it by ear"
+// the frame rate list and the "Match a line I heard" picker shown inside that menu, and the "Sync a spoken line"
 // bar, its own element at the top of the picture. The player owns the timing machine; these surfaces read
 // its snapshot and ask for changes through one callback, so nothing here stores, sends or times anything.
 // Every string reaches markup through escapeHtml: copy, ratio labels, cue text and anything a file named.
@@ -178,7 +178,7 @@ export function earBarMarkup(view: EarBarView): string {
         `<button class="pl-earbar-btn" data-action="${TIMING_EAR_ACTION}" data-value="${text(button.value)}"${button.pressed === null ? "" : ` aria-pressed="${button.pressed ? "true" : "false"}"`}>${text(button.label)}</button>`,
     )
     .join("");
-  return `<p class="pl-earbar-prompt" id="pl-earbar-prompt">${text(view.prompt)}</p><div class="pl-earbar-actions">${buttons}</div>`;
+  return `<p class="pl-earbar-prompt" id="pl-earbar-prompt" role="status">${text(view.prompt)}</p><div class="pl-earbar-actions">${buttons}</div>`;
 }
 
 // ---- Views of the machine ------------------------------------------------------------------------------
@@ -237,18 +237,27 @@ export function timingGroupView(snapshot: TimingSnapshot | null, subtitleShowing
   const rows = page.rows
     .filter((id) => id !== "R_LINE" || (active?.cues.length ?? 0) > 0)
     .map((id) => ({ value: id, label: TIMING_COPY[id], detail: ROW_DETAIL[id] }));
+  const status = external ? [snapshot.status] : page.statusRows.map((id) => TIMING_COPY[id]);
+  if (state.phase.kind === "original" && ["noReference", "notEligible", "playerCannot"].includes(state.phase.reason) &&
+      rows.some(row => row.value === "R_TAP")) {
+    status.push(`Choose “${TIMING_COPY.R_TAP}” to adjust timing manually.`);
+  }
   return {
     title: TIMING_COPY.H_TIMING,
-    status: external ? [snapshot.status] : page.statusRows.map((id) => TIMING_COPY[id]),
+    status,
     live: external,
     rows,
   };
 }
 
-function earView(tool: EarToolState): EarBarView {
+function earView(tool: EarToolState, paused: boolean): EarBarView {
+  if (paused && (tool.form === "touch" || tool.marksMs.length < 2)) {
+    return { prompt: TIMING_COPY.T_EAR_PROMPT_PAUSED, buttons: [{ value: "play", label: TIMING_COPY.T_EAR_PLAY, pressed: null }] };
+  }
   if (tool.form === "touch") {
     return {
-      prompt: TIMING_COPY.T_EAR_PROMPT_TOUCH,
+      prompt: tool.seenAtMs !== null ? TIMING_COPY.T_EAR_PROMPT_HEAR :
+        tool.heardAtMs !== null ? TIMING_COPY.T_EAR_PROMPT_SEE : TIMING_COPY.T_EAR_PROMPT_TOUCH,
       buttons: [
         { value: "hear", label: TIMING_COPY.T_EAR_HEAR, pressed: tool.heardAtMs !== null },
         { value: "see", label: TIMING_COPY.T_EAR_SEE, pressed: tool.seenAtMs !== null },
@@ -256,7 +265,11 @@ function earView(tool: EarToolState): EarBarView {
     };
   }
   if (tool.marksMs.length < 2) {
-    return { prompt: TIMING_COPY.T_EAR_PROMPT_REMOTE, buttons: [{ value: "mark", label: TIMING_COPY.T_EAR_MARK, pressed: null }] };
+    const again = tool.marksMs.length === 1;
+    return {
+      prompt: again ? TIMING_COPY.T_EAR_PROMPT_AGAIN : TIMING_COPY.T_EAR_PROMPT_REMOTE,
+      buttons: [{ value: "mark", label: again ? TIMING_COPY.T_EAR_MARK_AGAIN : TIMING_COPY.T_EAR_MARK, pressed: null }],
+    };
   }
   return {
     prompt: TIMING_COPY.T_EAR_QUESTION,
@@ -275,6 +288,7 @@ export interface TimingSurfaceOptions {
   readonly menu: HTMLElement;
   /** The ear bar, a separate element at the top of the picture. */
   readonly earBar: HTMLElement;
+  readonly resume: () => void;
   readonly snapshot: () => TimingSnapshot | null;
   /** Ask the player for a timing change; false when nothing changed. */
   readonly act: (action: TimingAction, measured?: boolean) => boolean;
@@ -710,14 +724,18 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
 
   function renderEar(): void {
     if (!ear) return;
-    const next = earView(ear.tool);
-    const signature = `${next.prompt}|${next.buttons.map((button) => button.value).join(",")}`;
+    const next = earView(ear.tool, video.paused);
+    const signature = next.buttons.map(button => button.value).join(",");
     const buttons = () => Array.from(earBar.querySelectorAll<HTMLElement>("button[data-action]"));
     if (signature === earSignature) {
-      // Same controls: only their pressed state changes, so focus stays where the viewer left it.
+      // Announce the next step without moving focus between marks.
+      const prompt = earBar.querySelector<HTMLElement>("#pl-earbar-prompt");
+      if (prompt && prompt.textContent !== next.prompt) prompt.textContent = next.prompt;
       for (const button of buttons()) {
-        const pressed = next.buttons.find((candidate) => candidate.value === button.dataset.value)?.pressed;
-        if (pressed !== null && pressed !== undefined) button.setAttribute("aria-pressed", pressed ? "true" : "false");
+        const item = next.buttons.find(candidate => candidate.value === button.dataset.value);
+        if (!item) continue;
+        if (button.textContent !== item.label) button.textContent = item.label;
+        if (item.pressed !== null) button.setAttribute("aria-pressed", String(item.pressed));
       }
       return;
     }
@@ -773,8 +791,14 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
       closeEar();
       return;
     }
-    if (value === "hear" || value === "see" || value === "mark") stepEar({ type: "press", control: value, atMs: positionMs() });
-    else if (value === "sound" || value === "subtitle") stepEar({ type: "answer", first: value });
+    if (document.hidden || video.seeking) return;
+    if (value === "play" && video.paused) {
+      options.resume();
+    } else if (value === "sound" || value === "subtitle") {
+      stepEar({ type: "answer", first: value });
+    } else if (!video.paused && (value === "hear" || value === "see" || value === "mark")) {
+      stepEar({ type: "press", control: value, atMs: positionMs() });
+    }
   }
 
   // ---- Playback events ----
@@ -789,6 +813,7 @@ export function createTimingSurfaces(options: TimingSurfaceOptions): TimingSurfa
   const onPlay = () => {
     pausing = false;
     stepLine({ type: "play" });
+    renderEar();
   };
   const onSeeking = () => {
     seekedSincePause = true;

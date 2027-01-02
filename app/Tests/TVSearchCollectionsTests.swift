@@ -26,6 +26,8 @@ final class CoreBridge {
     var searchResults: [CoreMeta] = []
     var searchIsLoading = false
     struct Page { let retry: Bool }
+    var interruptedQuery: String?
+    func needsTitleSearchRetry(for query: String) -> Bool { query == interruptedQuery }
     var failedQuery: String?
     func searchPages(for query: String) -> [Page] { [Page(retry: query == failedQuery)] }
 }
@@ -72,13 +74,49 @@ enum TVSearchCollectionsTests {
         search.query = "n"
         expect(!search.hasSearchQuery && search.matchingCollections.isEmpty,
                "one character never publishes a collection match")
-        expect(search.emptyText.hasPrefix("Start typing"), "one character does not claim no matches")
+        expect(search.emptyText.hasPrefix("Keep typing"), "one character without a local card prompts for more")
+        search.core.searchResults = [try meta(id: "Nosferatu", type: "movie")]
+        expect(search.sectionSnapshot().first?.1.first?.id == "Nosferatu", "one-letter results keep an admitted local title")
+        search.query = "from"
+        search.core.searchResults = try [meta(id: "From", type: "series"), meta(id: "Far From Home", type: "movie")]
+        expect(search.sectionSnapshot().map { $0.0 } == ["Series", "Movies"], "exact series appears before substring movies")
+        // The owner's own search: nine films of the show filled the only row above the fold.
+        let films = ["Demon Slayer: Kimetsu No Yaiba Infinity Castle", "Demon Slayer: Kimetsu no Yaiba - The Movie: Mugen Train"]
+        let shows = ["Demon Slayer: Kimetsu no Yaiba", "Demon Slayer: Pillar Training"]
+        search.core.searchResults = try films.map { try meta(id: $0, type: "movie") } + shows.map { try meta(id: $0, type: "series") }
+        for (query, first) in [("demon slayer", "Series"), ("demon sl", "Series"), ("kimetsu no yaiba", "Series"),
+                               ("demon slayer anime", "Series"), ("demon slayer mugen train", "Movies"),
+                               ("demon slayer: kimetsu no yaiba - the movie: mugen train", "Movies")] {
+            search.query = query
+            expect(search.sectionSnapshot().first?.0 == first, "\(query) opens with \(first)")
+        }
+        // "Series" and "anime" ask for the show, unless a film is called that.
+        for (film, show, query, first) in [("The Divergent Series: Insurgent", "Divergent Minds", "divergent series", "Movies"),
+                                           ("The Divergent Series: Insurgent", "Divergent Minds", "the divergent series", "Movies"),
+                                           ("Your Name.", "Your Honor", "your name anime", "Movies"),
+                                           ("One Piece", "One Piece", "one piece anime", "Series"),
+                                           ("Dragon Ball Super: Broly", "Dragon Ball Super", "dragon ball super anime", "Series")] {
+            search.core.searchResults = try [meta(id: film, type: "movie"), meta(id: show, type: "series")]
+            search.query = query
+            expect(search.sectionSnapshot().first?.0 == first, "\(query) opens with \(first)")
+        }
+        search.query = "spider"
+        search.core.searchResults = try [meta(id: "Spider-Man: No Way Home", type: "movie"), meta(id: "Spider-Man", type: "movie"),
+                                         meta(id: "Spider-Man", type: "series")]
+        expect(search.sectionSnapshot().first?.0 == "Movies", "a film with the same whole name keeps the films first")
+        search.query = "avengers"
+        search.core.searchResults = try [meta(id: "Avengers: Endgame", type: "movie"), meta(id: "Avengers Assemble", type: "series")]
+        expect(search.sectionSnapshot().first?.0 == "Movies", "a show the films do not belong to never leads")
+        search.core.searchResults = []
         search.query = " \n "
         expect(!search.isTyping && search.matchingCollections.isEmpty, "whitespace clears the collection rail")
         search.query = "zz-no-such-inventory"
         expect(search.matchingCollections.isEmpty && search.sectionSnapshot().isEmpty,
                "an unknown name never invents a collection entity")
         expect(search.emptyText.hasPrefix("No matches"), "settled empty search retains its no-match state")
+        search.core.interruptedQuery = search.query
+        expect(search.emptyText.contains("couldn’t finish"), "interruption never claims there were no matches")
+        search.core.interruptedQuery = nil
         search.core.failedQuery = "previous"
         expect(search.emptyText.hasPrefix("No matches"), "other failures do not leak into this query")
         search.core.failedQuery = search.query

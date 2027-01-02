@@ -16,13 +16,20 @@ import Foundation
         projection()
         providerIdentities()
         await cancellation()
-        print("PASS Home releases • opt-in, visibility, admission, civil dates, ordering, identity, watch history and cancellation")
+        print("PASS Home releases • fresh defaults, opt-out, visibility, admission, civil dates, ordering, identity, watch history and cancellation")
     }
 
     private static func settings() throws {
         let old = Data(#"{"folders":[],"members":{},"order":[],"pins":{},"visibility":{}}"#.utf8)
         var layout = HomeCatalogueLayout.read(old)!
-        precondition(layout.releaseSources.isEmpty)
+        precondition(!layout.showsReleases && !layout.hideRepeats, "respect older saved layouts")
+        var fresh = HomeCatalogueLayout.fresh
+        precondition(fresh.useAllReleaseSources && fresh.hideRepeats && !fresh.watching.split)
+        precondition(!fresh.customisesCatalogues && !fresh.watching.requiresHistory)
+        precondition(!fresh.includesReleaseSource(HomeCatalogueLayout.collection("private")))
+        fresh.hideRepeats = false
+        fresh.useAllReleaseSources = false
+        precondition(fresh == layout, "an explicit opt-out must survive encoding")
         layout.releaseSources = [a, b]
         precondition(!layout.customisesCatalogues)
         let suite = UUID().uuidString
@@ -30,6 +37,10 @@ import Foundation
         defer { defaults.removePersistentDomain(forName: suite) }
         let profile = UUID()
         let key = HomeCatalogueLayout.storageKey(account: "first", profile: profile)
+        precondition(fresh.persist(in: defaults, key: key, current: { true }))
+        precondition(defaults.data(forKey: key).flatMap(HomeCatalogueLayout.read) == fresh)
+        precondition(HomeCatalogueLayout.fresh.persist(in: defaults, key: key, current: { true }))
+        precondition(defaults.data(forKey: key) == nil)
         precondition(!layout.persist(in: defaults, key: key, current: { false }))
         precondition(layout.persist(in: defaults, key: key, current: { true }))
         precondition(defaults.data(forKey: HomeCatalogueLayout.storageKey(account: "second", profile: profile)) == nil)
@@ -37,7 +48,14 @@ import Foundation
         let restored = HomeCatalogueLayout.read(defaults.data(forKey: key)!)!
         precondition(restored.releaseSources == [a, b])
         layout.pins[a] = true
-        precondition(layout.resetKeepingReleaseSources == restored)
+        let reset = layout.resetKeepingReleaseSources
+        precondition(reset.hideRepeats && !reset.useAllReleaseSources && reset.releaseSources == restored.releaseSources)
+        layout.useAllReleaseSources = true
+        let automatic = try layout.encoded()
+        layout = HomeCatalogueLayout.read(automatic)!
+        precondition(layout.useAllReleaseSources && layout.includesReleaseSource(HomeCatalogueLayout.catalogue("new")))
+        layout.useAllReleaseSources = false
+        precondition(layout.releaseSources == [a, b], "switching back restores the hand-picked sources")
         layout.releaseSources = [HomeCatalogueLayout.collection("private")]
         precondition((try? layout.encoded()) == nil)
         layout.releaseSources = ["private"]
@@ -79,6 +97,10 @@ import Foundation
                 .releaseIDs(layout: layout, expanded: folder)
         }
         precondition(visible().isEmpty)
+        layout = .fresh
+        precondition(visible(hidden: ["c"]) == [a, b])
+        let newID = HomeCatalogueLayout.catalogue("c")
+        precondition(visible() == [a, b, newID])
         layout.releaseSources = [a, b, HomeCatalogueLayout.catalogue("not-loaded")]
         precondition(visible() == [a, b] && visible(hidden: ["a"]) == [b])
         layout.pins[b] = true

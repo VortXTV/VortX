@@ -29,8 +29,8 @@ struct EpisodeSourceOwner {
         authority = { captured?.isCurrent() == true }
     }
 
-    func providers(seriesID: String?, videoID: String) -> [EpisodeSourceProvider] {
-        if let inventory { return inventory.providers(seriesID: seriesID, videoID: videoID) }
+    func providers(seriesID: String?, videoID: String, mediaType: String = "series") -> [EpisodeSourceProvider] {
+        if let inventory { return inventory.providers(seriesID: seriesID, videoID: videoID, mediaType: mediaType) }
         return []
     }
 
@@ -155,17 +155,212 @@ struct EpisodeSourceProvider: Equatable, Sendable {
         let current: CoreStream
         let excluded: Set<URL>
         let audio: String
+        var episodeTitle: String?
         var ranked: [CoreStream] = []
+        // Memory-only negative evidence. A retry cannot open or restore the refused link.
+        struct RefusedFile {
+            enum Cause { case unavailable, wrongFile, audio }
+            let cause: Cause
+            let location: Int?
+            let filename: Int?
+            let videoHash: Int?
+        }
+        var rejected: [RefusedFile] = []
+        var failedOpenings: Int { rejected.filter { $0.cause != .audio }.count }
+        var issuedFreshResolution: CoreStream?
+        var issuedLabel: (season: Int, episode: Int)?
+        var issuedResolutionURL: URL?
+        var issuedInstallation: String?
+        // The player can mount the incoming file before the identity commits.
+        // Retain the verified outgoing reference only for this transition.
+        var watchedURL: URL?
+        var numberedCurrent = false
+        var currentCachedService: DebridService?
+        // A known hit vetoes raw fallback. Only a verified live reference can authorize it.
+        var peerCachedHashes: Set<String> = []
+        var selectedByViewer = false
+        var followsFileCount = false
+        var crossesGap = false
+        var opensSeason = false // the very next episode, and the first of its season
     }
-    var directNext: DirectNext?
-    func watchedReply(seriesID: String) -> CoreStreamSourceGroup? {
+    // One selection belongs to a single pending reply. Changing the episode,
+    // exclusions, issued file, or accepted groups invalidates its duplicate checks.
+    var previousMeta: PlaybackMeta?
+    private(set) var nextRevision: UInt = 0
+    /// A single ordinary file, never the add-on's whole answer. The viewer,
+    /// source and choice must still agree when Next consumes it.
+    @MainActor final class PreparedNext {
+        let owner: EpisodeSourceOwner
+        let source: PlaybackMeta
+        let current: CoreStream
+        let choice: SeriesSourceSticky.Snapshot
+        let videoID: String
+        let row: CoreStream
+        let base: String
+        let kids: Bool
+        private let saved = Date()
+        private let until = ProcessInfo.processInfo.systemUptime + 120
+        private(set) var deadline: TimeInterval?
+        private var claimed = false
+
+        init(owner: EpisodeSourceOwner, source: PlaybackMeta, current: CoreStream, choice: SeriesSourceSticky.Snapshot,
+             videoID: String, row: CoreStream, base: String, kids: Bool) {
+            self.owner = owner
+            self.source = source
+            self.current = current
+            self.choice = choice
+            self.videoID = videoID
+            self.row = row
+            self.base = base
+            self.kids = kids
+        }
+
+        var isFresh: Bool {
+            let now = ProcessInfo.processInfo.systemUptime
+            return owner.isCurrent && (0..<120).contains(Date().timeIntervalSince(saved)) &&
+                now < until && now < (deadline ?? .infinity)
+        }
+
+        func claim(deadline: TimeInterval?) -> Bool {
+            guard !claimed, isFresh else { return false }
+            claimed = true
+            self.deadline = deadline
+            return isFresh
+        }
+    }
+
+    var preparedAlternate: PreparedNext?
+    var offeredNext: (choice: SeriesSourceSticky.Snapshot, row: CoreStream, label: (season: Int, episode: Int),
+                      kids: Bool, held: PreparedNext?)?
+    var directNext: DirectNext? {
+        didSet {
+            checkedMembers = nil
+            offeredNext = nil
+            nextRevision &+= 1
+        }
+    }
+    var checkedMembers: (choice: SeriesSourceSticky.Snapshot, rows: [CoreStream])?
+    func watchedReply(seriesID: String, requiringFresh: Bool = false) -> CoreStreamSourceGroup? {
         guard let pending, pending.seriesID == seriesID, pending.provider.streamID == videoID,
-              pending.provider.matchesWatchedInstallation == true else { return nil }
+              pending.provider.matchesWatchedInstallation == true,
+              !requiringFresh || (pending.provider.source.base == pending.group.id &&
+                  ProcessInfo.processInfo.systemUptime < pending.deadline) else { return nil }
         return pending.group
     }
     private(set) var groups: [CoreStreamSourceGroup]?
-    private var pending: (seriesID: String, provider: EpisodeSourceProvider, group: CoreStreamSourceGroup,
-                          deadline: TimeInterval)?
+    private typealias Reply = (seriesID: String, provider: EpisodeSourceProvider, group: CoreStreamSourceGroup,
+                               deadline: TimeInterval)
+    private var pending: Reply?
+    private var remaining: Reply?
+    /// The complete answer a prepared pick was chosen from. A prepared start opens that pick without asking
+    /// the add-on, so this is all a failed opening has until the add-on answers again.
+    private struct PreparedAnswer {
+        let seriesID: String
+        let group: CoreStreamSourceGroup
+        let deadline: TimeInterval
+        var retries = 0
+        var unanswered = false
+    }
+    private var prepared: PreparedAnswer?
+    /// Long enough for every retry of one opening. The pick itself was checked for age when it started.
+    private static let preparedAnswerLifetime: TimeInterval = 5 * 60
+    /// Copies of the prepared answer that may be tried before the add-on is asked again.
+    private static let preparedRetriesBeforeAsking = 2
+    /// The rows now offered were kept from preparation. They cannot prove that the add-on has nothing else.
+    private(set) var answeredFromPreparation = false
+    /// They are offered although the add-on was not asked. It may still have the right file at a new address.
+    private(set) var keptWithoutAsking = false
+    /// The add-on was asked for this opening and sent nothing in time.
+    private(set) var isUnanswered = false
+    /// The rows now offered are what an earlier answer left. The add-on was not asked for this opening yet.
+    private(set) var reusesAnswer = false
+
+    /// Never fills the panel and never counts as this advance's own reply until a retry takes it.
+    func keepPrepared(_ group: CoreStreamSourceGroup?, seriesID: String) {
+        guard let group, owner.isCurrent, group.streams.count > 1 else { return }
+        prepared = .init(seriesID: seriesID, group: group,
+                         deadline: ProcessInfo.processInfo.systemUptime + Self.preparedAnswerLifetime)
+    }
+
+    /// `unanswered`: the add-on was asked again and had nothing in time, so the kept rows stay in use.
+    func preparedReply(seriesID: String, provider: EpisodeSourceProvider,
+                       unanswered: Bool = false) -> CoreStreamSourceGroup? {
+        guard owner.isCurrent, let kept = prepared, kept.seriesID == seriesID,
+              unanswered || kept.unanswered || kept.retries < Self.preparedRetriesBeforeAsking,
+              provider.matchesWatchedInstallation == true, provider.streamID == videoID,
+              provider.videoID == videoID, provider.source.base == kept.group.id,
+              ProcessInfo.processInfo.systemUptime < kept.deadline else { return nil }
+        acceptWatched(kept.group, seriesID: seriesID, provider: provider, deadline: kept.deadline)
+        prepared?.retries += 1
+        if unanswered { prepared?.unanswered = true }
+        answeredFromPreparation = true
+        reusesAnswer = true
+        keptWithoutAsking = !unanswered && !kept.unanswered
+        return kept.group
+    }
+
+    /// The add-on sent nothing in time. Rows kept from preparation go on, when there are any.
+    /// `provider` is nil when more than one installation could have given them.
+    func acceptSilence(seriesID: String, provider: EpisodeSourceProvider?, retryDeadline: TimeInterval? = nil) -> CoreStreamSourceGroup? {
+        // The listing deadline on the first answer can expire during the second request.
+        // Keep its whole inventory for the last eight seconds reserved for opening a file.
+        if let retryDeadline, let provider, let first = pending, first.seriesID == seriesID, first.provider == provider,
+           provider.matchesWatchedInstallation == true, provider.streamID == videoID, provider.source.base == first.group.id,
+           owner.isCurrent, !reusesAnswer, directNext?.rejected.isEmpty == true, directNext?.issuedFreshResolution == nil,
+           ProcessInfo.processInfo.systemUptime < retryDeadline + 8 {
+            acceptWatched(first.group, seriesID: seriesID, provider: provider, deadline: retryDeadline + 8)
+            isUnanswered = true
+            return first.group
+        }
+        let kept = provider.flatMap { preparedReply(seriesID: seriesID, provider: $0, unanswered: true) }
+        if kept == nil { accept([], videoID: videoID) }
+        isUnanswered = true
+        return kept
+    }
+
+    /// The add-on answered again, but with nothing that fits, such as a notice sent as a source. The kept rows go on
+    /// as they do after no answer at all.
+    func returnToPrepared() -> Bool {
+        guard !answeredFromPreparation, let kept = prepared,
+              ProcessInfo.processInfo.systemUptime < kept.deadline else { return false }
+        prepared?.unanswered = true
+        return true
+    }
+
+    // Only an unexpired answer to this very advance may save a second network
+    // trip. This carries the complete inventory for duplicate checks, never a pick.
+    func inheritRemaining(from prior: EpisodeSourceReceipt) {
+        guard let target = directNext, let last = target.rejected.last,
+              prior.owner.isCurrent, prior.videoID == videoID else { return }
+        if prior.prepared?.seriesID == target.seriesID {
+            prepared = prior.prepared
+            prior.prepared = nil
+        }
+        // The refused file named no language or the wrong one. Its siblings wait until the add-on was asked.
+        defer { if last.cause == .audio { prepared?.retries = Self.preparedRetriesBeforeAsking } }
+        guard !prior.answeredFromPreparation, let reply = prior.pending,
+              reply.seriesID == target.seriesID, reply.group.streams.count > 1 else { return }
+        prior.pending = nil
+        if last.cause != .audio, ProcessInfo.processInfo.systemUptime < reply.deadline {
+            remaining = reply
+        } else {
+            // Two players can need longer for a dead link than the search was allowed. What the add-on sent last is
+            // then kept like a prepared answer, by the same rules. It is newer than the one from preparation.
+            prepared = .init(seriesID: reply.seriesID, group: reply.group, deadline: reply.deadline + Self.preparedAnswerLifetime)
+        }
+    }
+
+    func remainingReply(seriesID: String, provider: EpisodeSourceProvider) -> CoreStreamSourceGroup? {
+        defer { remaining = nil }
+        guard remaining != nil else { return preparedReply(seriesID: seriesID, provider: provider) }
+        guard owner.isCurrent, let reply = remaining, reply.seriesID == seriesID, reply.provider == provider,
+              provider.matchesWatchedInstallation == true, provider.streamID == videoID,
+              provider.videoID == videoID, provider.source.base == reply.group.id,
+              ProcessInfo.processInfo.systemUptime < reply.deadline else { return nil }
+        acceptWatched(reply.group, seriesID: seriesID, provider: provider, deadline: reply.deadline)
+        reusesAnswer = true
+        return reply.group
+    }
     fileprivate var panelReads: EpisodeSourceCollection.PanelReads?
     func cancelPanelReads() { panelReads = nil }
     var needsPanel: Bool { groups == nil || pending != nil }
@@ -174,6 +369,11 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     func accept(_ groups: [CoreStreamSourceGroup], videoID: String) {
         guard self.videoID == videoID, owner.isCurrent else { return }
         directNext?.ranked = []
+        remaining = nil
+        answeredFromPreparation = false
+        keptWithoutAsking = false
+        isUnanswered = false
+        reusesAnswer = false
         self.groups = groups
         panelReads = nil
         pending = nil
@@ -185,6 +385,11 @@ struct EpisodeSourceProvider: Equatable, Sendable {
                        provider: EpisodeSourceProvider, deadline: TimeInterval) {
         guard videoID == provider.videoID, owner.isCurrent else { return }
         directNext?.ranked = []
+        remaining = nil
+        answeredFromPreparation = false
+        keptWithoutAsking = false
+        isUnanswered = false
+        reusesAnswer = false
         panelReads = nil
         groups = EpisodeSourceCollection.displayGroups([group])
         pending = (seriesID, provider, group, deadline)
@@ -192,7 +397,8 @@ struct EpisodeSourceProvider: Equatable, Sendable {
 
     func takeWatched(seriesID: String, videoID: String, providers: [EpisodeSourceProvider]) -> CoreStreamSourceGroup? {
         defer { pending = nil; panelReads = nil }
-        guard let pending, owner.isCurrent, self.videoID == videoID, pending.seriesID == seriesID,
+        // The list shows what the add-on has now, never what it had at preparation.
+        guard !answeredFromPreparation, let pending, owner.isCurrent, self.videoID == videoID, pending.seriesID == seriesID,
               ProcessInfo.processInfo.systemUptime < pending.deadline, providers.contains(pending.provider),
               providers.filter({ $0.source.base == pending.group.id }).count == 1 else { return nil }
         return pending.group
@@ -212,6 +418,10 @@ enum EpisodeRefindCompletionPolicy {
 /// Each call owns its auxiliary publishers, so cancellation/ABA cleanup cannot clear another request.
 enum EpisodeSourceCollection {
     @TaskLocal static var receipt: EpisodeSourceReceipt?
+    /// The iOS and Mac preparer lives outside the player. Scope provider comparison
+    /// to this one warm request, without adding the active URL to a saved pick.
+    @TaskLocal static var preparingAlternate: EpisodeSourceReceipt?
+    @TaskLocal static var preparingFrom: (stream: CoreStream?, meta: PlaybackMeta?)?
 
     enum Purpose {
         case all
@@ -297,6 +507,14 @@ enum EpisodeSourceCollection {
 
     typealias Fetch = @Sendable (StreamSource, String, TimeInterval) async -> Reply
     typealias MetadataFetch = @Sendable (StreamSource, String, String, TimeInterval) async -> Reply
+    /// The one installation an advance asks, when it is known which one played the episode before.
+    static func watchedAlone(in providers: [EpisodeSourceProvider], videoID: String) -> EpisodeSourceProvider? {
+        let matching = providers.filter { $0.matchesWatchedInstallation == true }
+        guard matching.count == 1, let watched = matching.first, watched.videoID == videoID,
+              providers.allSatisfy({ $0.matchesWatchedInstallation != nil }) else { return nil }
+        return watched
+    }
+
     @MainActor
     static func collect(seriesID: String, videoID: String, season: Int?, episode: Int?, title: String?,
                         defaultVideoID: String? = nil, sources: [StreamSource], wantedAddon: String?,
@@ -314,6 +532,7 @@ enum EpisodeSourceCollection {
                         indexSeasonFallback: Int? = nil, defaultVideoID: String? = nil,
                         providers: [EpisodeSourceProvider], wantedAddon: String?,
                         deadline: TimeInterval, isSignedIn: Bool, purpose: Purpose = .all, refind: Bool = false,
+                        patience: TimeInterval = NextEpisodePreparationBudget.foregroundWantedAddonFetchBudget,
                         fetch: Fetch? = nil,
                         fetchMetadata: MetadataFetch? = nil,
                         isCurrent: () -> Bool) async -> [CoreStreamSourceGroup]? {
@@ -337,12 +556,15 @@ enum EpisodeSourceCollection {
                 await previous.stop()
                 guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent == true else { return nil }
             }
-            let matching = exactProviders.filter { $0.matchesWatchedInstallation == true }
-            if matching.count == 1, let watched = matching.first, watched.videoID == videoID,
-               exactProviders.allSatisfy({ $0.matchesWatchedInstallation != nil }) {
-                async let selection = rawGroups(providers: matching, episodeID: videoID, wantedAddon: wantedAddon,
+            if let watched = watchedAlone(in: exactProviders, videoID: videoID) {
+                if !refind, exactProviders.filter({ $0.source.base == watched.source.base }).count == 1,
+                   let reply = handoff?.remainingReply(seriesID: seriesID, provider: watched) {
+                    DiagnosticsLog.log("binge", "checking remaining mirrors in the current episode reply")
+                    return displayGroups([reply])
+                }
+                async let selection = rawGroups(providers: [watched], episodeID: videoID, wantedAddon: wantedAddon,
                     deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
-                    wantedAddonReserve: 0, fetch: fetch, fetchMetadata: fetchMetadata)
+                    wantedAddonReserve: 0, prior: nil, owner: handoff?.owner, patience: patience, fetch: fetch, fetchMetadata: fetchMetadata)
                 // Only a demanded advance with an owned picker can use spare native slots.
                 // Keep auxiliary sources and any subsequent wave behind the player's normal
                 // presentation fence. These replies never participate in automatic selection.
@@ -365,14 +587,21 @@ enum EpisodeSourceCollection {
                 } else {
                     await reads?.stop()
                     guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else { return nil }
-                    handoff?.accept([], videoID: videoID)
+                    let isOnly = exactProviders.filter { $0.source.base == watched.source.base }.count == 1
+                    if let kept = handoff?.acceptSilence(seriesID: seriesID, provider: isOnly ? watched : nil,
+                                                         retryDeadline: refind ? deadline : nil) {
+                        DiagnosticsLog.log("binge", "no new answer in time, keeping the previous listing")
+                        return displayGroups([kept])
+                    }
                 }
                 return displayGroups(groups)
             }
         }
         let prior: CoreStreamSourceGroup?
         let reads: PanelReads?
+        let owner: EpisodeSourceOwner?
         if case .remaining(let handoff) = purpose {
+            owner = handoff?.owner
             let started = handoff?.panelReads
             let reply = handoff?.takeWatched(seriesID: seriesID, videoID: videoID, providers: exactProviders)
             prior = refind ? nil : reply
@@ -384,6 +613,7 @@ enum EpisodeSourceCollection {
                 reads = nil
             }
         } else {
+            owner = nil
             prior = nil
             reads = nil
         }
@@ -400,7 +630,8 @@ enum EpisodeSourceCollection {
         let auxiliaryDeadline = min(deadline, ProcessInfo.processInfo.systemUptime + SourceSettlementPolicy.maximumWait)
         async let raw = rawGroups(providers: exactProviders, episodeID: videoID, wantedAddon: wantedAddon,
                                  deadline: deadline, attemptSequence: refind ? 2 : 1, fetchBudget: SourceSettlementPolicy.maximumWait,
-                                 wantedAddonReserve: 0, prior: prior, reads: reads, fetch: fetch, fetchMetadata: fetchMetadata)
+                                 wantedAddonReserve: 0, prior: prior, reads: reads, owner: owner, patience: patience,
+                                 fetch: fetch, fetchMetadata: fetchMetadata)
         AuxiliarySourcePipeline.refresh(target: target, torBox: torbox, sourceIndex: sourceIndex, isSignedIn: isSignedIn)
         mediaServers.refresh(imdb: titleID, season: season, episode: episode, title: title, publicationTarget: mediaTarget)
         while !Task.isCancelled && isCurrent() {
@@ -541,16 +772,19 @@ enum EpisodeSourceCollection {
                           attemptSequence: Int = 1,
                           fetchBudget: TimeInterval = NextEpisodePreparationBudget.addonFetchBudget,
                           wantedAddonReserve: TimeInterval? = NextEpisodePreparationBudget.wantedAddonResolutionReserve,
+                          patience: TimeInterval = NextEpisodePreparationBudget.foregroundWantedAddonFetchBudget,
                           fetch: Fetch? = nil,
                           fetchMetadata: MetadataFetch? = nil) async -> [CoreStreamSourceGroup] {
         await rawGroups(providers: providers, episodeID: episodeID, wantedAddon: wantedAddon, deadline: deadline,
                         attemptSequence: attemptSequence, fetchBudget: fetchBudget, wantedAddonReserve: wantedAddonReserve,
-                        prior: nil, fetch: fetch, fetchMetadata: fetchMetadata)
+                        prior: nil, patience: patience, fetch: fetch, fetchMetadata: fetchMetadata)
     }
 
     private static func rawGroups(providers: [EpisodeSourceProvider], episodeID: String, wantedAddon: String?,
                                   deadline: TimeInterval, attemptSequence: Int, fetchBudget: TimeInterval,
                                   wantedAddonReserve: TimeInterval?, prior: CoreStreamSourceGroup?, reads: PanelReads? = nil,
+                                  owner: EpisodeSourceOwner? = nil,
+                                  patience: TimeInterval = NextEpisodePreparationBudget.foregroundWantedAddonFetchBudget,
                                   fetch: Fetch?, fetchMetadata: MetadataFetch?) async -> [CoreStreamSourceGroup] {
         let started = ProcessInfo.processInfo.systemUptime
         let untilDeadline = deadline - ProcessInfo.processInfo.systemUptime
@@ -591,21 +825,33 @@ enum EpisodeSourceCollection {
         for request in work {
             if window != nil && request.providerIndex == wantedIndex { windowWork.append(request) } else { batchWork.append(request) }
         }
-        let perform: @Sendable (ResourceWork, TimeInterval) async -> Reply = { (request: ResourceWork, timeout: TimeInterval) async -> Reply in
-            if let reads {
+        let perform: @Sendable (ResourceWork, TimeInterval, Bool) async -> Reply = { request, timeout, again in
+            // Somebody else may be watching by now.
+            if again, await owner?.isCurrent == false { return .failed }
+            if let reads, !again {
                 guard await reads.owner.isCurrent else { return .failed }
                 if let result = await reads.result(for: request) { return result }
             }
-            return await request.perform(episodeID: episodeID, timeout: timeout, refind: attemptSequence > 1,
+            return await request.perform(episodeID: episodeID, timeout: timeout, refind: again || attemptSequence > 1,
                                          fetch: fetch, fetchMetadata: fetchMetadata)
         }
         let ownWindow = window ?? 0
+        // Somebody waits for this answer. The details of the series may not hold back a listing that is already there,
+        // and a listing that says nothing for this long is asked for once more.
+        let isPatient = wantedAddonReserve != 0 || ownWindow <= patience
+        let listsStreams = windowWork.contains { $0.metadataID == nil }
+        let ownTimeout: @Sendable (ResourceWork) -> TimeInterval = { request in
+            isPatient || request.metadataID == nil || !listsStreams ? ownWindow : patience
+        }
         async let windowReplies: [Reply?] = BoundedPreloadWorkPool.map(windowWork,
             limit: windowWork.count,
             timeoutNanoseconds: UInt64(ownWindow * 1_000_000_000),
-            operationTimeoutNanoseconds: UInt64(ownWindow * 1_000_000_000)
+            operationTimeoutFor: { UInt64(ownTimeout($0) * 1_000_000_000) }
         ) { (request: ResourceWork) async -> Reply? in
-            await perform(request, ownWindow)
+            guard !isPatient, request.metadataID == nil else { return await perform(request, ownTimeout(request), false) }
+            return await BoundedPreloadWorkPool.askingAgain(after: patience, isUseful: { $0.group != nil }) { again in
+                await perform(request, again ? ownWindow - patience : ownWindow, again)
+            }
         }
         let batchReplies: [Reply?] = await BoundedPreloadWorkPool.map(batchWork,
             limit: max(1, NextEpisodePreparationBudget.addonConcurrencyLimit - windowWork.count),
@@ -614,7 +860,7 @@ enum EpisodeSourceCollection {
                 UInt64(requestCap(request) * 1_000_000_000)
             }
         ) { (request: ResourceWork) async -> Reply? in
-            await perform(request, requestCap(request))
+            await perform(request, requestCap(request), false)
         }
         let answered = Array(zip(batchWork, batchReplies)) + Array(zip(windowWork, await windowReplies))
         var groups = Array<CoreStreamSourceGroup?>(repeating: nil, count: providers.count)
@@ -666,9 +912,11 @@ enum EpisodeSourceCollection {
         return url.url
     }
 
-    private static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval, refind: Bool) async -> Reply {
+    static func fetchStreams(_ source: StreamSource, episodeID: String, timeout: TimeInterval,
+                             refind: Bool, mediaType: String = "series") async -> Reply {
         struct Response: Decodable { let streams: [CoreStream]? }
-        let fetched = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout, refind: refind)
+        let fetched = await fetchResource(source, resource: "stream", id: episodeID, timeout: timeout,
+                                          refind: refind, mediaType: mediaType)
         guard case .answered(let statusCode, let data?) = fetched else { return fetched.reply }
         guard let decoded = try? JSONDecoder().decode(Response.self, from: data),
               let streams = decoded.streams, !streams.isEmpty else { return .answered(statusCode: statusCode, group: nil) }
@@ -715,8 +963,9 @@ enum EpisodeSourceCollection {
         }
     }
 
-    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval, refind: Bool) async -> ResourceFetch {
-        guard let url = resourceURL(base: source.base, resource: resource, id: id) else { return .failed }
+    private static func fetchResource(_ source: StreamSource, resource: String, id: String, timeout: TimeInterval,
+                                      refind: Bool, mediaType: String = "series") async -> ResourceFetch {
+        guard let url = resourceURL(base: source.base, resource: resource, id: id, mediaType: mediaType) else { return .failed }
         var request = URLRequest(url: url)
         if refind {
             // A retry must reach the provider, including after a long pause. Do not alter signed URLs.

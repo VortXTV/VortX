@@ -138,6 +138,7 @@ class NativeNzbSourcesTest {
                 "bind_sync_scope" -> state.put("nativeSync", JSONObject().put("schemaVersion", 1).put("scope", input.getString("scope"))
                     .put("ownerProfileId", "owner").put("profiles", JSONObject()).put("addons", JSONObject()).put("libraries", JSONObject()).put("watches", JSONObject()))
                 "switch_profile" -> state.put("activeProfileId", input.getString("id"))
+                "merge_native_sync" -> state.put("nativeSync", input.getJSONObject("document"))
                 "get_state" -> Unit
                 else -> return "{\"ok\":false}"
             }
@@ -555,6 +556,40 @@ class NativeNzbSourcesTest {
             pending.cancel(); release.complete(Unit); withTimeout(2_000) { pending.join() }
             prepared.close()
             assertEquals(1, closes.get())
+        }
+    }
+
+    @Test fun preparedEpisodeKeepsCurrentParentalAdmissionAcrossPresentationSync() = runBlocking {
+        val transport = Transport()
+        val runtime = Runtime(kids = true)
+        VortxNativeSession.open(scope, "Owner", runtime, Store(), transport, true).use { session ->
+            val repo = repository(ConfigSource(account)) { session }
+            val viewer = repo.continueWatchingOwner()
+            val next = Episode("tt123456:1:2", "Second", 1, 2)
+            fun receive(avatar: String) {
+                val before = session.read()
+                val action = JSONObject().put("type", "merge_native_sync").put("document", before.state.getJSONObject("nativeSync"))
+                val host = JSONObject().put("owner", JSONObject().put("avatar", avatar))
+                session.dispatch(listOf(action), before.owner, host, notifyMutation = false)
+                assertTrue(session.retainsPlaybackOwner(before.owner))
+                assertFalse(session.accepts(before.owner))
+            }
+            val preparation = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt123456", next))
+            receive("one")
+            preparation.updates().collect {}
+            val warmed = preparation.groups.first().streams.first()
+            val playable = preparation.resolve(warmed).getOrThrow()
+            receive("two")
+            requireNotNull(preparation.adopt())
+            preparation.close()
+            repo.beginPlaybackSession(playable.playbackContext, viewer).getOrThrow()
+            // A new denial still evicts the earlier admission for this viewer.
+            runtime.blockedMeta = true
+            val denied = requireNotNull(repo.openSourcePreparation(MediaType.SERIES, "tt123456", next))
+            runCatching { denied.updates().collect {} }
+            assertTrue(denied.groups.flatMap { it.streams }.isEmpty())
+            denied.close()
+            assertTrue(repo.beginPlaybackSession(playable.playbackContext, viewer).isFailure)
         }
     }
 
@@ -1399,6 +1434,7 @@ class NativeNzbSourcesTest {
                     val retried = requireNotNull(repo.retrySource(publication, notice) { true })
                     assertEquals(3, source.calls.get())
                     assertSame(peer, retried.groups.first().streams.single())
+                    assertNotNull(retried.groups.last().streams.single().sourceInstallation)
                     assertEquals(1, retried.added)
                     assertTrue(repo.sourceFailures(publication).isEmpty())
                 } else {
@@ -1584,6 +1620,30 @@ class NativeNzbSourcesTest {
             assertEquals(2, source.calls.get()); assertEquals(2, transport.streamCalls.get())
             assertNotEquals(old.nativePlaybackToken, fresh.nativePlaybackToken)
             assertTrue(repo.resolve(old).isFailure); assertTrue(repo.resolve(fresh).isSuccess)
+        }
+    }
+
+    @Test fun directEpisodesKeepOnlyTheSameIndexersIdentityWhileViewerAndSettingsMatch() = runBlocking {
+        val source = ConfigSource(account).also {
+            it.configs = listOf(config("first"), config("second"))
+            it.search = { _, _, _ -> Result.success(listOf(release())) }
+        }
+        open().use { session ->
+            val repo = repository(source) { session }
+            suspend fun direct() = repo.streams(MediaType.SERIES, "tt123456", "tt123456:1:2", forceRefresh = true)
+                .getOrThrow().takeLast(2).map { it.streams.single() }
+            val first = direct()
+            val next = direct()
+            val installation = requireNotNull(first[0].sourceInstallation)
+            assertSame(installation, next[0].sourceInstallation)
+            assertTrue(installation !== next[1].sourceInstallation)
+            assertNotEquals(first[0].nativePlaybackToken, next[0].nativePlaybackToken)
+            assertTrue(repo.resolve(first[0]).isFailure)
+            source.revision++
+            val revised = requireNotNull(direct()[0].sourceInstallation)
+            assertTrue(installation !== revised)
+            com.vortx.android.player.PlaybackOwnerEpoch.invalidate()
+            assertTrue(revised !== requireNotNull(direct()[0].sourceInstallation))
         }
     }
 

@@ -112,7 +112,7 @@ fun TvSearchScreen(
             TvSearchResultRails(
                 controls = controls,
                 query = query,
-                items = (state as? UiState.Success)?.data.orEmpty(),
+                items = searchState.items,
                 isLoading = searchState.isLoading,
                 pageActions = searchState.pageActions,
                 onPage = viewModel::loadSearchPage,

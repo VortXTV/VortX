@@ -37,7 +37,7 @@ extern "C" {
     jni_func(void, nativeDestroy, jlong instance);
     jni_func(void, nativeCommand, jlong instance, jobjectArray jarray);
     jni_func(jboolean, nativeSeek, jlong instance, jlong milliseconds, jboolean relative);
-    jni_func(jlong, nativeLoadFileWithEntryID, jlong instance, jstring jurl);
+    jni_func(jlong, nativeLoadFileWithEntryID, jlong instance, jstring jurl, jstring language);
 };
 
 static void prepare_environment(JNIEnv *env, MPVInstance* instance) {
@@ -198,14 +198,27 @@ jni_func(void, nativeDestroy, jlong instance) {
 
 // One load command, never retried. Unknown/malformed return data disables metadata admission;
 // it does not undo an otherwise successful load or manufacture a playback terminal.
-jni_func(jlong, nativeLoadFileWithEntryID, jlong instance, jstring jurl) {
+jni_func(jlong, nativeLoadFileWithEntryID, jlong instance, jstring jurl, jstring language) {
     auto mpv_instance = reinterpret_cast<MPVInstance*>(instance);
     if (!mpv_instance || !mpv_instance->mpv || !jurl)
         return -1;
+    // A single file-local mpv option. Never accept arbitrary option syntax from a track label.
+    char hint[10] = "alang=";
+    const jsize length = language ? env->GetStringLength(language) : 0;
+    bool valid = length == 2 || length == 3;
+    if (valid) {
+        jchar code[3];
+        env->GetStringRegion(language, 0, length, code);
+        if (env->ExceptionCheck()) return -1;
+        for (jsize i = 0; i < length; ++i) {
+            if (code[i] < 'a' || code[i] > 'z') { valid = false; break; }
+            hint[6 + i] = static_cast<char>(code[i]);
+        }
+    }
     const char *url = env->GetStringUTFChars(jurl, nullptr);
     if (!url)
         return -1;
-    const char *arguments[] = { "loadfile", url, "replace", nullptr };
+    const char *arguments[] = { "loadfile", url, "replace", valid ? "-1" : nullptr, valid ? hint : nullptr, nullptr };
     mpv_node result{};
     const int status = mpv_command_ret(mpv_instance->mpv, arguments, &result);
     env->ReleaseStringUTFChars(jurl, url);

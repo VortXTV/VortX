@@ -185,4 +185,32 @@ class StreamRankingMetadataTest {
         assertEquals(listOf("ja", "zh"), StreamRanking.languageCodesAdvertised("日本語_中文"))
         assertEquals(listOf("ja"), StreamRanking.languageCodesAdvertised("日本語 x中文"))
     }
+
+    @Test fun postingToolsAreNotNewReleaseTeams() {
+        fun file(ending: String) = "Fargo.S03E06.1080p.WEB-DL.DDP5.1.H.264-$ending.mkv"
+        val original = StreamRanking.mediaFileTags(file("FLUX"))
+        assertEquals("flux", original.team)
+        for (suffix in listOf("-postbot", "-xPost", "-Obfuscated", "[TGx]", "[eztv.re]", "-postbot [TGx]")) {
+            val source = row("1080p").copy(filename = file("FLUX$suffix"))
+            assertEquals(suffix, original, StreamRanking.episodeFile(source))
+            assertEquals(file("FLUX$suffix"), source.filename)
+            assertEquals("ntb", StreamRanking.mediaFileTags(file("NTb$suffix")).team)
+        }
+        for (bad in listOf("FLUX-NewTeam", "FLUX[E07]", "FLUX[Sample]", "FLUX-xpost-Trailer", "FLUX[EztvXre]"))
+            assertNull(bad, StreamRanking.mediaFileTags(file(bad)).team)
+    }
+
+    @Test fun episodeSizeAndCacheEvidenceUseOnlyUnambiguousClaims() {
+        assertEquals(90_000_000L, StreamRanking.episodeSizeBytes(row("1080p • 90 MB")))
+        assertEquals(1_610_612_736L, StreamRanking.episodeSizeBytes(row("1.5 GiB • 1.50 GiB")))
+        assertEquals(500L, StreamRanking.episodeSizeBytes(row("1.5 GB").copy(videoSize = 500L)))
+        for (label in listOf("1.5 GB • 90 MB", "1.5 to 3 GB", "2 MB/s", "720p 1200 Mbps", "0 MB",
+            "1 GB - 3 GB", "100000000000 GiB", "no size"))
+            assertNull(label, StreamRanking.episodeSizeBytes(row(label)))
+        val direct = row("1080p").copy(isTorrent = false, infoHash = null, url = "https://media.invalid/file")
+        assertTrue(StreamRanking.isCachedSource(direct))
+        assertFalse(StreamRanking.hasCachedBadge(direct))
+        assertTrue(StreamRanking.hasCachedBadge(direct.copy(title = "[RD+] 1080p")))
+        assertFalse(StreamRanking.hasCachedBadge(direct.copy(title = "[RD+] [RD download] 1080p")))
+    }
 }

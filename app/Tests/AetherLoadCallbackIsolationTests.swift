@@ -66,6 +66,7 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     static var builtFeatures: [String] { ["DolbyVisionStillReshaping"] }
     var scrubEnabled = false
     func scrubImage(at seconds: Double) async -> CGImage? { nil }
+    func playbackStill(at seconds: Double) async -> CGImage? { nil }
     init() throws { Self.latest = self }
     let view = NSView()
     var onState: ((VortXAetherState) -> Void)?
@@ -83,8 +84,12 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var onLoadStarted: (() -> Void)?
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
     var requestedAudioDelaySeconds = 0.0
+    var needsForegroundVideoRestore = false
+    func restoreForegroundVideo() async throws {}
+    func installEngineLog(_ receive: @escaping @Sendable (String) -> Void) {}
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool,
-              audioDelaySeconds: Double) async throws {
+              audioDelaySeconds: Double, preferredAudioLanguages: [String], cache: VortXAetherCacheHint? = nil, admission: (() -> Bool)? = nil) async throws {
+        guard admission?() != false else { throw CancellationError() }
         requestedAudioDelaySeconds = audioDelaySeconds
         loads.append(url)
         if suspendsLoads {

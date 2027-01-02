@@ -40,7 +40,7 @@ import type { ResumeVisit } from "./views/homeWatch";
 import type { QueueVisit } from "./lib/playbackQueue";
 import type { MixVisit } from "./views/seriesMixes";
 import { liveChannelLookup, loadLive, observeLiveStorage, renderLive } from "./views/live";
-import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources } from "./views/detail";
+import { closeDetail, handleDetailClick, openDetail, refreshDesktopSources, retainSyncedEpisode } from "./views/detail";
 import { disposeSettingsHistory, handleSettingsClick, renderSettings } from "./views/settings";
 import { startServiceHealth } from "./views/serviceHealth";
 import { handleLoginClick, renderLogin, disposeLogin } from "./views/login";
@@ -63,6 +63,30 @@ import { setReleaseAccount, setReleaseScope } from "./lib/usenetReleaseMemory";
 let addons: Addon[] = [];
 let focusLookup: ReturnType<typeof bindFocusLookup>;
 let addonReloadGeneration = 0;
+let openingResume: ResumeVisit | undefined;
+let playbackRefresh: MutationObserver | undefined;
+
+// Web video and the desktop player share this overlay. A sync while
+// watching gets one redraw after Back, never during episode handoff.
+function deferPlaybackRefresh(): boolean {
+  const host = el("player");
+  if (!host || !isPlayerOpen()) return false;
+  if (!playbackRefresh) {
+    const observer = new MutationObserver(() => {
+      if (observer !== playbackRefresh || isPlayerOpen()) return;
+      void reloadAddonsAndRender(true);
+    });
+    observer.observe(host, { attributeFilter: ["aria-hidden"] });
+    playbackRefresh = observer;
+  }
+  return true;
+}
+
+function clearPlaybackRefresh(): void {
+  playbackRefresh?.disconnect();
+  playbackRefresh = undefined;
+}
+
 // The first current manifest load owns the initial route, even if it came from a sync reload.
 let startRouting: (() => void) | undefined;
 let disposeOffline: (() => void) | undefined;
@@ -193,12 +217,16 @@ async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVi
   // Playback can start between an explicit preview choice and the hashchange event.
   if (mix && playbackBusy()) return replaceRoute({ name: "library" });
   if (route.name !== "library") mixReturn = mix?.returning;
+  openingResume = undefined;
   const focused = focusLookup.take(route);
   disposeLogin(); disposeApprove(); disposeSettingsHistory();
   // An explicit mini player retains its own hidden Detail and the original media.
   // Every other navigation revokes playback before drawing the next surface.
   const browsing = isPlayerOpen() && keepMiniPlayer(route);
-  if (!browsing && isPlayerOpen()) closePlayer();
+  if (!browsing) {
+    clearPlaybackRefresh();
+    if (isPlayerOpen()) closePlayer();
+  }
 
   markActiveNav(route);
   document.title = pageTitle(route);
@@ -280,7 +308,12 @@ async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVi
       const host = el("detail-host");
       if (!host) return;
       setDetailVisible(true);
-      await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume, search, queue);
+      openingResume = resume;
+      try {
+        await openDetail(host, addons, route.type, route.id, undefined, liveChannelLookup(route.type, route.id), focused, mix, resume, search, queue);
+      } finally {
+        if (openingResume === resume) openingResume = undefined;
+      }
       return;
     }
   }
@@ -288,14 +321,40 @@ async function renderRoute(route: Route, resume?: ResumeVisit, search?: SearchVi
 
 /** Reload the installed add-ons (after an install/remove) and re-render the current route. */
 async function reloadAddonsAndRender(preservePlayback = false, checked?: Addon): Promise<void> {
+  clearPlaybackRefresh();
   const generation = ++addonReloadGeneration;
+  // Sync withdraws the old posters before the new catalogues arrive. Keep
+  // only the space they occupied so the click cannot land on another row.
+  const host = mainHost();
+  if (preservePlayback && !isPlayerOpen() && parseRoute().name === "home" &&
+      host?.querySelector("#home-viewing a.poster") && !host.classList.contains("home-refresh")) {
+    const height = host.querySelector<HTMLElement>(".board")?.offsetHeight;
+    if (height && host.querySelector("#featured:not([hidden])")) {
+      host.style.setProperty("--previous-board-height", height + "px");
+      host.classList.add("home-refresh");
+    }
+  }
+  try {
+    await refreshRoute(generation, preservePlayback, checked);
+  } finally {
+    if (generation === addonReloadGeneration && host?.classList.contains("home-refresh")) {
+      host.classList.remove("home-refresh");
+      host.style.removeProperty("--previous-board-height");
+    }
+  }
+}
+
+async function refreshRoute(generation: number, preservePlayback: boolean, checked?: Addon): Promise<void> {
   disposeSearch(true);
   const loaded = await loadInstalledAddons(checked);
   if (generation !== addonReloadGeneration) return;
   addons = loaded;
   if (startRouting) return startRouting();
-  if (preservePlayback && (isPlayerOpen() || disposeOffline)) return;
+  // Home has already navigated to Detail. Redrawing it during source lookup
+  // would drop the press. Real viewer, item and progress changes revoke it.
+  if (preservePlayback && (deferPlaybackRefresh() || disposeOffline || openingResume?.current())) return;
   const route = parseRoute();
+  if (preservePlayback && route.name === "detail" && retainSyncedEpisode(route.type, route.id, loaded)) return;
   // An account pull can finish while Login owns a pending adoption/recovery surface.
   if (preservePlayback && (route.name === "login" || route.name === "approve")) return;
   // A refresh can replace the viewer or the eligible add-ons. Never replay an earlier query to them.
@@ -508,7 +567,7 @@ async function startConnected(): Promise<void> {
   window.addEventListener("vortx:watchlist-changed", () => { if (parseRoute().name === "library") showLibrary(); });
   window.addEventListener("vortx:profile-changed", (event) => {
     const fromSync = event instanceof CustomEvent && event.detail?.fromSync === true;
-    if (fromSync && isPlayerOpen()) return;
+    if (fromSync && deferPlaybackRefresh()) return;
     void reloadAddonsAndRender(fromSync);
   });
   let accountRevision = sessionOwner().revision;

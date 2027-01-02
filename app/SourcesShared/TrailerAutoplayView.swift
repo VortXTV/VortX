@@ -6,7 +6,7 @@ private enum TrailerAutoplayCoveredKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-private extension EnvironmentValues {
+extension EnvironmentValues {
     var trailerAutoplayCovered: Bool {
         get { self[TrailerAutoplayCoveredKey.self] }
         set { self[TrailerAutoplayCoveredKey.self] = newValue }
@@ -26,16 +26,16 @@ struct TrailerAutoplayView: View {
     let type: String
     var defaultURL: URL?
     var defaultYouTubeID: String?
+    /// Only a verified, visible VOD detail can discover a missing clip by title identity.
+    var detailTitle: String?
     var height: CGFloat = 0
-    /// tvOS Home fetches its add-on metadata only after focus settles and only for Any.
-    var fetchDefault: (@MainActor () async -> TrailerRequest?)?
+    /// Home validates the focused poster against its provider before any trailer selection.
+    var fetchDefault: (@MainActor (TrailerAutoplay) async -> PosterTrailer.Preview?)?
     var stillFocused: @MainActor () -> Bool = { true }
+    /// True for a preview that ran to its end, false for a title that has none that plays. The clip then never repeats.
+    var onEnd: (@MainActor (Bool) -> Void)?
 
-    #if os(tvOS)
     @AppStorage("stremiox.trailerAutoplaySound") private var sound = true
-    #else
-    @AppStorage("stremiox.trailerAutoplaySound") private var sound = false
-    #endif
     @AppStorage("stremiox.trailerAutoplayOrder") private var order = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var teasersOnly = false
     @AppStorage(BrowseRendering.delayKey) private var delay = "auto"
@@ -68,14 +68,17 @@ struct TrailerAutoplayView: View {
     }
 
     private var request: Request? {
-        guard appeared, onScreen, isEnabled, !covered, !network.networkUse.saving,
+        guard appeared, onScreen, isEnabled, !covered, !network.networkUse.pausesAutomaticTrailers,
               scenePhase == .active, routeVisible, !ambientShowing,
               !playbackGate.playerActive, !LiveTypes.contains(type),
               let owner, owner.stillOwnsCurrentContext(core: .shared), stillFocused(),
               accountGeneration == account.credentialBoundaryGeneration,
               PosterTrailerSession.permitted(profiles) else { return nil }
         let selection = TrailerAutoplay(order: .init(rawValue: order) ?? .any, teasersOnly: teasersOnly, sound: sound)
-        guard selection.requiresSelection || defaultURL != nil || fetchDefault != nil else { return nil }
+        if !selection.requiresSelection, defaultURL == nil, fetchDefault == nil {
+            guard let detailTitle, !metaID.hasPrefix("kitsu:"),
+                  PosterTrailer(type: type, id: metaID, title: detailTitle) != nil else { return nil }
+        }
         let level = selection.audioVolume(playerVolume, visible: onScreen, muted: playerMuted).flatMap {
             PlayerSoundProfile(viewer: owner, core: .shared)?.previewVolume($0)
         }
@@ -99,10 +102,11 @@ struct TrailerAutoplayView: View {
 
     var body: some View {
         let viewportFallback = fallbackViewport
+        let candidate = request
         ZStack {
             Color.clear
-            if let request {
-                Preview(request: request, height: height, fetchDefault: fetchDefault, stillFocused: stillFocused)
+            if let request = candidate {
+                Preview(request: request, height: height, fetchDefault: fetchDefault, stillFocused: stillFocused, onEnd: onEnd)
                     .environment(\.playerPreviewSound, request.volume == nil ? nil :
                         PlayerSoundProfile(viewer: request.owner, core: .shared))
                     .id(request)
@@ -112,6 +116,11 @@ struct TrailerAutoplayView: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear { appeared = true }
+        #if os(tvOS)
+        .onChange(of: previewStage(ready: candidate != nil), initial: true) { _, stage in
+            if stage != "mounting" { VXProbe.log("trailer", "ambient stage=\(stage)") }
+        }
+        #endif
         .task(id: [metaID, type]) {
             guard !Task.isCancelled else { return }
             initialProfile = profiles.activeID
@@ -137,32 +146,72 @@ struct TrailerAutoplayView: View {
         } action: { visible in onScreen = visible }
     }
 
+    #if os(tvOS)
+    // Report only the transition, never a title, viewer, registry entry or playback URL.
+    private func previewStage(ready: Bool) -> String {
+        if ready { return "admitted" }
+        if !appeared || owner == nil { return "mounting" }
+        if !onScreen { return "offscreen" }
+        if covered { return "covered" }
+        if !isEnabled { return "disabled" }
+        if !routeVisible { return "other-page" }
+        if ambientShowing { return "ambient" }
+        if scenePhase != .active { return "background" }
+        if playbackGate.playerActive { return "player" }
+        if network.networkUse.pausesAutomaticTrailers { return "data-saving mode=\(network.networkUse.mode.rawValue) cost=\(network.networkUse.cost)" }
+        if !stillFocused() { return "focus" }
+        if accountGeneration != account.credentialBoundaryGeneration ||
+            owner?.stillOwnsCurrentContext(core: .shared) != true { return "owner" }
+        return "ineligible"
+    }
+    #endif
+
     private struct Preview: View {
-        @Environment(\.trailerChromeReceded) private var receded
+        @Environment(\.trailerIdle) private var idle
         let request: Request
         let height: CGFloat
-        let fetchDefault: (@MainActor () async -> TrailerRequest?)?
+        let fetchDefault: (@MainActor (TrailerAutoplay) async -> PosterTrailer.Preview?)?
         let stillFocused: @MainActor () -> Bool
-        @State private var source: (url: URL, audio: URL?)?
+        let onEnd: (@MainActor (Bool) -> Void)?
+        @State private var source: (url: URL, audio: URL?, issuedAudio: URL?)?
+        /// A whole trailer that could not play is not offered again, so each new attempt has one source fewer.
+        @State private var attempt = 0
 
         var body: some View {
             ZStack {
                 Color.clear
                 if let source {
+                    let isWhole = DirectTrailerSource.serves(source.url)
+                    let failed = { @MainActor in
+                        guard isWhole else {
+                            return YouTubeDirectResolver.playbackFailed(video: source.url, audio: source.issuedAudio)
+                        }
+                        Task {
+                            await DirectTrailerSource.shared.forget(source.url)
+                            self.source = nil
+                            attempt += 1
+                        }
+                    }
                     #if os(tvOS)
+                    // A whole trailer that cannot play still has the cut clip behind it.
+                    let ended: @MainActor (Bool) -> Void = { finished in if finished || !isWhole { onEnd?(finished) } }
                     TVInHeroTrailerView(url: source.url, audioSidecar: source.audio, volume: request.volume,
-                                        allowSound: receded, timing: request.timing, isCurrent: isCurrent)
+                                        allowSound: idle, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed,
+                                        onEnd: onEnd == nil ? nil : ended)
                     #else
                     InHeroTrailerView(url: source.url, height: height, audioSidecar: source.audio, volume: request.volume,
-                                      timing: request.timing, isCurrent: isCurrent)
+                                      allowSound: idle, timing: request.timing, isCurrent: isCurrent, playbackFailed: failed)
                     #endif
                 }
             }
-            .task { await resolve() }
+            .task(id: attempt) {
+                await resolve()
+                if source == nil, !Task.isCancelled, isCurrent() { onEnd?(false) }
+            }
         }
 
         private func isCurrent() -> Bool {
-            !ConnectivityMonitor.shared.networkUse.saving && stillFocused() && request.owner.stillOwnsCurrentContext(core: .shared)
+            !ConnectivityMonitor.shared.networkUse.pausesAutomaticTrailers && stillFocused() && request.owner.stillOwnsCurrentContext(core: .shared)
                 && PosterTrailerSession.permitted(.shared)
         }
 
@@ -176,20 +225,37 @@ struct TrailerAutoplayView: View {
             }
             var fallback = request.defaultURL
             var yt = request.defaultYouTubeID
-            if request.selection.requiresSelection {
+            var clip: DirectTrailerSource.Clip?
+            if let fetchDefault {
+                let preview = await fetchDefault(request.selection)
+                clip = preview?.clip
+                fallback = preview?.request?.playableURL
+                yt = preview?.request?.directURL == nil ? preview?.request?.youTubeID : nil
+            } else if request.selection.requiresSelection || fallback == nil {
                 let videos = await TMDBClient.titleVideos(metaID: request.metaID, type: request.type, limit: .max)
                 guard !Task.isCancelled, isCurrent(), !FullscreenPlaybackGate.shared.playerActive,
-                      let selected = request.selection.selectedID(from: videos) else { return }
+                      let selected = request.selection.selectedID(from: videos) else {
+                    if !Task.isCancelled { VXProbe.log("trailer", "ambient selection unavailable") }
+                    return
+                }
                 yt = selected
                 fallback = TrailerRequest(title: "", youTubeID: selected, directURL: nil)
                     .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
-            } else if let fetchDefault {
-                let trailer = await fetchDefault()
-                fallback = trailer?.playableURL
-                yt = trailer?.directURL == nil ? trailer?.youTubeID : nil
             }
             guard isCurrent() else { return }
-            guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive, let fallback else { return }
+            guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }
+            // An add-on's own file and a filtered pick stay as they are. Any other clip may be cut short.
+            if fetchDefault == nil, !request.selection.requiresSelection, TrailerRequest.videoID(yt) != nil {
+                clip = await DirectTrailerSource.shared.clip(id: request.metaID, type: request.type,
+                                                             languages: TMDBClient.preferredTrailerLanguages, hasLocalized: false)
+                guard isCurrent(), !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }
+            }
+            if let clip {
+                VXProbe.log("trailer", "ambient source whole height=\(clip.height) seconds=\(Int(clip.seconds))")
+                source = (clip.picture, request.volume == nil ? nil : clip.sound, clip.sound)
+                return
+            }
+            guard let fallback else { return }
             let resolved: YouTubeDirectResolver.Resolved?
             if let id = TrailerRequest.videoID(yt) {
                 resolved = await YouTubeDirectResolver.resolve(videoID: id, maxHeight: 1080)
@@ -198,7 +264,8 @@ struct TrailerAutoplayView: View {
             }
             guard isCurrent() else { return }
             guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }
-            source = (resolved?.videoURL ?? fallback, request.volume == nil ? nil : resolved?.audioURL)
+            VXProbe.log("trailer", "ambient source resolved sidecar=\(resolved?.audioURL != nil)")
+            source = (resolved?.videoURL ?? fallback, request.volume == nil ? nil : resolved?.audioURL, resolved?.audioURL)
         }
     }
 }

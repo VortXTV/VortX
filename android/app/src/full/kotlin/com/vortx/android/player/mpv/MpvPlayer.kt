@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.os.SystemClock
 import com.vortx.android.player.warm.NextVideoPlayback
 import com.vortx.android.player.withPlaybackError
+import com.vortx.android.trailer.TrailerPictureProgress
 import com.vortx.android.player.warm.PreparedTransportFallback
 import android.util.Log
 import android.view.SurfaceHolder
@@ -25,6 +26,9 @@ import com.vortx.android.player.AudioOutputReading
 import com.vortx.android.player.currentSoundRules
 import com.vortx.android.player.mpvAudioReading
 import com.vortx.android.player.matchesPlaybackInfo
+import com.vortx.android.player.hasEpisodeInputClock
+import com.vortx.android.player.hasPlaybackReceipt
+import com.vortx.android.player.stillEnded
 import com.vortx.android.player.BingeHandoffMark
 import com.vortx.android.player.BingeHandoffTrace
 import com.vortx.android.player.BingePrefetchArmGate
@@ -37,7 +41,6 @@ import com.vortx.android.player.MpvPrefetchCommandSink
 import com.vortx.android.player.MpvPrefetchHandoff
 import com.vortx.android.player.MpvPrefetchReplaceOutcome
 import com.vortx.android.player.freshPlayerStateForLoad
-import com.vortx.android.player.observedDurationMs
 import com.vortx.android.diagnostics.DiagnosticRedaction
 import com.vortx.android.player.LoadTimingOwner
 import com.vortx.android.player.PlayerLoadTimingLedger
@@ -86,6 +89,7 @@ import com.vortx.android.player.PlayerSubtitleTimingEvent
 import com.vortx.android.player.SubtitleReferenceRetention
 import com.vortx.android.player.SubtitleReferenceSnapshot
 import com.vortx.android.player.SubtitleTimingEventGate
+import com.vortx.android.player.episodeOpeningLanguage
 import com.vortx.android.player.permitsAutomaticAttempt
 import com.vortx.android.player.SubtitleTimingVerdict
 import com.vortx.android.player.subtitles.SubtitleAlignmentFile
@@ -174,6 +178,7 @@ class MpvPlayer private constructor(
     @Volatile private var volumeRejected = false
     private val sessionAudioPreset = SessionAudioPresetSession()
     private val seekReceipt = PlaybackSeekReceipt()
+    private var pendingSeekCheck: Job? = null
     private val _state = MutableStateFlow(PlayerState(sessionAudioPreset = sessionAudioPreset.state))
     override val state: StateFlow<PlayerState> = _state.asStateFlow()
     override val subtitleDelayAvailable: Boolean = true
@@ -219,9 +224,16 @@ class MpvPlayer private constructor(
     // retain this original source generation; never rename old EOF using a later host load counter.
     private var terminalSourceGeneration = 0L
     private val terminalGate = MpvTerminalGate { hasEnded, hasError, isBuffering, terminal ->
-        val verdict = EngineTerminalVerdict(hasEnded, hasError, isBuffering, terminalSourceGeneration)
         if (terminal) {
-            applyFailureResolution(failureCoordinator.onTerminal(verdict))
+            val mounted = playingIdentity
+            if (hasEnded && !hasError && mounted != null && !_state.value.reachedMpvEnd(mounted) &&
+                recheckEnd(mounted, _state.value)) return@MpvTerminalGate
+            val current = _state.value
+            val rejectedEnd = hasEnded && !current.canPublishMpvEnd(mounted)
+            val verdict = EngineTerminalVerdict(hasEnded && !rejectedEnd, hasError || rejectedEnd,
+                isBuffering, terminalSourceGeneration)
+            val finished = hasEnded && !hasError && current.reachedMpvEnd(mounted)
+            applyFailureResolution(failureCoordinator.onTerminal(verdict, endOfFile = finished))
         } else {
             // Source reset runs under the terminal gate's lock, preserving one global lock order:
             // terminal gate -> failure coordinator. Old async opportunity completions then become no-ops.
@@ -230,6 +242,39 @@ class MpvPlayer private constructor(
             _state.update {
                 it.copy(hasEnded = hasEnded, hasError = hasError, isBuffering = isBuffering)
             }
+        }
+    }
+
+    private fun recheckEnd(mounted: Playable, before: PlayerState): Boolean {
+        if (mounted.playbackContext?.isSeriesEpisode != true || mounted.isLive || mounted.isTrailer ||
+            mounted.privateSession != null || mounted.headers.keys.any { it.trim().equals("Range", ignoreCase = true) } ||
+            before.isPaused || !before.hasEpisodeInputClock() || !before.hasPlaybackReceipt() ||
+            before.positionMs < 10_000L || terminalSourceGeneration != subtitleLoadGeneration.get()) return false
+        val generation = terminalSourceGeneration
+        val revision = before.seekRevision.takeUnless { it == before.seekLoad }
+        // A declared closing segment with complete input is the page's decision.
+        if (!before.durationEstimated && before.durationMs > 0L && metadataLoadIdentity.readToEnd(generation, revision)) return false
+        val previous = endCheck
+        if (previous != null) {
+            if (previous.confirms(before, mounted.expectedDurationMs, durationEvidence.missingTail,
+                    durationEvidence.readAllBytes || metadataLoadIdentity.readToEnd(generation, revision, requireFinalPacket = true))) {
+                _state.update { if (it.seekLoad == before.seekLoad && it.seekRevision == before.seekRevision)
+                    it.copy(durationMs = before.positionMs, durationEstimated = false) else it }
+            }
+            return false
+        }
+        // A clean but premature EOF is also how a severed HTTP request can end. Reopen once,
+        // on the owning thread, without changing releases or interpreting it as lost audio.
+        val check = MpvEndCheck(before.positionMs, if (before.durationEstimated) 0L else before.durationMs)
+        failureCoordinator.reset()
+        return mainHandler.post {
+            if (released.get() || originalPlaybackOwner?.isActive != true ||
+                subtitleLoadGeneration.get() != generation || playingIdentity !== mounted) return@post
+            val live = _state.value
+            if (live.hasError || live.hasEnded || live.engineFallbackReason != null ||
+                live.seekLoad != before.seekLoad || live.seekRevision != before.seekRevision) return@post
+            DiagnosticsLog.log("binge", "checking interrupted episode at ${before.positionMs / 1000}s")
+            load(mounted.copy(startPositionMs = check.resumeMs), check)
         }
     }
 
@@ -338,6 +383,75 @@ class MpvPlayer private constructor(
     private var originalPlaybackOwner: PlaybackOwnerToken? = null
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    override fun completedEpisodeInput(playable: Playable, end: PlayerState): Boolean = synchronized(subtitleGenerationGate) {
+        val mounted = playingIdentity ?: return@synchronized false
+        !released.get() && originalPlaybackOwner?.isActive == true && playable.mountIdentity != null &&
+            playable.mountIdentity === mounted.mountIdentity && mounted.url == playable.url && end.stillEnded(_state.value) &&
+            metadataLoadIdentity.readToEnd(subtitleLoadGeneration.get(), end.seekRevision.takeUnless { it == end.seekLoad })
+    }
+
+    @Volatile private var endCheck: MpvEndCheck? = null
+    private var durationEvidence = MpvDurationEvidence()
+    private var lastFileCheckMs = 0L
+
+    // Only the file-size and final packet of this seek can replace the estimate.
+    // No position or seek receipt is synthesized when the decoder never lands.
+    private fun measurePendingSeek(current: PlayerState) {
+        val mounted = playingIdentity ?: return
+        if (!current.durationEstimated || !current.seekPending || current.seekTargetMs == null ||
+            current.isPaused || current.hasError || current.hasEnded || current.engineFallbackReason != null ||
+            mounted.isLive || mounted.isTrailer || mounted.privateSession != null ||
+            mounted.headers.keys.any { it.trim().equals("Range", ignoreCase = true) } ||
+            released.get() || originalPlaybackOwner?.isActive != true) return
+        val duration = try {
+            metadataLoadIdentity.pendingSeekDuration(subtitleLoadGeneration.get(), current.seekRevision,
+                ::currentPlayingEntryID, mpv::getPropertyString)
+        } catch (_: RuntimeException) { null } ?: return
+        durationEvidence.confirmMeasuredDuration(duration)
+        _state.update {
+            if (it.seekLoad == current.seekLoad && it.seekRevision == current.seekRevision && it.seekPending)
+                it.copy(durationMs = duration, durationEstimated = false, seekTargetMs = it.seekTargetMs?.coerceAtMost(duration))
+            else it
+        }
+    }
+
+    // Called only on the active native clock. No additional requests, streams or observers.
+    private fun observeEpisodeInput() {
+        val current = _state.value
+        if (durationEvidence.awaitingBytes && current.seekRevision == endCheck?.seekRevision && !current.seekPending)
+            durationEvidence.readTo(mpv.getPropertyString("stream-pos")?.toLongOrNull())
+        val provisional = durationEvidence.provisionalMs
+        if (current.durationEstimated && current.seekPending) {
+            measurePendingSeek(current)
+            return
+        }
+        val nearEnd = if (provisional > 0L) provisional - current.positionMs in -1_000L..30_000L
+            else current.durationMs >= 600_000L && current.durationMs - current.positionMs in 0L..30_000L
+        if (!nearEnd || current.isPaused || !current.hasEpisodeInputClock() || !current.hasPlaybackReceipt() ||
+            released.get() || originalPlaybackOwner?.isActive != true) return
+        val mounted = playingIdentity ?: return
+        if ((provisional == 0L && mounted.playbackContext?.isSeriesEpisode != true) || mounted.isLive || mounted.isTrailer ||
+            mounted.headers.keys.any { it.trim().equals("Range", ignoreCase = true) }) return
+        val now = SystemClock.elapsedRealtime()
+        // Even at 4x, sample the last two seconds more than once.
+        val interval = if (provisional > 0L && provisional - current.positionMs <= 3_000L) 100L else 500L
+        if (now - lastFileCheckMs < interval) return
+        lastFileCheckMs = now
+        try {
+            val generation = subtitleLoadGeneration.get()
+            metadataLoadIdentity.observeFileEnd(generation, ::currentPlayingEntryID, mpv::getPropertyString)
+            if (provisional > 0L) {
+                val revision = current.seekRevision.takeUnless { it == current.seekLoad }
+                val complete = metadataLoadIdentity.readToEnd(generation, revision, requireFinalPacket = true)
+                durationEvidence.confirmEnd(current.positionMs, complete)?.let { duration ->
+                    _state.update { it.copy(durationMs = maxOf(duration, endCheck?.statedMs ?: 0L), durationEstimated = false) }
+                }
+            }
+        } catch (_: RuntimeException) {
+            // An unavailable counter cannot interrupt playback or supply a file-end witness.
+        }
+    }
 
     override fun opensFinalTransport(playable: Playable): Boolean = prefetchTarget(playable) != playable.url
 
@@ -487,25 +601,60 @@ class MpvPlayer private constructor(
         true
     }
 
+    // Called under withPlaybackClock. A queued flag can predate a cache refill, or a new wait.
+    // A restart has no flag of its own and has already handled its seek receipt.
+    private fun applyCacheSignal(reported: Boolean? = null) {
+        val state = _state.value
+        if (released.get() || originalPlaybackOwner?.isActive != true ||
+            state.hasError || state.hasEnded || state.engineFallbackReason != null) return
+        val waiting = mpv.getPropertyBoolean(PROP_PAUSED_FOR_CACHE) ?: reported ?: false
+        videoStartupProbe.cachePaused(waiting)
+        if (waiting) resetMotionSamples()
+        else if (reported != null && state.seekPending) settleSeek()
+        // An idle false at startup cannot retire the initial connecting indicator.
+        if (waiting || playbackStarted) _state.update {
+            // A surface or audio failure can supersede the native read while it is in flight.
+            if (it.hasError || it.hasEnded || it.engineFallbackReason != null) it
+            else it.copy(isBuffering = waiting)
+        }
+    }
+
     private fun issueSeek(milliseconds: Long, relative: Boolean) {
         videoStartupProbe.retire()
         withPlaybackClock {
             synchronized(prefetchLock) {
                 val state = _state.value
-                // A second relative command can run against the clock from before the first seek.
-                // Replace only that in-flight command with the accumulated absolute destination.
-                val followUp = if (relative) state.followUpSeekMs(milliseconds) else null
-                val nativeRelative = relative && followUp == null
+                // Read the saved cursor and the last accepted command together under the load gate.
+                val absolute = state.mpvAbsoluteSeekMs(milliseconds, relative, pendingResumeSeekMs)
+                val nativeRelative = absolute == null
                 val target = if (nativeRelative) {
                     mpv.getPropertyDouble(PROP_TIME_POS)?.takeIf { it.isFinite() && it >= 0.0 }
                         ?.let { boundedSeekBy((it * 1000).toLong(), milliseconds, state.durationMs) }
-                } else followUp ?: milliseconds
-                if (mpv.seek(followUp ?: milliseconds, nativeRelative)) {
-                    startupSample = null
+                } else absolute
+                val tail = durationEvidence.tailSeekMs(state, target) {
+                    MpvDemuxerCacheState.atEof(mpv.getPropertyString(PROP_DEMUXER_CACHE_STATE))
+                }
+                if (mpv.seek(tail ?: absolute ?: milliseconds, nativeRelative && tail == null)) {
+                    pendingResumeSeekMs = 0L // An accepted control can precede the first playback restart.
+                    resetMotionSamples()
                     keptOpenPosition.commandAccepted()
                     val revision = seekReceipt.begin()
                     _state.update { it.copy(seekRevision = revision, seekPending = true,
                         seekTargetMs = target, seekLandingMs = null) }
+                    pendingSeekCheck?.cancel()
+                    pendingSeekCheck = runtimePolicyScope.launch {
+                        delay(4_000L)
+                        withPlaybackClock {
+                            if (released.get() || originalPlaybackOwner?.isActive != true ||
+                                _state.value.seekRevision != revision || mpv.getPropertyBoolean("seeking") != false)
+                                return@withPlaybackClock
+                            val current = _state.value
+                            if (seekReceipt.expireMpvSeek(current, revision) !== current) {
+                                synchronized(prefetchLock) { keptOpenPosition.reset() }
+                                _state.update { seekReceipt.expireMpvSeek(it, revision) }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -518,6 +667,7 @@ class MpvPlayer private constructor(
         val clock = mpv.getPropertyDouble(PROP_TIME_POS) ?: return false
         if (!deliversKeptOpenPosition(clock)) return false
         val position = (clock * 1000).toLong()
+        metadataLoadIdentity.settledSeek(subtitleLoadGeneration.get(), _state.value.seekRevision)
         _state.update { it.copy(positionMs = position, seekPending = false, seekTargetMs = null, seekLandingMs = position) }
         return true
     }
@@ -583,6 +733,13 @@ class MpvPlayer private constructor(
         }
     // Clock and metadata admission share the load transaction under subtitleGenerationGate.
     private val metadataLoadIdentity = MpvMetadataLoadIdentity()
+    private val bufferingRecovery = MpvBufferingRecovery()
+
+    private fun resetMotionSamples() {
+        startupSample = null
+        bufferingRecovery.reset()
+    }
+
     private var startupSampleBudget = StartupSampleBudget()
     @Volatile private var videoInBackground = false
     // The delayed observation must not wait on subtitleGenerationGate: synchronous native calls hold it.
@@ -654,7 +811,19 @@ class MpvPlayer private constructor(
                             // RESUME WATCHDOG: an admitted position can substitute for a missed restart.
                             consumePendingResumeSeek()
                         }
-                        if (!settled) _state.update { it.copy(positionMs = (value * 1000).toLong()) }
+                        if (!settled) {
+                            val state = _state.value
+                            val recovered = state.isBuffering && bufferingRecovery.moving(state, SystemClock.elapsedRealtime()) {
+                                if (!released.get() && originalPlaybackOwner?.isActive == true &&
+                                    mpv.getPropertyBoolean(PROP_PAUSED_FOR_CACHE) == false &&
+                                    mpv.getPropertyBoolean(PROP_PAUSE) == false && transportSettled())
+                                    mpv.getPropertyDouble(PROP_TIME_POS)
+                                else null
+                            }
+                            _state.update { it.copy(positionMs = (value * 1000).toLong(),
+                                isBuffering = it.isBuffering && !recovered) }
+                        }
+                        observeEpisodeInput()
                     }
                     if (!accepted) return
                     sampleStartupPresentation() // Read fresh native facts; never trust this unowned event value.
@@ -662,7 +831,13 @@ class MpvPlayer private constructor(
                 }
                 PROP_DURATION -> withPlaybackClock {
                     if (value.isFinite()) {
-                        _state.update { it.copy(durationMs = it.observedDurationMs((value * 1000).toLong())) }
+                        val sample = (value * 1000).toLong()
+                        durationEvidence.observe(sample, _state.value.positionMs)
+                        _state.update {
+                            durationEvidence.publishDuration(it, sample, playingIdentity?.expectedDurationMs ?: 0L,
+                                endCheck?.statedMs ?: 0L)
+                        }
+                        if (durationEvidence.provisionalMs > 0L) observeEpisodeInput()
                     }
                 }
                 // `demuxer-cache-time` is the ABSOLUTE timestamp (seconds) of the end of the forward cache,
@@ -672,6 +847,8 @@ class MpvPlayer private constructor(
                 PROP_DEMUXER_CACHE_TIME ->
                     if (value >= 0.0) {
                         _state.update { it.copy(bufferedPositionMs = (value * 1000).toLong().coerceAtLeast(0L)) }
+                        if (_state.value.durationEstimated && _state.value.seekPending)
+                            withPlaybackClock { measurePendingSeek(_state.value) }
                     }
             }
         }
@@ -680,24 +857,16 @@ class MpvPlayer private constructor(
             when (name) {
                 PROP_PAUSE -> {
                     if (value) videoStartupProbe.retire()
-                    if (value) synchronized(subtitleGenerationGate) { startupSample = null }
+                    if (value) synchronized(subtitleGenerationGate) { resetMotionSamples() }
                     _state.update { it.copy(isPaused = value) }
                     pausedStateChanged(value)
                 }
-                PROP_PAUSED_FOR_CACHE -> {
-                    videoStartupProbe.cachePaused(value)
-                    if (value) synchronized(subtitleGenerationGate) { startupSample = null }
-                    // Before the first frame, [load] holds isBuffering=true as the "connecting" state, and
-                    // mpv's initial observer sync delivers paused-for-cache=false for the still-idle core.
-                    // Honoring that false would clear the spinner over a black frame that has not produced
-                    // any video yet, so pre-playback only a TRUE (cache actually filling) passes through;
-                    // once real playback started every value is authoritative again. The connecting state
-                    // itself is cleared by PLAYBACK_RESTART (first frame) or a terminal callback.
-                    if (!value && _state.value.seekPending) withPlaybackClock { settleSeek() }
-                    if (value || playbackStarted) _state.update { it.copy(isBuffering = value) }
-                }
+                PROP_PAUSED_FOR_CACHE -> withPlaybackClock { applyCacheSignal(value) }
                 PROP_SUB_VISIBILITY -> refreshTracks(rearmHealth = false)
-                PROP_EOF_REACHED -> synthesizeKeptOpenEof(eofReached = value)
+                PROP_EOF_REACHED -> {
+                    if (value) withPlaybackClock { measurePendingSeek(_state.value) }
+                    synthesizeKeptOpenEof(eofReached = value)
+                }
             }
         }
 
@@ -714,9 +883,10 @@ class MpvPlayer private constructor(
                 if (event.reason == MpvTerminalReason.REDIRECT && redirect != null) {
                     metadataLoadIdentity.redirected(redirect.parentID, redirect.firstID, redirect.count)
                 } else {
-                    metadataLoadIdentity.ended()
+                    if (event.reason == MpvTerminalReason.EOF) measurePendingSeek(_state.value)
+                    metadataLoadIdentity.ended(eof = event.reason == MpvTerminalReason.EOF)
                 }
-                startupSample = null
+                resetMotionSamples()
                 sessionAudioPreset.loading()
                 audioPresetReconciledRead = null
                 _state.update { it.copy(metadata = com.vortx.android.player.PlaybackMetadata(),
@@ -753,7 +923,7 @@ class MpvPlayer private constructor(
             val unexpectedPrefetch = removeUnexpectedPrefetchAdvance(entryID)
             val start = synchronized(subtitleGenerationGate) {
                 metadataLoadIdentity.started(if (unexpectedPrefetch) -1L else entryID)
-                startupSample = null
+                resetMotionSamples()
                 sessionAudioPreset.loading()
                 audioPresetReconciledRead = null
                 _state.update { it.copy(metadata = com.vortx.android.player.PlaybackMetadata(),
@@ -774,7 +944,11 @@ class MpvPlayer private constructor(
                     finalTransportStarted = true
                 }
                 MPVLib.Event.SEEK -> withPlaybackClock {
-                    startupSample = null
+                    pendingSeekCheck?.cancel()
+                    val current = _state.value
+                    metadataLoadIdentity.seek(current.seekRevision.takeIf { current.seekPending })
+                    measurePendingSeek(current)
+                    resetMotionSamples()
                     seekReceipt.moving(_state.value)
                     synchronized(prefetchLock) { keptOpenPosition.observeSeek() }
                 }
@@ -788,7 +962,7 @@ class MpvPlayer private constructor(
                         // The pipeline is warm enough for the deferred resume seek.
                         playbackStarted = true
                         consumePendingResumeSeek()
-                        _state.update { it.copy(isBuffering = false) }
+                        applyCacheSignal()
                     }
                     if (!accepted) return
                     // PLAYBACK_RESTART is reinitialization, not first pixels. It only requests a fresh sample.
@@ -798,6 +972,21 @@ class MpvPlayer private constructor(
                 MPVLib.Event.FILE_LOADED -> {
                     val owner = synchronized(subtitleGenerationGate) {
                         metadataLoadIdentity.loaded()
+                        val generation = subtitleLoadGeneration.get()
+                        metadataLoadIdentity.capture(generation, currentPlayingEntryID())?.let { read ->
+                            val size = if (endCheck != null) mpv.getPropertyString("file-size")?.toLongOrNull() else null
+                            val sample = mpv.getPropertyDouble(PROP_DURATION)?.takeIf { it.isFinite() && it > 0.0 }
+                            val provisional = readAheadDuration(sample, mpv.getPropertyDouble(PROP_DEMUXER_CACHE_TIME),
+                                mpv::getPropertyString)
+                            if (metadataLoadIdentity.accepts(read, generation, currentPlayingEntryID())) {
+                                if (provisional != null) durationEvidence = provisional
+                                durationEvidence.opened(size)
+                                if (provisional != null) {
+                                    _state.update { durationEvidence.publishDuration(it, 0L,
+                                        playingIdentity?.expectedDurationMs ?: 0L, endCheck?.statedMs ?: 0L) }
+                                } else if (sample != null) durationEvidence.loadedDuration((sample * 1000).toLong())
+                            }
+                        }
                         probeLoadedVideoLocked()
                         reconcileSessionAudioPresetLocked()
                         currentLoadTimingLocked()
@@ -830,7 +1019,7 @@ class MpvPlayer private constructor(
                 MPVLib.Event.QUEUE_OVERFLOW -> synchronized(subtitleGenerationGate) {
                     synchronized(prefetchLock) { keptOpenPosition.reset() }
                     metadataLoadIdentity.queueOverflow()
-                    startupSample = null
+                    resetMotionSamples()
                     sessionAudioPreset.loading()
                     audioPresetReconciledRead = null
                     _state.update { it.copy(metadata = com.vortx.android.player.PlaybackMetadata(),
@@ -912,7 +1101,9 @@ class MpvPlayer private constructor(
         mpv.addObserver(observer)
     }
 
-    override fun load(playable: Playable) {
+    override fun load(playable: Playable) = load(playable, null)
+
+    private fun load(playable: Playable, check: MpvEndCheck?) {
         if (volumeRejected || released.get() || originalPlaybackOwner?.isActive != true) return
         var retireAlignment: (() -> Unit)? = null
         val (loadGeneration, initialSubtitleSelection) = synchronized(subtitleGenerationGate) {
@@ -930,6 +1121,10 @@ class MpvPlayer private constructor(
             val original = subtitleSelections.beginSource(generation) ?: return
             synchronized(prefetchLock) { keptOpenPosition.reset() }
             metadataLoadIdentity.begin(generation)
+            durationEvidence = MpvDurationEvidence()
+            endCheck = check
+            lastFileCheckMs = 0L
+            videoStartupProbe.cachePaused(false)
             // Stash before callbacks can race the command return. Only this entry's first real
             // position or restart will apply it, after the cold pipeline is ready to seek.
             pendingResumeSeekMs = playable.startPositionMs.coerceAtLeast(0L)
@@ -937,17 +1132,18 @@ class MpvPlayer private constructor(
             timingGate.reset()
             referenceRetention.load(generation)
             startupSampleBudget = StartupSampleBudget()
-            startupSample = null
+            resetMotionSamples()
             sessionAudioPreset.loading()
             audioPresetReconciledRead = null
             // A new file on a live player (the next episode on a carried engine) starts from a fresh state, as a
             // new engine would: no position, duration, tracks or end left from the previous file.
             val newFile = lastLoadedUrl != null && lastLoadedUrl != playable.url
             lastLoadedUrl = playable.url
+            pendingSeekCheck?.cancel()
             val revision = seekReceipt.reset()
             _state.update {
                 (if (newFile) freshPlayerStateForLoad().copy(isPaused = it.isPaused) else it).copy(
-                    positionMs = 0L, durationMs = 0L, seekLoad = revision, seekRevision = revision,
+                    positionMs = 0L, durationMs = 0L, durationEstimated = false, seekLoad = revision, seekRevision = revision,
                     seekPending = false, seekTargetMs = null, seekLandingMs = null,
                     metadata = com.vortx.android.player.PlaybackMetadata(),
                     sessionAudioPreset = sessionAudioPreset.state, startupEvidence = PlaybackStartupEvidence.AWAITING)
@@ -1047,6 +1243,7 @@ class MpvPlayer private constructor(
 
         // loadfile as an argv array so a URL containing mpv's list/escape chars is one argument.
         var opened: String? = null
+        val initialDelay = delayOnLoad?.invoke()
         val issuedLine = synchronized(subtitleGenerationGate) {
             if (released.get() || subtitleLoadGeneration.get() != loadGeneration) return
             // `sub-visibility` is deliberately NOT written here. Off keeps the track selected and hides it, and mpv
@@ -1077,7 +1274,8 @@ class MpvPlayer private constructor(
             }
             val previousEntryID = mpv.getPropertyString("playlist/0/id")?.toLongOrNull()
             val previousKnown = previousEntryID != null || mpv.getPropertyInt("playlist-count") == 0
-            val metadataEntryID = mpv.loadFileWithEntryID(target)
+            if (initialDelay != null) setAudioDelay(initialDelay)
+            val metadataEntryID = mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())
             // The replace leaves a single entry. If the command result was malformed, only a
             // demonstrably different native entry can still authorise playback clock events.
             val clockFallback = if (metadataEntryID == null && previousKnown && mpv.getPropertyInt("playlist-count") == 1) {
@@ -1110,11 +1308,59 @@ class MpvPlayer private constructor(
         // START/FILE_LOADED can precede command return. Reconcile both arrival orders without
         // republishing tracks, rearming audio health, or issuing another native load command.
         refreshTracks(rearmHealth = false, metadataOnly = true)
+        if (playable.isTrailer) observeTrailerPicture(loadGeneration)
 
         // WHY audit 07.5: never hand an untrusted remote subtitle URL to mpv. Download under the same
         // 8 MiB / 20s bounds as Apple, then mount only the local cache file. Failure never affects playback.
         for (sub in MpvExternalSubtitleTransport.normalizedTracks(playable)) {
             mountExternalSubtitle(sub, loadGeneration, initialSubtitleSelection)
+        }
+    }
+
+    /** With an active picture mpv's time-pos follows video. Check for advancing audio separately.
+     * The load scope cancels on replacement. The gate also fences an observation already in flight. */
+    private fun observeTrailerPicture(generation: Long) {
+        subtitleLoadScope.launch {
+            val progress = TrailerPictureProgress(preview = false, playable = playingIdentity)
+            var revision: Long? = null
+            while (isActive) {
+                delay(1_000L)
+                synchronized(subtitleGenerationGate) {
+                    if (released.get() || originalPlaybackOwner?.isActive != true ||
+                        subtitleLoadGeneration.get() != generation) return@launch
+                    val state = _state.value
+                    if (state.hasEnded || state.hasError) return@launch
+                    if (revision != state.seekRevision) progress.interrupted()
+                    revision = state.seekRevision
+                    if (!playbackStarted || videoInBackground || state.isPaused || state.isBuffering || state.seekPending) {
+                        progress.interrupted()
+                        return@synchronized
+                    }
+                    val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID())
+                    if (read == null || !transportSettled() || mpv.getPropertyBoolean(PROP_PAUSE) != false ||
+                        mpv.getPropertyBoolean(PROP_PAUSED_FOR_CACHE) != false) {
+                        progress.interrupted()
+                        return@synchronized
+                    }
+                    val audio = if (mpv.getPropertyString("aid")?.toIntOrNull() != null)
+                        mpv.getPropertyDouble("audio-pts")?.takeIf { it.isFinite() } else null
+                    val video = if (mpv.getPropertyBoolean("vo-configured") == true &&
+                        mpv.getPropertyString("vid")?.toIntOrNull() != null)
+                        mpv.getPropertyDouble(PROP_TIME_POS)?.takeIf { it.isFinite() } else null
+                    if (!metadataLoadIdentity.accepts(read, generation, currentPlayingEntryID())) {
+                        progress.interrupted()
+                        return@synchronized
+                    }
+                    val action = progress.sampleMpv(SystemClock.elapsedRealtime(), audio, video, state.durationMs)
+                    if (action == TrailerPictureProgress.Action.RECOVER && canReplay(state.seekLoad)) {
+                        issueSeek(progress.resumeMs, relative = false)
+                    } else if (action == TrailerPictureProgress.Action.STOP || action == TrailerPictureProgress.Action.RECOVER) {
+                        pause()
+                        _state.update { it.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE) }
+                        return@launch
+                    }
+                }
+            }
         }
     }
 
@@ -1133,9 +1379,11 @@ class MpvPlayer private constructor(
         // duration is known by the first frame; when it is not yet, only the floor applies (the tail guard
         // is gated on a positive duration), which the later position advance never re-triggers.
         if (target <= RESUME_FLOOR_MS) return
-        val durationMs = _state.value.durationMs
-        if (durationMs > 0L && target >= durationMs - RESUME_TAIL_GUARD_MS) return
+        val durationMs = _state.value.let { if (it.durationEstimated) 0L else it.durationMs }
+        val check = endCheck
+        if (check == null && durationMs > 0L && target >= durationMs - RESUME_TAIL_GUARD_MS) return
         issueSeek(target, relative = false)
+        if (check != null) check.seekRevision = _state.value.takeIf { it.seekPending && it.seekTargetMs == target }?.seekRevision
     }
 
     /** WHY audit 05.3: mpv keeps filling its forward cache while paused. Mirror Apple's delayed 48 MiB
@@ -1258,7 +1506,8 @@ class MpvPlayer private constructor(
 
     override fun seekBy(deltaMs: Long) {
         val state = _state.value
-        val destination = state.followUpSeekMs(deltaMs) ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)
+        val destination = state.mpvAbsoluteSeekMs(deltaMs, true, pendingResumeSeekMs)
+            ?: boundedSeekBy(state.positionMs, deltaMs, state.durationMs)
         seekLeavesPrefetchCache(destination / 1000.0)
         issueSeek(deltaMs, relative = true)
     }
@@ -1748,8 +1997,10 @@ class MpvPlayer private constructor(
                 // under it. The local native command can still do file IO or wait on the MPV core.
                 // The load's mount ledger is asked first: a file already mounted is selected again.
                 val key = SubtitleTimingMemory.addonSubtitleKey(source.url) ?: return@launch
+                // A same-load check can reattach a cached sidecar after an explicit Off.
+                val visible = endCheck == null || mpv.getPropertyString(PROP_SUB_VISIBILITY) != "no"
                 if (subtitleMounts.mount(subtitlePort, key, SubtitleMountBase.Original, local.absolutePath,
-                        local.length()) { true } == MpvSubtitleMounts.Result.Full) {
+                        local.length(), visible = visible) { true } == MpvSubtitleMounts.Result.Full) {
                     Log.w(TAG, "external subtitle skipped: no room in this load")
                 }
             }
@@ -1943,7 +2194,19 @@ class MpvPlayer private constructor(
             }
         }
 
-    override fun setAudioDelay(seconds: Double) { mpv.setPropertyString(PROP_AUDIO_DELAY, seconds.toString()) }
+    @Volatile private var delayOnLoad: (() -> Double)? = null
+    override fun setAudioDelayOnLoad(read: () -> Double) {
+        synchronized(subtitleGenerationGate) {
+            if (!released.get() && originalPlaybackOwner?.isActive == true) delayOnLoad = read
+        }
+    }
+
+    override fun setAudioDelay(seconds: Double) {
+        synchronized(subtitleGenerationGate) {
+            if (released.get() || originalPlaybackOwner?.isActive != true || !seconds.isFinite()) return
+            mpv.setPropertyString(PROP_AUDIO_DELAY, seconds.toString())
+        }
+    }
 
     private val sceneSound = SceneSound()
 
@@ -2287,7 +2550,13 @@ class MpvPlayer private constructor(
 
     override fun onEnterForeground() {
         mpv.setPropertyString(PROP_VID, "auto")
-        videoInBackground = false
+        synchronized(subtitleGenerationGate) {
+            if (videoInBackground) {
+                startupSample = null
+                startupSampleBudget.resumeForeground()
+                videoInBackground = false
+            }
+        }
     }
 
     /// Grab the current frame as JPEG, downscaled to at most [maxWidth] wide. The libmpv half of the
@@ -2390,13 +2659,9 @@ class MpvPlayer private constructor(
             if (audioHealthJob?.isActive == true) {
                 if (!replaceExisting) return
             }
-            // Begin the successor opportunity before cancelling its predecessor. A terminal racing the
-            // handoff therefore remains held continuously until one explicit health verdict wins.
-            val opportunity = failureCoordinator.beginOpportunity()
-            audioHealthJob?.cancel()
-            audioHealthJob = runtimePolicyScope.launch {
-                verifyAudioOutput(generation, opportunity)
-            }
+            audioHealthJob = runtimePolicyScope.launchMpvAudioCheck(
+                audioHealthJob, failureCoordinator, ::applyFailureResolution,
+            ) { opportunity -> verifyAudioOutput(generation, opportunity) }
         }
     }
 
@@ -2468,7 +2733,7 @@ class MpvPlayer private constructor(
     private fun audioOutputCheckActive(generation: Long): Boolean {
         val state = _state.value
         return !released.get() && subtitleLoadGeneration.get() == generation &&
-            audioFileLoadedGeneration == generation &&
+            audioFileLoadedGeneration == generation && !failureCoordinator.audioChecksRetired &&
             !state.hasError && !state.hasEnded
     }
 
@@ -2490,6 +2755,7 @@ class MpvPlayer private constructor(
             // Retirement and load-owned publication share one monitor. A callback cannot pass a final
             // released check then publish after a concurrent release has claimed this instance.
             if (!released.compareAndSet(false, true)) return
+            delayOnLoad = null
             sceneSound.release()
             downloadedCaptions.sceneMask.value = null
             videoStartupProbe.retire()
@@ -2502,7 +2768,7 @@ class MpvPlayer private constructor(
             metadataLoadIdentity.retire()
             timingGate.reset()
             referenceRetention.load(null)
-            startupSample = null
+            resetMotionSamples()
             sessionAudioPreset.reset()
             pendingAudioOutputMode.clear()
             audioPresetReconciledRead = null
@@ -2613,14 +2879,15 @@ class MpvPlayer private constructor(
     private fun sampleStartupPresentation() = synchronized(subtitleGenerationGate) {
         val state = _state.value
         if (released.get() || state.startupEvidence != PlaybackStartupEvidence.AWAITING ||
-            !startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering))
+            !startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering,
+                background = videoInBackground))
             return@synchronized
         val generation = subtitleLoadGeneration.get()
         val read = metadataLoadIdentity.capture(generation, currentPlayingEntryID())
         val sample = withAdmittedStartupRead(read,
             accepts = { !released.get() && metadataLoadIdentity.accepts(it, subtitleLoadGeneration.get(), currentPlayingEntryID()) },
             sample = ::readStartupSample) ?: run { startupSample = null; return@synchronized }
-        if (released.get()) { startupSample = null; return@synchronized }
+        if (released.get() || videoInBackground) { startupSample = null; return@synchronized }
         val previous = startupSample?.takeIf { it.first == read }?.second
         startupSample = requireNotNull(read) to sample
         val evidence = mpvStartupEvidence(previous, sample, startupSampleBudget.intervalMs) ?: return@synchronized
@@ -2794,6 +3061,27 @@ class MpvPlayer private constructor(
         private const val EXTERNAL_SUBTITLE_TIMEOUT_MS = 20_000
         private val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa", "sub", "smi")
 
+        // Matroska without a header length can report the newest buffered timestamp
+        // as duration. A cut connection can also exhaust the cache before the last byte.
+        internal fun readAheadDuration(sample: Double?, cacheTime: Double?,
+                                       property: (String) -> String?): MpvDurationEvidence? {
+            if (sample != null && (cacheTime == null || !cacheTime.isFinite() || cacheTime < 0.0 ||
+                    kotlin.math.abs(cacheTime - sample) > 1.0)) return null
+            if (property(PROP_FILE_FORMAT)?.substringBefore(',')?.trim()?.lowercase() !in
+                setOf("matroska", "mkv", "webm")) return null
+            if (sample != null && MpvDemuxerCacheState.atEof(property(PROP_DEMUXER_CACHE_STATE))) {
+                val size = property("file-size")?.toLongOrNull()
+                val offset = property("stream-pos")?.toLongOrNull()
+                // The last packet can precede a short index, as in MpvMetadataLoadIdentity.
+                if (size != null && size > 0L && offset != null && offset in (size - size / 1_000L)..size) return null
+            }
+            // A positive duration event may already have preceded FILE_LOADED.
+            return MpvDurationEvidence().apply {
+                noDeclaredLength()
+                if (sample != null) observe((sample * 1000).toLong(), 0L)
+            }
+        }
+
         // Observed property names (Apple MPVMetalViewController parity).
         private const val PROP_TIME_POS = "time-pos"
         private const val PROP_DURATION = "duration"
@@ -2918,6 +3206,36 @@ class MpvPlayer private constructor(
             }
         }
     }
+}
+
+internal fun <T> CoroutineScope.launchMpvAudioCheck(
+    previous: Job?,
+    coordinator: EngineFailureCoordinator<T>,
+    publish: (EngineFailureResolution<T>) -> Unit,
+    verify: suspend (Long) -> Unit,
+): Job? {
+    // Reserve before cancelling the old check. A late reconfigure cannot reopen a finished file.
+    val opportunity = coordinator.beginAudioCheck() ?: return null
+    previous?.cancel()
+    val job = launch { if (!coordinator.audioChecksRetired) verify(opportunity) }
+    job.invokeOnCompletion { cause ->
+        // A cancelled launch can skip verifyAudioOutput's finally entirely. Once entered, its
+        // verdict wins and completing that token again (also after a source reset) is a no-op.
+        if (cause != null) {
+            val resolution = coordinator.completeOpportunity(opportunity)
+            if (resolution !== EngineFailureResolution.None) publish(resolution)
+        }
+    }
+    return job
+}
+
+/** Before the first picture the native clock can still be zero. After a press, the pending
+ * command takes precedence over the saved cursor. Only ordinary playing seeks stay relative. */
+internal fun PlayerState.mpvAbsoluteSeekMs(milliseconds: Long, relative: Boolean, resumeMs: Long): Long? = when {
+    !relative -> milliseconds
+    seekPending && seekTargetMs != null -> followUpSeekMs(milliseconds)
+    resumeMs > 0L -> boundedSeekBy(resumeMs, milliseconds, durationMs)
+    else -> null
 }
 
 private data class EngineTerminalVerdict(

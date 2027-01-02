@@ -107,7 +107,12 @@ enum AppleCWNextEpisodePreparationContractTests {
                    "The Up next card never decides the keep-source match itself or skips the Kids check")
         }
         let start = body(of: "private func startPreparedUpNext(", in: home)
-        expect(start.contains("openDetails(item)"), "a pick that no longer fits at the press opens the detail page")
+        expect(!start.contains("openDetails(") && squeezed(start).contains(
+            "guard preparedUpNextEntry(item, profileID: pid) == rendered else { resolveResume(item) return }"),
+               "TV resolves a stale pick once for the same card without opening the episode list")
+        expect(squeezed(iosRoot).contains(
+            "guard let upNext = iOSPreparedUpNextEntry(for: item, profileID: pid) else { return await resolveFresh() }"),
+               "iPhone and iPad resolve a missing prepared pick from the same card")
         expect(start.contains("let lock = currentProfileLock()")
             && body(of: "private func currentProfileLock()", in: home).contains(
                 "PreparedEpisodePickPolicy.ProfileLock(profileID: profile.id, pin: profile.pin, isKids: profile.isKids)"),

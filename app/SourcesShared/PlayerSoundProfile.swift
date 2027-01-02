@@ -25,6 +25,9 @@ import Foundation
         canEdit = ProfileStore.shared.active?.isKids == false
     }
 
+    /// The same owner-checked device namespace also contains per-output settings.
+    var outputDelaySlot: String? { canEdit && current ? key : nil }
+
     var current: Bool {
         guard canEdit == (ProfileStore.shared.active?.isKids == false), core.nativeNavigationTargetIsCurrent(owner),
               let slot = SavedPlayerAudioPreset.slot(viewer: viewer, core: core, defaults: defaults)

@@ -162,6 +162,18 @@ test("timing page vectors: status rows then rows, in order", () => {
   }
 });
 
+test("a missing time reference and an unsupported track give distinct reasons and no measured shift", () => {
+  for (const [reason, expected] of [["noReference", "No timing reference found"],
+    ["notEligible", "Auto sync unavailable for this track"]]) {
+    const context = { settingOn: true, communityGate: false, playerCanCheck: true, delayAvailable: true, postsCommunity: false };
+    const start = timing.reduceTiming(timing.initialTiming(context),
+      { type: "mount", subtitleKey: "addon:A", kind: "addon", eligible: true, record: null });
+    const result = timing.reduceTiming(start.state, { type: "verdict", attempt: 1, verdict: reason });
+    assert.equal(timing.statusText(result.state), expected);
+    assert.deepEqual(result.effects, []);
+  }
+});
+
 test("status text comes from the contract copy with {d} and {label} filled", () => {
   const hand = (handSeconds, baseKind, ratioId = null) => ({ phase: { kind: "hand", handSeconds, baseKind, ratioId, baseShiftMs: 0, folded: false } });
   assert.equal(timing.statusText(hand(2, "none")), TIMING_COPY.ST_HAND.replace("{d}", "+2.0"));

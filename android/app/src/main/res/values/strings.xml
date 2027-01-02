@@ -54,6 +54,12 @@
 
     <!-- Session-only libmpv owned-label DSP. Shared phone/tablet/TV Audio Settings sheet. -->
     <string name="player_audio_preset_title">Audio preset · this player session</string>
+    <string name="player_delay_mine">This profile</string>
+    <string name="player_delay_all">All profiles</string>
+    <string name="player_delay_save">Save %1$s · %2$s</string>
+    <string name="player_delay_forget">Forget %1$s · %2$s</string>
+    <string name="player_delay_bluetooth">Bluetooth</string>
+    <string name="player_delay_output_detail">Expected output · %1$s on this device. A profile setting takes priority.</string>
     <string name="player_save_sound_preset">Save %1$s as my preset</string>
     <string name="player_saved_sound_detail">For this profile on this device. Choose the saved preset to use it again.</string>
     <string name="player_no_saved_sound_preset">No saved preset</string>
@@ -193,7 +199,8 @@
     <string name="subtitle_timing_n_file_unreadable">Cannot read this file. Use SRT, VTT or ASS.</string>
     <string name="subtitle_timing_n_file_too_big">Subtitle file too big (8 MB limit)</string>
     <string name="subtitle_timing_st_original">Original timing</string>
-    <string name="subtitle_timing_st_original_noref">Original timing: cannot check this video</string>
+    <string name="subtitle_timing_st_original_noref">No timing reference found</string>
+    <string name="subtitle_timing_st_original_ineligible">Auto sync unavailable for this track</string>
     <string name="subtitle_timing_st_original_unchecked">Original timing: could not check</string>
     <string name="subtitle_timing_st_original_player">"Original timing: this player can't check"</string>
     <string name="subtitle_timing_st_original_nomatch">Original timing: no correction found</string>
@@ -215,8 +222,8 @@
     <string name="subtitle_timing_r_use_original">Use original timing</string>
     <string name="subtitle_timing_r_line">Match a line I heard</string>
     <string name="subtitle_timing_r_line_detail">Pause on a line, pick it</string>
-    <string name="subtitle_timing_r_tap">Time it by ear</string>
-    <string name="subtitle_timing_r_tap_detail">Mark the sound and the subtitle</string>
+    <string name="subtitle_timing_r_tap">Sync a spoken line</string>
+    <string name="subtitle_timing_r_tap_detail">Match dialogue to its subtitle</string>
     <string name="subtitle_timing_r_ratio">Frame rate fix</string>
     <string name="subtitle_timing_r_ratio_detail">For subtitles that drift</string>
     <string name="subtitle_timing_r_ratio_off">Off</string>
@@ -231,14 +238,20 @@
     <string name="subtitle_timing_t_line_title">Which line did you just hear?</string>
     <string name="subtitle_timing_t_line_prompt">Pause right as a line starts</string>
     <string name="subtitle_timing_t_line_pause">Pause</string>
-    <string name="subtitle_timing_t_ear_hear">I hear it</string>
-    <string name="subtitle_timing_t_ear_see">I see it</string>
-    <string name="subtitle_timing_t_ear_prompt_touch">Press each once on the same line</string>
-    <string name="subtitle_timing_t_ear_mark">Mark</string>
-    <string name="subtitle_timing_t_ear_prompt_remote">Press at the sound and at the subtitle</string>
+    <string name="subtitle_timing_t_ear_hear">I hear the line</string>
+    <string name="subtitle_timing_t_ear_see">I see the words</string>
+    <string name="subtitle_timing_t_ear_prompt_touch">Tap each button once for the same line.</string>
+    <string name="subtitle_timing_t_ear_play">Play</string>
+    <string name="subtitle_timing_t_ear_prompt_paused">Play the video to sync a spoken line.</string>
+    <string name="subtitle_timing_t_ear_prompt_hear">Tap when you hear the same line.</string>
+    <string name="subtitle_timing_t_ear_prompt_see">Tap when you see its words.</string>
+    <string name="subtitle_timing_t_ear_mark">First press</string>
+    <string name="subtitle_timing_t_ear_mark_again">Second press</string>
+    <string name="subtitle_timing_t_ear_prompt_remote">Press when you hear a line or see its words.</string>
+    <string name="subtitle_timing_t_ear_prompt_again">Press again when the other happens.</string>
     <string name="subtitle_timing_t_ear_question">Which came first?</string>
-    <string name="subtitle_timing_t_ear_sound">The sound</string>
-    <string name="subtitle_timing_t_ear_subtitle">The subtitle</string>
+    <string name="subtitle_timing_t_ear_sound">Dialogue</string>
+    <string name="subtitle_timing_t_ear_subtitle">Subtitle</string>
     <string name="subtitle_timing_s_name">Automatic subtitle timing</string>
     <string name="subtitle_timing_s_description">Lines up add-on, community and your own subtitles with the video when VortX can. Timing you set yourself is always kept.</string>
     <string name="subtitle_timing_s_web_extra">Not available in the web player yet. Use Timing in the subtitle menu.</string>

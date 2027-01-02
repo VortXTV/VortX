@@ -8,15 +8,16 @@ import org.json.JSONObject
 
 /** Effective host overrides; never intersect an explicit re-enable with stale kernel disabled state. */
 internal object NativeAddonPreferences {
-    fun disabled(read: VortxNativeRead): Set<String> = disabledFor(read, read.owner.profileID).map(AddonOrder::normalize).toSet()
-    private fun disabledFor(read: VortxNativeRead, id: String): List<String> {
-        val host = read.state.optJSONObject("hostProfilePreferences")?.optJSONObject(id)
-        val prefs = host?.optJSONObject("addonPreferences")
+    fun disabled(read: VortxNativeRead): Set<String> = disabled(read.state, read.owner.profileID,
+        read.owner.scope.ownerProfileID, read.state.optJSONObject("hostProfilePreferences"))
+
+    internal fun disabled(state: JSONObject, id: String, primaryID: String, profiles: JSONObject?): Set<String> {
+        val prefs = profiles?.optJSONObject(id)?.optJSONObject("addonPreferences")
         val explicit = prefs?.optJSONArray("disabledAddonURLsOverride")
-        if (explicit != null) return strings(explicit)
-        if (prefs != null && id != read.owner.scope.ownerProfileID) return disabledFor(read, read.owner.scope.ownerProfileID)
-        return strings(read.state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(id)
-            .getJSONObject("settings").getJSONArray("disabledAddons"))
+        if (explicit == null && prefs != null && id != primaryID) return disabled(state, primaryID, primaryID, profiles)
+        val values = explicit ?: state.getJSONObject("roster").getJSONObject("profiles").getJSONObject(id)
+            .getJSONObject("settings").getJSONArray("disabledAddons")
+        return strings(values).map(AddonOrder::normalize).toSet()
     }
     fun order(read: VortxNativeRead): List<String>? {
         val host = read.state.optJSONObject("hostProfilePreferences") ?: return null

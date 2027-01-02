@@ -86,7 +86,7 @@ class TvBingePreloadContractTest {
         assertFalse(app.contains("LaunchedEffect(advancingEpisode, retryPlayback)"))
         val advance = app.substringAfter("onSwitchEpisode =").substringBefore("episodeHandoffRequest =")
         assertTrue(advance.contains("launchedPlayerPrincipal == currentPlayerPrincipal"))
-        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish)"))
+        assertTrue(advance.contains("vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent, resumeRequested)"))
         assertFalse(advance.contains("exitPlayer()"))
     }
 

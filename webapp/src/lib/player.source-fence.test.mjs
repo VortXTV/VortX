@@ -10,7 +10,8 @@ const hlsMock = `
   state.importStarted = true; await state.gate.promise;
   export const ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
   export default class Hls {
-    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error", AUDIO_TRACKS_UPDATED: "audio" };
+    static Events = { MEDIA_ATTACHED: "attached", ERROR: "error", AUDIO_TRACKS_UPDATED: "audio",
+      MANIFEST_LOADED: "manifest", KEY_LOADING: "key" };
     static isSupported() { return true; }
     constructor() { this.handlers = new Map(); this.starts = 0; this.recovers = 0; this.destroyed = false; state.instances.push(this); }
     loadSource(url) { this.url = url; }
@@ -39,7 +40,7 @@ const mocks = {
 };
 registerHooks({ resolve(specifier, context, next) {
   if (mocks[specifier] && /\/player\.ts$/.test(context.parentURL ?? "")) return { url: "data:text/javascript," + encodeURIComponent(mocks[specifier]), shortCircuit: true };
-  if (/^\.\/[\w-]+$/.test(specifier) && /\/(cuePreview|watchTogether|captionTranslation|captionTranslationMenu|captionVoice|miniPlayer|titleSkip|titleSkipMenu|videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|upNextView|playbackShortcuts|posterOwner|offlinePlayer|offlineViewer|offlineStorage|offlineInventory)\.ts$/.test(context.parentURL ?? "")) {
+  if (/^\.\/[\w-]+$/.test(specifier) && /\/(trailerPlayback|cuePreview|watchTogether|captionTranslation|captionTranslationMenu|captionVoice|miniPlayer|titleSkip|titleSkipMenu|videoReplay|replayMenu|sceneCare|sceneMenu|postPlayView|upNextView|playbackShortcuts|posterOwner|offlinePlayer|offlineViewer|offlineStorage|offlineInventory)\.ts$/.test(context.parentURL ?? "")) {
     return { url: new URL(specifier + ".ts", context.parentURL).href, shortCircuit: true };
   }
   // Pure helper modules the player imports unmocked (e.g. ./subtitleCues, ./subtitleFile, ./subtitleTiming, and the timing
@@ -331,6 +332,92 @@ test("late add-on subtitles preserve the active source's manual CC choice and ne
   player.close();
 });
 
+test("only the fallback that delivered a current picture can supply a Continue Watching file", async () => {
+  const first = "https://media.test/missing.mp4", second = "https://media.test/works.mp4";
+  state.recorded = [];
+  const confirmed = [];
+  await player.play(first, "Film", { item: { type: "movie", id: "tt71", name: "Film" }, fallbacks: [first, second],
+    continueSource: url => { confirmed.push(url); return "a".repeat(64); } });
+  const missing = state.controls.at(-1).video;
+  missing.error = { code: 2 };
+  missing.dispatchEvent(new Event("error"));
+  missing.dispatchEvent(new Event("playing"));
+  assert.deepEqual(confirmed, []);
+  const works = state.controls.at(-1).video;
+  Object.assign(works, { videoWidth: 1280, videoHeight: 720, currentSrc: second, currentTime: 12 });
+  works.dispatchEvent(new Event("playing"));
+  works.dispatchEvent(new Event("timeupdate"));
+  assert.deepEqual(confirmed, [second]);
+  assert.equal(state.recorded.at(-1)[4], "a".repeat(64));
+  player.close();
+});
+
+test("a late picture after playing can still confirm a Continue Watching file once", async () => {
+  const url = "https://media.test/late-picture.mp4";
+  state.recorded = [];
+  const confirmed = [];
+  await player.play(url, "Film", { item: { type: "movie", id: "tt71", name: "Film" },
+    continueSource: value => { confirmed.push(value); return "b".repeat(64); } });
+  const video = state.controls.at(-1).video;
+  Object.assign(video, { currentSrc: url, currentTime: 8, readyState: 2 });
+  video.dispatchEvent(new Event("playing"));
+  assert.deepEqual(confirmed, []);
+  Object.assign(video, { currentTime: 12, videoWidth: 1280, videoHeight: 720 });
+  video.dispatchEvent(new Event("timeupdate"));
+  video.dispatchEvent(new Event("timeupdate"));
+  assert.deepEqual(confirmed, [url]);
+  assert.equal(state.recorded.at(-1)[4], "b".repeat(64));
+  player.close();
+});
+
+test("a late change of address cannot claim a picture that started on another file", async () => {
+  const url = "https://media.test/late-address.mp4";
+  state.recorded = [];
+  const confirmed = [];
+  await player.play(url, "Film", { item: { type: "movie", id: "tt71", name: "Film" },
+    continueSource: value => { confirmed.push(value); return "b".repeat(64); } });
+  const video = state.controls.at(-1).video;
+  Object.assign(video, { currentSrc: "https://media.test/elsewhere.mp4", currentTime: 8, readyState: 2 });
+  video.dispatchEvent(new Event("playing"));
+  Object.assign(video, { currentSrc: url, currentTime: 12, videoWidth: 1280, videoHeight: 720 });
+  video.dispatchEvent(new Event("timeupdate"));
+  assert.deepEqual(confirmed, []);
+  player.close();
+});
+
+test("only a full trailer can seek once in place on a stall and its old timer cannot pause a replacement", async t => {
+  let callback;
+  window.setInterval = (fn, ms) => { assert.equal(ms, 8000); callback = fn; return 3; };
+  window.clearInterval = id => { assert.equal(id, 3); callback = undefined; };
+  t.after(() => { player.close(); delete window.setInterval; delete window.clearInterval; });
+  const full = async () => {
+    await player.play("https://media.test/trailer.mp4", "Film · Trailer", { trailer: true });
+    const video = state.controls.at(-1).video;
+    const range = { length: 1, start: () => 0, end: () => 100 };
+    Object.assign(video, { currentTime: 32, seekable: range, buffered: range });
+    video.dispatchEvent(new Event("playing"));
+    return video;
+  };
+  const clip = await full();
+  const plays = clip.plays;
+  callback();
+  assert.ok(clip.currentTime > 32 && clip.currentTime < 32.25);
+  assert.equal(clip.plays, plays);
+  clip.dispatchEvent(new Event("playing"));
+  callback();
+  assert.equal(clip.paused, true);
+  assert.equal(callback, undefined);
+  await full();
+  const stale = callback;
+  await player.play("https://media.test/film.mp4", "Film · Trailer");
+  const movie = state.controls.at(-1).video;
+  movie.dispatchEvent(new Event("playing"));
+  assert.equal(callback, undefined);
+  stale();
+  assert.equal(movie.paused, false);
+  assert.equal(movie.currentTime, 0);
+});
+
 test("each source reports whether it failed before playing or started, and only while it is current", async () => {
   const outcomes = [];
   await player.play("https://media.test/missing.mp4", "Outcomes", {
@@ -451,7 +538,7 @@ test("Escape inside the line picker or the ear bar closes only that surface and 
     row("R_TAP").click();
     assert.equal(menu.hidden, true, "the ear bar replaces the menu");
     assert.equal(bar.hidden, false);
-    assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_MARK, "keyboard: one focused Mark control");
+    assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_PLAY, "a paused video offers Play before the first mark");
     press("j", dom.document.body);
     assert.equal(video.currentTime, 70, "playback shortcuts yield while the ear bar is open");
     const escapeBar = press("Escape");
@@ -671,6 +758,66 @@ test("a guarded HLS play retains the highest measured height despite a lower sta
   player.close();
 });
 
+test("a same-episode fallback cannot spend the episode crop allowance twice", async () => {
+  const first = "https://media.invalid/two.mp4", mirror = "https://media.invalid/other.mp4";
+  let choices = 0;
+  window.setInterval = setInterval;
+  window.clearInterval = clearInterval;
+  try {
+    await player.play(first, "Second", {
+      item: { id: "fixture", name: "Fixture", type: "series", resumeId: "two" },
+      fallbacks: [first, mirror],
+      sourceFacts: new Map([first, mirror].map(url => [url, { resolution: 2160, p2p: false }])),
+      continuity: {
+        minimumHeight: 1744, minimumFloor: 2160,
+        automatic: () => true, current: () => true, measured: () => {},
+        choose() { choices++; player.close(); },
+      },
+    });
+    const v = state.controls.at(-1).video;
+    Object.assign(v, { videoWidth: 3840, videoHeight: 1740 });
+    v.dispatchEvent(new Event("playing"));
+    assert.equal(choices, 0);
+    v.dispatchEvent(new Event("error"));
+    const backup = state.controls.at(-1).video;
+    assert.equal(backup.src, mirror);
+    Object.assign(backup, { videoWidth: 3840, videoHeight: 1724 });
+    backup.dispatchEvent(new Event("loadedmetadata"));
+    assert.equal(choices, 1);
+  } finally {
+    player.close();
+    delete window.setInterval;
+    delete window.clearInterval;
+  }
+});
+
+test("automatic episodes allow a small same-rung crop, never a lower class or a full-frame loss", async () => {
+  for (const [width, height, previous, floor, accepted] of [
+    [3840, 1740, 1744, 2160, true], [3836, 1728, 1744, 2160, true], [1920, 800, 804, 1080, true],
+    [3840, 1727, 1744, 2160, false], [1910, 1740, 1744, 2160, false], [1920, 792, 804, 1080, false],
+    [3840, 2159, 2160, 2160, false], [3840, 1740, 1744, 0, false], [1920, 1080, 1744, 2160, false],
+  ]) {
+    const measurements = [];
+    let choices = 0;
+    try {
+      await player.play("https://media.invalid/two.mp4", "Second", {
+        item: { type: "series", id: "show", resumeId: "two" },
+        continuity: {
+          minimumHeight: previous, minimumFloor: floor,
+          measured: (w, h) => measurements.push([w, h]), current: () => true, automatic: () => true,
+          choose() { choices++; player.close(); },
+        },
+      });
+      const v = state.controls.at(-1).video;
+      Object.assign(v, { videoWidth: width, videoHeight: height });
+      v.dispatchEvent(new Event("loadedmetadata"));
+      v.dispatchEvent(new Event("playing"));
+      assert.equal(choices, accepted ? 0 : 1, [width, height, previous, floor].join("/"));
+      assert.deepEqual(measurements, accepted ? [[width, height]] : []);
+    } finally { player.close(); }
+  }
+});
+
 for (const [width, height, floor, narrower] of [[1920, 800, 1080, 1280], [3840, 1600, 2160, 1920]]) {
   for (const path of ["next", "retry", "resize"]) {
     test(path + " rejects a lower decoded class at the same cropped height " + height, async () => {
@@ -756,6 +903,157 @@ for (const via of ["button", "key", "retry", "unknown language", "drawer"]) {
   });
 }
 
+for (const action of ["next", "drawer", "previous"]) {
+  test("an explicit " + action + " during episode startup reaches Detail for the requested target", async () => {
+    const events = [];
+    const previous = { id: "show:1:1" };
+    await player.play("https://media.test/opening.mp4", "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", allowUnknownAudio: true, minimumHeight: 1080, minimumFloor: 1080,
+        current: () => true, automatic: () => true, measured() {}, choose: () => events.push("wrong list") },
+      onNextEpisode: () => events.push("next"), browse: { previous: () => previous, play: row => events.push(row.id) },
+    });
+    try {
+      const { ctx } = state.controls.at(-1);
+      if (action === "next") ctx.onNextEpisode();
+      else ctx.browse.play(action === "previous" ? ctx.browse.previous() : { id: "show:3:6" });
+      ctx.onNextEpisode();
+      assert.deepEqual(events, [action === "next" ? "next" : action === "previous" ? "show:1:1" : "show:3:6"]);
+    } finally { player.close(); }
+  });
+}
+
+for (const format of ["m3u8", "mp4"]) {
+  test("a labelled " + format + " episode respects a manual audio change after the first frame", async () => {
+    const events = [];
+    const url = "https://media.test/labelled." + format;
+    await player.play(url, "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", minimumHeight: 1080, minimumFloor: 1080, current: () => true,
+        automatic: () => true, measured() {}, audioChanged: () => events.push("changed"), choose: () => events.push("choose") },
+      onNextEpisode: () => events.push("next"),
+    });
+    try {
+      const { ctx, video, hls } = state.controls.at(-1);
+      Object.assign(video, { currentSrc: url, videoWidth: 1920, videoHeight: 1080 });
+      if (hls) Object.assign(hls, { audioTracks: [{ lang: "en" }, { lang: "ja" }], audioTrack: 0 });
+      else video.audioTracks = [{ enabled: true, language: "en" }, { enabled: false, language: "ja" }];
+      video.dispatchEvent(new Event("playing"));
+      ctx.audioMenu().tracks[1].choose();
+      video.dispatchEvent(new Event("timeupdate"));
+      ctx.onNextEpisode();
+      assert.deepEqual(events, ["next"]);
+    } finally { player.close(); }
+  });
+}
+
+for (const mode of ["native", "clear VOD", "missing language", "different URL", "detached", "live", "key", "owner", "redirect", "emptied"]) {
+  test("episode audio proof stays with the confirmed HLS source and viewer: " + mode, async () => {
+    const native = mode === "native";
+    state.gate.resolve();
+    const url = "https://media.test/season/episode-2.m3u8";
+    const support = Video.prototype.canPlayType, browser = navigator.userAgent;
+    let proof, outcome, admitted = true;
+    try {
+      if (native) { navigator.userAgent = "Safari"; Video.prototype.canPlayType = () => "probably"; }
+      await player.play(url, "Episode", {
+        item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+        continuity: { current: () => admitted, automatic: () => true, measured() {}, choose() {}, allowUnknownAudio: true },
+        onSourceOutcome: (_url, result, active) => { proof = active; outcome = result; },
+      });
+      const { video, hls, ctx } = state.controls.at(-1);
+      const src = native ? url : "blob:episode-playback";
+      Object.assign(video, { src, currentSrc: src, videoWidth: 1920, videoHeight: 1080, readyState: 4 });
+      if (native) video.audioTracks = [{ language: "en", enabled: true }, { language: "ja", enabled: false }];
+      else {
+        Object.assign(hls, { media: mode === "detached" ? null : video, latestLevelDetails: { live: mode === "live" },
+          audioTracks: mode === "missing language" ? [] : [{ lang: "en" }, { lang: "ja" }], audioTrack: 0 });
+        hls.handlers.get("manifest")?.(null, { url, sessionKeys: null, levels: [{ attrs: {} }], iframeVariants: [],
+          networkDetails: { responseText: "#EXTM3U\n#EXT-X-ENDLIST", responseURL: mode === "redirect" ? url + "?other" : url } });
+        if (mode === "different URL") hls.url += "?other";
+      }
+      video.dispatchEvent(new Event("playing"));
+      assert.deepEqual(outcome, { kind: "played" }, "the adaptive level must not be counted as a fixed source size");
+      if (["different URL", "detached", "live", "redirect"].includes(mode)) {
+        assert.equal(proof, null);
+        return;
+      }
+      assert.ok(proof?.current());
+      assert.deepEqual([proof.hls, proof.width, proof.height], [true, 1920, 1080]);
+      if (mode === "missing language") assert.equal(proof.language, "");
+      else {
+        assert.equal(proof.language, "en");
+        ctx.audioMenu().tracks[1].choose();
+        assert.equal(proof.language, "ja");
+      }
+      if (mode === "key") hls.handlers.get("key")();
+      else if (mode === "owner") admitted = false;
+      else if (mode === "emptied") video.dispatchEvent(new Event("emptied"));
+      else video.src = video.currentSrc = "blob:a-different-playback";
+      assert.equal(proof.current(), false);
+      assert.equal(proof.language, "");
+      admitted = true;
+      video.src = video.currentSrc = src;
+      assert.equal(proof.current(), false, "a retired proof cannot be restored by reusing a URL or viewer");
+    } finally {
+      player.close();
+      navigator.userAgent = browser;
+      Video.prototype.canPlayType = support;
+    }
+  });
+}
+
+test("an HLS episode with no expected language keeps its next lookup with named renditions", async () => {
+  state.gate.resolve();
+  const events = [];
+  await player.play("https://media.test/show.m3u8", "Show", {
+    continuity: { allowUnknownAudio: true, language: "", minimumHeight: null, minimumFloor: null,
+      current: () => true, automatic: () => true, measured() {}, audioChanged: () => events.push("changed") },
+    onPrepareNextEpisode: () => events.push("lookup"),
+  });
+  try {
+    const hls = state.instances.at(-1);
+    Object.assign(hls, { audioTracks: [{ lang: "eng" }, { lang: "fr" }], audioTrack: 1 });
+    Object.assign(hls.video, { videoWidth: 1920, videoHeight: 1080, currentTime: 75 });
+    hls.video.dispatchEvent(new Event("playing"));
+    hls.video.dispatchEvent(new Event("timeupdate"));
+    assert.deepEqual(events, ["lookup"]);
+  } finally { player.close(); }
+});
+
+for (const minimumHeight of [null, 1080]) {
+  test("the live audio selection can change language, mix or role without losing the measured file, height " + minimumHeight, async () => {
+    const url = "https://media.test/show.mkv";
+    const events = [];
+    let proof;
+    await player.play(url, "Show", {
+      item: { id: "show", name: "Show", type: "series", resumeId: "show:1:2" },
+      continuity: { language: "en", allowUnknownAudio: true, minimumHeight, minimumFloor: minimumHeight, current: () => true,
+        automatic: () => true, measured() {}, audioChanged: () => events.push("changed"), choose: () => events.push("choose") },
+      onSourceOutcome: (_url, _outcome, audio) => { proof = audio; },
+      onNextEpisode: () => events.push(["next", proof.current(), proof.language]),
+    });
+    try {
+      const { video, ctx } = state.controls.at(-1);
+      Object.assign(video, { videoWidth: 1920, videoHeight: 1080, currentSrc: url, audioTracks: [
+        { enabled: true, language: "eng", label: "English" }, { enabled: false, language: "en", label: "English Stereo" },
+        { enabled: false, language: "eng", kind: "commentary" }, { enabled: false, language: "jpn", label: "Japanese" },
+      ] });
+      video.dispatchEvent(new Event("playing"));
+      for (const [i, language] of [[1, "en"], [2, ""], [3, "ja"]]) {
+        ctx.audioMenu().tracks[i].choose();
+        video.dispatchEvent(new Event("timeupdate"));
+        assert.deepEqual(events, []);
+        assert.equal(proof.current(), true);
+        assert.equal(proof.language, language);
+      }
+      ctx.onNextEpisode();
+      assert.deepEqual(events, [["next", true, "ja"]]);
+    } finally { player.close(); }
+    assert.equal(proof.current(), false);
+  });
+}
+
 for (const reason of ["final seconds", "unknown duration", "different length", "pending frame", "drawer before frame"]) {
   test("a guarded retry holds for choice if it cannot resume: " + reason, async () => {
     const first = "https://media.invalid/first", alternate = "https://media.invalid/mirror";
@@ -829,6 +1127,29 @@ test("HLS chooses a main backup over commentary and default, restores a manual p
     assert.equal(next.audioTrack, 2);
     assert.match(state.controls.at(-1).ctx.audioMenu().reason, /preferred/i);
   } finally { player.close(); delete state.languageOverrides; }
+});
+
+test("an HLS episode preserves the chosen language when duplicate tracks are renamed", async () => {
+  const first = "https://media.invalid/episode.m3u8", other = "https://media.invalid/other.m3u8";
+  state.gate.resolve();
+  await player.play(first, "Episode", {
+    item: { type: "series", id: "show", name: "Series", resumeId: "show:1:2" }, fallbacks: [first, other],
+  });
+  try {
+    const original = state.instances.at(-1);
+    const { ctx } = state.controls.at(-1);
+    Object.assign(original, { audioTracks: [{ lang: "ja" }, { lang: "en" }, { lang: "en" }], audioTrack: 0 });
+    ctx.audioMenu().tracks[2].choose();
+    assert.equal(original.audioTrack, 2);
+    ctx.onTryNextSource();
+    await waitFor(() => state.instances.at(-1) !== original);
+    const replacement = state.instances.at(-1);
+    Object.assign(replacement, { audioTracks: [{ lang: "ja" }, { lang: "en", name: "Director commentary" },
+      { lang: "en", name: "English 5.1" }, { lang: "en", name: "English Stereo" }], audioTrack: 0 });
+    replacement.handlers.get("audio")();
+    assert.equal(replacement.audioTrack, 2);
+    assert.match(state.controls.at(-1).ctx.audioMenu().reason, /your choice/i);
+  } finally { player.close(); }
 });
 
 test("native audio follows the current viewer, respects Original and ignores duplicate or absent backups", async () => {
@@ -1429,4 +1750,301 @@ test("picture controls follow the admitted direct video, retire on a switch and 
     assert.equal(ctx.canAdjustPicture(), false);
     assert.equal(state.controls.at(-1).ctx.canAdjustPicture, undefined);
   } finally { player.close(); }
+});
+
+async function brokenTrailer(t, kind = "error", beforeFailure, options = {}) {
+  const original = { document, location: globalThis.location, host: state.host, top: window.top };
+  let watch;
+  const dom = createFakeDom({ Base: globalThis.HTMLElement, createElement(tag) {
+    if (tag === "iframe") return Object.assign(new dom.FakeElement(tag), { sandbox: {} });
+    if (tag !== "video") return;
+    const clip = Object.assign(new dom.FakeElement(tag), new Video());
+    for (const key of ["play", "pause", "load", "canPlayType"]) clip[key] = Video.prototype[key];
+    return clip;
+  } });
+  globalThis.document = dom.document;
+  globalThis.location = { origin: "https://web.vortx.tv" };
+  window.top = window;
+  window.setInterval = fn => { watch = fn; return 3; };
+  window.clearInterval = () => { watch = undefined; };
+  const host = state.host = document.body.appendChild(document.createElement("div"));
+  t.after(() => {
+    player.close();
+    state.host = original.host;
+    globalThis.document = original.document;
+    globalThis.location = original.location;
+    window.top = original.top;
+    delete window.setInterval;
+    delete window.clearInterval;
+  });
+  let current = true;
+  const url = "https://media.test/public-trailer.mp4";
+  const trailerChoice = { id: "abcdefghijk", current: () => current };
+  await player.play(url, "Film · Trailer", { trailer: true, trailerChoice, ...options });
+  // This suite stubs the controls. Use their actual host structure for the trailer choice.
+  const stage = host.appendChild(document.createElement("div"));
+  stage.id = "pl-stage";
+  stage.appendChild(document.createElement("div")).className = "pl-corner";
+  const clip = state.controls.at(-1).video;
+  Object.assign(clip, { currentSrc: url, currentTime: kind === "initial error" ? 0 : 59.72, seekable: { length: 0 } });
+  if (kind !== "initial error") clip.dispatchEvent(new FakeEvent("playing"));
+  beforeFailure?.(clip, host);
+  if (kind === "correction") {
+    clip.seekable = clip.buffered = { length: 1, start: () => 0, end: () => 90 };
+    watch();
+    assert.ok(clip.currentTime > 59.72 && clip.currentTime < 59.82);
+    clip.seeking = true;
+    clip.dispatchEvent(new FakeEvent("seeking"));
+    watch();
+  } else if (kind !== "stall") {
+    clip.error = { code: 2 };
+    clip.dispatchEvent(new FakeEvent("error"));
+  } else watch();
+  assert.equal(host.querySelector("iframe"), null);
+  const choice = host.querySelector(".trailer-alternative");
+  if (!beforeFailure) assert.ok(choice);
+  return { clip, host, choice, retire() { current = false; } };
+}
+
+for (const kind of ["error", "stall", "correction"]) {
+  test("title-only " + kind + " at 59s keeps Back and offers a different cut only on a fresh click", async t => {
+    const f = await brokenTrailer(t, kind);
+    f.choice.click();
+    const frame = f.host.querySelector("iframe");
+    assert.equal(frame?.src, "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=0&rel=0");
+    assert.match(frame.getAttribute("allow"), /autoplay 'none'/);
+    assert.equal(f.clip.paused, true);
+    assert.equal(f.host.querySelector("video"), null);
+    f.choice.click();
+    assert.equal(f.host.querySelectorAll("iframe").length, 1);
+    f.host.querySelector(".trailer-close").click();
+    assert.equal(f.host.querySelector("iframe"), null);
+    assert.equal(player.isPlayerOpen(), false);
+  });
+}
+for (const edge of ["seek", "play", "owner", "Back", "muted", "source", "profile", "stage replacement"]) {
+  test("a manual fallback respects " + edge + " between failure and confirmation", async t => {
+    const f = await brokenTrailer(t);
+    if (edge === "owner") f.retire();
+    if (edge === "source") f.clip.currentSrc = "https://media.test/replaced.mp4";
+    if (edge === "Back") player.close();
+    if (edge === "stage replacement") {
+      f.host.querySelector("#pl-stage").remove();
+      f.host.appendChild(document.createElement("div")).id = "pl-stage";
+    }
+    if (edge === "seek") f.clip.dispatchEvent(new FakeEvent("seeking"));
+    if (edge === "play") f.clip.dispatchEvent(new FakeEvent("play"));
+    if (edge === "muted") f.clip.muted = true;
+    f.choice.click();
+    if (edge === "profile") {
+      assert.ok(f.host.querySelector("iframe"));
+      f.retire();
+      window.dispatchEvent(new Event("vortx:profile-changed"));
+    }
+    assert.equal(f.host.querySelector("iframe")?.src, edge === "muted" ?
+      "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=0&rel=0" : undefined);
+  });
+}
+
+test("manual trailer recovery never grants autoplay on a fixed-volume device", async t => {
+  const f = await brokenTrailer(t);
+  Object.defineProperty(f.clip, "volume", { get: () => 1, set() {} });
+  f.clip.volume = .2;
+  assert.equal(f.clip.volume, 1);
+  f.choice.click();
+  const frame = f.host.querySelector("iframe");
+  assert.equal(new URL(frame.src).searchParams.get("autoplay"), "0");
+  assert.match(frame.getAttribute("allow"), /autoplay 'none'/);
+});
+
+test("a user-started trailer that fails before first picture can offer its confirmed metadata key without autoplay", async t => {
+  const f = await brokenTrailer(t, "initial error");
+  assert.equal(f.clip.currentTime, 0);
+  f.choice.click();
+  assert.equal(f.host.querySelector("iframe")?.src, "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=0&rel=0");
+});
+
+for (const state of ["unchanged", "hidden", "new seek", "moved", "profile", "source", "stage"]) {
+  test("a late media error after a stuck trailer correction (" + state + ")", async t => {
+    const f = await brokenTrailer(t, "correction");
+    const { clip, host, choice } = f;
+    const position = clip.currentTime, source = clip.currentSrc;
+    if (state === "hidden") {
+      document.hidden = true;
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+    }
+    if (state === "new seek") clip.dispatchEvent(new FakeEvent("seeking"));
+    if (state === "moved") clip.currentTime += 0.05;
+    if (state === "profile") {
+      f.retire();
+      window.dispatchEvent(new Event("vortx:profile-changed"));
+    }
+    if (state === "source") clip.currentSrc += "?changed";
+    if (state === "stage") {
+      const stage = host.querySelector("#pl-stage");
+      stage.remove();
+      const replacement = host.appendChild(document.createElement("div"));
+      replacement.id = "pl-stage";
+      replacement.appendChild(document.createElement("div")).className = "pl-corner";
+    }
+    clip.error = { code: 2 };
+    clip.dispatchEvent(new FakeEvent("error"));
+    if (state === "hidden") {
+      assert.equal(host.querySelector(".trailer-alternative"), null);
+      document.hidden = false;
+      document.dispatchEvent(new FakeEvent("visibilitychange"));
+    }
+    clip.currentTime = position;
+    if (state === "source") clip.currentSrc = source;
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(host.querySelector("iframe"), null);
+    const eligible = state === "unchanged" || state === "hidden";
+    const actions = host.querySelectorAll(".trailer-alternative");
+    assert.equal(actions.length, eligible ? 1 : 0);
+    if (state === "unchanged") assert.equal(actions[0], choice);
+    if (eligible) {
+      actions[0].click();
+      assert.match(host.querySelector("iframe")?.src, /autoplay=0/);
+    } else {
+      choice.click();
+      assert.equal(host.querySelector("iframe"), null);
+    }
+  });
+}
+
+test("a manual trailer offer follows Remote Playback changes and stops observing on close", async t => {
+  const remote = new EventTarget();
+  remote.state = "disconnected";
+  const f = await brokenTrailer(t, "error", clip => { clip.remote = remote; });
+  assert.ok(f.choice);
+  remote.state = "connecting";
+  remote.dispatchEvent(new Event("connecting"));
+  assert.equal(f.choice.isConnected, false);
+  remote.state = "disconnected";
+  remote.dispatchEvent(new Event("disconnect"));
+  assert.ok(f.host.querySelector(".trailer-alternative"));
+  player.close();
+  remote.dispatchEvent(new Event("disconnect"));
+  assert.equal(f.host.querySelector(".trailer-alternative"), null);
+});
+
+test("a suspended manual offer cannot follow a replay", async t => {
+  const f = await brokenTrailer(t);
+  document.hidden = true;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  f.clip.dispatchEvent(new FakeEvent("play"));
+  document.hidden = false;
+  document.dispatchEvent(new FakeEvent("visibilitychange"));
+  assert.equal(f.host.querySelector(".trailer-alternative"), null);
+});
+
+for (const reason of ["changed target", "new seek"]) {
+  test("a stuck picture correction cannot hide a later " + reason, async t => {
+    const f = await brokenTrailer(t, "correction");
+    if (reason === "changed target") f.clip.currentTime += 1;
+    else f.clip.dispatchEvent(new FakeEvent("seeking"));
+    f.choice.click();
+    assert.equal(f.host.querySelector("iframe"), null);
+  });
+}
+
+for (const edge of ["hidden", "PiP", "unfocused", "offline", "wireless", "mini", "TV", "controller"]) {
+  for (const during of [true, false]) test("a manual trailer offer follows " + edge + (during ? " at failure" : " after failure"), async t => {
+    let focused = true;
+    t.after(() => { delete navigator.onLine; });
+    const change = (clip, host, blocked) => {
+      document.hasFocus = () => focused;
+      if (edge === "hidden") document.hidden = blocked;
+      if (edge === "PiP") document.pictureInPictureElement = blocked ? clip : null;
+      if (edge === "unfocused") focused = !blocked;
+      if (edge === "offline") navigator.onLine = !blocked;
+      if (edge === "wireless") clip.webkitCurrentPlaybackTargetIsWireless = blocked;
+      if (edge === "mini") host.classList.toggle("pl-mini", blocked);
+      if (edge === "TV" || edge === "controller")
+        document.documentElement.classList.toggle(edge === "TV" ? "tv" : "controller-focus", blocked);
+      if (edge === "hidden") document.dispatchEvent(new FakeEvent("visibilitychange"));
+      else if (edge === "PiP") clip.dispatchEvent(new FakeEvent(blocked ? "enterpictureinpicture" : "leavepictureinpicture"));
+      else if (edge === "offline") window.dispatchEvent(new Event(blocked ? "offline" : "online"));
+      else if (edge === "wireless") clip.dispatchEvent(new FakeEvent("webkitcurrentplaybacktargetiswirelesschanged"));
+      else window.dispatchEvent(new Event(edge === "unfocused" && blocked ? "blur" : "focus"));
+    };
+    const f = await brokenTrailer(t, "error", (clip, host) => change(clip, host, during));
+    const offers = () => f.host.querySelectorAll(".trailer-alternative");
+    if (!during) {
+      assert.ok(f.choice);
+      change(f.clip, f.host, true);
+    }
+    assert.equal(offers().length, 0);
+    assert.equal(f.host.querySelector(".trailer-choice"), null);
+    change(f.clip, f.host, false);
+    change(f.clip, f.host, false);
+    assert.equal(offers().length, 1);
+    f.choice?.click(); // an old action cannot open or dismiss a replacement
+    assert.equal(f.host.querySelector("iframe"), null);
+    assert.equal(offers().length, 1);
+    offers()[0].click();
+    assert.match(f.host.querySelector("iframe")?.src, /autoplay=0/);
+  });
+}
+
+for (const edge of ["seeking", "ended", "hidden", "PiP", "mini", "TV", "controller", "owner"]) {
+  test("an unannounced " + edge + " change vetoes the current manual trailer action", async t => {
+    const f = await brokenTrailer(t);
+    if (edge === "seeking") f.clip.seeking = true;
+    if (edge === "ended") f.clip.ended = true;
+    if (edge === "hidden") document.hidden = true;
+    if (edge === "PiP") document.pictureInPictureElement = f.clip;
+    if (edge === "mini") f.host.classList.add("pl-mini");
+    if (edge === "TV" || edge === "controller") document.documentElement.classList.add(edge === "TV" ? "tv" : "controller-focus");
+    if (edge === "owner") f.retire();
+    f.choice.click();
+    assert.equal(f.host.querySelector("iframe"), null);
+  });
+}
+
+for (const event of ["storage", "vortx:profile-changed", "vortx:addons-changed"]) {
+  test("a stale trailer action disappears on " + event + " without a press", async t => {
+    const f = await brokenTrailer(t);
+    f.retire();
+    window.dispatchEvent(new Event(event));
+    assert.equal(f.choice.isConnected, false);
+    window.dispatchEvent(new Event("online"));
+    assert.equal(f.host.querySelector(".trailer-alternative"), null);
+    f.choice.click();
+    assert.equal(f.host.querySelector("iframe"), null);
+  });
+}
+
+for (const reason of ["kids", "restricted", "privatePlayback", "providerBound"]) {
+  test("the manual trailer frame is unavailable for " + reason, async t => {
+    const profile = (await import("./profiles.ts")).activeProfile();
+    if (reason === "kids" || reason === "restricted") {
+      const before = profile[reason];
+      profile[reason] = true;
+      t.after(() => { profile[reason] = before; });
+    }
+    const f = await brokenTrailer(t, "error", () => {}, { [reason]: true });
+    assert.equal(f.choice, null);
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(f.host.querySelector(".trailer-alternative"), null);
+  });
+}
+
+test("the paused trailer frame keeps keyboard focus with Close while mounted", async t => {
+  const f = await brokenTrailer(t);
+  const outside = document.body.appendChild(document.createElement("a"));
+  f.choice.click();
+  const close = f.host.querySelector(".trailer-close");
+  assert.equal(document.activeElement, close);
+  const frame = f.host.querySelector("iframe");
+  frame.focus();
+  frame.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  assert.equal(document.activeElement, frame);
+  outside.focus();
+  outside.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  assert.equal(document.activeElement, close);
+  close.click();
+  outside.focus();
+  outside.dispatchEvent(new FakeEvent("focusin", { bubbles: true }));
+  assert.equal(document.activeElement, outside);
 });

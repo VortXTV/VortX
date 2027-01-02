@@ -63,8 +63,30 @@ enum PlayerEngineRouter {
     /// it after a failed load) and RemoteConfig `features.aetherEngine`, the emergency kill switch, is on. Baked
     /// ON; when the fleet turns it OFF the choice disappears and a saved pick plays on Auto.
     static var aetherEngineAvailable: Bool {
+        aetherEngineAvailable(in: RemoteConfig.snapshot)
+    }
+
+    private static func aetherEngineAvailable(in config: ResolvedConfig) -> Bool {
         AetherEngineLoader.isSupported
-            && RemoteConfig.snapshot.isFeatureOn("aetherEngine", default: RemoteConfigDefaults.featureAetherEngine)
+            && config.isFeatureOn("aetherEngine", default: RemoteConfigDefaults.featureAetherEngine)
+    }
+
+    /// Auto only. The existing route remains the fallback and owns all container and remux decisions.
+    /// The host keeps explicit picks separate and excludes trailers and separate audio before calling.
+    static func prefersAetherForDolbyVision(for url: URL, isTorrent: Bool, isDolbyVision: Bool,
+                                           isLive: Bool, override: Override, dvDisplayCapable: Bool,
+                                           requiresAVPlayer: Bool) -> Bool {
+        guard override == .auto, isDolbyVision, dvDisplayCapable, !isLive, !requiresAVPlayer else { return false }
+        if url.isFileURL {
+            guard url.pathExtension.lowercased() != "movpkg" else { return false }
+        } else {
+            guard ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false else { return false }
+        }
+        let config = RemoteConfig.snapshot
+        guard aetherEngineAvailable(in: config),
+              config.isFeatureOn("aetherDolbyVision", default: RemoteConfigDefaults.featureAetherDolbyVision) else { return false }
+        return engine(for: url, isTorrent: isTorrent, isDolbyVision: isDolbyVision,
+                      override: override, dvDisplayCapable: dvDisplayCapable) == .avfoundation
     }
     #endif
 

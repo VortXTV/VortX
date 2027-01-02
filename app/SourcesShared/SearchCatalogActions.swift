@@ -8,7 +8,14 @@ struct SearchCatalogActions: View {
 
     var body: some View {
         let pages = core.searchPages(for: query)
-        if !pages.isEmpty {
+        if core.needsTitleSearchRetry(for: query) {
+            Button {
+                if core.needsTitleSearchRetry(for: query) { core.search(query) }
+            } label: {
+                Label("Retry title search", systemImage: "arrow.clockwise")
+            }
+            .buttonStyle(ChipButtonStyle(selected: false))
+        } else if !pages.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(pages) { page in

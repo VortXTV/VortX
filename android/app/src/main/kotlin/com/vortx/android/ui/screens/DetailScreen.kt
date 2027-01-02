@@ -7,6 +7,7 @@ import com.vortx.android.ui.details.RelatedPages
 import com.vortx.android.ui.details.detailMoney
 import com.vortx.android.ui.details.readingScores
 import com.vortx.android.ui.details.rememberDetailPage
+import com.vortx.android.ui.tv.DetailTrailerLayer
 import androidx.compose.ui.semantics.heading
 import com.vortx.android.ui.components.PosterCardMenu
 import com.vortx.android.ui.components.LiveBackupButton
@@ -511,6 +512,7 @@ fun DetailScreen(
     val loadedMeta = metaState as? UiState.Success
     // A provider-local ID can look exactly like an ordinary catalogue ID.
     val catalogDetail = loadedMeta?.data?.takeIf { viewModel.titleActionsAllowed }
+    val trailerCard = catalogDetail?.let { viewModel.detailTrailerCard(it) }
     val trailerYouTubeId = catalogDetail?.trailerYouTubeId
     var trailerLanguageChips by remember(viewModel, trailerYouTubeId) { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     LaunchedEffect(viewModel, trailerYouTubeId) {
@@ -746,9 +748,11 @@ fun DetailScreen(
 
     // When a source resolves, hand the Playable up to navigation and reset, so returning from the
     // player lands back on detail rather than immediately re-launching.
+    com.vortx.android.ui.components.DetailTrailerOffer(viewModel, playback, tv = false)
     LaunchedEffect(playback, metaState) {
         val ready = playback as? Playback.Ready
         if (ready != null && !ready.isAdmitted()) {
+            if (viewModel.retryExpiredReady(ready)) return@LaunchedEffect
             if (viewModel.playback.value === ready) {
                 ready.playable.playbackLease?.close()
                 viewModel.clearPlayback()
@@ -986,7 +990,17 @@ fun DetailScreen(
                 state = detailListState,
                 verticalArrangement = Arrangement.spacedBy(VortXTheme.spacing.lg),
             ) {
-                item { Backdrop(m.data, heroRatings?.imdb, options.artwork(m.data), viewModel.titleActionsAllowed) }
+                item {
+                    Backdrop(m.data, heroRatings?.imdb, options.artwork(m.data), viewModel.titleActionsAllowed) {
+                        if (!autoWatch && !sourcesOpen && downloadLaunch?.isActive != true && playback is Playback.Idle) {
+                            DetailTrailerLayer(trailerCard, phone = true) {
+                                page.current() && viewModel.playback.value is Playback.Idle &&
+                                    privateRoom?.session?.activeRoom() != true && !detailListState.isScrollInProgress &&
+                                    detailListState.firstVisibleItemIndex == 0 && detailListState.firstVisibleItemScrollOffset == 0
+                            }
+                        }
+                    }
+                }
                 item {
                     Column {
                     val trackerSelection = selectedEpisodeId
@@ -1027,13 +1041,11 @@ fun DetailScreen(
                         watchlisted = watchlisted,
                         onToggleWatchlist = viewModel::toggleWatchlist,
                         onToggleWatched = { viewModel.setWatched(!(m.data.libraryItem?.isWatched ?: false)) },
-                        hasTrailer = m.data.hasManualTrailer,
+                        hasTrailer = m.data.hasManualTrailer || trailerCard != null,
                         onTrailer = { beginUnqueuedPlayback { viewModel.playTrailer() } },
                         trailerLanguageChips = trailerLanguageChips,
                         onTrailerLanguage = { language ->
-                            // Queue the override, then use the exact same ViewModel entry point as Trailer.
-                            TrailerCoordinator.forceNextAudioLanguage(m.data.trailerYouTubeId.orEmpty(), language)
-                            beginUnqueuedPlayback { viewModel.playTrailer() }
+                            beginUnqueuedPlayback { viewModel.playTrailer(m.data.trailerYouTubeId, language) }
                         },
                     )
                     if (viewModel.titleActionsAllowed) com.vortx.android.ui.components.MoviePlayDetail(m.data, viewModel,
@@ -1622,7 +1634,8 @@ private fun DetailSkeleton(title: String) {
 /// (readability against the content column below) plus a leading horizontal fade (readability behind
 /// the bottom-left title block) -- with the title/logo + single-line meta row anchored bottom-left.
 @Composable
-private fun Backdrop(m: MetaDetail, imdb: Double?, original: String?, titleActionsAllowed: Boolean) {
+private fun Backdrop(m: MetaDetail, imdb: Double?, original: String?, titleActionsAllowed: Boolean,
+    trailer: @Composable () -> Unit) {
     val colors = VortXTheme.colors
     // BoxWithConstraints + an explicitly computed height, NOT `.heightIn(max = 260.dp).aspectRatio(...)`
     // -- that combination is the actual bug behind the tablet "synopsis painted over the hero"
@@ -1667,6 +1680,7 @@ private fun Backdrop(m: MetaDetail, imdb: Double?, original: String?, titleActio
                         .background(Brush.verticalGradient(listOf(colors.surface2, colors.canvas))),
                 )
             }
+            trailer()
             tint?.let { bandTint ->
                 Box(
                     modifier = Modifier

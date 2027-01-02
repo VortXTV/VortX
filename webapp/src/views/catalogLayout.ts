@@ -1,7 +1,7 @@
 import { displayText, plainDisplayText } from "../lib/displayText";
 import { acceptsCatalog, catalogRefs, supportsCatalogGenre, supportsResource, type CatalogRef } from "../lib/addon";
 import { escapeHtml } from "../lib/dom";
-import { catalogKey, openHomeViewer } from "../lib/homeChoices";
+import { catalogKey, freshHomeDefaults, openHomeViewer } from "../lib/homeChoices";
 import {
   blankLayout, catalogueLabel, exportFolders, exportGuard, folderID, importXperience, isBingeCat, layoutGenre, layoutName,
   readLayout, visibleBingeSearch, type HomeLayout, type HomeFolder,
@@ -65,7 +65,8 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
     legacyHidden = localStorage.getItem(legacyKey);
     const parsed = readLayout(raw);
     if (!parsed) return fallback;
-    saved = parsed;
+    saved = raw === null && !received && legacyHidden === null && freshHomeDefaults("vortx.web.home.v1." + viewer.binding)
+      ? { ...parsed, hideRepeats: true, freshDefaults: true } : parsed;
   } catch { return fallback; }
   const publishable = exportGuard(addons);
   const safeGenre = (value: string) => layoutGenre(value, publishable) && layoutGenre(plainDisplayText(value), publishable);
@@ -390,7 +391,8 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
             row.classList.contains("rail-empty") || hidden.has(i) || keys[i] !== catalogKey(refs[i]) ||
             isRailHidden([def.type, def.id, addon.manifest.id ?? ""].join(":"))) return [];
         const genre = genres.get(i);
-        if (!addon.manifest.catalogs?.includes(def) || !supportsResource(addon, "catalog", def.type) ||
+        if (!previewAllowed(def) || !previewAllowed(addon.manifest) ||
+            !addon.manifest.catalogs?.includes(def) || !supportsResource(addon, "catalog", def.type) ||
             !(genre ? supportsCatalogGenre(refs[i], genre) : acceptsCatalog(def, "browse"))) return [];
         const title = name(i);
         const label = layoutName(title.replace(/[\u2066-\u2069]/g, "")) ? title : def.type === "movie" ? "Movies" : "Series";
@@ -623,7 +625,8 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         saved.hideRepeats ? "Repeats shown." : "Repeats hidden.", repeats.id);
     });
     document.getElementById("catalog-reset")!.addEventListener("click", () => {
-      if (editing && commit(blankLayout(), received ? "Synced Home layout restored." : "Home layout reset.", "catalog-reset")) resetWatch();
+      const reset = { ...blankLayout(), hideRepeats: !received, freshDefaults: saved.freshDefaults };
+      if (editing && commit(reset, received ? "Synced Home layout restored." : "Home layout reset.", "catalog-reset")) resetWatch();
     });
     document.getElementById("folder-add")!.addEventListener("click", () => {
       if (!editing || !active()) return;
@@ -681,7 +684,9 @@ export function catalogLayout(refs: CatalogRef[], addons: Addon[]) {
         if (editing && (rows[i]?.classList.contains("rail-empty") || (result?.touched.size ?? 0) > 1)) previewOrder(roots());
         if (!returning || !origin || document.activeElement !== origin || returning.row !== keys[i] || !active()) return result;
         const cards = rows[i]?.querySelectorAll<HTMLElement>("a.poster:not([hidden])") ?? [];
-        Array.from(cards).find(card => card.getAttribute("href") === returning.href)?.focus();
+        const original = Array.from(cards).find(card => card.getAttribute("href") === returning.href);
+        if (original) original.focus();
+        else presentation.restoreCard(i, returning.href);
         return result;
       },
       dispose() {

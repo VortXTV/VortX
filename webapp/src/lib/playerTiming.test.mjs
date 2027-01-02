@@ -286,6 +286,38 @@ test("Escape while typing in retired subtitle search cannot restore a previous m
   } finally { ui.dispose(); }
 });
 
+test("automatic timing unavailable gives a real manual action, and clears when a hand adjustment is set", () => {
+  const ui = mount(LINES);
+  ui.openMenu();
+  assert.match(ui.menu.textContent, /Choose .Sync a spoken line. to adjust timing manually/);
+  ui.row("R_STEP_LATER_COARSE").click();
+  assert.doesNotMatch(ui.menu.textContent, /adjust timing manually/);
+  ui.dispose();
+});
+
+test("a paused player cannot record two marks at the same frozen position", async () => {
+  const ui = mount(LINES);
+  ui.video.pause();
+  ui.openMenu();
+  ui.row("R_TAP").click();
+  assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_PLAY);
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_PROMPT_PAUSED);
+  ui.earButton("play").click();
+  assert.equal(ui.video.plays, 1);
+  assert.equal(ui.actions.length, 0);
+  assert.equal(dom.document.activeElement?.textContent, "First press");
+  ui.video.currentTime = 23;
+  ui.earButton("mark").click();
+  assert.equal(dom.document.activeElement?.textContent, "Second press");
+  ui.video.pause();
+  assert.equal(dom.document.activeElement?.textContent, TIMING_COPY.T_EAR_PLAY);
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_PROMPT_PAUSED);
+  ui.earButton("play").click();
+  assert.equal(dom.document.activeElement?.textContent, "First press");
+  assert.ok(ui.actions.every(action => action.type === "toolRefused"));
+  ui.dispose();
+});
+
 test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refusals keep it open", () => {
   const ui = mount(LINES);
   ui.openMenu();
@@ -296,6 +328,8 @@ test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refu
   ui.video.currentTime = 50;
   ui.pointerClick(ui.earButton("see"));
   assert.equal(ui.earButton("see").getAttribute("aria-pressed"), "true");
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_PROMPT_HEAR);
+  assert.equal(ui.actions.length, 0, "one mark cannot change the timing");
   ui.video.currentTime = 51.2;
   ui.pointerClick(ui.earButton("hear"));
   assert.deepEqual(ui.actions, [{ type: "toolDelta", tool: "ear", deltaSeconds: 1.2 }], "heard 1.2 s after it showed");
@@ -310,9 +344,13 @@ test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refu
   ui.video.currentTime = 10;
   mark.click();
   assert.equal(dom.document.activeElement, mark, "no focus move between the two presses");
+  assert.equal(mark.textContent, TIMING_COPY.T_EAR_MARK_AGAIN);
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_PROMPT_AGAIN);
+  assert.equal(ui.actions.length, 1, "the first press only marks a moment");
   ui.video.currentTime = 10.4;
   mark.click();
   assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_QUESTION);
+  assert.equal(ui.actions.length, 1, "two presses still need the order");
   assert.equal(dom.document.activeElement.textContent, TIMING_COPY.T_EAR_SOUND);
   dom.document.activeElement.dispatchEvent(keydown("ArrowRight"));
   assert.equal(dom.document.activeElement.textContent, TIMING_COPY.T_EAR_SUBTITLE, "arrows move across the bar");
@@ -324,6 +362,7 @@ test("the ear bar: two buttons by pointer, Mark and a question by keyboard, refu
   ui.pointerClick(ui.row("R_TAP"));
   ui.video.currentTime = 100;
   ui.pointerClick(ui.earButton("hear"));
+  assert.equal(ui.bar.querySelector(".pl-earbar-prompt").textContent, TIMING_COPY.T_EAR_PROMPT_SEE);
   ui.video.currentTime = 125;
   ui.pointerClick(ui.earButton("see"));
   assert.deepEqual(ui.actions.at(-1), { type: "toolRefused", reason: "N_TAPS_APART" });
@@ -407,6 +446,7 @@ test("a timing tool opened for one subtitle closes with no change when another s
   assert.ok(ui.row("R_LINE"), "the menu is back on its main list");
 
   ui.pointerClick(ui.row("R_TAP"));
+  ui.pointerClick(ui.earButton("play"));
   ui.pointerClick(ui.earButton("hear"));
   ui.setActive(null);
   ui.controller.setTimingStatus(TIMING_COPY.ST_ORIGINAL);

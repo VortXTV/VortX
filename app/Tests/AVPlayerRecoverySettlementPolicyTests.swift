@@ -28,6 +28,7 @@ enum AVPlayerRecoverySettlementPolicyTests {
     private static let mount: UInt64 = 19
 
     static func main() {
+        remountAtShortFinalSegmentIsBounded()
         finalRetrySettlesAfterTimerAndNotificationActivatesExactlyOnce()
         notificationBeforeTimerActivatesExactlyOnce()
         newerOffOrNativeSelectionAndReplacementCancelThePendingExternalIntent()
@@ -295,6 +296,60 @@ enum AVPlayerRecoverySettlementPolicyTests {
             generation: generation + 1, mountIdentity: mount + 1)
         check("old ready continuation cannot publish selection or didStart after synchronous remount",
               unchanged && !afterSynchronousRemount)
+    }
+
+    private static func remountAtShortFinalSegmentIsBounded() {
+        for target in [3437.0, 3438.464] {
+            for finalized in [false, true] {
+                var mounts = 0
+                var request = target
+                var owner: Double?
+                for _ in 0..<3 {
+                    let action = RemuxResumePolicy.mountedSeekAction(
+                        sourceSeconds: request, origin: mounts == 0 ? 0 : 3436.099,
+                        authoritativeSourceDurationSeconds: 3438.464,
+                        playerDurationSeconds: mounts == 0 ? 60 : 0.876,
+                        servedStartPlayerSeconds: 0, producedEdgePlayerSeconds: mounts == 0 ? 60 : 0.876,
+                        finalized: mounts > 0 && finalized, restoringMountTarget: owner)
+                    if case .seekPlayer(let landing) = action {
+                        check("short tail seeks into published media", landing > 0 && landing < 0.876)
+                        break
+                    }
+                    guard case .remountAtSource(let next) = action else { break }
+                    mounts += 1
+                    owner = next
+                    request = next
+                }
+                check("one replacement for target \(target), final=\(finalized)", mounts == 1)
+            }
+        }
+        let finalized = RemuxResumePolicy.mountedSeekAction(sourceSeconds: 3437, origin: 3384,
+            authoritativeSourceDurationSeconds: 3438.464, servedStartPlayerSeconds: 0,
+            producedEdgePlayerSeconds: 52.975, finalized: true)
+        check("completed playlist stays mounted for missing fraction", finalized == .seekPlayer(52.725))
+        for (target, edge) in [(3425.0, 3397.35), (3400.0, 3311.35)] {
+            let stale = RemuxResumePolicy.mountedSeekAction(sourceSeconds: target, origin: 0,
+                authoritativeSourceDurationSeconds: 3438.464, producedEdgePlayerSeconds: edge, finalized: false)
+            check("producer EOF before video ENDLIST reopens at requested time", stale == .remountAtSource(target))
+        }
+        let earlyEnd = RemuxResumePolicy.mountedSeekAction(sourceSeconds: 1800, origin: 300,
+            authoritativeSourceDurationSeconds: 3438.464, producedEdgePlayerSeconds: 300, finalized: true)
+        check("early ENDLIST is not a complete movie", earlyEnd == .remountAtSource(1800))
+        let unknown = RemuxResumePolicy.mountedSeekAction(sourceSeconds: 1800, origin: 300,
+            producedEdgePlayerSeconds: 300, finalized: true)
+        check("ENDLIST without a source duration uses the published tail", unknown == .seekPlayer(299.75))
+        let nearEnd = RemuxResumePolicy.mountedSeekAction(sourceSeconds: 3437, origin: 3436.099,
+            authoritativeSourceDurationSeconds: 3438.464, producedEdgePlayerSeconds: 0.876, finalized: true)
+        check("a final fraction of a second stays on the mount", nearEnd == .seekPlayer(0.626))
+        let retarget = RemuxResumePolicy.mountedSeekAction(sourceSeconds: 500, origin: 300,
+            producedEdgePlayerSeconds: 20, restoringMountTarget: 340)
+        check("a new request outside a growing window still remounts", retarget == .remountAtSource(500))
+        let evicted = RemuxResumePolicy.mountedSeekAction(sourceSeconds: 300, origin: 300,
+            servedStartPlayerSeconds: 5, producedEdgePlayerSeconds: 20, finalized: true)
+        check("older evicted media still reopens", evicted == .remountAtSource(300))
+        check("same-target completion failures cannot remount twice",
+              RemuxResumePolicy.ownsSeekMount(3437, target: 3437)
+              && !RemuxResumePolicy.ownsSeekMount(3437, target: 3436.5))
     }
 
     private static func recoveryNormalizesAcceptedForwardOriginWithoutWeakeningOutsideTolerance() {

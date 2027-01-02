@@ -18,7 +18,7 @@ extension PlayerAutomaticCaptionChoice {
 
     @MainActor static func preparedAudio(_ media: PlaybackMeta, episodeAudio: String?) -> [String] {
         let core = CoreBridge.shared
-        return preferences(target: core.captureNativePlaybackTarget(), core: core, media: media,
+        return preferences(target: core.captureNativeViewerTarget(), core: core, media: media,
                            explicitAudio: episodeAudio.map { [$0] }).initialAudioLanguages
     }
 }
@@ -45,7 +45,7 @@ struct ProfileTrackSettings: View {
     @Environment(\.locale) private var locale
 
     init?(core: CoreBridge) {
-        let target = core.captureNativePlaybackTarget()
+        let target = core.captureNativeViewerTarget()
         guard let profile = PlayerAutomaticCaptionChoice.preferenceProfile(target, core: core) else { return nil }
         self.core = core
         self.target = target

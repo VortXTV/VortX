@@ -319,9 +319,13 @@ struct PlayerBrowseMenu {
     }
 
     func score(_ cell: Cell) -> String? {
-        guard cell.row == .episodes, contains(cell), !policy.concealed(cell.index) else { return nil }
-        let item = policy.episodes[cell.index]
-        guard let rating = ratings[item.season]?[item.number], rating.isFinite, rating > 0, rating <= 10 else { return nil }
+        if cell.row == .episodes {
+            guard contains(cell), !policy.concealed(cell.index) else { return nil }
+            let item = policy.episodes[cell.index]
+            guard let rating = ratings[item.season]?[item.number], rating.isFinite, rating > 0, rating <= 10 else { return nil }
+            return String(format: "%.1f", rating)
+        }
+        guard cell.row == .related, let rating = title(cell)?.imdbScore else { return nil }
         return String(format: "%.1f", rating)
     }
 

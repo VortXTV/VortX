@@ -135,7 +135,7 @@ fun TvDiscoverScreen(
         false
     }) {
         TvAmbientHero(enriched, modifier = Modifier.fillMaxWidth().height(heroHeight),
-            previewFocus = previewFocus,
+            previewFocus = previewFocus, fadesPage = true,
             trailerVisible = !tools.dialogOpen && !tools.localOnly && !discoverGridState.isScrollInProgress)
         TvDiscoverFilters(
             filters = filters,

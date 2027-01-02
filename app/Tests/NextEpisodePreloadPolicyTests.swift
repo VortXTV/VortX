@@ -14,6 +14,7 @@ struct NextEpisodePreloadPolicyTests {
     nonisolated(unsafe) private static var failed = 0
 
     static func main() async {
+        preparationClockHonoursBoundaries()
         tickStormIsBounded()
         retriesAreBounded()
         nearCreditsGetsOneFinalAttempt()
@@ -25,6 +26,7 @@ struct NextEpisodePreloadPolicyTests {
         preparationAndMediaWindows()
         transportWarmEligibilityBoundaries()
         creditsPreemptAnInFlightAttempt()
+        lateLookupKeepsItsOwner()
         timedOutAttemptCannotOwnThePolicyForever()
         expiredSuccessCannotPublishWithoutAnotherTick()
         requestTimeoutMatchesThePoolLease()
@@ -63,6 +65,121 @@ struct NextEpisodePreloadPolicyTests {
         .init(episodeID: "tt-test:1:2", generation: generation)
     }
 
+    @MainActor
+    private static func preparationClockHonoursBoundaries() {
+        let clock = NextEpisodePreparationClock()
+        func due(_ position: Double, _ now: Double, generation: Int = 1) -> Bool {
+            clock.claim(generation: generation, position: position, duration: 3689.519, now: now)
+        }
+        expect(due(1476, 12), "first committed position after a seek arms metadata")
+        expect(!due(1476.1, 12.1) && !due(1476.2, 12.2), "video events do not repeat registry checks")
+        expect(due(1478, 14), "independent player poll can retry after transient missing authority")
+        expect(due(3330, 14.1), "a jump into the media window primes immediately")
+        expect(due(3591, 14.2), "a jump to credits gets its own attempt")
+        expect(due(3591, 14.3, generation: 2), "replacement load or episode can run immediately")
+        expect(clock.first(.registry, generation: 2) && !clock.first(.registry, generation: 2),
+               "report a guarded reason only once per generation")
+        expect(clock.first(.registry, generation: 3), "a new episode can report a new admission failure")
+        let sources = ["app/SourcesTV/TVPlayerView.swift", "app/Sources/PlayerScreen.swift"]
+        for path in sources {
+            let source = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+            let poll = source.components(separatedBy: "private func startStallWatchdog()").last?.components(separatedBy: "\n    }").first ?? ""
+            expect(poll.contains("serviceEpisodePreparation(position: currentTime") && poll.contains("assetSanityAttempt.isAccepted(owner:"),
+                   "the independent poll can recover a missed preload tick only for an accepted owner")
+            expect(source.contains("serviceEpisodePreparation(position: d, accepted: assetSanityAccepted)"),
+                   "a real playing sample can still prepare immediately")
+            let service = source.components(separatedBy: "private func serviceEpisodePreparation(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(service.contains("updateNextVideo(position: position, accepted: accepted)"),
+                   "the poll and player samples service the same authorized media buffer")
+            let plan = source.components(separatedBy: path.contains("SourcesTV")
+                ? "private func preloadNextIfNeeded()" : "private func warmNextIfNeeded()").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(plan.contains("nextVideo.needsSignedRenewal(") && plan.contains("renewSignedLink")
+                   && !plan.contains("nextVideo.sourceExpiry("),
+                   "source renewal checks the owned buffered delivery before either player replaces a pick")
+            let take = source.components(separatedBy: path.contains("SourcesTV")
+                ? "private func play(episode" : "private func takePreparedEpisode(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            if path.contains("SourcesTV") {
+                expect(take.contains("nextVideo.canUseSource("), "reject a signed link that expired before a manual advance")
+            } else {
+                expect(take.contains("preparedLinkStillValid") && source.contains("nextVideo.canUseSource("),
+                       "admission uses the same signed-link lifetime as the replacement lookup")
+                expect(plan.contains("if !attempt.refreshesReadyValue {") &&
+                       source.contains("flight.isWaiting || (!preparedLinkStillValid && preparingEpisodeID == videoId"),
+                       "Next can join a replacement while its expired predecessor is still retained")
+            }
+            let buffering = source.components(separatedBy: "private func updateNextVideo(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(buffering.contains("AppleCWCard.permitsMediaLocation(") &&
+                   buffering.contains("permitsMediaLocation:") && buffering.contains("removePersistedPreparedPick()"),
+                   "each player binds redirect checks and retires a contradicted persisted pick")
+            expect(buffering.contains("owner.alternateOpening(") && buffering.contains("nextVideo.allowReplacement(")
+                   && buffering.contains("held.preparedRemux == nil") && buffering.contains("held.transport == nil"),
+                   "retry a direct alternate once without replacing another prepared transport")
+            let advance = source.components(separatedBy: path.contains("SourcesTV")
+                ? "private func play(episode" : "private func goToEpisode(").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(plan.contains("nextVideo.conflictingSource("),
+                   "a refresh cannot republish a known conflicting selection")
+            expect(advance.components(separatedBy: "nextVideo.take(").first?.contains("nextVideo.beginAdvance(") == true
+                   && advance.contains(path.contains("SourcesTV") ? "guard !conflictingURLs.contains(url)" : "!conflictingURLs.contains(es.url)"),
+                   "cold advance snapshots the conflict before take and rejects the final matching URL")
+            let retry = source.components(separatedBy: "private func nextUntriedStream(heard: String?)").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(retry.contains("nextVideo.rejectedSources(") && retry.contains("!conflictingURLs.contains(url)"),
+                   "ordinary hops check the same episode refusal on fresh listings")
+            expect(source.contains("nextVideo.clearRejectedSource()"), "a deliberate manual pick clears the refusal")
+            if path.contains("SourcesTV") {
+                expect(advance.contains("EpisodeRedirectVeto.permits(stream.url, excluding: conflictingURLs)"),
+                       "Apple TV rejects the original URL in every recovery ranking")
+            } else {
+                let detail = (try? String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)) ?? ""
+                expect(advance.contains("EpisodeRedirectVeto.$resolving.withValue(conflictingURLs)")
+                       && detail.components(separatedBy: "EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)").count == 3,
+                       "both episode resolvers skip a renamed duplicate and keep looking")
+            }
+            expect(plan.contains("!ConnectivityMonitor.shared.isOffline") && plan.contains("reportPreparationHold(.offline)")
+                   && buffering.contains("!ConnectivityMonitor.shared.isOffline"),
+                   "offline playback defers both discovery and media without spending a lookup")
+            expect(!source.contains("pauseNetworkPrefetch(") && !source.contains("reportPreparationHold(.saving)")
+                   && !source.contains("guard !ConnectivityMonitor.shared.networkUse.saving else"),
+                   "Save data leaves the playing episode, prepared opening and claimed handoff alone")
+            let ready = source.components(separatedBy: path.contains("SourcesTV")
+                ? "preloadedSourceOwner = sourceOwner" : "preparedEpisodeChoice = choice").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(ready.contains("primePreparedOpeningIfCurrent()"),
+                   "a late ready selection in the media window does not wait for another player tick")
+            let prime = source.components(separatedBy: "private func primePreparedOpeningIfCurrent()").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(prime.contains("committedLoadToken == owner") && prime.contains("assetSanityAttempt.isAccepted(owner: owner)")
+                   && prime.contains("updateNextVideo(position: currentTime, accepted: true)"),
+                   "a completion after a switch cannot borrow the previous playhead")
+            let reconcile = source.components(separatedBy: "private func refreshIncompleteWatchedClass()").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(reconcile.contains("assetSanityStartEffectsToken == owner")
+                   && reconcile.contains("automaticHistoryDuration(owner: owner) != nil")
+                   && reconcile.contains("mountedOrigin != nil") && reconcile.contains("decodedFloor(width:")
+                   && reconcile.contains("rememberWatchedSourceClass(seriesKey: key)")
+                   && !reconcile.contains("incomingEpisodeChoice") && !reconcile.contains("observedAudioLanguage"),
+                   "a late picture rechecks the current release independently of already known audio")
+            let pendingOrigin = source.components(separatedBy: "private var canCompleteMissingOrigin:").last?
+                .components(separatedBy: "\n    }").first ?? ""
+            expect(pendingOrigin.contains("mountedInstallation == nil || mountedOrigin?.installation == mountedInstallation")
+                   && pendingOrigin.contains("committedLoadToken == missingOrigin.load")
+                   && pendingOrigin.contains("coordinator.player?.activeLoadToken == missingOrigin.load")
+                   && pendingOrigin.contains("playbackMutationTarget.stillOwnsCurrentContext(core: core)"),
+                   "a late mounted provider can complete its own first frame, never a new load or profile")
+            for panel in ["evidence", "resume"] {
+                expect(source.contains("launchEvidence = (\(panel), owner)\n                if canCompleteMissingOrigin { refreshIncompleteWatchedClass() }"),
+                       "repair the accepted release even when the exact panel arrived before the refresh")
+            }
+            expect(source.contains("reportPreparationHold(.release)\n            refreshIncompleteWatchedClass()"),
+                   "retry missing evidence without spending an add-on attempt")
+        }
+    }
+
     private static func preloadNeverAuthorizesProviderWork() {
         do {
             let tv = try String(contentsOfFile: "app/SourcesTV/TVPlayerView.swift", encoding: .utf8)
@@ -98,8 +215,10 @@ struct NextEpisodePreloadPolicyTests {
             expect(prepare.contains("PreparedEpisodeAttemptPolicy.needsNewSelection("),
                    "replace a selection that cannot last through the end before fetching media")
             if let decision = prepare.range(of: ".evaluate("), let registries = prepare.range(of: "EpisodeSourceOwner("),
-               let successor = prepare.range(of: "guard ownsWatchedRelease, WatchedRelease.isSuccessor(") {
-                expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < successor.lowerBound &&
+               let proof = prepare.range(of: "guard ownsWatchedRelease else"),
+               let successor = prepare.range(of: "guard WatchedRelease.isSuccessor(") {
+                expect(decision.lowerBound < registries.lowerBound && decision.lowerBound < proof.lowerBound &&
+                       proof.lowerBound < successor.lowerBound &&
                        prepare.contains("route: automaticEpisodeRoute") && !prepare.contains("allEpisodes.map"),
                        "idle TV clock ticks do not rebuild provider registries or walk the catalogue")
             } else { expect(false, "owned attempt still checks registries and successor") }
@@ -236,6 +355,14 @@ struct NextEpisodePreloadPolicyTests {
         }
         expect(repeated == 0, "the refresh is one attempt, not a per-tick loop")
         expect(policy.isReady(for: target()), "the refreshed value is ready again")
+        var signed = policy
+        expect(signed.preparedValueExpired(for: target(), renewSignedLink: true),
+               "a short link issued during an age refresh can still be renewed close to handoff")
+        let last = signed.evaluate(target: target(), position: 1_850, duration: 2_000, now: 413)
+        if let last { _ = signed.complete(last, success: true, now: 424) }
+        expect(last?.kind == .nearCredits && signed.isReady(for: target()) &&
+               !signed.preparedValueExpired(for: target(), renewSignedLink: true),
+               "a repeated short link cannot keep launching new requests")
         expect(policy.preparedValueExpired(for: target()),
                "a refreshed value that expires again reopens exactly one more attempt")
         let second = policy.evaluate(target: target(), position: 1_960, duration: 2_000, now: 2_100)
@@ -304,6 +431,32 @@ struct NextEpisodePreloadPolicyTests {
         expect(credits?.kind == .nearCredits, "credits preempt a slow halfway owner")
         expect(policy.complete(halfway, success: true, now: 2) == .stale,
                "the preempted halfway owner cannot publish late")
+    }
+
+    private static func lateLookupKeepsItsOwner() {
+        for start in [1_899.0, 1_971.0] {
+            var policy = NextEpisodePreloadPolicy()
+            let first = policy.evaluate(target: target(), position: start, duration: 2_000, now: 0)!
+            for second in 1...9 {
+                let next = policy.evaluate(target: target(), position: start + Double(second),
+                                           duration: 2_000, now: Double(second))
+                expect(next == nil && policy.accepts(first),
+                       "starting with \(Int(2_000 - start))s left keeps the same lookup through credits")
+            }
+            expect(policy.complete(first, success: true, now: 10) == .ready,
+                   "the late response prepares the next episode without a cold search")
+        }
+        var failed = NextEpisodePreloadPolicy()
+        let initial = failed.evaluate(target: target(), position: 1_971, duration: 2_000, now: 0)!
+        _ = failed.complete(initial, success: false, now: 6)
+        let final = failed.evaluate(target: target(), position: 1_978, duration: 2_000, now: 7)
+        expect(final?.kind == .nearCredits, "a late failure still has the reserved final attempt")
+
+        var hung = NextEpisodePreloadPolicy()
+        let blocked = hung.evaluate(target: target(), position: 1_907, duration: 2_000, now: 0)!
+        let retry = hung.evaluate(target: target(), position: 1_957, duration: 2_000, now: blocked.deadline)
+        expect(retry?.kind == .nearCredits && !hung.accepts(blocked),
+               "the late lookup still loses ownership at the absolute deadline")
     }
 
     private static func timedOutAttemptCannotOwnThePolicyForever() {

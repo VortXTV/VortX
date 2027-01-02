@@ -4,7 +4,7 @@
   "conventions": {
     "times": "positionSeconds and durationSeconds are media seconds (null stands for an unknown or non-finite value). nowMs and every result ending in Ms are Unix epoch milliseconds.",
     "mode": "parseMode keeps an exact total, remaining or endsAt and reads anything else as total. nextMode cycles total, remaining, endsAt, total.",
-    "showClock": "parseShowClock keeps a real boolean and reads anything else as false.",
+    "showClock": "parseShowClock keeps a real boolean and reads anything else as true.",
     "holdSpeed": "parseHoldSpeed keeps a number within 0.001 of a choice (as that choice) and reads anything else as the default 2.0.",
     "knownDuration": "A duration is known when it is finite and above zero. A label needs a known duration; otherwise there is no label (null).",
     "rate": "The effective rate is the playback rate when it is finite and above zero, otherwise 1. Paused players pass their chosen rate.",
@@ -37,7 +37,7 @@
     "showClock": {
       "native": "vortx.player.showClock",
       "web": "showClock",
-      "default": false
+      "default": true
     },
     "holdSpeed": {
       "native": "vortx.player.holdSpeed",
@@ -152,22 +152,22 @@
     {
       "id": "C03",
       "raw": "true",
-      "showClock": false
+      "showClock": true
     },
     {
       "id": "C04",
       "raw": 1,
-      "showClock": false
+      "showClock": true
     },
     {
       "id": "C05",
       "raw": 0,
-      "showClock": false
+      "showClock": true
     },
     {
       "id": "C06",
       "raw": null,
-      "showClock": false
+      "showClock": true
     }
   ],
   "parseHoldSpeed": [

@@ -8,6 +8,7 @@ internal enum class PlaybackBlocker {
     STILL_WATCHING,
     WATCH_PARTY,
     SYSTEM,
+    DISPLAY_CHANGE,
 }
 
 /** Session-owned audio-focus authority. Stale callbacks cannot mutate a successor request. */
@@ -53,6 +54,10 @@ internal data class PlaybackIntentState(
     val viewerIntentRevision: Long = 0L,
 ) {
     val shouldPlay: Boolean get() = userWantsPlay && blockers.isEmpty() && !sourceTerminal
+
+    // The screen can still be black when Pause arrives. The panel hold is not a viewer pause.
+    fun playOnToggle(currentlyPaused: Boolean): Boolean =
+        if (PlaybackBlocker.DISPLAY_CHANGE in blockers) !userWantsPlay else currentlyPaused || !shouldPlay
 }
 
 /**
@@ -66,16 +71,42 @@ internal class PlaybackIntentController(
     private var state = initialState
     private var localIntent = Any()
     private var engine: PlayerEngine? = null
+    private var displayChange: TvDisplaySwitch? = null
 
     @Synchronized
     fun bind(replacement: PlayerEngine) {
+        if (engine !== replacement) clearDisplayChange()
         engine = replacement
         apply()
     }
 
     @Synchronized
     fun unbind(retired: PlayerEngine) {
-        if (engine === retired) engine = null
+        if (engine !== retired) return
+        engine = null
+        clearDisplayChange()
+    }
+
+    @Synchronized
+    fun beginDisplayChange(owner: TvDisplaySwitch, candidate: PlayerEngine) {
+        if (engine !== candidate || displayChange != null || state.sourceTerminal) return
+        if (state.shouldPlay && candidate.state.value.isPaused) return
+        displayChange = owner
+        setBlocked(PlaybackBlocker.DISPLAY_CHANGE, true)
+    }
+
+    @Synchronized
+    fun endDisplayChange(owner: TvDisplaySwitch, resume: Boolean) {
+        if (displayChange !== owner) return
+        clearDisplayChange()
+        if (resume && state.shouldPlay) apply()
+    }
+
+    // Detach without issuing a PLAY while retiring an engine or cancelling a mode change.
+    private fun clearDisplayChange() {
+        if (displayChange == null) return
+        displayChange = null
+        state = blocking(PlaybackBlocker.DISPLAY_CHANGE, false)
     }
 
     @Synchronized
@@ -104,7 +135,7 @@ internal class PlaybackIntentController(
     fun userPause() = requestPlayback(false)
 
     @Synchronized
-    fun userToggle(currentlyPaused: Boolean) = requestPlayback(currentlyPaused)
+    fun userToggle(currentlyPaused: Boolean) = requestPlayback(state.playOnToggle(currentlyPaused))
 
     private fun requestPlayback(play: Boolean) {
         // Even a repeated PAUSE may supersede a receiver PLAY while the local engine is blocked.

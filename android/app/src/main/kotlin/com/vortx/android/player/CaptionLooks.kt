@@ -120,7 +120,7 @@ internal data class CaptionLooks(
             put("named", JSONArray().apply {
                 named.take(CAPTION_PRESET_LIMIT).forEach { put(JSONObject().put("name", it.name).put("style", encodeLook(it.style))) }
             })
-            if (captionsOnRewind) put("captionsOnRewind", true)
+            put("captionsOnRewind", captionsOnRewind)
             put("lockPosition", lockPosition).put("lockSize", lockSize).put("hasFont", hasFont)
         }.toString()
     }
@@ -169,7 +169,13 @@ internal data class CaptionViewer(
             return MessageDigest.getInstance("SHA-256").digest(scope.toByteArray()).joinToString("") { "%02x".format(it) }
         }
 
-        fun current(context: Context): CaptionViewer? {
+        fun current(context: Context): CaptionViewer? = selected(context, editing = true)
+
+        // A delay follows the selected viewer even when the add-on receipt is being
+        // renewed. This read never confers permission to edit any preference.
+        fun delayListener(context: Context): CaptionViewer? = selected(context, editing = false)
+
+        private fun selected(context: Context, editing: Boolean): CaptionViewer? {
             val manager = (context.applicationContext as? VortXApplication)?.syncManager ?: return null
             val current = manager.sessionOwnerPresentation.value
             val store = ProfileStore.sharedOrNull()
@@ -177,8 +183,8 @@ internal data class CaptionViewer(
             val roster = store?.pickerRoster?.value
             val viewer = resolve(LastStreamStore.confirmedOwner(), current, roster,
                 store?.activeProfile?.value, store?.preparedPlaybackAccess) ?: return null
-            return if (roster == null) viewer else viewer.copy(
-                personal = viewer.personal && store.isUnrestrictedAdult(roster),
+            return if (roster == null) viewer.copy(personal = editing && viewer.personal) else viewer.copy(
+                personal = editing && viewer.personal && store.isUnrestrictedAdult(roster),
                 binding = captionScopeDigest(store.activeKeychainAccount),
             )
         }
@@ -201,6 +207,8 @@ internal fun captionFile(context: Context): SharedPreferences =
 
 internal fun SharedPreferences.captionLooks(viewer: CaptionViewer?): CaptionLooks {
     if (viewer == null) return CaptionLooks()
+    // Legacy saves omitted false. Only apply the new default when the viewer has no record.
+    if (!contains(viewer.key)) return CaptionLooks(captionsOnRewind = viewer.personal)
     val saved = CaptionLooks.read(runCatching { getString(viewer.key, null) }.getOrNull())
     if (!saved.hasFont && saved.named.isEmpty() && !saved.captionsOnRewind) return saved
     val marker = runCatching { getString(SCOPE_PREFIX + viewer.key, null) }.getOrNull()

@@ -16,6 +16,8 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
     func rejectNextProgress() { lock.withLock { rejectProgress = true } }
     private var progressCount = 0
     var progressDispatches: Int { lock.withLock { progressCount } }
+    private var actionLog: [String] = []
+    var actions: [String] { lock.withLock { actionLog } }
     func failPlaybackQueries() { lock.withLock { playbackUnavailable = true } }
     func create(ownerID: String, ownerName: String) -> UInt {
         hydrate("{\"roster\":{\"profiles\":{\"\(ownerID)\":{\"id\":\"\(ownerID)\",\"owner\":true,\"deleted\":false,\"addons\":\"own\"},\"kid\":{\"id\":\"kid\",\"owner\":false,\"addons\":\"share_primary\"}}},\"activeProfileId\":\"\(ownerID)\",\"libraries\":{\"kid\":{},\"\(ownerID)\":{\"watchContexts\":{\"episode\":{\"name\":\"Retain context\",\"durationMs\":1200001}}}}}")
@@ -28,6 +30,7 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
         guard var state = try? JSONSerialization.jsonObject(with: Data(states[handle]!.utf8)) as? [String: Any],
               let action = try? JSONSerialization.jsonObject(with: Data(action.utf8)) as? [String: Any] else { return nil }
         if action["type"] as? String == "fail" { return "{\"ok\":false}" }
+        if let type = action["type"] as? String { actionLog.append(type) }
         if action["type"] as? String == "report_progress" {
             progressCount += 1
             if rejectProgress {
@@ -48,6 +51,7 @@ private final class SessionABI: VortxRuntimeABI, @unchecked Sendable {
             guard let incoming = action["document"] as? [String: Any],
                   incoming["scope"] as? String == (state["nativeSync"] as? [String: Any])?["scope"] as? String else { return "{\"ok\":false}" }
             state["nativeSync"] = incoming
+            if let next = incoming["fixtureActiveProfile"] { state["activeProfileId"] = next }
         }
         state["fixtureMutation"] = action["value"] ?? action["type"] ?? now
         if let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) { states[handle] = String(decoding: data, as: UTF8.self) }
@@ -1079,18 +1083,20 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             manifest: .object(["catalogs": .array([.object(["id": .string(id), "type": .string("movie"),
                 "extraSupported": .array(id == "fourth" ? [.string("search")] : [.string("search"), .string("skip")])])])])) }
         let facade = try await VortxNativeCoreFacade.create(session: session, registry: registry, changed: { _ in })
-        func state() -> VortxJSON? { facade.stateData("board").flatMap { try? JSONDecoder().decode(VortxJSON.self, from: $0) } }
+        func state() -> VortxJSON? { facade.stateData("search").flatMap { try? JSONDecoder().decode(VortxJSON.self, from: $0) } }
         func rows() -> [VortxJSON] { state()?["catalogs"]?.array ?? [] }
         func status(_ index: Int) -> VortxJSON? { let rows = rows(); return index < rows.count ? rows[index].array?.first?["content"]?["type"] : nil }
         func load(_ query: String) throws {
             let action: VortxJSON = .object(["action": .string("Load"), "args": .object(["model": .string("CatalogsWithExtra"),
                 "args": .object(["extra": .array([.array([.string("search"), .string(query)])])])])])
-            check(facade.dispatch(data: try JSONEncoder().encode(action), field: "board"))
+            let data = try JSONEncoder().encode(action)
+            check(!facade.dispatch(data: data, field: "board"), "Search must not replace the Home board")
+            check(facade.dispatch(data: data, field: "search"))
         }
         func range(_ start: Int, _ end: Int) throws {
             let action: VortxJSON = .object(["action": .string("CatalogsWithExtra"), "args": .object(["action": .string("LoadRange"),
                 "args": .object(["start": .integer(Int64(start)), "end": .integer(Int64(end))])])])
-            check(facade.dispatch(data: try JSONEncoder().encode(action), field: "board"))
+            check(facade.dispatch(data: try JSONEncoder().encode(action), field: "search"))
         }
         try load("first"); try range(0, 5)
         try await eventually { transport.started.count == 4 }
@@ -1100,9 +1106,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         try await eventually { status(2) == .string("Ready") && transport.started.count == 5 }
         check(status(0) == .string("Loading")) // fast row publishes before the deliberately blocked first row
         let horizontalPage = Data(#"{"action":"CatalogsWithExtra","args":{"action":"LoadNextPage","args":2}}"#.utf8)
-        check(!facade.dispatch(data: horizontalPage, field: "board"))
+        check(!facade.dispatch(data: horizontalPage, field: "search"))
         check(facade.lastFailure == "catalog_range_loading" && !transport.wasCancelled("first/slow"))
-        check(facade.dispatchCatalogPage(field: "board", index: 2) == .busy)
+        check(facade.dispatchCatalogPage(field: "search", index: 2) == .busy)
         check(rows().count == ids.count && rows()[6].array?.first?["content"] == .null)
         transport.release("first/failure")
         try await eventually { status(1) == .string("Err") && transport.started.count == 6 }
@@ -1114,9 +1120,9 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(rows().enumerated().allSatisfy { index, row in row.array?.first?["request"]?["path"]?["id"] == .string(ids[index]) })
         check(state()?["selected"]?["extra"] == .array([.array([.string("search"), .string("first")])]))
         try range(0, 5); await facade.settled(); check(transport.started.count == 6) // settled rows are reused
-        check(facade.dispatchCatalogPage(field: "board", index: 3) == .exhausted) // no skip support: no global latch
+        check(facade.dispatchCatalogPage(field: "search", index: 3) == .exhausted) // no skip support: no global latch
         check(transport.started.count == 6)
-        check(facade.dispatchCatalogPage(field: "board", index: 2) == .started(itemCount: 1, pageCount: 1))
+        check(facade.dispatchCatalogPage(field: "search", index: 2) == .started(itemCount: 1, pageCount: 1))
         try await eventually { transport.started.contains("first/fast/skip1") }
         check(rows()[2].array?.count == 2 && rows()[2].array?.last?["content"]?["type"] == .string("Loading"))
         transport.release("first/fast/skip1")
@@ -1124,22 +1130,35 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         check(rows()[2].array?.count == 2 && status(0) == .string("Ready"))
         check(!rows().contains { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true })
         try range(6, 6); await facade.settled(); check(transport.started.count == 8 && status(6) == .string("Ready"))
-        check(facade.dispatchCatalogPage(field: "board", index: 4) == .started(itemCount: 1, pageCount: 1))
+        check(facade.dispatchCatalogPage(field: "search", index: 4) == .started(itemCount: 1, pageCount: 1))
         await facade.settled()
         check(rows()[4].array?.count == 2 && rows()[4].array?.last?["content"]?["type"] == .string("Err"))
         check(rows().count == ids.count && rows()[2].array?.count == 2 && status(0) == .string("Ready"))
         // A failed second page is retryable at the same offset, even if that provider fails again.
-        check(facade.dispatchCatalogPage(field: "board", index: 4) == .started(itemCount: 1, pageCount: 1))
+        check(facade.dispatchCatalogPage(field: "search", index: 4) == .started(itemCount: 1, pageCount: 1))
         await facade.settled()
         check(transport.started.filter { $0 == "first/fifth/skip1" }.count == 2)
         check(rows()[4].array?.count == 2 && rows()[4].array?.last?["content"]?["type"] == .string("Err"))
-        check(facade.dispatchCatalogPage(field: "board", index: 5) == .started(itemCount: 1, pageCount: 1))
+        check(facade.dispatchCatalogPage(field: "search", index: 5) == .started(itemCount: 1, pageCount: 1))
         await facade.settled()
         check(rows()[5].array?.last?["content"]?["type"] == .string("Ready"))
         check(rows()[4].array?.last?["content"]?["type"] == .string("Err")) // peer paging retains failure receipt
         try load("range"); try range(2, 2); await facade.settled()
         check(transport.started.filter { $0.hasPrefix("range/") } == ["range/fast"])
         check(status(2) == .string("Ready") && rows()[0].array?.first?["content"] == .null)
+
+        // Loading or paging Home while Search is still visible must leave its settled rows intact.
+        let settledSearch = state()
+        let home = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"extra":[]}}}"#.utf8)
+        check(!facade.dispatch(data: home, field: "search"))
+        check(facade.dispatch(data: home, field: "board"))
+        let homeRange = Data(#"{"action":"CatalogsWithExtra","args":{"action":"LoadRange","args":{"start":2,"end":2}}}"#.utf8)
+        check(facade.dispatch(data: homeRange, field: "board"))
+        await facade.settled()
+        check(transport.started.last == "/fast" && state() == settledSearch)
+        check(facade.dispatchCatalogPage(field: "board", index: 2) == .started(itemCount: 1, pageCount: 1))
+        await facade.settled()
+        check(transport.started.last == "/fast/skip1" && state() == settledSearch)
         await facade.shutdown()
 
         // The old provider ignores cancellation. Facade generation ownership must still protect a
@@ -1873,7 +1892,8 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
             try await checkExternalCWQueryReceipts(); return
         }
         if CommandLine.arguments.contains("--metadata-merge-admission") {
-            try await metadataLoadDuringSyncMergeIsNotDropped(); return
+            try await metadataLoadDuringSyncMergeIsNotDropped()
+            try await watchingGoesOnDuringSyncMerge(); return
         }
         if CommandLine.arguments.contains("--detail-fanout") {
             try await detailFanoutTests(); return
@@ -1894,6 +1914,7 @@ private final class DetailFanoutTransport: VortxResourceTransport, @unchecked Se
         try await detailFanoutTests()
         try await providerLegSchedulingTests()
         try await metadataLoadDuringSyncMergeIsNotDropped()
+        try await watchingGoesOnDuringSyncMerge()
         try await catalogFanoutTests()
         try await watchlistAdmissionTests()
         check(VortxNativeSyncExportPolicy.permitsStateOnlyExport(hasDirtySettings: false, hasLegacyAddonOrderIntent: false))
@@ -2497,6 +2518,106 @@ extension VortxNativeSessionTests {
         check(changed.stateData("meta_details") == nil)
         await changed.shutdown()
         print("Native metadata admission: same-owner sync merge admits the one-shot Load, owner transitions refuse it by name, identity changes fence it out")
+    }
+
+    /// A sync of the same viewer may run for many seconds. The end of an episode, the next one, saved
+    /// positions, watched marks and Home are answered from the acknowledged local state meanwhile.
+    static func watchingGoesOnDuringSyncMerge() async throws {
+        func waitForBlockedWrite(_ store: SessionStore) async {
+            await withCheckedContinuation { done in
+                DispatchQueue.global().async { precondition(store.entered.wait(timeout: .now() + 5) == .success); done.resume() }
+            }
+        }
+        func makeFacade(_ account: String) async throws -> (VortxNativeCoreFacade, SessionStore, SessionABI, VortxJSON) {
+            let store = SessionStore(), abi = SessionABI()
+            let session = try VortxNativeSession(scope: .init(account: account, ownerProfileID: "owner"), ownerName: "Owner",
+                abi: abi, store: store, transport: DetailFanoutTransport(held: []), allowNewAccount: true)
+            let addon = VortxResourceAddon(id: "source0", transportUrl: "https://source0.fixture/manifest.json",
+                manifest: .object(["resources": .array([.string("meta"), .string("stream")])]))
+            let facade = try await VortxNativeCoreFacade.create(session: session, registry: [addon], changed: { _ in })
+            let native = try JSONDecoder().decode(VortxJSON.self, from: facade.stateData("native_state")!)
+            return (facade, store, abi, native["nativeSync"] ?? .object(["schemaVersion": .integer(1),
+                "scope": .string(account), "ownerProfileId": .string("owner")]))
+        }
+        let mark: VortxJSON = .object(["type": .string("mark_watched"), "metaId": .string("show"), "videoId": .string("show:1:8")])
+        func position(_ milliseconds: UInt64) -> VortxJSON {
+            .object(["type": .string("report_progress"), "metaId": .string("show"), "videoId": .string("show:1:9"),
+                     "positionMs": .unsigned(milliseconds), "durationMs": .unsigned(1_200_000)])
+        }
+        let playerLoad = Data(#"{"action":"Load","args":{"model":"Player","args":{"stream":{},"metaRequest":{"base":"","path":{"resource":"meta","type":"series","id":"show","extra":[]}},"streamRequest":{"base":"","path":{"resource":"stream","type":"series","id":"show:1:9","extra":[]}}}}}"#.utf8)
+
+        let (facade, store, abi, document) = try await makeFacade("merge-watching")
+        let viewer = facade.watchlistBinding!, settled = facade.registryBinding!
+        check(facade.viewerBinding == settled, "the settled viewer is the viewer")
+        check(facade.dispatchForProfile(position(1_000), profileID: "owner", expectedAccountGeneration: viewer.accountGeneration))
+        await facade.settled()
+        store.blockNextWrite()
+        let merge = Task { try await facade.mergeSyncDocument(document) }
+        await waitForBlockedWrite(store)
+        let before = abi.actions.count
+        check(facade.registryBinding == nil, "account and add-on edits still wait for the merge")
+        check(facade.viewerBinding == settled, "a same-owner merge has no viewer")
+        check(facade.playbackSnapshot(expected: viewer) != nil, "saved history disappears during a merge")
+        check(facade.cachedResumeSeconds(id: "opaque-video", expected: viewer) == 120.001)
+        // The session is busy until the write is released, so these prove the local answer.
+        let positions = Task { try await [facade.resumeSeconds(id: "opaque-video", expected: viewer),
+            facade.resumeSeconds(id: "finished", expected: viewer), facade.resumeSeconds(id: "never-opened", expected: viewer)] }
+        let clock = ContinuousClock(), started = clock.now
+        let answers = try await positions.value
+        check(answers == [120.001, 0, 0], "saved positions differ during a merge")
+        check(clock.now - started < .seconds(2), "opening a title waited for the merge")
+        check(facade.dispatchForProfile(mark, profileID: "owner", expectedAccountGeneration: viewer.accountGeneration),
+              "a merge dropped the watched mark of the finished episode")
+        check(facade.dispatch(data: playerLoad, field: "player"), "a merge refused the next episode")
+        check(facade.dispatchForProfile(position(90_000), profileID: "owner", expectedAccountGeneration: viewer.accountGeneration),
+              "a merge dropped the position of the next episode")
+        check(!facade.dispatchForProfile(mark, profileID: "kid", expectedAccountGeneration: viewer.accountGeneration),
+              "another profile must not write")
+        do {
+            try await facade.mutateProfiles([.object(["type": .string("switch_profile"), "id": .string("kid")])], hostEdits: [],
+                expectedProfileID: "owner", expectedAccountGeneration: viewer.accountGeneration)
+            check(false, "a profile edit overtook the merge")
+        } catch VortxNativeError.superseded {}
+        store.release.signal()
+        _ = try await merge.value
+        await facade.settled()
+        await withCheckedContinuation { done in facade.flushPendingProgress { done.resume() } }
+        let queued = abi.actions.dropFirst(before).filter { $0 == "mark_watched" || $0 == "report_progress" }
+        check(queued == ["mark_watched", "report_progress"], "queued watch work was lost or reordered: \(queued)")
+        check(facade.watchlistBinding == viewer && facade.viewerBinding == settled && facade.registryBinding == settled)
+        await facade.shutdown()
+
+        // A real change of profile has no viewer until it is acknowledged.
+        let (owned, ownedStore, _, _) = try await makeFacade("merge-watching-switch")
+        let outgoing = owned.watchlistBinding!
+        ownedStore.blockNextWrite()
+        check(owned.dispatch(data: Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"kid"}}"#.utf8), field: nil))
+        await waitForBlockedWrite(ownedStore)
+        check(owned.viewerBinding == nil && owned.playbackSnapshot(expected: outgoing) == nil)
+        check(!owned.dispatchForProfile(mark, profileID: "owner", expectedAccountGeneration: outgoing.accountGeneration))
+        check(!owned.dispatch(data: playerLoad, field: "player"))
+        ownedStore.release.signal(); await owned.settled()
+        check(owned.viewerBinding?.profileID == "kid")
+        await owned.shutdown()
+
+        // The merge itself removes the viewer. Work queued behind it must not reach the next profile.
+        let (removed, removedStore, removedABI, removedDocument) = try await makeFacade("merge-watching-removed")
+        let original = removed.watchlistBinding!
+        guard case .object(var replacement) = removedDocument else { check(false); return }
+        replacement["fixtureActiveProfile"] = .string("kid")
+        removedStore.blockNextWrite()
+        let removal = Task { try await removed.mergeSyncDocument(.object(replacement)) }
+        await waitForBlockedWrite(removedStore)
+        check(removed.dispatchForProfile(mark, profileID: "owner", expectedAccountGeneration: original.accountGeneration))
+        check(removed.dispatchForProfile(position(90_000), profileID: "owner", expectedAccountGeneration: original.accountGeneration))
+        removedStore.release.signal()
+        _ = try await removal.value
+        await removed.settled()
+        check(removed.watchlistBinding?.profileID == "kid" && removed.watchlistBinding != original)
+        check(!removedABI.actions.contains("mark_watched") && !removedABI.actions.contains("report_progress"),
+              "the next profile received the previous viewer's history")
+        await removed.shutdown()
+        print("Native viewing during a sync: positions, marks and the next episode go on; profile changes still stop them")
     }
 
     /// Focused actual Session method test; SessionABI supplies response bytes only.

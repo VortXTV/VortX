@@ -372,6 +372,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let edition: EditionProgress?
     }
     private var heldOwnerProgress: HeldOwnerProgress?
+    // A local write may be waiting behind the same account merge that is about to upload.
+    private var pendingLocalWrites = 0
+    var pendingLocalWrite: Bool { lock.withLock { heldOwnerProgress != nil || pendingLocalWrites > 0 } }
     private var lastOwnerProgressCommit: TimeInterval?
     var authenticatedSourceArchive: Data? { lock.withLock { sourceArchive } }
     func migrationDraft(isCurrent: @escaping @Sendable () -> Bool = { true },
@@ -419,7 +422,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var requiresCheckpointReopen: Bool { lock.withLock { !closed && checkpointReopenRequired } }
     func episodePosition(id: String, type: String, expected: WatchlistBinding) -> VortxLibraryMembership.EpisodePosition? {
         lock.withLock {
-            guard !checkpointReopenRequired, pendingProfileTransitions == 0, watchlistBinding == expected else { return nil }
+            guard !checkpointReopenRequired, pendingOwnerTransitions == 0, watchlistBinding == expected else { return nil }
             return metadataLibraryMembership.episodePosition(id: id, type: type)
         }
     }
@@ -434,10 +437,17 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         func requireResumeOwner() throws {
             try lock.withLock {
                 guard !checkpointReopenRequired else { throw VortxNativeError.checkpointUncertain }
-                guard pendingProfileTransitions == 0, watchlistBinding == expected else { throw VortxNativeError.superseded }
+                guard pendingOwnerTransitions == 0, watchlistBinding == expected else { throw VortxNativeError.superseded }
             }
         }
         try requireResumeOwner()
+        // The session answers nothing until a running merge commits. The acknowledged list already
+        // has every saved position of this viewer, so opening a title never waits for a sync.
+        if edition == nil, lock.withLock({ pendingSyncMerges > 0 }),
+           case .object(let points) = playbackSnapshot(expected: expected)?["resumeById"] {
+            guard let offset = try? points[id]?["offsetMs"]?.decode(UInt64.self) else { return 0 }
+            return Double(offset) / 1000
+        }
         let seconds = try await session.resumeSeconds(id: id, profileID: expected.profileID, edition: edition)
         try requireResumeOwner()
         return seconds
@@ -445,12 +455,13 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     func dispatchForProfile(_ action: VortxJSON, profileID: String, expectedAccountGeneration: UUID,
                             edition: EditionProgress? = nil) -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard !closed, accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0, values["native_state"]?["activeProfileId"] == .string(profileID),
-              let type = string(action["type"]), ["report_progress", "mark_watched", "reset_watched", "remove_from_continue_watching"].contains(type),
+        guard !closed, accountEpoch == expectedAccountGeneration, pendingOwnerTransitions == 0, values["native_state"]?["activeProfileId"] == .string(profileID),
+              let type = string(action["type"]), Self.watchIntents.contains(type),
               let bytes = try? JSONEncoder().encode(action) else { return fail("stale_profile_intent") }
         return enqueueMutation(type: type, raw: String(decoding: bytes, as: UTF8.self),
                                edition: type == "report_progress" ? edition : nil)
     }
+    private static let watchIntents: Set<String> = ["report_progress", "mark_watched", "reset_watched", "remove_from_continue_watching"]
     func dispatchCaptured(data: Data, field: String?, expectedAccountGeneration: UUID) -> Bool {
         lock.withLock {
             guard !closed, accountEpoch == expectedAccountGeneration else { return false }
@@ -571,7 +582,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// Only offer the next page of an already requested source in this exact search.
     func searchPageOptions(query: String, through end: Int) -> [SearchPageOption] {
         lock.withLock {
-            guard !closed, resourceRegistryValid, pendingProfileTransitions == 0, !query.isEmpty,
+            guard !closed, resourceRegistryValid, pendingOwnerTransitions == 0, !query.isEmpty,
                   let selection = selections["search"], values["search"]?["selected"] == selection,
                   selection["extra"] == .array([.array([.string("search"), .string(query)])]),
                   let rows = values["search"]?["catalogs"]?.array,
@@ -593,7 +604,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// Query the existing board plan without dispatching or changing its cursor.
     func canLoadHomeWatchPage(index: Int, generation: String) -> Bool {
         lock.withLock {
-            guard !closed, resourceRegistryValid, pendingProfileTransitions == 0,
+            guard !closed, resourceRegistryValid, pendingOwnerTransitions == 0,
                   let rows = values["board"]?["catalogs"]?.array, rows.indices.contains(index),
                   let pages = rows[index].array, pages.last?["pageGeneration"] == .string(generation)
             else { return false }
@@ -614,7 +625,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             if let expectedGeneration, rows[index].array?.last?["pageGeneration"] != .string(expectedGeneration) {
                 return .rejected
             }
-            guard pendingProfileTransitions == 0,
+            guard pendingOwnerTransitions == 0,
                   !rows.contains(where: { $0.array?.contains { $0["content"]?["type"] == .string("Loading") } == true }) else { return .busy }
             guard let (pages, _) = catalogPagePlan(rows[index].array ?? [], field: field, index: index) else { return .exhausted }
             let action: VortxJSON = .object(["action": .string("CatalogsWithExtra"), "args": .object([
@@ -773,7 +784,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// serialize the whole projection, nor cross a queued transition or profile/account ABA.
     func playbackSnapshot(expected: WatchlistBinding) -> VortxJSON? {
         lock.withLock {
-            guard !closed, !checkpointReopenRequired, pendingProfileTransitions == 0, expected.scope == session.scope,
+            guard !closed, !checkpointReopenRequired, pendingOwnerTransitions == 0, expected.scope == session.scope,
                   expected.accountGeneration == accountEpoch,
                   expected.profileGeneration == watchlistProfileGeneration,
                   values["native_state"]?["activeProfileId"] == .string(expected.profileID) else { return nil }
@@ -789,7 +800,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     }
     func historyFileSnapshot(expected: WatchlistBinding) -> HistoryFileSnapshot? {
         lock.withLock {
-            guard !closed, !checkpointReopenRequired, pendingProfileTransitions == 0, expected.scope == session.scope,
+            guard !closed, !checkpointReopenRequired, pendingOwnerTransitions == 0, expected.scope == session.scope,
                   expected.accountGeneration == accountEpoch,
                   expected.profileGeneration == watchlistProfileGeneration,
                   let state = values["native_state"], state["activeProfileId"] == .string(expected.profileID),
@@ -829,6 +840,16 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     var registryBinding: RegistryBinding? {
         lock.withLock {
             guard !closed, pendingProfileTransitions == 0, let profile = string(values["native_state"]?["activeProfileId"]) else { return nil }
+            return RegistryBinding(scope: session.scope, profileID: profile, generation: registryGeneration)
+        }
+    }
+    /// Who is watching, from the last acknowledged local state. A merge of the same owner is busy
+    /// work, not a new viewer: playback, Home and watch history go on while it runs. A profile or
+    /// account transition withdraws this. Profile, account and add-on edits need `registryBinding`.
+    var viewerBinding: RegistryBinding? {
+        lock.withLock {
+            guard !closed, pendingOwnerTransitions == 0,
+                  let profile = string(values["native_state"]?["activeProfileId"]) else { return nil }
             return RegistryBinding(scope: session.scope, profileID: profile, generation: registryGeneration)
         }
     }
@@ -1132,6 +1153,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// Called under the facade lock in the same critical section that releases the transition.
     #if os(tvOS)
     var topShelfProjection: UUID? { lock.withLock { pendingShelfProjection } }
+    /// A merge is queued or running, or its result has not reached the profile store yet.
+    var topShelfSyncPending: Bool { lock.withLock { pendingSyncMerges > 0 || pendingShelfProjection != nil } }
 
     func didApplyShelfProjection(_ revision: UUID?) {
         lock.withLock {
@@ -1230,7 +1253,19 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 // Static categories only; provider URLs, headers, request paths and raw errors may
                 // contain private account material and must never enter the diagnostic log.
                 NSLog("[VortXNative] resource=%@ result=failed category=%@", route, category)
-                self.publish([field: .object(["nativeError": .string("native_operation_failed"), "nativeErrorCategory": .string(category)])], field: field, ticket: ticket)
+                var failure: [String: VortxJSON] = ["nativeError": .string("native_operation_failed"), "nativeErrorCategory": .string(category)]
+                if field == "search" {
+                    // Only the failed ticket may identify its query. Keep accepted peer pages
+                    // available when a later catalogue fails outside the per-page error path.
+                    guard let snapshot = self.lock.withLock({ () -> (VortxJSON, VortxJSON)? in
+                        guard self.generations[field] == ticket, !self.closed, let selection = self.selections[field],
+                              self.values[field]?["selected"] == selection else { return nil }
+                        return (selection, self.values[field]?["catalogs"] ?? .array([]))
+                    }) else { return }
+                    failure["selected"] = snapshot.0
+                    failure["catalogs"] = snapshot.1
+                }
+                self.publish([field: .object(failure)], field: field, ticket: ticket)
             }
         }
         lock.lock()
@@ -1282,7 +1317,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                                  ownerOperation: (@Sendable () async throws -> Void)? = nil,
                                  completion: (@Sendable (Result<VortxJSON, Error>) -> Void)? = nil,
                                  hostRemoteRaw: Data? = nil) -> Bool {
+        let waiting = type == "merge_native_sync" ? DispatchTime.now().uptimeNanoseconds : 0
         lock.lock(); defer { lock.unlock() }; guard !closed else { return false }
+        let acquired = waiting == 0 ? 0 : DispatchTime.now().uptimeNanoseconds
         guard !checkpointReopenRequired else { return fail("checkpoint_uncertain_reopen_required") }
         if flushing == nil, !admitProgress(type: type, raw: raw), completion == nil { return true }
         let sample = flushing == nil ? lastProgressAdmission : flushing?.sample
@@ -1314,6 +1351,8 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         if type == "report_progress" { heldOwnerProgress = nil }
         let predecessor = tasks["native_state"]
+        let localWrite = !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type)
+        if localWrite { pendingLocalWrites += 1 }
         let ticket = UUID(); generations["native_state"] = ticket
         let profileTransition = forceProfileTransition || ["switch_profile", "delete_profile", "merge_native_sync", "patch_profile", "rebind_profile_account"].contains(type)
         let syncMerge = profileTransition && type == "merge_native_sync"
@@ -1328,8 +1367,12 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         if profileTransition { pendingProfileTransitions += 1 }
         if syncMerge {
             pendingSyncMerges += 1
-            VXProbe.log("engine", "sync merge enqueued pendingTransitions=\(pendingProfileTransitions) syncMerges=\(pendingSyncMerges)")
+            VXProbe.log("engine", "sync merge enqueued pendingTransitions=\(pendingProfileTransitions) syncMerges=\(pendingSyncMerges) lockWaitMs=\((acquired - waiting) / 1_000_000)")
         }
+        let queued = syncMerge ? DispatchTime.now().uptimeNanoseconds : 0
+        // These name no profile, so the kernel applies them to whoever is active when they run. The
+        // merge ahead may have removed that profile: keep the viewer they were made for.
+        let watcher = pendingSyncMerges > 0 && Self.watchIntents.contains(type) ? watchlistBinding : nil
         // State intents are FIFO, never latest-wins: dropping one would lose progress/profile edits.
         tasks["native_state"] = Task { [weak self] in
             await predecessor?.value
@@ -1343,6 +1386,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             }
             defer { queueMember.finish() }
             guard let self else { completion?(.failure(VortxNativeError.closed)); return }
+            defer { if localWrite { self.lock.withLock { self.pendingLocalWrites -= 1 } } }
             var transitionReleased = false
             defer { if profileTransition && !transitionReleased { self.lock.withLock { self.pendingProfileTransitions -= 1; self.releaseSyncMerge(syncMerge) } } }
             var durableCommitted = false
@@ -1353,7 +1397,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 // Resource-backed gestures may wait behind an add-on/profile mutation.  Their
                 // metadata was accepted for an earlier registry generation, so revalidate at
                 // the FIFO boundary rather than treating the pre-enqueue check as durable.
-                guard try admission?() ?? true else {
+                guard try admission?() ?? true, watcher == nil || self.watchlistBinding == watcher else {
                     _ = self.fail("stale_native_mutation")
                     completion?(.failure(VortxNativeError.superseded))
                     return
@@ -1361,6 +1405,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 let priorPoint = edition.flatMap { callback in
                     self.lock.withLock { self.playback?["resumeById"]?[callback.id] }
                 }
+                let admitted = syncMerge ? DispatchTime.now().uptimeNanoseconds : 0
                 if let ownerOperation { try await ownerOperation() }
                 else {
                     _ = try await session.dispatch(actions ?? [raw], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: legacyMaterial,
@@ -1372,6 +1417,10 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         reportAccountMergeFailure: type == "merge_native_sync" || hostRemoteRaw != nil || hostRemote != nil)
                 }
                 durableCommitted = true
+                if syncMerge {
+                    let committed = DispatchTime.now().uptimeNanoseconds
+                    VXProbe.log("engine", "sync merge execution queueMs=\((admitted - queued) / 1_000_000) dispatchMs=\((committed - admitted) / 1_000_000)")
+                }
                 let addonSnapshot = try await session.librarySnapshot()
                 let state = addonSnapshot.state
                 let playback = addonSnapshot.playback
@@ -1458,7 +1507,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 if let sample { self.clearRecoveredPosition(sample) }
                 if type == "report_progress", hostEdits.isEmpty, !websiteChanged, let progressAccepted = self.progressAccepted {
                     self.stageAccepted(progressOnly: true, legacy: progressAccepted)
-                } else if !["get_state", "merge_native_sync", "bind_sync_scope"].contains(type) || !hostEdits.isEmpty || websiteChanged {
+                } else if localWrite || !hostEdits.isEmpty || websiteChanged {
                     self.stageAccepted(progressOnly: false, legacy: self.mutationAccepted)
                 }
                 completion?(.success(document))
@@ -1735,10 +1784,16 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                               legacyWatchlists: [UUID: [VortxNativeWatchlist.Entry]] = [:],
                               websiteBaseline: VortxNativeProfileEditHost.Baselines = [:],
                               sourceAuthority: (any VortxMutationAuthority)? = nil, authenticatedSourceArchive: Data? = nil, hostRemoteRaw: Data? = nil) async throws -> HostAccountReceipt {
+        let started = DispatchTime.now().uptimeNanoseconds
         let action = remote.map { VortxJSON.object(["type": .string("merge_native_sync"), "document": $0]) }
             ?? .object(["type": .string("get_state")])
         let raw = String(decoding: try JSONEncoder().encode(action), as: UTF8.self)
+        let encoded = DispatchTime.now().uptimeNanoseconds
         return try await withCheckedThrowingContinuation { continuation in
+            defer {
+                let enqueued = DispatchTime.now().uptimeNanoseconds
+                VXProbe.log("engine", "sync merge preparation encodeMs=\((encoded - started) / 1_000_000) enqueueMs=\((enqueued - encoded) / 1_000_000) main=\(Thread.isMainThread ? 1 : 0)")
+            }
             if !enqueueMutation(type: remote == nil ? "get_state" : "merge_native_sync", raw: raw, legacyMaterial: legacyMaterial,
                                 hostRemote: hostRemote, hostEdits: hostEdits, legacyWatchlists: legacyWatchlists, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents, websiteBaseline: websiteBaseline,
                                 sourceAuthority: sourceAuthority, authenticatedSourceArchive: authenticatedSourceArchive, completion: { [weak self] result in
@@ -1996,7 +2051,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             return fail("invalid_watched_inventory")
         }
         let uniqueIDs = reviewed == nil ? members.sorted() : videoIDs
-        guard !closed, pendingProfileTransitions == 0,
+        guard !closed, pendingOwnerTransitions == 0,
               values["native_state"]?["activeProfileId"] == .string(profileID), !uniqueIDs.isEmpty,
               let inventory = acceptedMetadataInventory(metaID: metaID, type: type),
               Set(uniqueIDs).isSubset(of: Set(inventory)) else {
@@ -2017,7 +2072,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                 guard let self, reviewed?.matches() != false else { return false }
                 try reviewed?.source.withActive {}
                 return self.lock.withLock {
-                    guard !self.closed, self.accountEpoch == expectedAccountGeneration, self.pendingProfileTransitions == 0,
+                    guard !self.closed, self.accountEpoch == expectedAccountGeneration,
                           self.resourceRegistryValid, self.registryGeneration == generation,
                           self.values["native_state"]?["activeProfileId"] == .string(profileID),
                           let current = self.acceptedMetadataInventory(metaID: metaID, type: type) else { return false }
@@ -2049,7 +2104,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     func resolveAndSetWatchedVideos(metaID: String, type: String, name: String, poster: String?, watched: Bool,
                                     profileID: String, expectedAccountGeneration: UUID, season: Int? = nil) async -> Bool {
         let captured: (UUID, [VortxResourceAddon])? = lock.withLock {
-            guard !closed, accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0, resourceRegistryValid,
+            guard !closed, accountEpoch == expectedAccountGeneration, pendingOwnerTransitions == 0, resourceRegistryValid,
                   values["native_state"]?["activeProfileId"] == .string(profileID) else { return nil }
             return (registryGeneration, registry)
         }
@@ -2062,7 +2117,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let ids = (meta["videos"]?.array ?? []).filter { season == nil || (try? $0["season"]?.decode(Int.self)) == season }.compactMap { string($0["id"]) }
         guard !ids.isEmpty else { return fail("watched_metadata_unavailable") }
         let actions: [String]? = lock.withLock {
-            guard !closed, accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0, registryGeneration == captured.0,
+            guard !closed, accountEpoch == expectedAccountGeneration, pendingOwnerTransitions == 0, registryGeneration == captured.0,
                   values["native_state"]?["activeProfileId"] == .string(profileID) else {
                 _ = fail("stale_watched_resolution"); return nil
             }
@@ -2079,7 +2134,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             guard let self else { return false }
             return self.lock.withLock {
                 !self.closed && self.accountEpoch == expectedAccountGeneration
-                    && self.pendingProfileTransitions == 0 && self.resourceRegistryValid
+                    && self.resourceRegistryValid
                     && self.registryGeneration == captured.0
                     && self.values["native_state"]?["activeProfileId"] == .string(profileID)
             }
@@ -2090,7 +2145,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     /// existing native membership; it cannot manufacture a new save over a native removal.
     func addCatalogItem(id: String, type: String, profileID: String, allowInsert: Bool, expectedAccountGeneration: UUID) async throws -> Bool {
         let captured = try lock.withLock { () -> (UUID, [VortxResourceAddon], Bool) in
-            guard !closed, accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0, resourceRegistryValid,
+            guard !closed, accountEpoch == expectedAccountGeneration, pendingOwnerTransitions == 0, resourceRegistryValid,
                   values["native_state"]?["activeProfileId"] == .string(profileID) else { throw VortxNativeError.superseded }
             let saved = values["native_state"]?["libraries"]?[profileID]?["items"]?.array?.contains {
                 $0["kind"] == .string("standard") && $0["id"] == .string(id) && $0["type"] == .string(type)
@@ -2102,7 +2157,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         let meta = try await session.libraryMetadata(id: id, type: type, profileID: profileID, addons: captured.1)
         return try await withCheckedThrowingContinuation { continuation in
             lock.lock(); defer { lock.unlock() }
-            guard !closed, accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0, resourceRegistryValid, registryGeneration == captured.0,
+            guard !closed, accountEpoch == expectedAccountGeneration, pendingOwnerTransitions == 0, resourceRegistryValid, registryGeneration == captured.0,
                   values["native_state"]?["activeProfileId"] == .string(profileID) else {
                 continuation.resume(throwing: VortxNativeError.superseded); return
             }
@@ -2130,7 +2185,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
             lock.lock(); defer { lock.unlock() }
             guard !closed else { continuation.resume(throwing: VortxNativeError.closed); return }
             guard !checkpointReopenRequired else { continuation.resume(throwing: VortxNativeError.checkpointUncertain); return }
-            guard accountEpoch == expectedAccountGeneration, pendingProfileTransitions == 0,
+            guard accountEpoch == expectedAccountGeneration, pendingOwnerTransitions == 0,
                   values["native_state"]?["activeProfileId"] == .string(profileID) else {
                 continuation.resume(throwing: VortxNativeError.superseded); return
             }
@@ -2173,7 +2228,7 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
                         owner: @escaping @Sendable () -> Bool) -> Bool {
         guard owner() else { return false }
         return lock.withLock {
-            guard registryBinding == expected else { return false }
+            guard viewerBinding == expected else { return false }
             return dispatchLocked(data: data, field: "search", audience: .init(hidden: hidden, current: owner))
         }
     }
@@ -2203,10 +2258,9 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
         }
         // UI translations below refer to the currently published profile/selection. While a queued
         // transition is unsettled, do not infer whether a gesture belongs to the old or new profile.
-        // MetaDetails navigation is the exception for a same-owner sync merge: its projection binds
-        // the acknowledged owner and registry generation, so only an owner transition refuses it.
-        let metadataNavigation = name == "Load" && field == "meta_details" && string(action["args"]?["model"]) == "MetaDetails"
-        if lock.withLock({ metadataNavigation ? pendingOwnerTransitions > 0 : pendingProfileTransitions > 0 }) {
+        // A same-owner sync merge keeps both. Projections bind the acknowledged owner and registry
+        // generation, and add-on edits check for a settled registry themselves.
+        if lock.withLock({ pendingOwnerTransitions > 0 }) {
             return fail("profile_transition_pending")
         }
         if name == "Ctx", string(action["args"]?["action"]) == "LibraryItemMarkAsWatched",
@@ -2621,11 +2675,14 @@ final class VortxNativeCoreFacade: @unchecked Sendable {
     private func offersSearch(_ catalog: VortxJSON, addon: VortxResourceAddon) -> Bool {
         guard let type = string(catalog["type"]), !type.isEmpty, string(catalog["id"])?.isEmpty == false else { return false }
         func includesType(_ types: VortxJSON?) -> Bool {
+            // A persisted catalogue can encode omitted type and resource lists as [].
+            // Still require the exact catalogue's Search extra and respect nonempty limits.
             guard let types else { return true }
-            return types.array?.allSatisfy { $0.stringValue != nil } == true && types.array?.contains(.string(type)) == true
+            guard let entries = types.array else { return false }
+            return entries.isEmpty || (entries.allSatisfy { $0.stringValue != nil } && entries.contains(.string(type)))
         }
         if let types = addon.manifest?["types"], types != .null, !includesType(types) { return false }
-        if let resources = addon.manifest?["resources"], resources != .null {
+        if let resources = addon.manifest?["resources"], resources != .null, resources.array?.isEmpty != true {
             guard resources.array?.contains(where: {
                 $0 == .string("catalog") || ($0["name"] == .string("catalog") && includesType($0["types"]))
             }) == true else { return false }

@@ -53,6 +53,7 @@ import com.vortx.android.player.SoundSettingsRows
 import com.vortx.android.player.rememberSoundSettings
 import com.vortx.android.player.AutoAddLibrarySetting
 import com.vortx.android.player.BadSourceAutoRetrySetting
+import com.vortx.android.player.MatchFrameRateSetting
 import com.vortx.android.player.DiskCacheSetting
 import com.vortx.android.player.MpvEngineFactory
 import com.vortx.android.player.PlaybackBehaviorSettings
@@ -88,6 +89,7 @@ import com.vortx.android.trailer.TrailerAutoplay
 import com.vortx.android.trailer.TrailerAutoplayOrder
 import com.vortx.android.player.PreviewDensity
 import com.vortx.android.trickplay.PreviewSharing
+import com.vortx.android.trickplay.CommunityTrickplay
 import com.vortx.android.ui.tv.TvActivity
 import com.vortx.android.ui.components.Chip
 import com.vortx.android.ui.components.IntroPromptSetting
@@ -172,6 +174,7 @@ fun PlaybackSettingsScreen(
     var autoSkipDelaySeconds by remember {
         mutableStateOf(PlaybackBehaviorSettings.autoSkipDelaySeconds(appContext))
     }
+    var matchFrameRate by remember(appContext) { mutableStateOf(MatchFrameRateSetting.isEnabled(appContext)) }
     var autoRetry by remember(appContext) {
         mutableStateOf(BadSourceAutoRetrySetting.isEnabled(appContext))
     }
@@ -197,6 +200,7 @@ fun PlaybackSettingsScreen(
     }
     var seekPreviews by remember(previewSharing) { mutableStateOf(previewSharing?.previews()) }
     var sharePreviews by remember(previewSharing) { mutableStateOf(previewSharing?.enabled() == true) }
+    var readPreviews by remember { mutableStateOf(CommunityTrickplay.isEnabled(appContext)) }
     var communityPool by remember { mutableStateOf(MoatConsent.contributeAndConsume(appContext)) }
 
     var skipProvider by remember {
@@ -399,6 +403,15 @@ fun PlaybackSettingsScreen(
                         autoRetry = BadSourceAutoRetrySetting.isEnabled(appContext)
                     },
                 )
+                if (!tv) ToggleRow(
+                    label = stringResource(R.string.player_match_frame_rate),
+                    detail = stringResource(R.string.player_match_frame_rate_detail),
+                    checked = matchFrameRate,
+                    onCheckedChange = { next ->
+                        MatchFrameRateSetting.setEnabled(appContext, next)
+                        matchFrameRate = next
+                    },
+                )
                 PickerRow(
                     label = "Skip step",
                     options = SeekStepSetting.choices,
@@ -521,6 +534,7 @@ fun PlaybackSettingsScreen(
                     onCheckedChange = {
                         MoatConsent.setContribute(appContext, it)
                         communityPool = MoatConsent.contributeAndConsume(appContext)
+                        readPreviews = CommunityTrickplay.isEnabled(appContext)
                     },
                 )
                 if (previewSharing != null) {
@@ -534,6 +548,17 @@ fun PlaybackSettingsScreen(
                             seekPreviews = previewSharing.previews()
                         },
                     )
+                    if (communityPool && CommunityTrickplay.available()) {
+                        ToggleRow(
+                            label = stringResource(R.string.community_scrub_preview_lookup),
+                            detail = stringResource(R.string.community_scrub_preview_lookup_detail),
+                            checked = readPreviews,
+                            onCheckedChange = {
+                                CommunityTrickplay.setEnabled(appContext, it)
+                                readPreviews = CommunityTrickplay.isEnabled(appContext)
+                            },
+                        )
+                    }
                     ToggleRow(
                         label = stringResource(R.string.picture_preview_contribute),
                         detail = stringResource(R.string.community_scrub_preview_contribution),

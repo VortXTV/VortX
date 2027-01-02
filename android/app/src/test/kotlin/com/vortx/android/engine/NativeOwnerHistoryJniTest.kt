@@ -385,11 +385,14 @@ class NativeOwnerHistoryJniTest {
                 assertTrue(cold.hasOwnerHistory())
                 assertFalse(cold.accepts(playlistOwner))
                 assertFalse(cold.acceptsSourceOwner(playlistOwner))
+                assertTrue(cold.acceptsMediaOwner(playlistOwner))
+                assertTrue(cold.retainsPlaybackOwner(playlistOwner))
                 val activeOwner = cold.read().owner
                 assertTrue(cold.acceptsSourceOwner(activeOwner))
                 assertTrue(cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { true })
                 authority.active = false
                 assertFalse(runCatching { cold.acceptsSourceOwner(activeOwner) }.getOrDefault(false))
+                assertFalse(runCatching { cold.acceptsMediaOwner(playlistOwner) }.getOrDefault(false))
                 assertTrue(runCatching { cold.playbackOwner() }.isFailure)
                 assertTrue(runCatching {
                     cold.withPlaylistReceiptEpoch(receiptScope.first, receiptScope.second) { error("Retired account admitted") }

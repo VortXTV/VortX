@@ -9,7 +9,6 @@ import com.vortx.android.diagnostics.DiagnosticsLog
 import com.vortx.android.engine.StreamRanking
 import com.vortx.android.model.Playable
 import com.vortx.android.model.StreamSource
-import com.vortx.android.sources.SeriesSourceSticky
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -32,12 +31,22 @@ internal object BingeQualityAdmission {
         measuredHeight: Int? = null,
     ): Boolean {
         if (!automatic || isLive || isTrailer) return false
-        if (measuredHeight != null && (measuredHeight <= 0 || width <= 0 || height < measuredHeight)) return true
-        if (floor == null || floor <= 0) return false
+        val classFloor = if (floor == 4000) 2160 else floor
+        if (measuredHeight != null) {
+            if (measuredHeight <= 0 || width <= 0 || height <= 0) return true
+            if (height < measuredHeight) {
+                // Already cropped releases can differ by a few padding lines between episodes.
+                // Require a matching decoded width rung, never just a label or the class grace below.
+                val rung = widthRung(width)
+                if (rung != classFloor || measuredHeight >= rung || height < rung * 2 / 3 ||
+                    measuredHeight - height > minOf(16, measuredHeight / 100)) return true
+            }
+        }
+        if (classFloor == null || classFloor <= 0) return false
         if (width <= 0 || height <= 0) return true
         val lines = decodedResolutionClass(width, height)
         // A few percent of crop (1916x796, 1276x534) still reaches its full rung.
-        return lines.toLong() * 105 / 100 < (if (floor == 4000) 2160 else floor)
+        return lines.toLong() * 105 / 100 < classFloor
     }
 
     /**
@@ -88,14 +97,13 @@ internal object BingeQualityAdmission {
     }
 
     /** Recheck the release and transport within the host's already admitted installation and file set. */
-    fun alternate(current: StreamSource?, options: List<StreamSource>, floor: Int, currentIsPeerToPeer: Boolean): StreamSource? {
-        if (current == null) return null
-        val preference = SeriesSourceSticky.Preference(current.addon, current.bingeGroup, floor)
+    fun alternate(state: PlayerSourceSwitchState, options: List<StreamSource>, floor: Int,
+                  verified: VerifiedEpisodeCopy? = null): StreamSource? {
+        val current = state.currentSource ?: return null
         return options.firstOrNull { option ->
             !playerSourceIsCurrent(option, current) &&
-                current.sameAutomaticRelease(option) &&
                 StreamRanking.meetsQualityFloor(option, floor) &&
-                StreamRanking.admitsBingeSource(option, preference, keepInstantSource = !currentIsPeerToPeer)
+                state.admitsAutomaticSource(option, verified)
         }
     }
 }

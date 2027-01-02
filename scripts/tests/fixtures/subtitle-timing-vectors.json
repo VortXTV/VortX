@@ -1210,7 +1210,7 @@
       "settingOn": true,
       "delayAvailable": true,
       "externalActive": false,
-      "expected": {"statusRows":["ST_ORIGINAL_NOREF"],"rows":["R_STEP_EARLIER_COARSE","R_STEP_LATER_COARSE","R_STEP_EARLIER_FINE","R_STEP_LATER_FINE","R_TAP"]}
+      "expected": {"statusRows":["ST_ORIGINAL_INELIGIBLE"],"rows":["R_STEP_EARLIER_COARSE","R_STEP_LATER_COARSE","R_STEP_EARLIER_FINE","R_STEP_LATER_FINE","R_TAP"]}
     },
     {
       "id": "TP10_embedded_without_delay",
@@ -1533,7 +1533,7 @@
           "effects": [{"effect":"showNotice","id":"N_NO_AUTO","text":"Automatic timing is not available here"}],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },
@@ -1855,7 +1855,7 @@
           "effects": [{"effect":"reselect","subtitleKey":"addon:A","base":"original"}],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },
@@ -1887,7 +1887,7 @@
           "effects": [{"effect":"reselect","subtitleKey":"addon:A","base":"original"}],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },
@@ -2003,7 +2003,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },
@@ -2028,8 +2028,8 @@
           "event": {"type":"verdict","attempt":1,"verdict":"notEligible"},
           "effects": [],
           "state": {"kind":"original","reason":"notEligible"},
-          "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "status": "ST_ORIGINAL_INELIGIBLE",
+          "statusText": "Auto sync unavailable for this track"
         }
       ]
     },
@@ -2108,7 +2108,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },
@@ -2183,8 +2183,8 @@
           "event": {"type":"mount","subtitleKey":"addon:A","kind":"addon","eligible":false,"record":null},
           "effects": [{"effect":"cancelAttempt"},{"effect":"resetDelay"},{"effect":"mountRaw","subtitleKey":"addon:A"}],
           "state": {"kind":"original","reason":"notEligible"},
-          "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "status": "ST_ORIGINAL_INELIGIBLE",
+          "statusText": "Auto sync unavailable for this track"
         }
       ]
     },
@@ -2198,8 +2198,8 @@
           "event": {"type":"mount","subtitleKey":"embedded:eng.t1","kind":"embedded","eligible":false,"record":null},
           "effects": [{"effect":"cancelAttempt"},{"effect":"resetDelay"}],
           "state": {"kind":"original","reason":"notEligible"},
-          "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "status": "ST_ORIGINAL_INELIGIBLE",
+          "statusText": "Auto sync unavailable for this track"
         },
         {
           "event": {"type":"step","deltaSeconds":0.5},
@@ -2435,7 +2435,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"communityShift","ms":1200},
@@ -2468,7 +2468,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"load"},
@@ -2607,15 +2607,15 @@
           "event": {"type":"verdict","attempt":1,"verdict":"notEligible"},
           "effects": [],
           "state": {"kind":"original","reason":"notEligible"},
-          "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "status": "ST_ORIGINAL_INELIGIBLE",
+          "statusText": "Auto sync unavailable for this track"
         },
         {
           "event": {"type":"communityShift","ms":1200},
           "effects": [],
           "state": {"kind":"original","reason":"notEligible"},
-          "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "status": "ST_ORIGINAL_INELIGIBLE",
+          "statusText": "Auto sync unavailable for this track"
         }
       ]
     },
@@ -2713,7 +2713,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"step","deltaSeconds":0.5},
@@ -2757,14 +2757,14 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"communityShift","ms":1200},
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },
@@ -2823,7 +2823,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"communityShift","ms":1234},
@@ -3212,7 +3212,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"communityShift","ms":1200},
@@ -3399,7 +3399,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"step","deltaSeconds":0.5},
@@ -3435,7 +3435,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"step","deltaSeconds":0.5},
@@ -3534,7 +3534,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"communityShift","ms":2000},
@@ -3633,7 +3633,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"chooseRatio","ratioId":"r25_23976"},
@@ -3754,7 +3754,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         },
         {
           "event": {"type":"communityShift","ms":1200},
@@ -3853,7 +3853,7 @@
           "effects": [],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },
@@ -4045,7 +4045,7 @@
           "effects": [{"effect":"reselect","subtitleKey":"addon:A","base":"original"}],
           "state": {"kind":"original","reason":"noReference"},
           "status": "ST_ORIGINAL_NOREF",
-          "statusText": "Original timing: cannot check this video"
+          "statusText": "No timing reference found"
         }
       ]
     },

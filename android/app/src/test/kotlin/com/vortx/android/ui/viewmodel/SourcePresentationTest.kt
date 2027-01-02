@@ -19,6 +19,38 @@ class SourcePresentationTest {
             valid && fence.accepts(it, "viewer")
         }
 
+    @Test fun aRenewedLinkCanExpireAgainOnlyAfterTheNewPlayerShowsIt() {
+        val proof = pending()
+        val later = System.nanoTime() / 1_000_000L + 120_000L
+        assertFalse(proof.mayRenewAgain(video, later))
+        assertTrue(proof.confirms(video, "showing"))
+        assertFalse(proof.mayRenewAgain(video))
+        assertFalse(proof.mayRenewAgain(video, later - 61_000L))
+        assertFalse(proof.mayRenewAgain(video.copy(mountIdentity = Any()), later))
+        assertTrue(proof.mayRenewAgain(video, later))
+        assertFalse(proof.confirms(video, "another"))
+        provider = false
+        assertFalse(proof.mayRenewAgain(video, later))
+        provider = true
+        valid = false
+        assertFalse(proof.mayRenewAgain(video, later))
+    }
+
+    @Test fun onlyTheCurrentPresentedMountCanSupplyItsSeriesTitle() {
+        val proof = pending()
+        assertNull(proof.presentedSource())
+        assertTrue(proof.confirms(video, "mount"))
+        assertSame(row, proof.presentedSource())
+        valid = false
+        assertNull(proof.presentedSource())
+        valid = true
+        provider = false
+        assertNull(proof.presentedSource())
+        provider = true
+        fence.begin("other", "ep3")
+        assertNull(proof.presentedSource())
+    }
+
     @Test fun delayedOldReceiptsNeverAdoptTheNextCutAtTheSameAddress() {
         repeat(100) { i ->
             val retired = video.copy(mountIdentity = Any())

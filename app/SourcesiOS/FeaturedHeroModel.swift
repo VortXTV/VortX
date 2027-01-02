@@ -66,6 +66,27 @@ final class FeaturedHeroModel: ObservableObject {
     private var interactionHeld = false
     // A preview can outlive the interaction timer. Never block an explicit swipe.
     private var audiblePreview = false
+    private var trailerLookup: UUID?
+
+    /// Keep the pressed title still across a slow lookup. Explicit swipes,
+    /// a cleared shelf and a change of viewer must still take effect.
+    func beginTrailerLookup() -> UUID {
+        let ticket = UUID()
+        trailerLookup = ticket
+        pendingSeedTask?.cancel()
+        pendingSeedTask = nil
+        pendingSeed = nil
+        return ticket
+    }
+
+    func endTrailerLookup(_ ticket: UUID) {
+        guard trailerLookup == ticket else { return }
+        trailerLookup = nil
+        if screenLive, !playbackSuspended, let request = latestSeed {
+            seed(request.candidates, reduceMotion: request.reduceMotion)
+        }
+    }
+
     private var lightweightBrowsing = false
 
     func setLightweightBrowsing(_ lightweight: Bool) {
@@ -239,6 +260,7 @@ final class FeaturedHeroModel: ObservableObject {
             return
         }
 
+        if trailerLookup != nil, hero != nil { return }
         if capped.map(\.id) == seededIds && hero != nil
             && capped.allSatisfy({ fresh in pool.contains { $0.id == fresh.id && $0.type == fresh.type } }) {
             // Membership is stable, not metadata: a later catalog emit can supply a missing score.
@@ -348,7 +370,7 @@ final class FeaturedHeroModel: ObservableObject {
     /// timer alive (so the cadence resumes immediately once the inactivity window elapses) but leave
     /// the hero put.
     private func advanceIfNotHeld() {
-        guard !interactionHeld, !audiblePreview else { return }
+        guard !interactionHeld, !audiblePreview, trailerLookup == nil else { return }
         advance()
     }
 
@@ -378,6 +400,7 @@ final class FeaturedHeroModel: ObservableObject {
 
     /// Stop the timer when the screen disappears (re-armed on the next `seed`).
     func stop() {
+        trailerLookup = nil
         rotationTask?.cancel()
         rotationTask = nil
         // Drop any pending resume so a re-seed/disappear can't leave the loop pinned, and any pending
@@ -430,6 +453,7 @@ final class FeaturedHeroModel: ObservableObject {
     /// the billboard doesn't yank to a different title mid-browse; `noteInteraction()` (called when focus
     /// leaves the cards) re-arms the resume timer. Enriches the item so its meta row fills in like rotation.
     func feature(_ item: FeaturedHeroItem) {
+        guard trailerLookup == nil else { return }
         interactionHeld = true
         resumeTask?.cancel(); resumeTask = nil
         show(item, animated: true)

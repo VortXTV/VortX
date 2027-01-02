@@ -1,12 +1,18 @@
 package com.vortx.android.player.mpv
 
+import com.vortx.android.model.Playable
+import com.vortx.android.player.MountedAudioVerdict
+import com.vortx.android.player.PlayerMountAdmission
+import com.vortx.android.player.PlayerState
+import com.vortx.android.player.PlaybackStartupEvidence
+import com.vortx.android.player.inheritedAudioDecision
 import com.vortx.android.player.DolbyVisionInput
 import com.vortx.android.player.PlaybackAudioIntent
 import org.junit.Assert.*
 import org.junit.Test
 
 class MpvTrackSnapshotTest {
-    @Test fun playedAudioMustBeSelectedAndExplicitlyInternal() {
+    @Test fun onlyExplicitlyInternalAudioIsSelectableBeforePlayback() {
         val tracks = requireNotNull(parseMpvTrackSnapshot("""[
           {"id":1,"type":"audio","lang":"ja","selected":true,"external":false},
           {"id":2,"type":"audio","lang":"en","selected":true,"external":true},
@@ -15,8 +21,69 @@ class MpvTrackSnapshotTest {
           {"id":5,"type":"audio","lang":"fr","selected":false,"external":false},
           {"id":6,"type":"sub","lang":"it","selected":true,"external":false}
         ]"""))
-        assertEquals(listOf(true, false, false, false, false), tracks.audio.map { it.fileAudio })
+        assertEquals(listOf(true, false, false, false, true), tracks.audio.map { it.fileAudio })
         assertFalse(tracks.subtitles.single().fileAudio)
+    }
+
+    @Test fun aHandoffCanChooseAnotherInternalMpvTrackBeforeConfirmingItAsPlayed() {
+        val hdmi = com.vortx.android.player.audio.AudioRoute(com.vortx.android.player.audio.AudioRouteKind.HDMI, 8)
+        fun row(id: Int, language: String, flags: String = "", external: Boolean = false): String {
+            val selected = id == 1
+            return """{"type":"audio","id":$id,"lang":"$language","external":$external,"selected":$selected$flags}"""
+        }
+        fun tracks(vararg rows: String) = requireNotNull(parseMpvTrackSnapshot(rows.joinToString(",", "[", "]"))).audio
+        val english = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        for (only in listOf(true, false)) {
+            fun choose(intent: PlaybackAudioIntent, vararg rows: String): Int? {
+                val all = tracks(*rows)
+                val decision = inheritedAudioDecision(intent.copy(allowOtherMain = !only), all)
+                val target = com.vortx.android.player.audio.AudioTrackFidelity.refine(decision.matches,
+                    decision.matches.firstOrNull()?.id, emptyList(), hdmi)
+                if (target != null) {
+                    val selected = all.map { it.copy(selected = it.id == target) }
+                    assertEquals(MountedAudioVerdict.ACCEPTED,
+                        inheritedAudioDecision(intent.copy(allowOtherMain = !only), selected).verdict)
+                }
+                return target
+            }
+            assertEquals(3, choose(english, row(1, "jpn"), row(2, "eng", external = true), row(3, "eng")))
+            assertEquals(2, choose(english, row(1, "eng", ""","commentary":true"""), row(2, "eng")))
+            assertEquals(2, choose(english, row(1, "eng", ""","demux-channel-count":2"""),
+                row(2, "eng", ""","demux-channel-count":6""")))
+            assertEquals(3, choose(english.copy(language = "pt", variant = "pt-BR"),
+                row(1, "eng"), row(2, "pt-PT"), row(3, "pt-BR")))
+            assertEquals(if (only) null else 1, choose(english, row(1, "ja"), row(2, "en", external = true)))
+        }
+        val pending = tracks(row(1, "ja"), row(2, "en"))
+        assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(english, pending).verdict)
+        assertFalse(tracks(row(1, "en").replace("\"selected\":true", "\"selected\":\"true\"")).single().selected)
+    }
+
+    @Test fun aSelectedInternalMainTrackWithoutALanguageCanOpenAVerifiedEpisode() {
+        fun audio(fields: String) = requireNotNull(parseMpvTrackSnapshot(
+            """[{"id":1,"type":"audio","selected":true,"external":false$fields}]""")).audio
+        val intent = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN, requireDecodedMain = true)
+        val clip = Playable("https://media.invalid/episode", "Example", watchPartyVideoId = "series:1:2",
+            mountIdentity = Any(), inheritedAudioIntent = intent, bingeMeasuredHeight = 1080)
+        for (fields in listOf("", ",\"lang\":null", ",\"lang\":\"\"", ",\"lang\":\"und\"")) {
+            val tracks = audio(fields)
+            assertTrue(tracks.single().fileAudio)
+            val decision = inheritedAudioDecision(intent, tracks)
+            assertEquals(MountedAudioVerdict.ACCEPTED, decision.verdict)
+            val frame = PlayerState(audioTracks = tracks, startupEvidence = PlaybackStartupEvidence.MPV_CONFIGURED_SETTLED_CLOCK)
+            val admission = PlayerMountAdmission(clip, false, androidx.compose.runtime.mutableStateOf(null))
+            val engine = Any()
+            assertTrue(admission.initialMute(false))
+            admission.pendingPicture = false
+            admission.audio = decision.verdict
+            admission.checkedAudio(engine, tracks)
+            assertTrue(admission.decoded(frame))
+            assertTrue(admission.reveal(engine, frame, false, false) { assertFalse(it) })
+            assertFalse(admission.pending.value)
+        }
+        assertFalse(audio(""","lang":42""").single().fileAudio)
+        assertEquals(MountedAudioVerdict.WRONG, inheritedAudioDecision(intent, audio(""","lang":"fr"""")).verdict)
+        assertEquals(MountedAudioVerdict.UNVERIFIED, inheritedAudioDecision(intent, audio(""","commentary":true""")).verdict)
     }
 
     @Test fun onlyUniqueSelectedVideoCanReportThePublicDolbyVisionProfileAndLevel() {

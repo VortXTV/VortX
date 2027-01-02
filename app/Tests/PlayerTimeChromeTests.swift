@@ -46,9 +46,9 @@ private let eightPM: Int64 = 1_797_192_000_000
         }
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        group("nothing stored reads as the shared defaults: Total, no clock, twice the speed") {
+        group("fresh settings use Total, a visible clock and twice the speed") {
             check("mode", PlayerTimeChrome.storedMode(defaults) == .total)
-            check("clock", PlayerTimeChrome.storedShowClock(defaults) == false)
+            check("clock", PlayerTimeChrome.storedShowClock(defaults))
             check("speed", PlayerTimeChrome.storedHoldSpeed(defaults) == 2.0)
         }
 
@@ -57,6 +57,8 @@ private let eightPM: Int64 = 1_797_192_000_000
             check("remaining", PlayerTimeChrome.storedMode(defaults) == .remaining)
             defaults.set("sideways", forKey: Core.Keys.timeLabelMode)
             check("unknown mode", PlayerTimeChrome.storedMode(defaults) == .total)
+            defaults.set(false, forKey: Core.Keys.showClock)
+            check("saved clock off", !PlayerTimeChrome.storedShowClock(defaults))
             defaults.set(true, forKey: Core.Keys.showClock)
             check("clock on", PlayerTimeChrome.storedShowClock(defaults))
             defaults.set(3.0, forKey: Core.Keys.holdSpeed)

@@ -74,6 +74,31 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
     }
 }
 
+// Let the native projection settle before the Bridge mounts, as happens during
+// a profile switch. No callback or synthetic state mutation fills the empty UI.
+@MainActor
+private final class LibraryScreenFixture {
+    let facade: VortxNativeCoreFacade
+    var library: String?
+    var received: [VortxNativeCoreFacade.ChangeReceipt] = []
+    init(_ facade: VortxNativeCoreFacade) { self.facade = facade }
+
+    @discardableResult func dispatch(action: [String: Any], field: String) -> Bool {
+        guard let bytes = try? JSONSerialization.data(withJSONObject: action) else { return false }
+        return facade.dispatch(data: bytes, field: field)
+    }
+    func retainedLibraryRead() -> (VortxNativeCoreFacade.ChangeReceipt, VortxNativeCoreFacade)? {
+        guard let read = facade.captureHostChange(fields: ["library"]) else { return nil }
+        return (read, facade)
+    }
+    func receiveNativeLegacyHostSeed(_ receipt: VortxNativeCoreFacade.ChangeReceipt, origin: VortxNativeCoreFacade) {
+        guard origin === facade, facade.acceptsChange(receipt, field: "library") else { return }
+        library = receipt.profileID
+        received.append(receipt)
+    }
+    // PRODUCTION_BRIDGE_LOAD_LIBRARY
+}
+
 @main private enum NativeDiscoverRecoveryTests {
     private static func check(_ result: @autoclosure () throws -> Bool, _ label: String) rethrows {
         let passed = try result()
@@ -221,6 +246,30 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
             "id": .string("top"), "type": .string("movie"),
             "extra": .array([.object(["name": .string("search"), "options": .integer(7)])])
         ])])])
+        // Installed manifests can encode omitted global or per-resource types as [].
+        // A genuine Search extra still owns that exact catalogue after a restart.
+        let normalized = restricted("normalized", ["resources": .array([]), "types": .array([])])
+        let typed = restricted("typed", ["resources": .array([.object([
+            "name": .string("catalog"), "types": .array([])])]), "types": .array([.string("series")])])
+        let noSearch = restricted("home", ["resources": .array([]), "types": .array([]),
+            "catalogs": .array([.object(["id": .string("popular"), "type": .string("movie")])])])
+        let invalid = restricted("invalid", ["types": .array([.bool(false)])])
+        let normalizedTransport = DiscoverRecoveryTransport()
+        let normal = try await make(normalizedTransport, registry: [normalized, typed, noSearch, invalid])
+        for query in ["From", "Spider-Man: Far From Home"] {
+            for _ in 0..<3 { normalizedTransport.queue(.titles([(query, "series")])) }
+            let body = Data(#"{"action":"Load","args":{"model":"CatalogsWithExtra","args":{"type":null,"extra":[["search","\#(query)"]]}}}"#.utf8)
+            check(normal.dispatch(data: body, field: "search") && normal.dispatch(data: all, field: "search"),
+                  "full title dispatched")
+            await normal.settled()
+            check(normalizedTransport.leaves.suffix(3).sorted() == ["normalized/movie", "normalized/series", "typed/series"],
+                  "normalized manifests preserve title search without adding browse-only or invalid providers")
+            let page = try JSONDecoder().decode(CoreBoardState.self, from: normal.stateData("search")!)
+            check(page.catalogs.flatMap { $0 }.flatMap { $0.content?.ready ?? [] }.contains { $0.id == query },
+                  "the current movie or series title reaches the search board")
+        }
+        await normal.shutdown()
+
         let proposals = DiscoverRecoveryTransport()
         for _ in 0..<7 { proposals.queue(.empty) }
         let scopedFacade = try await make(proposals, registry: [scoped, limited, streams, bad], account: account)
@@ -276,7 +325,28 @@ private final class DiscoverRecoveryTransport: VortxResourceTransport, @unchecke
               "late results and queued legs stay retired even if transport ignores cancellation")
         await deferred.shutdown()
     }
+    @MainActor private static func switchLibrary() async throws {
+        let facade = try await make(DiscoverRecoveryTransport())
+        let screen = LibraryScreenFixture(facade)
+        let old = facade.captureHostChange(fields: ["library"])!
+        for profile in ["kid", "owner", "kid"] {
+            let action = Data(#"{"action":"Vortx","args":{"type":"switch_profile","id":"\#(profile)"}}"#.utf8)
+            check(facade.dispatch(data: action, field: nil), "profile switch admitted")
+            await facade.settled()
+            screen.library = nil
+            let accepted = screen.received.count
+            screen.loadLibrary()
+            check(screen.library == profile && screen.received.count == accepted + 1,
+                  "mount the already acknowledged library without requiring restart or a second change")
+            screen.loadLibrary()
+            check(screen.received.count == accepted + 1, "mounted Library suppresses duplicate publications")
+            check(!facade.acceptsChange(old, field: "library"), "a previous viewer cannot repopulate the Library")
+        }
+        await facade.shutdown()
+    }
+
     static func main() async throws {
+        try await switchLibrary()
         try await searchControls()
         let transport = DiscoverRecoveryTransport(), facade = try await make(transport)
         let genre = request(extra: [["genre", "Drama"]])

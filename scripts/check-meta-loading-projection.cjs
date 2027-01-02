@@ -30,7 +30,12 @@ function contract(source) {
   const enqueue = source.slice(enqueueStart, enqueueEnd);
   need(enqueue.includes('self?.publish([field: value], field: field, ticket: ticket)') &&
     enqueue.includes('self?.publish(result, field: field, ticket: ticket)'), 'partial/final publication ticket retained');
-  need(enqueue.includes('self.publish([field: .object(["nativeError":') && !enqueue.includes('project('), 'enqueue catch bypasses carry');
+  const failure = enqueue.slice(enqueue.indexOf('catch {'));
+  need(failure.includes('guard self.generations[field] == ticket && !self.closed') &&
+    failure.includes('var failure: [String: VortxJSON] = ["nativeError": .string("native_operation_failed")') &&
+    failure.includes('if field == "search" {') &&
+    failure.includes('self.publish([field: .object(failure)], field: field, ticket: ticket)') &&
+    !failure.includes('project('), 'enqueue catch bypasses carry and retains its ticket');
   need(source.includes('guard !closed, generations[field] == ticket else'), 'stale load publication rejected');
   const dispatchStart = source.indexOf('func dispatch(data: Data, field: String?) -> Bool {');
   need(source.slice(dispatchStart, dispatchStart + 130).includes('lock.lock(); defer { lock.unlock() }'), 'dispatch capture is atomic');

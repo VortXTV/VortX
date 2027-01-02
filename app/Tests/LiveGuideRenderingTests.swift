@@ -325,6 +325,28 @@ enum LiveGuideRenderingTests {
         let markedSuggestion = try! JSONDecoder().decode(CoreSearchSuggestion.self,
             from: Data(#"{"id":"2","type":"movie","name":"Private","live":true}"#.utf8))
         precondition((recommendations + [markedSuggestion]).excludingUnboundLive(.init(policy: nil)).isEmpty)
+        // Film catalogues raise the schedule hint on every series. A channel lock must not empty them.
+        func shown(_ id: String, _ type: String, _ marks: String) -> [Bool] {
+            let fields = #""type":"\#(type)","name":"Show",\#(marks)"#
+            let card = try! JSONDecoder().decode(CoreMeta.self, from: Data(#"{"id":"\#(id)",\#(fields)}"#.utf8))
+            let saved = try! JSONDecoder().decode(CoreCWItem.self, from: Data(#"{"_id":"\#(id)","state":{},\#(fields)}"#.utf8))
+            let hit = try! JSONDecoder().decode(CoreSearchSuggestion.self, from: Data(#"{"id":"\#(id)",\#(fields)}"#.utf8))
+            return [!card.indicatesLive && ![card].visibleSearch(.init(policy: nil)).isEmpty,
+                    !saved.indicatesLive && ![saved].excludingUnboundLive(.init(policy: nil)).isEmpty,
+                    !hit.indicatesLive && ![hit].excludingUnboundLive(.init(policy: nil)).isEmpty]
+        }
+        let calendar = #""behaviorHints":{"defaultVideoId":null,"hasScheduledVideos":true}"#
+        guard shown("tt9335498", "series", calendar) == [true, true, true] else {
+            print("FAIL a channel lock hides ordinary shows")
+            exit(1)
+        }
+        for (id, type, marks) in [("tt9335498", "movie", calendar), ("channel:1", "series", calendar), ("tt12", "series", calendar),
+                                  ("tt9335498", "series", #""hasScheduledVideos":true"#),
+                                  ("tt9335498", "series", #""behaviorHints":{"hasScheduledVideos":true,"isLive":true}"#),
+                                  ("tt9335498", "series", #""behaviorHints":{"hasScheduledVideos":true,"featuredVideoId":"now"}"#),
+                                  ("tt9335498", "series", #""live":true,\#(calendar)"#)] {
+            precondition(shown(id, type, marks) == [false, false, false], "a live listing leaked: \(type) \(marks)")
+        }
         print("PASS Home, Discover, Search, Library and Continue Watching exclude unbound Live results")
         var failedRail = source
         failedRail[2].pageFailed = true
@@ -581,8 +603,20 @@ enum LiveGuideRenderingTests {
         let rules = visible.membership
         let endpoint = URL(string: "https://first.invalid/meta/movie/film.json")!
         check(!LiveStationPrivacy.permitsPreview(trailer, endpoint: endpoint), "a marked trailer cannot start a preview")
+        let inventory = #"{"meta":{"id":"tt1234567","name":"Series","type":"series","behaviorHints":{"hasScheduledVideos":true},"videos":[{"id":"tt1234567:1:1","season":1,"episode":1}],"trailerStreams":[{"ytId":"abcdefghijk"}]}}"#
+        let series = try! JSONDecoder().decode([String: CoreMetaItem].self, from: Data(inventory.utf8))["meta"]!
+        let restricted = LiveStationMembership(policy: LiveStationProtection(playlists: [playlist: .init(channels: [
+            LiveGuideChannel.lockKey(base: base, id: "tt1234567:1:1")
+        ])]))
+        check(LiveStationPrivacy.permitsTrailer(series) && LivePreviewEvidence.decode(Data(inventory.utf8))?.marked == false,
+              "episode calendars keep their trailer and artwork")
+        check(!restricted.permitsMetadata(series, from: base) && restricted.permitsMetadata(series, from: other),
+              "a locked episode alias still withholds the matching provider's series")
         let art = [
-            #"{"meta":{"isLive":true}}"#, #"{"meta":{"videos":[{"id":"open","isLive":true}]}}"#,
+            #"{"meta":{"isLive":true}}"#,
+            inventory.replacingOccurrences(of: #""episode":1"#, with: #""episode":1,"isLive":true"#),
+            inventory.replacingOccurrences(of: #""ytId":"#, with: #""type":"channel","ytId":"#),
+            inventory.replacingOccurrences(of: #""hasScheduledVideos":true"#, with: #""hasScheduledVideos":true,"live":true"#), #"{"meta":{"videos":[{"id":"open","isLive":true}]}}"#,
             #"{"meta":{"trailerStreams":[{"ytId":"abcdefghijk","isLive":true}]}}"#,
             #"{"meta":{"trailerStreams":[{"type":"tv"}]}}"#
         ]

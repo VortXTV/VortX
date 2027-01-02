@@ -4,8 +4,6 @@ import com.vortx.android.player.audio.AudioRouteKind
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 
-internal const val ACTIVE_ANDROID_ROUTE = "Active Android audio route"
-
 internal enum class SoundPath { ENCODED, DECODED, UNKNOWN }
 
 internal fun soundPath(output: AudioOutputReading?) = when {

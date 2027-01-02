@@ -136,11 +136,39 @@ final class VortXSyncManager: ObservableObject {
     @Published private(set) var nativePlaylistCloudReceiptRevision: UInt64 = 0
     private var nativePlaylistReceiptLedger = NativePlaylistCloudReceiptLedger()
 
+    var syncWarningMessage: String? {
+        guard isSignedIn else { return nil }
+        if accountSignInAgainRequired { return "Sign in again to sync. Your changes are saved on this device." }
+        return backupUploadFailure?.message
+    }
+
+    /// An interrupted Home reminder is still pending until the viewer answers it.
+    var shouldPresentSyncSignInNotice: Bool {
+        guard accountSignInAgainRequired, let account, let token, !token.isEmpty else { return false }
+        return !UploadRejection(accountID: account.id, token: token)
+            .reminderDeferred(at: Self.sessionNowMilliseconds())
+    }
+
+    func dismissSyncSignInNotice() {
+        guard accountSignInAgainRequired, let account, let token, !token.isEmpty else { return }
+        let owner = UploadRejection(accountID: account.id, token: token)
+        withRemoteApplySuppressed { owner.deferReminder(at: Self.sessionNowMilliseconds()) }
+    }
+
     /// Transport success does not mean every locally retained preference has converged.
     var pendingSettingsMessage: String? {
         guard isSignedIn else { return nil }
-        if let backupUploadFailure { return backupUploadFailure.message }
-        return !nativeUnsupportedSettings.isEmpty || !dirtySettings.isEmpty || nativePreferenceIntentStatus != "idle"
+        if let syncWarningMessage { return syncWarningMessage }
+        // The library travels in the native document. Local removal and auto-add
+        // records survive a successful push. Keep every other unsupported key visible.
+        func needsSync(_ key: String) -> Bool {
+            switch key {
+            case "stremiox.library.removedAt", "stremiox.library.addedAt", "stremiox.library.deleted": return false
+            default: return !key.hasPrefix("stremiox.autoAddedLibrary.native.")
+            }
+        }
+        return nativeUnsupportedSettings.contains(where: needsSync) || dirtySettings.keys.contains(where: needsSync)
+            || nativePreferenceIntentStatus != "idle"
             ? "Some changes still need to sync." : nil
     }
     var synchronizationIsComplete: Bool { isSignedIn && lastSyncAt != nil && !hasPendingPush && pendingSettingsMessage == nil }
@@ -175,7 +203,7 @@ final class VortXSyncManager: ObservableObject {
         accountReconnectFailureCapture == capture && isCurrent(capture)
     }
 
-    /// Expired sessions can still read during the server's grace period. Only uploads pause.
+    /// A rejected upload does not establish whether the same session can still read.
     var backupUploadReconnectRequired: Bool {
         isSignedIn && backupUploadReconnectRequired(for: credentialAuthority.capture())
     }
@@ -280,7 +308,7 @@ final class VortXSyncManager: ObservableObject {
         let host: VortxJSON
     }
     private func nativePreferenceContext(profileID: UUID, target: PlaybackMutationTarget) throws -> NativePreferenceContext {
-        guard case .native(let binding?) = target, isCurrent(binding.credential), target.stillOwnsCurrentContext(core: .shared),
+        guard case .native(let binding?) = target, isCurrent(binding.credential), CoreBridge.shared.nativePlaybackTargetIsCurrent(target),
               let registry = CoreBridge.shared.nativeRegistryBinding, registry.scope.account == binding.credential.namespace,
               let stateBytes = CoreBridge.shared.stateData("native_state"),
               let hostBytes = CoreBridge.shared.stateData("native_host_preferences") else { throw VortxNativeError.superseded }
@@ -289,7 +317,7 @@ final class VortXSyncManager: ObservableObject {
         guard let stateAgain = CoreBridge.shared.stateData("native_state"), let hostAgain = CoreBridge.shared.stateData("native_host_preferences"),
               state == (try? JSONDecoder().decode(VortxJSON.self, from: stateAgain)),
               host == (try? JSONDecoder().decode(VortxJSON.self, from: hostAgain)),
-              target.stillOwnsCurrentContext(core: .shared) else { throw VortxNativeError.superseded }
+              CoreBridge.shared.nativePlaybackTargetIsCurrent(target) else { throw VortxNativeError.superseded }
         return try Self.makeNativePreferenceContext(state: state, host: host, profileID: profileID, scope: registry.scope)
     }
     nonisolated private static func makeNativePreferenceContext(state: VortxJSON, host: VortxJSON, profileID: UUID,
@@ -595,7 +623,8 @@ final class VortXSyncManager: ObservableObject {
         do {
             var state = try nativeProviderState(capture: capture)
             try state.finishPrepared(events); try saveNativeProviderState(state, capture: capture)
-            requestSyncSoon(); return true
+            nativeMutationDidCommit(credentialCapture: capture)
+            return true
         } catch { return false } // prepared secure intent remains; no remote hydration/export may pass it
     }
     /// Only an auth actor that has not attempted its tuple mutation may abort this exact event.
@@ -785,34 +814,165 @@ final class VortXSyncManager: ObservableObject {
             return nativeDirtySettingIsExported($0.key)
         }
     }
-    private func nativeLegacyWatchlists(_ document: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] {
-        guard let raw = document["settings"] else { return [:] }
+    /// Use the original response bytes (or the typed history reader's host projection).
+    /// Re-run the strict decoder here so no shared mutable Foundation graph crosses actors.
+    private actor LegacyArchiveWorker {
+        static let shared = LegacyArchiveWorker()
+
+        struct WebsiteEdits: Sendable {
+            // A short-lived, copy-on-write reference to just this authenticated read.
+            let plaintext: Data
+            func checked(for source: Data) throws -> Self {
+                try Task.checkCancellation()
+                guard source == plaintext else { throw VortxNativeError.superseded }
+                return self
+            }
+            let profiles: [VortxJSON]
+            let addons: [VortxJSON]
+        }
+
+        private func decode(_ plaintext: Data) throws -> [String: Any] {
+            guard !Thread.isMainThread else { throw VortxNativeError.unavailable }
+            try Task.checkCancellation()
+            let source = try VortXSyncManager.decodeDecryptedSyncDocument(plaintext)
+            try Task.checkCancellation()
+            return source
+        }
+
+        // Process only the immutable bytes of this response. Do not cache edits
+        // across pulls, profiles or accounts, or relax either admission check.
+        private func website(_ source: [String: Any], plaintext: Data) throws -> WebsiteEdits {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let profiles = try VortXSyncManager.nativeWebsiteEvents(source)
+            try Task.checkCancellation()
+            let middle = DispatchTime.now().uptimeNanoseconds
+            let addons = try VortXSyncManager.nativeWebsiteAddonEvents(source)
+            try Task.checkCancellation()
+            let finish = DispatchTime.now().uptimeNanoseconds
+            if finish - start >= 8_000_000 {
+                DiagnosticsLog.log("sync", "operation=native_account_merge stage=website_edits profilesMs=\((middle - start) / 1_000_000) addonsMs=\((finish - middle) / 1_000_000)")
+            }
+            return .init(plaintext: plaintext, profiles: profiles, addons: addons)
+        }
+
+        func website(_ plaintext: Data) throws -> WebsiteEdits {
+            try website(decode(plaintext), plaintext: plaintext)
+        }
+
+        private func capture(_ source: [String: Any]) throws -> VortxNativeBootstrapArchive.LegacyCapture {
+            try VortxNativeBootstrapArchive.captureLegacyDocument(source, diagnostics: {
+                DiagnosticsLog.log("native-profiles", $0)
+            })
+        }
+
+        func project(_ plaintext: Data, validated: WebsiteEdits? = nil) throws -> (VortxNativeBootstrapArchive.LegacyCapture, VortxJSON, WebsiteEdits) {
+            let source = try decode(plaintext)
+            let captured = try capture(source)
+            try Task.checkCancellation()
+            let edits = try validated?.checked(for: plaintext) ?? website(source, plaintext: plaintext)
+            return (captured, try JSONDecoder().decode(VortxJSON.self, from: captured.document), edits)
+        }
+
+        func encode(_ capture: VortxNativeBootstrapArchive.LegacyCapture, material: Data?, authenticatedSourceArchive: Data?) throws -> Data {
+            guard !Thread.isMainThread else { throw VortxNativeError.unavailable }
+            try Task.checkCancellation()
+            return try VortxNativeBootstrapArchive.encode(capture: capture, material: material,
+                                                         authenticatedSourceArchive: authenticatedSourceArchive)
+        }
+
+        func bootstrap(_ hostProjection: Data) throws -> Data {
+            try encode(capture(decode(hostProjection)), material: nil, authenticatedSourceArchive: nil)
+        }
+    }
+
+    /// A deferred launch conversion can span the intentional replacement of its old
+    /// session. Its opener still checks the original checkpoint, cloud read and profile.
+    private func checkedLegacyRead<Value: Sendable>(enforceMountedFence: Bool = true,
+                                                    _ read: @MainActor () async throws -> Value) async throws -> Value {
+        let capture = credentialAuthority.capture(), key = dataKey
+        let profile = ProfileStore.shared.activeID, selection = ContinueWatchingPreferences.selectionEpoch
+        let target = CoreBridge.shared.captureNativePlaybackTarget()
+        let checkpoint = nativeCheckpointGeneration, commit = nativeDocumentCommitGeneration
+        try Task.checkCancellation()
+        let result = try await read()
+        try Task.checkCancellation()
+        guard isSignedIn, isCurrent(capture), dataKey == key, ProfileStore.shared.activeID == profile,
+              nativeCheckpointGeneration == checkpoint, nativeDocumentCommitGeneration == commit,
+              !enforceMountedFence || (ContinueWatchingPreferences.selectionEpoch == selection
+                && CoreBridge.shared.captureNativePlaybackTarget() == target)
+        else { throw VortxNativeError.superseded }
+        return result
+    }
+
+    /// Only value-type ledgers and roster IDs cross actors. Keep the original settings
+    /// bytes and every ownership check with the caller, including any failed ledger.
+    private actor LegacyWatchlistReader {
+        static let shared = LegacyWatchlistReader()
+
+        func read(_ rows: [String: Data?], profiles: [UUID]) throws -> (lists: [UUID: [VortxNativeWatchlist.Entry]], pending: Set<String>) {
+            guard !Thread.isMainThread else { throw VortxNativeError.unavailable }
+            var result: [UUID: [VortxNativeWatchlist.Entry]] = [:]
+            var pending = Set<String>()
+            for (key, data) in rows {
+                try Task.checkCancellation()
+                do {
+                    guard let profile = profiles.first(where: { key == "vortx.watchlist." + $0.uuidString }),
+                          let data else { throw VortxNativeError.invalidSnapshot }
+                    let entries = try JSONDecoder().decode([VortxNativeWatchlist.Entry].self, from: data)
+                    guard entries.count <= VortxNativeWatchlist.displayCap else { throw VortxNativeError.invalidSnapshot }
+                    var identities = Set<String>()
+                    for entry in entries {
+                        let field = try VortxNativeWatchlist.field(id: entry.id, type: entry.type)
+                        _ = try VortxNativeWatchlist.value(entry)
+                        guard identities.insert(field).inserted else { throw VortxNativeError.invalidSnapshot }
+                    }
+                    result[profile] = entries
+                } catch {
+                    // Keep the original authenticated settings blob unchanged. An unqualified,
+                    // malformed or unknown-profile ledger does not authorize an empty replacement.
+                    pending.insert(key)
+                }
+            }
+            return (result, pending)
+        }
+    }
+
+    /// Migration has already validated these edits from the same plaintext.
+    /// Otherwise read them before watchlist validation and before snapshotting edits.
+    private func checkedWebsiteEdits(_ plaintext: Data, prepared: NativeLegacyPreparation?,
+                                     enforceMountedFence: Bool = true) async throws -> LegacyArchiveWorker.WebsiteEdits {
+        if let prepared { return try prepared.website.checked(for: plaintext) }
+        return try await checkedLegacyRead(enforceMountedFence: enforceMountedFence) {
+            try await LegacyArchiveWorker.shared.website(plaintext)
+        }
+    }
+
+    private func nativeLegacyWatchlists(_ document: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
+        guard let raw = document["settings"] else { try validating(); return [:] }
+        let started = DispatchTime.now().uptimeNanoseconds
         guard let encoded = raw as? String, let bytes = Data(base64Encoded: encoded),
               let roster = Self.resolveRoster(from: document, fullOnly: true) else { throw VortxNativeError.invalidSnapshot }
         let domain = try SettingsBackup.decodeDomain(from: bytes)
-        var result: [UUID: [VortxNativeWatchlist.Entry]] = [:]
-        var pending = Set<String>()
-        for (key, raw) in domain where key == "vortx.watchlist" || key.hasPrefix("vortx.watchlist.") {
-            do {
-                guard let profile = roster.profiles.first(where: { key == "vortx.watchlist." + $0.id.uuidString }),
-                      let data = raw as? Data else { throw VortxNativeError.invalidSnapshot }
-                let entries = try JSONDecoder().decode([VortxNativeWatchlist.Entry].self, from: data)
-                guard entries.count <= VortxNativeWatchlist.displayCap else { throw VortxNativeError.invalidSnapshot }
-                var identities = Set<String>()
-                for entry in entries {
-                    let field = try VortxNativeWatchlist.field(id: entry.id, type: entry.type)
-                    _ = try VortxNativeWatchlist.value(entry)
-                    guard identities.insert(field).inserted else { throw VortxNativeError.invalidSnapshot }
-                }
-                result[profile.id] = entries
-            } catch {
-                // Keep the original authenticated settings blob unchanged. An unqualified,
-                // malformed or unknown-profile ledger does not authorize an empty replacement.
-                pending.insert(key)
+        let rows = domain.filter { $0.key == "vortx.watchlist" || $0.key.hasPrefix("vortx.watchlist.") }
+            .mapValues { $0 as? Data }
+        let ready = DispatchTime.now().uptimeNanoseconds
+        let result: [UUID: [VortxNativeWatchlist.Entry]]
+        let pending: Set<String>
+        if rows.isEmpty {
+            result = [:]
+            pending = []
+        } else {
+            (result, pending) = try await checkedLegacyRead {
+                try await LegacyWatchlistReader.shared.read(rows, profiles: roster.profiles.map(\.id))
             }
         }
+        try validating()
         nativeLegacyWatchlistPending = pending
         nativeUnsupportedSettings = Array(pending.union(dirtySettings.keys.filter { !nativeDirtySettingIsExported($0) })).sorted()
+        let completed = DispatchTime.now().uptimeNanoseconds
+        if completed - started >= 8_000_000 {
+            DiagnosticsLog.log("sync", "operation=native_account_merge stage=watchlists prepareMs=\((ready - started) / 1_000_000) validateMs=\((completed - ready) / 1_000_000)")
+        }
         return result
     }
     private func nativeDirtySettingIsExported(_ key: String) -> Bool {
@@ -907,17 +1067,18 @@ final class VortXSyncManager: ObservableObject {
         return actor
     }
 
-    private static func nativeLegacyMaterial(_ document: [String: Any]) throws -> Data {
+    private static func nativeLegacyMaterial(_ document: [String: Any]) async throws -> Data {
         guard let roster = resolveRoster(from: document, fullOnly: true),
               roster.profiles.filter(\.isOwner).count == 1,
               let owner = roster.profiles.first(where: \.isOwner) else { throw VortxNativeError.invalidSnapshot }
-        _ = try nativeWebsiteEvents(document)
-        _ = try nativeWebsiteAddonEvents(document)
-        return try VortxLegacyBootstrapMaterial.encode(document: JSONSerialization.data(withJSONObject: document),
+        let bytes = try JSONSerialization.data(withJSONObject: document)
+        _ = try await LegacyArchiveWorker.shared.website(bytes)
+        return try VortxLegacyBootstrapMaterial.encode(document: bytes,
                                                        roster: roster.profiles, ownerProfileID: owner.id,
                                                        rosterModifiedSeconds: roster.modified, deferProfileEdits: true)
     }
     private struct NativeLegacyPreparation {
+        let website: LegacyArchiveWorker.WebsiteEdits
         let material: Data
         let archiveCapture: VortxNativeBootstrapArchive.LegacyCapture
         let authority: VortxNativeOwnAccountProducer.Authority?
@@ -940,11 +1101,17 @@ final class VortXSyncManager: ObservableObject {
     /// Whether this sync must convert the 0.4 data again, and the fingerprint to record once it has.
     private func nativeLegacyConversionDecision(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
                                                 logging: Bool = true) -> (convert: Bool, digest: String?) {
+        let started = DispatchTime.now().uptimeNanoseconds
         let digest = nativeLegacyConversionDigest(document)
+        let digested = DispatchTime.now().uptimeNanoseconds
         let record = UserDefaults.standard.data(forKey: nativeLegacyConversionKey(capture))
             .flatMap { try? JSONDecoder().decode(NativeForegroundSyncPolicy.LegacyConversionRecord.self, from: $0) }
         let linked = Self.resolveRoster(from: document, fullOnly: true)?.profiles.contains { !$0.isOwner && $0.usesOwnAccount } ?? true
         let decision = NativeForegroundSyncPolicy.LegacyConversionRecord.decide(record, digest: digest, hasLinkedAccounts: linked, now: Date())
+        let decided = DispatchTime.now().uptimeNanoseconds
+        if logging, decided - started >= 8_000_000 {
+            DiagnosticsLog.log("sync", "operation=native_account_merge stage=legacy_policy digestMs=\((digested - started) / 1_000_000) rosterMs=\((decided - digested) / 1_000_000)")
+        }
         if logging, decision != .skip { DiagnosticsLog.log("native-profiles", "legacy_conversion run reason=\(decision.rawValue)") }
         return (decision != .skip, digest)
     }
@@ -1052,7 +1219,11 @@ final class VortXSyncManager: ObservableObject {
     private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
                                              enforceMountedFence: Bool = true,
                                              ownerHistoryRead: VortxNativeSession.OwnerHistoryCheckpointRead? = nil,
-                                             websiteAdoption: NativeWebsiteAccountAdoption? = nil) async throws -> NativeLegacyPreparation {
+                                             sourcePlaintext: Data, cloudAuthority: ReceivedProviderCloudAuthority,
+                                             carriers: VortxNativeOwnerHistoryIngress.Carriers?,
+                                             validated: LegacyArchiveWorker.WebsiteEdits? = nil) async throws -> NativeLegacyPreparation {
+        // Consume only this authenticated read or the typed checkpoint. A missing carrier
+        // in a valid legacy read is distinct from having no read to authorize the conversion.
         guard isCurrent(capture), let roster = Self.resolveRoster(from: document, fullOnly: true),
               let owner = roster.profiles.first(where: \.isOwner), roster.profiles.filter(\.isOwner).count == 1 else { throw VortxNativeError.invalidSnapshot }
         let profiles = roster.profiles.filter { !$0.isOwner && $0.usesOwnAccount }
@@ -1065,7 +1236,7 @@ final class VortXSyncManager: ObservableObject {
         let probe = try VortxEncryptedCheckpointStore(directory: directory, key: SymmetricKey(data: keyBytes),
                                                      installationKey: VortxNativeInstallationKey.loadOrCreate())
         if let ownerHistoryRead {
-            guard ownerHistoryRead.scope == scope else { throw VortxNativeError.superseded }
+            guard carriers == nil, ownerHistoryRead.scope == scope else { throw VortxNativeError.superseded }
             try ownerHistoryRead.originalRead.withActive {}
         }
         let recoveryCheckpoint: @Sendable () async throws -> Void = { @MainActor [weak self] in
@@ -1077,17 +1248,19 @@ final class VortXSyncManager: ObservableObject {
             isCurrent: { CredentialScopeRegistry.shared.isCurrent(capture) && (!enforceMountedFence || mountedSourceFence()) },
             checkpoint: recoveryCheckpoint)
         let validatedSync: VortxJSON?
+        let validationStarted = DispatchTime.now().uptimeNanoseconds
         if let ownerHistoryRead {
             // Only a narrow interpretation projection of the SAME validated checkpoint.
             // Never hydrate a generic runtime or downgrade a real native document.
             validatedSync = try await OwnerHistoryRawAccountPreparationWorker.shared.legacyNativeProjection(ownerHistoryRead.snapshotData)
             try ownerHistoryRead.originalRead.withActive {}
         } else {
+            guard let carriers else { throw VortxNativeError.invalidSnapshot }
             let checkpoint = try await initialRecovery.authenticatedCheckpoint(probe)
-            let remote = try VortxSyncSignpost.carrier(document["nativeSync"], as: VortxJSON.self)
             validatedSync = try VortxNativeSession.authenticatedAccountSync(scope: scope, ownerName: owner.name,
-                snapshot: checkpoint, nativeSync: remote, abi: VortxCABI())
+                snapshot: checkpoint, nativeSync: carriers.native, abi: VortxCABI())
         }
+        let validationFinished = DispatchTime.now().uptimeNanoseconds
         let retainedBaseline = try validatedSync?["legacyImport"]?["baseline"].flatMap { baseline in
             guard [VortxJSON.integer(1), .unsigned(1), .integer(2), .unsigned(2)].contains(baseline["schemaVersion"] ?? .null) else { throw VortxNativeError.invalidSnapshot }
             return try JSONEncoder().encode(baseline)
@@ -1158,11 +1331,18 @@ final class VortXSyncManager: ObservableObject {
         }
         // The projected roster is an input to migration policy, not part of the authenticated
         // legacy source. Keep it out of every source receipt and the credential-free archive.
-        let archiveCapture = try VortxNativeBootstrapArchive.captureLegacyDocument(websiteAdoption?.original ?? document, diagnostics: {
-            DiagnosticsLog.log("native-profiles", $0)
-        })
+        let projectionStarted = DispatchTime.now().uptimeNanoseconds
+        try cloudAuthority.withActive {}
+        let (archiveCapture, sourceDocument, website) = try await checkedLegacyRead(enforceMountedFence: enforceMountedFence) {
+            try await LegacyArchiveWorker.shared.project(sourcePlaintext, validated: validated)
+        }
+        try cloudAuthority.withActive {}
+        try ownerHistoryRead?.originalRead.withActive {}
+        guard isCurrent(capture), dataKey == keyBytes, ProfileStore.shared.activeID == selectedProfile,
+              !enforceMountedFence || mountedSourceFence() else { throw VortxNativeError.superseded }
         let documentBytes = archiveCapture.document
-        let sourceDocument = try JSONDecoder().decode(VortxJSON.self, from: documentBytes)
+        let projectionFinished = DispatchTime.now().uptimeNanoseconds
+        DiagnosticsLog.log("sync", "operation=native_account_merge stage=legacy_material validateMs=\((validationFinished - validationStarted) / 1_000_000) projectionMs=\((projectionFinished - projectionStarted) / 1_000_000)")
         let firstImportRecovery = try await initialRecovery.firstImportRecovery(priorSourceArchive)
         let resumedPendingOwn = validatedSync == nil ? Set(firstImportRecovery.pending.keys.compactMap(UUID.init(uuidString:))) : []
         if validatedSync == nil {
@@ -1259,8 +1439,6 @@ final class VortXSyncManager: ObservableObject {
             guard isCurrent(capture), ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
         }
         try authority.withActive {}
-        _ = try Self.nativeWebsiteEvents(document)
-        _ = try Self.nativeWebsiteAddonEvents(document)
         let freshIDs = Set(sources.map(\.profileID))
         let envelopes = retainedEnvelopes.filter { !freshIDs.contains($0.profileID) }
         let deferred = try VortxLegacyBootstrapMaterial.classifyDeferredOwnAccountOverlays(document: documentBytes,
@@ -1368,10 +1546,10 @@ final class VortXSyncManager: ObservableObject {
             guard let binding = captured.first(where: { $0.profileID == source.profileID }) else { throw VortxNativeError.invalidSnapshot }
             try CoreBridge.stageNativeCredential(token: binding.token, source: source, transactionID: nil, capture: capture, authority: authority)
         }
-        return .init(material: preparation.material, archiveCapture: archiveCapture, authority: authority, sourceArchive: preparedArchive,
+        return .init(website: website, material: preparation.material, archiveCapture: archiveCapture, authority: authority, sourceArchive: preparedArchive,
                      initialPendingOwnProfileIDs: missingOwn)
     }
-    private static func nativeWebsiteEvents(_ document: [String: Any]) throws -> [VortxJSON] {
+    nonisolated private static func nativeWebsiteEvents(_ document: [String: Any]) throws -> [VortxJSON] {
         let carrier = try document["profileEditEvents"].map { try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0)) }
         var events = try VortxNativeProfileEditHost.events(carrier)
         if let raw = document["profileEdits"] {
@@ -1388,7 +1566,7 @@ final class VortXSyncManager: ObservableObject {
         try VortxNativeProfileEditHost.validateSource(events)
         return events
     }
-    private static func nativeWebsiteAddonEvents(_ document: [String: Any]) throws -> [VortxJSON] {
+    nonisolated private static func nativeWebsiteAddonEvents(_ document: [String: Any]) throws -> [VortxJSON] {
         let carrier = try document["webAddonEdits"].map {
             try JSONDecoder().decode(VortxJSON.self, from: JSONSerialization.data(withJSONObject: $0, options: [.fragmentsAllowed]))
         }
@@ -1701,9 +1879,15 @@ final class VortXSyncManager: ObservableObject {
         let probe = try VortxEncryptedCheckpointStore(directory: directory, key: SymmetricKey(data: keyBytes), installationKey: VortxNativeInstallationKey.loadOrCreate())
         // Preserve historical, already-mounted provisional checkpoints and every edit in them.
         if try probe.authenticatedCheckpoint(scope: scope) != nil { return baseline }
+        let material = try await checkedLegacyRead(enforceMountedFence: false) {
+            try await Self.nativeLegacyMaterial(baseline)
+        }
+        try cloudAuthority.withActive {}
+        guard isCurrent(capture), dataKey == keyBytes,
+              try probe.authenticatedCheckpoint(scope: scope) == nil else { throw VortxNativeError.superseded }
         var candidate = baseline
         let sync = try VortxNativeSession.detachedLegacySync(scope: scope, ownerName: owner.name,
-                                                            material: Self.nativeLegacyMaterial(baseline), abi: VortxCABI())
+                                                            material: material, abi: VortxCABI())
         candidate["nativeSync"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(sync))
         let host = try VortxNativeHostPreferences(scope: scope, actor: nativeHostActor(capture: capture))
         candidate["nativeHostPreferences"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(host.document))
@@ -2150,25 +2334,6 @@ final class VortXSyncManager: ObservableObject {
                 // right now, alongside opening the account from its checkpoint (which keeps the original 0.4 copy a
                 // commit never replaces), and is applied as soon as both are done (applyLaunchNativeLegacyConversion).
                 // Only a first open, or a checkpoint without that copy, converts before the account can open.
-                var openFromCheckpoint = false
-                if hadCheckpoint { openFromCheckpoint = try probe.readLegacyMaterial(scope: scope) != nil }
-                var prepared: NativeLegacyPreparation?
-                var launchConversion: Task<NativeLegacyPreparation, Error>?
-                if !openFromCheckpoint {
-                    prepared = try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
-                                                                         websiteAdoption: admitted.websiteAdoption)
-                } else if self.nativeLegacyConversionDecision(document, capture: capture).convert {
-                    launchConversion = Task { @MainActor in
-                        try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
-                                                                   websiteAdoption: admitted.websiteAdoption)
-                    }
-                }
-                guard self.isCurrent(capture), !Task.isCancelled, self.nativeCheckpointGeneration == generation,
-                      ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
-                guard try probe.authenticatedCheckpoint(scope: scope) == checkpoint,
-                      try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
-                try cloudAuthority.withActive {}
-                let material = prepared?.material
                 let read: VortxNativeOwnerHistoryIngress.Legacy
                 if let prepared = pulled.preparedLegacy { read = prepared }
                 else {
@@ -2176,6 +2341,36 @@ final class VortXSyncManager: ObservableObject {
                     read = try VortxNativeOwnerHistoryIngress.seed(document, plaintext: documentBytes)
                 }
                 let carriers = try read.carriers.get()
+                var openFromCheckpoint = false
+                if hadCheckpoint { openFromCheckpoint = try probe.readLegacyMaterial(scope: scope) != nil }
+                var prepared: NativeLegacyPreparation?
+                var launchConversion: Task<NativeLegacyPreparation, Error>?
+                if !openFromCheckpoint {
+                    prepared = try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
+                                                                         sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers)
+                }
+                @MainActor func validateRestoreSource() throws {
+                    guard self.isCurrent(capture), self.dataKey == keyBytes, !Task.isCancelled, self.nativeCheckpointGeneration == generation,
+                          ProfileStore.shared.activeID == selectedProfile else { throw VortxNativeError.superseded }
+                    guard try probe.authenticatedCheckpoint(scope: scope) == checkpoint,
+                          try probe.readHostPreferences(scope: scope) == preparationHost else { throw VortxNativeError.superseded }
+                    try cloudAuthority.withActive {}
+                    try prepared?.authority?.withActive {}
+                }
+                stage = "website_edits"
+                let website = try await self.checkedWebsiteEdits(documentBytes, prepared: prepared, enforceMountedFence: false)
+                try validateRestoreSource()
+                stage = "legacy_watchlists"
+                // The checkpoint opens immediately. Pass this exact validation to its
+                // deferred conversion instead of processing the same edit queues twice.
+                if openFromCheckpoint && self.nativeLegacyConversionDecision(document, capture: capture).convert {
+                    launchConversion = Task { @MainActor in
+                        try await self.prepareNativeLegacyMaterial(document, capture: capture, enforceMountedFence: false,
+                                                                   sourcePlaintext: documentBytes, cloudAuthority: cloudAuthority, carriers: carriers, validated: website)
+                    }
+                }
+                let watchlists = try await self.nativeLegacyWatchlists(document, validating: validateRestoreSource)
+                let material = prepared?.material
                 let remoteNative = carriers.native
                 if let material, hadCheckpoint || remoteNative != nil {
                     stage = "legacy_compatibility"
@@ -2204,10 +2399,17 @@ final class VortXSyncManager: ObservableObject {
                     }
                 }
                 stage = "legacy_archive"
-                let archive = try prepared.map {
-                    try VortxNativeBootstrapArchive.encode(capture: $0.archiveCapture, material: $0.material,
-                                                           authenticatedSourceArchive: $0.sourceArchive)
-                }
+                let archive: Data?
+                if let prepared {
+                    let started = DispatchTime.now().uptimeNanoseconds
+                    archive = try await self.checkedLegacyRead {
+                        try await LegacyArchiveWorker.shared.encode(prepared.archiveCapture, material: prepared.material,
+                                                                     authenticatedSourceArchive: prepared.sourceArchive)
+                    }
+                    try validateRestoreSource()
+                    let elapsed = DispatchTime.now().uptimeNanoseconds - started
+                    DiagnosticsLog.log("sync", "operation=native_account_merge stage=legacy_archive encodeMs=\(elapsed / 1_000_000)")
+                } else { archive = nil }
                 // Keep an already validated session visible while authentication/source parsing
                 // is pending or fails. Only retire it once the replacement has passed preflight.
                 stage = "session_replacement"
@@ -2237,9 +2439,8 @@ final class VortXSyncManager: ObservableObject {
                 do {
                     stage = "account_merge"
                     let hostRemote = carriers.host
-                    let watchlists = try self.nativeLegacyWatchlists(document)
-                    let websiteEvents = try Self.nativeWebsiteEvents(document)
-                    let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(document)
+                    let websiteEvents = website.profiles
+                    let websiteAddonEvents = website.addons
                     if hadCheckpoint || remoteNative != nil || hostRemote != nil || !websiteEvents.isEmpty || !websiteAddonEvents.isEmpty || !watchlists.isEmpty {
                         let action = remoteNative.map { VortxJSON.object(["type": .string("merge_native_sync"), "document": $0]) } ?? .object(["type": .string("get_state")])
                         _ = try await session.dispatch([String(decoding: JSONEncoder().encode(action), as: UTF8.self)], now: UInt64(Date().timeIntervalSince1970), legacyMaterial: material, hostRemote: hostRemote,
@@ -2397,10 +2598,65 @@ final class VortXSyncManager: ObservableObject {
     /// account exactly like versionKey(for:) so an account switch shows that account's own stamp. Under the
     /// `vortx.sync.` prefix so SettingsBackup.deviceLocalKeyPrefixes keeps it out of every synced blob.
     private func lastSyncKey(for accountId: String?) -> String { "vortx.sync.lastSuccessAt." + (accountId ?? "") }
+    /// Only a rejected PUT for an already expired sign-in warrants a durable pause.
+    /// A transient 401 pauses this process only. Keep all bearer material out of defaults.
+    private struct UploadRejection {
+        private static let key = "vortx.sync.rejectedUpload"
+        // A reminder is local to this installation and sign-in. Its lifetime
+        // is independent of the write pause and the status shown in Settings.
+        private static let reminderKey = "vortx.sync.signInReminder"
+        private struct Reminder: Codable {
+            let owner: Data
+            let since: UInt64
+        }
+
+        @MainActor func reminderDeferred(at now: UInt64) -> Bool {
+            guard let data = UserDefaults.standard.data(forKey: Self.reminderKey),
+                  let reminder = try? JSONDecoder().decode(Reminder.self, from: data),
+                  reminder.owner == digest, reminder.since > 0, reminder.since <= now else { return false }
+            return now - reminder.since < 7 * 24 * 60 * 60 * 1_000
+        }
+
+        @MainActor func deferReminder(at now: UInt64) {
+            guard now > 0, let data = try? JSONEncoder().encode(Reminder(owner: digest, since: now)) else { return }
+            UserDefaults.standard.set(data, forKey: Self.reminderKey)
+        }
+
+        @MainActor static func clearReminder() {
+            UserDefaults.standard.removeObject(forKey: reminderKey)
+        }
+
+        private let digest: Data
+
+        init(accountID: String, token: String) {
+            digest = Data(SHA256.hash(data: Data((accountID + "\0" + token).utf8)))
+        }
+
+        @MainActor static func expired(_ token: String, for accountID: String) -> Bool {
+            guard let claims = RenewalClaims.parse(token, expectedAccountID: accountID) else { return false }
+            return claims.expiryMilliseconds > 0 && claims.expiryMilliseconds < sessionNowMilliseconds()
+        }
+
+        @MainActor var isStored: Bool { UserDefaults.standard.data(forKey: Self.key) == digest }
+        @MainActor func store() { UserDefaults.standard.set(digest, forKey: Self.key) }
+        @MainActor func remove() { UserDefaults.standard.removeObject(forKey: Self.key) }
+    }
+
     /// Re-seed the published `lastSyncAt` from the persisted per-account stamp (sign-in / Keychain restore).
     private func reloadLastSyncStamp() {
         backupUploadFailure = nil // A transport issue belongs to the previous session, not another account.
         backupUploadReconnectFailureCapture = nil
+        let capture = credentialAuthority.capture()
+        if isSignedIn, isCurrent(capture), let account, let token, !token.isEmpty,
+           UploadRejection(accountID: account.id, token: token).isStored {
+            if UploadRejection.expired(token, for: account.id) {
+                backupUploadReconnectFailureCapture = capture
+                backupUploadFailure = .authorization
+            } else {
+                // Discard a matching pre-upgrade receipt that never established expiry.
+                withRemoteApplySuppressed { UploadRejection(accountID: account.id, token: token).remove() }
+            }
+        }
         let t = UserDefaults.standard.double(forKey: lastSyncKey(for: account?.id))
         lastSyncAt = t > 0 ? Date(timeIntervalSince1970: t) : nil
     }
@@ -2522,23 +2778,38 @@ final class VortXSyncManager: ObservableObject {
     private var pendingLocalRosterPush: CredentialScopeRegistry.Capture?
     private var pendingNativeMutationPush: CredentialScopeRegistry.Capture?
 
+    // Bind before recording a commit, including while a received document is being applied.
+    // Otherwise the first worker can discard the commit's priority or inherit another account's.
+    private func bindNativePushQueue(to capture: CredentialScopeRegistry.Capture) {
+        guard pendingSyncCapture != capture else { return }
+        pendingSync?.cancel()
+        pendingSync = nil
+        pendingSyncID = nil
+        pendingSyncAwaitsProgressWindow = false
+        nativePushQueue = nativePushQueue.resetKeepingPlaybackHolds()
+        pendingSyncCapture = capture
+    }
+
     /// Stronger than a defaults notification: a kernel mutation was committed to its checkpoint.
     /// A remote projection's notification-suppression turn must not drop this upload admission.
     func nativeMutationDidCommit(credentialCapture capture: CredentialScopeRegistry.Capture, progressOnly: Bool = false) {
         guard isSignedIn, isCurrent(capture) else { return }
+        bindNativePushQueue(to: capture)
         // Record the generation immediately, including the suppression turn. Otherwise an older
         // upload could clear the durable flag before this deferred admission reaches its worker.
         nativePushQueue.request(progressOnly: progressOnly)
         nativeDurablePushPending = true
         if isApplyingRemote { pendingNativeMutationPush = capture }
-        else { requestSyncSoon(progressOnly: progressOnly) }
+        else { requestSyncSoon(progressOnly: progressOnly, alreadyQueued: true) }
     }
 
     private func drainNativeMutationPush() {
         guard !isApplyingRemote, let capture = pendingNativeMutationPush else { return }
         pendingNativeMutationPush = nil
-        guard isSignedIn, isCurrent(capture) else { return }
-        requestSyncSoon()
+        // The commit already recorded its generation. A pull must not promote a position
+        // tick to an urgent edit or requeue work an intervening upload covered.
+        guard isSignedIn, isCurrent(capture), nativePushQueue.hasPendingPush else { return }
+        requestSyncSoon(progressOnly: !nativePushQueue.hasUrgentPush, alreadyQueued: true)
     }
 
     /// Explicit local persistence is stronger evidence than a queued defaults notification.
@@ -2585,12 +2856,27 @@ final class VortXSyncManager: ObservableObject {
             dirtySettings = dirty
         }
     }
-    /// After a startup pull, a still-dirty settings key (a change made in a previous session whose debounced push
+    // A legacy dirty stamp can outlive the client that knew how to send it. Keep it
+    // for that client, without waking this one after every pull. Roster edits travel
+    // separately and a profile projection may become ready during preference replay.
+    private func nativeSettingCanAdvance(_ key: String) -> Bool {
+        if key == "stremiox.profiles" || key == "stremiox.profiles.modified" { return false }
+        let syncable = SettingsBackup.isSyncable(key)
+        // Some discovery preferences are also legacy globals. As in nativeGlobalEdits,
+        // their current profile owns them, so a quarantined value cannot start a push.
+        if Self.nativePreferenceProjectionKeys.contains(key) { return nativePreferenceStampIsAttributed(key) }
+        if VortxNativeHostPreferences.knownGlobals.contains(key) { return syncable && nativeGlobalValue(key) != nil }
+        return VortxNativeSyncExportPolicy.acknowledgesSetting(key, syncable: syncable,
+            profileProjection: false, projectionAcknowledged: false)
+    }
+
+    /// After a startup pull, a still-dirty transferable key (a change made in a previous session whose debounced push
     /// never landed) needs a push so the account and the rest of the fleet heal. syncUp reads local, so the dirty
     /// value (local wins) rides up and the confirmed push clears the dirty mark. Debounced via requestSyncSoon so
     /// it coalesces with any other pending change. No-op when there is nothing unpushed.
     private func flushDirtySettingsIfNeeded() {
-        guard isSignedIn, hasPendingPush || !dirtySettings.isEmpty || pendingAddonOrderIntent != nil || nativePreferenceIntentsNeedReplay() else { return }
+        guard isSignedIn, hasPendingPush || dirtySettings.keys.contains(where: { nativeSettingCanAdvance($0) })
+                || pendingAddonOrderIntent != nil || nativePreferenceIntentsNeedReplay() else { return }
         requestSyncSoon()
     }
     private var pendingAddonOrderIntent: AddonOrderIntent? {
@@ -2610,7 +2896,41 @@ final class VortXSyncManager: ObservableObject {
         }
     }
     private var activeSyncUp: (id: UUID, capture: CredentialScopeRegistry.Capture)?
+    // Evidence for a manual tap that actually waited for this particular upload.
+    // Only an accepted upload (including a confirmed first seed) can cover that tap.
+    private var acceptedSyncUp: (id: UUID, generation: UInt64)?
     private var syncCompletionWaiters: [UUID: [UUID: CheckedContinuation<Void, Never>]] = [:]
+
+    private func rememberAcceptedUpload(_ operationID: UUID, generation: UInt64) {
+        guard activeSyncUp?.id == operationID, nativePushQueue.generation == generation else { return }
+        acceptedSyncUp = (operationID, generation)
+    }
+
+    // A second caller may finish the exact acknowledgement before its worker resumes.
+    // Never reuse an upload if a newer edit or an outstanding local intent needs another export.
+    private func acceptJoinedUpload(_ operationID: UUID, capture: CredentialScopeRegistry.Capture,
+                                    queuedGeneration: UInt64?, initialStamps: [String: Double]) -> Bool {
+        let remainingStamps = dirtySettings
+        let workerPending = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
+            && queuedGeneration == nativePushQueue.generation
+        guard isSignedIn, let accepted = acceptedSyncUp,
+              accepted.id == operationID, accepted.generation == nativePushQueue.generation,
+              activeSyncOperation(for: capture) == nil,
+              workerPending || (!nativePushQueue.hasPendingPush && !nativeDurablePushPending),
+              pendingNativeMutationPush != capture, pendingLocalRosterPush != capture,
+              nativeLegacyWatchlistPending.isEmpty,
+              nativeUnsupportedSettings.allSatisfy({ remainingStamps[$0] != nil }),
+              remainingStamps.allSatisfy({ initialStamps[$0.key] == $0.value && !nativeSettingCanAdvance($0.key) }),
+              !isApplyingRemote, !accountFileRestoreBusy,
+              !hasPendingAccountDocApply(for: capture), !backupUploadReconnectRequired(for: capture),
+              pendingAddonOrderIntent == nil,
+              !nativePreferenceIntentsNeedReplay(), nativePreferenceIntentStatus == "idle" else { return false }
+        if workerPending {
+            nativePushQueue.acknowledge(accepted.generation, accepted: true)
+            nativeDurablePushPending = false
+        }
+        return true
+    }
 
     private func finishSyncUp(_ operationID: UUID) {
         if activeSyncUp?.id == operationID { activeSyncUp = nil }
@@ -2869,7 +3189,8 @@ final class VortXSyncManager: ObservableObject {
     private func conditionalReceiveVersion(_ capture: CredentialScopeRegistry.Capture) -> Int? {
         guard let receipt = nativeReceiveReceipt, receipt.capture == capture, isCurrent(capture),
               receipt.key == dataKey, receipt.version == lastSyncedVersion,
-              hasAppliedAccountDoc, !hasPendingPush, !hasPendingAccountDocApply(for: capture),
+              hasAppliedAccountDoc, !hasPendingPush || backupUploadReconnectRequired(for: capture),
+              !hasPendingAccountDocApply(for: capture),
               CoreBridge.shared.nativePlaybackTargetIsCurrent(receipt.target),
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: ProfileStore.shared.activeID)
         else { nativeReceiveReceipt = nil; return nil }
@@ -2878,7 +3199,8 @@ final class VortXSyncManager: ObservableObject {
 
     private func rememberCompletedNativeReceive(version: Int, capture: CredentialScopeRegistry.Capture,
                                                 target: PlaybackMutationTarget?) {
-        guard isCurrent(capture), !Task.isCancelled, let key = dataKey, !hasPendingPush,
+        guard isCurrent(capture), !Task.isCancelled, let key = dataKey,
+              !hasPendingPush || backupUploadReconnectRequired(for: capture),
               let target, CoreBridge.shared.nativePlaybackTargetIsCurrent(target),
               !hasPendingAccountDocApply(for: capture),
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: ProfileStore.shared.activeID)
@@ -3463,6 +3785,29 @@ final class VortXSyncManager: ObservableObject {
         let accountID: String
         let version: UInt64
         let expiryMilliseconds: UInt64
+
+        /// Parse the custom two-segment format without treating the claims as authentication.
+        /// Only the service verifies the signature. Renewal separately requires a valid lifetime.
+        @MainActor static func parse(_ raw: String, expectedAccountID: String) -> RenewalClaims? {
+            guard raw.utf8.count <= 4096 else { return nil }
+            let segments = raw.split(separator: ".", omittingEmptySubsequences: false)
+            guard segments.count == 2,
+                  let payload = decodeCanonicalBase64URL(segments[0], maximumBytes: 2048),
+                  let signature = decodeCanonicalBase64URL(segments[1], maximumBytes: 64),
+                  signature.count == 32,
+                  let accountScope = CredentialScope(canonicalRemoteAccountID: expectedAccountID),
+                  let object = try? OwnerHistoryExactJSON.Object(payload),
+                  let accountID = try? object.text("a"),
+                  let claimScope = CredentialScope(canonicalRemoteAccountID: accountID),
+                  claimScope == accountScope,
+                  accountID == expectedAccountID,
+                  let versionBytes = try? object.required("v"),
+                  let version = exactSafeUnsignedInteger(versionBytes),
+                  let expiryBytes = try? object.required("exp"),
+                  let expiry = exactSafeUnsignedInteger(expiryBytes) else { return nil }
+
+            return RenewalClaims(accountID: accountID, version: version, expiryMilliseconds: expiry)
+        }
     }
 
     private static func decodeCanonicalBase64URL(_ encoded: Substring, maximumBytes: Int) -> Data? {
@@ -3494,35 +3839,17 @@ final class VortXSyncManager: ObservableObject {
         return value
     }
 
-    /// Validate only the custom two-segment payload.signature format. The signature is checked
-    /// for canonical base64url shape and 32-byte length; it is never verified by the client.
     private static func renewalClaims(
         _ raw: String,
         expectedAccountID: String,
         nowMilliseconds: UInt64
     ) -> RenewalClaims? {
-        guard raw.utf8.count <= 4096 else { return nil }
-        let segments = raw.split(separator: ".", omittingEmptySubsequences: false)
-        guard segments.count == 2,
-              let payload = decodeCanonicalBase64URL(segments[0], maximumBytes: 2048),
-              let signature = decodeCanonicalBase64URL(segments[1], maximumBytes: 64),
-              signature.count == 32,
-              let accountScope = CredentialScope(canonicalRemoteAccountID: expectedAccountID),
-              let object = try? OwnerHistoryExactJSON.Object(payload),
-              let accountID = try? object.text("a"),
-              let claimScope = CredentialScope(canonicalRemoteAccountID: accountID),
-              claimScope == accountScope,
-              accountID == expectedAccountID,
-              let versionBytes = try? object.required("v"),
-              let version = exactSafeUnsignedInteger(versionBytes),
-              let expiryBytes = try? object.required("exp"),
-              let expiry = exactSafeUnsignedInteger(expiryBytes),
-              expiry > nowMilliseconds else { return nil }
-
+        guard let claims = RenewalClaims.parse(raw, expectedAccountID: expectedAccountID),
+              claims.expiryMilliseconds > nowMilliseconds else { return nil }
         let lifetime: UInt64 = 121 * 24 * 60 * 60 * 1000
         let (latestAllowed, overflow) = nowMilliseconds.addingReportingOverflow(lifetime)
-        guard !overflow, expiry <= latestAllowed else { return nil }
-        return RenewalClaims(accountID: accountID, version: version, expiryMilliseconds: expiry)
+        guard !overflow, claims.expiryMilliseconds <= latestAllowed else { return nil }
+        return claims
     }
 
     /// Replace only the token field in the exact persisted raw tuple. Unknown future fields and
@@ -3818,6 +4145,7 @@ final class VortXSyncManager: ObservableObject {
         self.accountReconnectFailureCapture = nil
         self.accountRestoreState = .restoring
         self.isSignedIn = true
+        withRemoteApplySuppressed { UploadRejection.clearReminder() }
         reloadLastSyncStamp()   // a re-sign-in to a known account restores its persisted "last synced"
         // A fresh sign-in is a foreground action, so open the real-time channel immediately (if the app
         // is active it would also be opened by scenePhase, but adopting here covers the in-place sign-in
@@ -5110,8 +5438,14 @@ final class VortXSyncManager: ObservableObject {
         }
         guard code == 200 else {
             if code == 401 {
-                guard token == sentToken else { return .error }
+                guard let sentToken, !sentToken.isEmpty, token?.utf8.elementsEqual(sentToken.utf8) == true,
+                      !capturedAccountID.isEmpty, account?.id == capturedAccountID else { return .error }
                 backupUploadReconnectFailureCapture = capture
+                if UploadRejection.expired(sentToken, for: capturedAccountID) {
+                    withRemoteApplySuppressed {
+                        UploadRejection(accountID: capturedAccountID, token: sentToken).store()
+                    }
+                }
             }
             let failure = SyncBackupUploadFailure.classify(status: code, serverCode: json?["error"] as? String)
             backupUploadFailure = failure
@@ -5126,12 +5460,20 @@ final class VortXSyncManager: ObservableObject {
         }
         let accepted = verdict.boolValue
         if accepted {
+            if prepareWebsiteSubmission != nil, let echo = json?["version"], Self.documentVersion(echo) != version { return .error }
+            // An accepted PUT disproves a matching pause, even when a local receipt still
+            // needs repair. A late response must never release a replacement session.
+            if let sentToken, !sentToken.isEmpty, account?.id == capturedAccountID {
+                let rejection = UploadRejection(accountID: capturedAccountID, token: sentToken)
+                if rejection.isStored { withRemoteApplySuppressed { rejection.remove() } }
+                if token?.utf8.elementsEqual(sentToken.utf8) == true, backupUploadReconnectFailureCapture == capture {
+                    backupUploadReconnectFailureCapture = nil
+                    if backupUploadFailure == .authorization { backupUploadFailure = nil }
+                }
+            }
             // Detached roster publication leaves the normal ACK and all local apply state to
             // the authenticated readback. A transport verdict alone must not advance either.
-            if prepareWebsiteSubmission != nil {
-                if let echo = json?["version"], Self.documentVersion(echo) != version { return .error }
-                return .accepted(version: version)
-            }
+            if prepareWebsiteSubmission != nil { return .accepted(version: version) }
             guard rememberNativeBackup(capture: capture) else {
                 DiagnosticsLog.log("sync", "upload result=accepted_remote_unacknowledged stage=local_backup")
                 return .error
@@ -5681,6 +6023,8 @@ final class VortXSyncManager: ObservableObject {
             return false
         }
         activeSyncUp = (operationID, capture)
+        acceptedSyncUp = nil
+        let coveredGeneration = nativePushQueue.generation
         defer { finishSyncUp(operationID) }
         // An already-restored account may have lost its resident native session. A queued
         // upload must repair that binding itself: ordinary pulls defer to this pending push.
@@ -5725,7 +6069,9 @@ final class VortXSyncManager: ObservableObject {
                 guard isCurrent(capture), frozen.sourceIsCurrent(), !hasPendingAccountDocApply(for: capture) else { return false }
                 acknowledgeNativePreferenceCloud(frozen.document, receipts: preferenceReceipts, capture: capture,
                     sentPreferenceAckData: frozen.nativePreferenceAckData)
-                clearPushedDirtySettings(initial.nativeDirtySettings); return true
+                clearPushedDirtySettings(initial.nativeDirtySettings)
+                rememberAcceptedUpload(operationID, generation: coveredGeneration)
+                return true
             case .upgradeRequired: return false
             case .rejected, .error:
                 await recoverInitialBackupWinner(operationID: operationID, capture: capture)
@@ -5749,6 +6095,7 @@ final class VortXSyncManager: ObservableObject {
                     self.publishAppliedAddonOrder(order)
                 }
             }
+            self.rememberAcceptedUpload(operationID, generation: coveredGeneration)
         }) { [weak self] in
             guard let self, self.isCurrent(capture), !self.hasPendingAccountDocApply(for: capture) else { return nil }
             return await self.mergeLocalIntoDoc(orderIntent: orderIntent, credentialCapture: capture)
@@ -5832,13 +6179,6 @@ final class VortXSyncManager: ObservableObject {
             var providers = try mergedNativeProviderState(doc, capture: capture)
             exportStage = "legacy_prepare"
             nativeDocumentCommitGeneration &+= 1
-            let conversion = nativeLegacyConversionDecision(doc, capture: capture)
-            var prepared: NativeLegacyPreparation?
-            if conversion.convert {
-                prepared = try await prepareNativeLegacyMaterial(doc, capture: capture, websiteAdoption: adoption)
-            }
-            guard isCurrent(capture), sourceIsCurrent() else { return nil }
-            try cloudAuthority.withActive {}
             let read: VortxNativeOwnerHistoryIngress.Legacy
             if let prepared = candidateRead.preparedLegacy { read = prepared }
             else {
@@ -5846,17 +6186,33 @@ final class VortXSyncManager: ObservableObject {
                 read = try VortxNativeOwnerHistoryIngress.seed(doc, plaintext: originalPlaintext)
             }
             let carriers = try read.carriers.get()
+            let conversion = nativeLegacyConversionDecision(doc, capture: capture)
+            var prepared: NativeLegacyPreparation?
+            if conversion.convert {
+                prepared = try await prepareNativeLegacyMaterial(doc, capture: capture,
+                    sourcePlaintext: originalPlaintext, cloudAuthority: cloudAuthority, carriers: carriers)
+            }
+            guard isCurrent(capture), sourceIsCurrent() else { return nil }
+            try cloudAuthority.withActive {}
             let remote = carriers.native
             let hostRemote = carriers.host
-            exportedDirtySettings = dirtySettings
-            var globalEdits = try nativeGlobalEdits()
-            exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
-            exportStage = "profile_events"
-            let websiteEvents = try Self.nativeWebsiteEvents(doc)
-            exportStage = "addon_events"
-            let websiteAddonEvents = try Self.nativeWebsiteAddonEvents(doc)
+            exportStage = "website_edits"
+            let website = try await checkedWebsiteEdits(originalPlaintext, prepared: prepared)
+            try cloudAuthority.withActive {}
+            guard isCurrent(capture), sourceIsCurrent() else { return nil }
             exportStage = "legacy_watchlists"
-            let legacyWatchlists = try self.nativeLegacyWatchlists(doc)
+            let legacyWatchlists = try await self.nativeLegacyWatchlists(doc) {
+                try cloudAuthority.withActive {}
+                try prepared?.authority?.withActive {}
+                guard isCurrent(capture), sourceIsCurrent() else { throw VortxNativeError.superseded }
+            }
+            // Snapshot edits after validation so an edit made during the read keeps its own stamp.
+            let initialGeneration = nativePushQueue.generation
+            let initialStamps = dirtySettings
+            let globalEdits = try nativeGlobalEdits()
+            exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: initialStamps)
+            let websiteEvents = website.profiles
+            let websiteAddonEvents = website.addons
             let hostRemoteRaw = read.slices.host
             exportStage = "native_merge"
             var receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
@@ -5874,14 +6230,20 @@ final class VortXSyncManager: ObservableObject {
             // Only still-owned warm projections are eligible; unknown cold stamps stay quarantined.
             _ = await ProfileStore.shared.retryNativePreferenceProjection(keys: Set(dirtySettings.keys.filter { nativePreferenceStampIsAttributed($0) }))
             guard isCurrent(capture), sourceIsCurrent() else { return nil }
-            // Export the acknowledged state after replay, never the pre-replay merge snapshot.
-            if replayed || !dirtySettings.isEmpty {
-                exportedDirtySettings = dirtySettings
-                globalEdits = try nativeGlobalEdits()
-                exportedDirtySettings = nativeDirtySettingsForExport(globalEdits, snapshot: exportedDirtySettings)
+            // A stamp stays dirty until the server accepts it. It does not by itself
+            // mean the first merge missed an edit. Compare both eligibility and the
+            // actual values, including edits made during the actor hops above.
+            let currentStamps = dirtySettings
+            let currentEdits = try nativeGlobalEdits()
+            let eligible = nativeDirtySettingsForExport(currentEdits, snapshot: currentStamps)
+            let sameEdits = globalEdits.elementsEqual(currentEdits) {
+                $0.profileID == $1.profileID && $0.fields == $1.fields && $0.rawFields == $1.rawFields
+            }
+            if replayed || nativePushQueue.generation != initialGeneration || eligible != exportedDirtySettings || !sameEdits {
+                exportedDirtySettings = eligible
                 exportStage = "native_remerge"
                 receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(nil, hostRemote: nil, capture: capture,
-                    legacyMaterial: prepared?.material, hostEdits: globalEdits, websiteEvents: [], websiteAddonEvents: [],
+                    legacyMaterial: prepared?.material, hostEdits: currentEdits, websiteEvents: [], websiteAddonEvents: [],
                     legacyWatchlists: [:], sourceAuthority: cloudAuthority.including(prepared?.authority),
                     authenticatedSourceArchive: prepared?.sourceArchive, publicationSource: cloudAuthority)
                 merged = receipt.presentation
@@ -6055,23 +6417,37 @@ final class VortXSyncManager: ObservableObject {
                 capture: capture, requiringCheckpoint: true)
         } else { adoption = nil }
         let doc = adoption?.document ?? original
+        guard let read else { throw VortxNativeError.invalidSnapshot }
+        let carriers = try read.carriers.get()
         let conversion = preparedAtLaunch == nil ? nativeLegacyConversionDecision(doc, capture: capture)
             : (convert: true, digest: nativeLegacyConversionDigest(doc))
         var prepared = preparedAtLaunch
         if prepared == nil, conversion.convert {
-            prepared = try await prepareNativeLegacyMaterial(doc, capture: capture, websiteAdoption: adoption)
+            prepared = try await prepareNativeLegacyMaterial(doc, capture: capture,
+                    sourcePlaintext: originalPlaintext, cloudAuthority: cloudAuthority, carriers: carriers)
         }
         guard isCurrent(capture), ProfileStore.shared.activeID == profileID,
               CoreBridge.shared.hasCertifiedNativeSession(capture: capture, profileID: profileID) else { throw VortxNativeError.superseded }
         try cloudAuthority.withActive {}
         if standDownIfSuperseded, nativeDocumentCommitGeneration != commitGeneration { throw VortxNativeError.superseded }
-        guard let read else { throw VortxNativeError.invalidSnapshot }
-        let carriers = try read.carriers.get()
         let remote = carriers.native
         let hostRemote = carriers.host
+        let website = try await checkedWebsiteEdits(originalPlaintext, prepared: prepared)
+        try cloudAuthority.withActive {}
+        try prepared?.authority?.withActive {}
+        let websiteEvents = website.profiles
+        let websiteAddonEvents = website.addons
+        let watchlists = try await nativeLegacyWatchlists(doc) {
+            try cloudAuthority.withActive {}
+            try prepared?.authority?.withActive {}
+            guard isCurrent(capture), ProfileStore.shared.activeID == profileID,
+                  CoreBridge.shared.nativePlaybackTargetIsCurrent(.native(initialBinding)),
+                  !standDownIfSuperseded || nativeDocumentCommitGeneration == commitGeneration
+            else { throw VortxNativeError.superseded }
+        }
         let receipt = try await CoreBridge.shared.mergeNativeAccountDocumentReceipt(remote, hostRemote: hostRemote, capture: capture,
-            legacyMaterial: prepared?.material, websiteEvents: Self.nativeWebsiteEvents(doc), websiteAddonEvents: Self.nativeWebsiteAddonEvents(doc),
-            legacyWatchlists: nativeLegacyWatchlists(doc), sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
+            legacyMaterial: prepared?.material, websiteEvents: websiteEvents, websiteAddonEvents: websiteAddonEvents,
+            legacyWatchlists: watchlists, sourceAuthority: cloudAuthority.including(prepared?.authority), authenticatedSourceArchive: prepared?.sourceArchive,
             hostRemoteRaw: read.slices.host, publicationSource: cloudAuthority)
         try cloudAuthority.withActive {}
         let merged = receipt.presentation
@@ -6142,7 +6518,11 @@ final class VortXSyncManager: ObservableObject {
         let pendingBeforeReceive = hasPendingAccountDocApply(for: capture)
         let mustRestore = !hasAppliedAccountDoc || hasPendingAccountDocApply(for: capture)
         let effectiveForce = force || mustRestore
-        if !effectiveForce, hasPendingPush { outcome = .pending; return false }
+        // A paused writer cannot drain the queue. Keep its durable intent and per-key dirty
+        // stamps while accepting peer changes through the normal owner-fenced receive.
+        if !effectiveForce, hasPendingPush, !backupUploadReconnectRequired(for: capture) {
+            outcome = .pending; return false
+        }
         var conditionalVersion: Int? = nil
         if effectiveForce { nativeReceiveReceipt = nil }
         conditionalVersion = routineReceive && !effectiveForce ? conditionalReceiveVersion(capture) : nil
@@ -7129,8 +7509,8 @@ final class VortXSyncManager: ObservableObject {
     }
 
     /// Settings Sync now, once rosterConflictWithAccount() found no conflict. An upload or receive this
-    /// account already runs is not a failure: wait for that exact operation, then upload this device and
-    /// acknowledge the generation it captured, as flushBackgroundSync does, so the worker does not repeat
+    /// account already runs can finish first. Reuse a verified upload that covered every pending edit.
+    /// Otherwise upload and acknowledge its generation as flushBackgroundSync does, so the worker does not repeat
     /// it. The whole wait, this device's own upload included, is bounded (Android's manual sync uses the same
     /// 20 seconds) because the Settings screen holds its Back button for the whole action; at the limit the
     /// request stays queued and the outcome is `.pending`, never `.failed`. A slow own upload is never
@@ -7159,13 +7539,24 @@ final class VortXSyncManager: ObservableObject {
                     DiagnosticsLog.log("sync", "upload result=deferred reason=\(reason)")
                 }
                 deferralLogged = false
+                let stampsAtTap = dirtySettings
+                let queuedAtTap = pendingSyncCapture == capture && nativePushQueue.hasPendingPush
+                    ? nativePushQueue.generation : nil
                 let waitStarted = clock.now
                 let remaining = deadline - waitStarted
                 var finished = false
                 if remaining > .zero { finished = await awaitSyncCompletion(operationID, upTo: remaining) }
                 waited += clock.now - waitStarted
                 guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { break }
-                if finished { continue }
+                if finished {
+                    if !reserveAddonUploadTime, !requestQueued,
+                       acceptJoinedUpload(operationID, capture: capture, queuedGeneration: queuedAtTap,
+                                          initialStamps: stampsAtTap) {
+                        outcome = .completed
+                        break
+                    }
+                    continue
+                }
                 // Still running at the limit: its worker uploads this request after it.
                 if !requestQueued { nativeMutationDidCommit(credentialCapture: capture) }
                 outcome = .pending
@@ -7259,6 +7650,14 @@ final class VortXSyncManager: ObservableObject {
         return false
     }
 
+    // Progress can still be coalesced in the player or queued behind the active
+    // export. Its completion has not necessarily reached the push worker yet.
+    private func preserveUnreportedWrites() {
+        if activeSyncUp?.capture == credentialAuthority.capture(), CoreBridge.shared.nativeWriteAwaitingSync {
+            requestSyncSoon()
+        }
+    }
+
     /// Push this device's state when the app BACKGROUNDS, with a real time budget. A bare
     /// `Task { syncUp() }` on scenePhase == .background is an UNEXTENDED task the OS can suspend the instant
     /// the scene backgrounds, so a library removal / rewind made moments earlier can lose its 2-round-trip
@@ -7269,6 +7668,7 @@ final class VortXSyncManager: ObservableObject {
     func syncUpOnBackground() {
         // Write playback progress the native session is holding back before the app may be suspended. It
         // queues ahead of the push below, which therefore waits for it.
+        preserveUnreportedWrites()
         CoreBridge.shared.flushNativeProgress()
         let capture = credentialAuthority.capture()
         let capturedDataKey = dataKey
@@ -7320,6 +7720,7 @@ final class VortXSyncManager: ObservableObject {
     /// (`MacQuitUploadPolicy.uploadBound`), and whatever was not sent stays queued for the next launch.
     func uploadForQuit() async {
         // Queues ahead of the push below, which therefore waits for it.
+        preserveUnreportedWrites()
         CoreBridge.shared.flushNativeProgress()
         let capture = credentialAuthority.capture()
         await flushBackgroundSync(capture: capture, dataKey: dataKey)
@@ -7327,12 +7728,24 @@ final class VortXSyncManager: ObservableObject {
     #endif
 
     private func flushBackgroundSync(capture: CredentialScopeRegistry.Capture, dataKey capturedDataKey: Data?) async {
-        guard isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { return }
-        // Preserve the queued request when an older snapshot already owns the upload slot.
-        if activeSyncUp?.capture == capture { requestSyncSoon() }
         while isSignedIn, isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled {
             if let active = activeSyncUp, active.capture == capture {
+                // Leaving adds a deadline, not an edit. Keep the retry durable without
+                // invalidating the snapshot that may already be sending this generation.
+                bindNativePushQueue(to: capture)
+                if !nativePushQueue.hasPendingPush {
+                    nativePushQueue.reserveFlush()
+                    requestSyncSoon(alreadyQueued: true)
+                }
+                let generation = nativePushQueue.generation
+                let stamps = dirtySettings
                 await awaitSyncCompletion(active.id)
+                guard isCurrent(capture), dataKey == capturedDataKey, !Task.isCancelled else { return }
+                if acceptJoinedUpload(active.id, capture: capture, queuedGeneration: generation,
+                                      initialStamps: stamps) { return }
+                // The worker may already have cleared its queue. Retain any unconfirmed
+                // work before trying again, even if the retry fails or is interrupted.
+                if !nativePushQueue.hasPendingPush { requestSyncSoon() }
                 continue
             }
             let generation = nativePushQueue.generation
@@ -7572,7 +7985,7 @@ final class VortXSyncManager: ObservableObject {
     private var pendingSyncID: UUID?
     /// The worker is only waiting out a playback-progress window (no upload in flight).
     private var pendingSyncAwaitsProgressWindow = false
-    func requestSyncSoon(progressOnly: Bool = false) {
+    func requestSyncSoon(progressOnly: Bool = false, alreadyQueued: Bool = false) {
         guard isSignedIn else { return }
         // Universal "do not schedule a push from this write" gate. While syncDown is applying a remote pull
         // (isApplyingRemote), the writes it makes must NOT arm a push, or the receiving device re-pushes the
@@ -7583,12 +7996,8 @@ final class VortXSyncManager: ObservableObject {
         guard !isApplyingRemote else { return }
         let capture = credentialAuthority.capture()
         guard isCurrent(capture) else { return }
-        if pendingSyncCapture != capture {
-            pendingSync?.cancel()
-            pendingSync = nil
-            nativePushQueue = nativePushQueue.resetKeepingPlaybackHolds()
-        }
-        nativePushQueue.request(progressOnly: progressOnly)
+        bindNativePushQueue(to: capture)
+        if !alreadyQueued { nativePushQueue.request(progressOnly: progressOnly) }
         nativeDurablePushPending = true
         guard backupUploadFailure != .upgradeRequired, !backupUploadReconnectRequired(for: capture) else { return }
         // A real edit must not wait behind a playback-progress window. Only a worker that is
@@ -7603,7 +8012,6 @@ final class VortXSyncManager: ObservableObject {
         // will ACK only itself; the same worker exports the newer checkpoint next.
         guard pendingSync == nil else { return }
         let workerID = UUID()
-        pendingSyncCapture = capture
         pendingSyncID = workerID
         pendingSync = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -8193,12 +8601,27 @@ extension VortXSyncManager {
         let legacy: NativeLegacyPreparation?
         let conversion = nativeLegacyConversionDecision(document, capture: capture)
         if conversion.convert {
-            legacy = try await prepareNativeLegacyMaterial(document, capture: capture, ownerHistoryRead: acknowledged)
+            legacy = try await prepareNativeLegacyMaterial(document, capture: capture, ownerHistoryRead: acknowledged,
+                sourcePlaintext: hostBytes, cloudAuthority: cloudAuthority, carriers: nil)
         } else { legacy = nil }
         try read.withActive {}
-        let websiteEvents = try Self.nativeWebsiteEvents(document)
-        let addonEvents = try Self.nativeWebsiteAddonEvents(document)
-        let watchlists = try nativeLegacyWatchlists(document)
+        let website = try await checkedWebsiteEdits(hostBytes, prepared: legacy)
+        try read.withActive {}
+        try cloudAuthority.withActive {}
+        let websiteEvents = website.profiles
+        let addonEvents = website.addons
+        let watchlists = try await nativeLegacyWatchlists(document) {
+            try cloudAuthority.withActive {}
+            try legacy?.authority?.withActive {}
+            try read.withActive {}
+            try Self.xperienceExportObservation.withCurrent(observed) {}
+            guard isSignedIn, isCurrent(capture), dataKey == originalKey,
+                  account.map({ OwnerHistoryExactJSON.sameText($0.id, originalAccount) }) == true,
+                  token.map({ OwnerHistoryExactJSON.sameText($0, originalToken) }) == true,
+                  nativeDocumentCommitGeneration == commit, version >= lastSyncedVersion else {
+                throw XperiencePersistenceFailure.staleContext
+            }
+        }
         guard nativeLegacyWatchlistPending.isEmpty,
               let roster = Self.resolveRoster(from: document, fullOnly: true) else {
             throw VortxNativeError.invalidSnapshot
@@ -8619,10 +9042,9 @@ extension VortXSyncManager {
                 source: latch, authenticatedPeer: true)
             // The typed transaction keeps the original peer bytes. The separate local bootstrap
             // archive keeps only the inspected host projection, with the same setting holds as legacy restore.
-            let archiveCapture = try VortxNativeBootstrapArchive.captureLegacyDocument(document, diagnostics: {
-                DiagnosticsLog.log("native-profiles", $0)
-            })
-            let bootstrap = try VortxNativeBootstrapArchive.encode(capture: archiveCapture)
+            let bootstrap = try await checkedLegacyRead {
+                try await LegacyArchiveWorker.shared.bootstrap(hostBytes)
+            }
             try latch.withActive {}
             try Self.xperienceExportObservation.withCurrent(observation) {}
             guard isCurrent(capture), dataKey == key, nativeCheckpointGeneration == generation,
@@ -8758,7 +9180,7 @@ extension VortXSyncManager {
             _ = await ProfileStore.shared.retryNativePreferenceProjection(
                 keys: Set(dirtySettings.keys.filter { nativePreferenceStampIsAttributed($0) }))
             guard cloudAuthority.isCurrent, isCurrent(capture), dataKey == key else { throw VortxNativeError.superseded }
-            if replayed || !dirtySettings.isEmpty {
+            if replayed || dirtySettings.keys.contains(where: { nativeSettingCanAdvance($0) }) {
                 edits = try nativeGlobalEdits()
                 dirty = nativeDirtySettingsForExport(edits, snapshot: dirtySettings)
                 accepted = try await commitOwnerHistoryPulled(plaintext: plaintext, version: version,

@@ -3,9 +3,16 @@ package com.vortx.android.home
 import com.vortx.android.data.ContinueWatchingOwner
 import com.vortx.android.engine.EngineState
 import com.vortx.android.engine.nativeContinueWatchingItem
+import com.vortx.android.iptv.LiveLockRules
+import com.vortx.android.iptv.LivePlaylistLocks
+import com.vortx.android.iptv.guideDigest
 import com.vortx.android.model.Catalog
+import com.vortx.android.model.Episode
+import com.vortx.android.model.MetaDetail
+import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.player.PlaybackOwnerEpoch
 import com.vortx.android.profile.ProfileDiscoveryPreferences
 import com.vortx.android.profile.UserProfile
 import com.vortx.android.profile.eligibleLegacyContinueWatchingMigration
@@ -35,6 +42,342 @@ import java.time.Instant
 class ContinueWatchingSelectionTest {
     private val now = parseContinueWatchingActivity("2026-10-09T00:00:00Z")!!
     private fun item(id: String, at: Long? = now) = MetaItem(id, MediaType.MOVIE, id, continueWatchingActivityAtMillis = at)
+
+    private val profileAccess = Any()
+    private val viewer = ContinueWatchingOwner("viewer", "slot", "account", true, 8)
+    private val upNext = MetaItem("series", MediaType.SERIES, "Series",
+        preferredEpisode = PreferredEpisode(1, 1, "series:1:1", upNext = true), resumeSeconds = 0.0)
+
+    @Test fun homeAdvancesItsOwnCardWithoutRenewingTheTapOrLosingTheMountedViewer() {
+        val original = ContinueWatchingPermit(viewer, viewer.profileId, "signed-in:account", ContinueWatchingSelection(), null)
+        var current = original
+        var token = "old"
+        var rail = upNext
+        val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,
+            row = { rail.takeIf { it.matchesContinueWatchingTarget(upNext) } },
+            viewer = { current == original && original.selection.source == ContinueWatchingSource.LOCAL },
+            tap = { continueWatchingPermitIsCurrent(original, current, viewer, "old", token) })
+        val item = upNext.copy(continueWatchingAdmission = grant)
+        val mount = ContinueWatchingMount(grant) { profileAccess }
+        assertTrue(grant.canStart())
+        mount.accept(item, profileAccess) { true }
+        val accepted = checkNotNull(mount.current)
+        assertNotSame(grant, accepted)
+        assertFalse(accepted.canStart())
+        token = "republished after rename"
+        current = original.copy()
+        assertFalse(grant.isCurrent())
+        assertTrue(accepted.isCurrent())
+        rail = rail.copy(preferredEpisode = PreferredEpisode(1, 2, "series:1:2"), resumeSeconds = 12.0)
+        assertTrue(accepted.isCurrent())
+        assertFalse(grant.canStart())
+        current = original.copy(selection = original.selection.copy(source = ContinueWatchingSource.TRAKT))
+        assertFalse(accepted.isCurrent())
+        current = original.copy(selection = original.selection.copy(revision = 2))
+        assertFalse(accepted.isCurrent())
+        mount.clear()
+        assertFalse(accepted.isCurrent())
+        assertSame(grant, mount.current)
+    }
+
+    @Test fun libraryRequiresTheExactRowUntilMountAndRechecksOwnerAndSafetyAfterwards() {
+        var owner = viewer
+        var rail: MetaItem? = upNext
+        var allowed = true
+        val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,
+            row = { rail?.takeIf { it.matchesContinueWatchingTarget(upNext) } }, viewer = { owner == viewer })
+        val card = upNext.copy(continueWatchingAdmission = grant)
+        val mount = ContinueWatchingMount(grant) { profileAccess }
+        rail = upNext.copy(resumeSeconds = 13.0)
+        mount.accept(card, profileAccess) { true }
+        assertSame(grant, mount.current)
+        rail = null
+        mount.accept(card, profileAccess) { true }
+        assertSame(grant, mount.current)
+        assertFalse(grant.isCurrent())
+        rail = upNext
+        mount.accept(card, profileAccess) { allowed }
+        val accepted = checkNotNull(mount.current)
+        rail = null
+        assertTrue(accepted.isCurrent())
+        assertFalse(grant.isCurrent())
+        allowed = false
+        assertFalse(accepted.isCurrent())
+        allowed = true
+        for (replacement in listOf(viewer.copy(principal = "restored"), viewer.copy(accountSlot = "other"),
+            viewer.copy(profileId = "child"), viewer.copy(revision = 10))) {
+            owner = replacement
+            assertFalse(accepted.isCurrent())
+        }
+    }
+
+    @Test fun anExitRevokesInFlightResultsAndCannotRetireAnotherMount() = runBlocking {
+        val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,
+            row = { upNext }, viewer = { true })
+        val card = upNext.copy(continueWatchingAdmission = grant)
+        val mount = ContinueWatchingMount(grant) { profileAccess }
+        mount.accept(card, profileAccess) { true }
+        val accepted = checkNotNull(mount.current)
+        val exit = mount.captureExit()
+        var discarded = false
+        val result = continueWatchingAdmittedResult(accepted, discard = { discarded = true }) {
+            exit()
+            Result.success(Unit)
+        }
+        assertTrue(result.isFailure)
+        assertTrue(discarded)
+        assertFalse(accepted.isCurrent())
+        assertSame(grant, mount.current)
+        mount.accept(card, profileAccess) { true }
+        val next = checkNotNull(mount.current)
+        exit()
+        assertSame(next, mount.current)
+        assertTrue(next.isCurrent())
+        assertFalse(accepted.isCurrent())
+        ContinueWatchingSelectionRevision.changed()
+        ContinueWatchingSelectionRevision.changed()
+        assertFalse(next.isCurrent())
+    }
+
+    @Test fun homeRepublishDuringResumeKeepsOnlyThePressedCardAndOriginalProfileAccess() {
+        val before = UserProfile(id = viewer.profileId, name = "Alex", avatar = "moon", isOwner = true)
+        val original = ContinueWatchingPermit(viewer, viewer.profileId, "signed-in:account", ContinueWatchingSelection(), null)
+        val card = upNext.copy(preferredEpisode = PreferredEpisode(1, 1, "series:1:1"), resumeSeconds = 42.0)
+        val epoch = checkNotNull(PlaybackOwnerEpoch.capture())
+        val owner = com.vortx.android.model.PlaybackContext.Owner(viewer.profileId, true)
+        for (edit in listOf("pin", "kids", "other", "picker", "owner")) {
+            var current = original
+            var token = "old"
+            var rail: MetaItem? = card
+            var access: Any? = profileAccess
+            val selection = com.vortx.android.downloads.DownloadedSelection(epoch, owner, profileAccess) { access }
+            val grant = localContinueWatchingAdmission(epoch, card, row = { rail }, viewer = { current == original },
+                tap = { continueWatchingPermitIsCurrent(original, current, viewer, "old", token) })
+            val rendered = card.copy(continueWatchingAdmission = grant)
+            val pressed = checkNotNull(grant.capturePress(rendered))
+            fun admitted() = selection.isCurrent() && pressed.continueWatchingAdmission?.canStart() == true
+            fun apply(profile: UserProfile, picker: Boolean = false) {
+                if (com.vortx.android.profile.preparedProfileChanged(before, profile, false, picker))
+                    access = if (picker) null else Any()
+            }
+            for (cosmetic in listOf(before.copy(name = "Lex"), before.copy(accentID = "sea"))) {
+                apply(cosmetic)
+                current = original.copy()
+                token = "republished"
+                rail = null
+                assertTrue(admitted())
+                rail = card.copy(continueWatchingPermit = token)
+                assertNull(grant.capturePress(rendered))
+                assertTrue(admitted())
+                assertEquals(42.0, pressed.currentContinueWatchingPosition()!!.resumeSeconds!!, 0.0)
+            }
+            when (edit) {
+                "owner" -> current = original.copy(owner = viewer.copy(revision = viewer.revision + 1))
+                "pin" -> apply(before.copy(pin = "changed"))
+                "kids" -> apply(before.copy(isKids = true))
+                "other" -> apply(before.copy(id = "other"))
+                "picker" -> apply(before, picker = true)
+            }
+            assertFalse(admitted())
+            access = Any()
+            assertFalse(admitted())
+        }
+    }
+
+    @Test fun cosmeticEditsKeepTheGrantButPickerPinAndChildChangesRetireIt() {
+        val before = UserProfile(name = "Alex", avatar = "moon", isOwner = true)
+        val grant = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,
+            row = { upNext }, viewer = { true })
+        var access: Any? = profileAccess
+        val mount = ContinueWatchingMount(grant) { access }
+        mount.accept(upNext.copy(continueWatchingAdmission = grant), profileAccess) { true }
+        val accepted = checkNotNull(mount.current)
+        fun update(profile: UserProfile, picker: Boolean = false) {
+            if (com.vortx.android.profile.preparedProfileChanged(before, profile, false, picker))
+                access = if (picker) null else Any()
+        }
+        update(before.copy(name = "Lex", avatar = "sea"))
+        assertTrue(accepted.isCurrent())
+        update(before, picker = true)
+        assertFalse(accepted.isCurrent())
+        access = Any()
+        assertFalse(accepted.isCurrent())
+        for (changed in listOf(before.copy(pin = "test"), before.copy(isKids = true))) {
+            val fresh = checkNotNull(access)
+            mount.accept(upNext.copy(continueWatchingAdmission = grant), fresh) { true }
+            val active = checkNotNull(mount.current)
+            assertTrue(active.isCurrent())
+            update(changed)
+            assertFalse(active.isCurrent())
+        }
+    }
+
+    @Test fun anEpisodePickerCanOutliveOnlyItsPlayerAndRemountTheExactManualChoice() = runBlocking {
+        val episode = Episode("series:1:2", "Two", 1, 2)
+        val detail = MetaDetail(upNext.id, MediaType.SERIES, upNext.name, videos = listOf(episode))
+        val target = ContinueWatchingEpisode(detail.id, episode)
+        var shown = detail
+        val fence = SourceRequestFence(viewer.profileId)
+        val request = fence.begin(viewer.profileId, episode.id)
+        var rail: MetaItem? = upNext
+        val opening = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,
+            row = { rail }, viewer = { true })
+        val mount = ContinueWatchingMount(opening) { profileAccess }
+        mount.accept(upNext.copy(continueWatchingAdmission = opening), profileAccess) { true }
+        val player = checkNotNull(mount.current)
+        val exit = mount.captureExit()
+        rail = null
+        val result = continueWatchingAdmittedResult(player) {
+            mount.chooseEpisode(request) { token ->
+                fence.accepts(token, viewer.profileId) && target.accepts(shown)
+            }
+            Result.success(Unit)
+        }
+        assertTrue(result.isFailure)
+        val picker = checkNotNull(mount.picker)
+        exit()
+        assertFalse(player.isCurrent())
+        assertFalse(opening.isCurrent())
+        assertFalse(picker.canStart())
+        assertTrue(picker.isCurrent())
+        shown = detail.copy(videos = listOf(episode.copy(title = "Updated")))
+        assertTrue(picker.isCurrent())
+        shown = detail.copy(videos = listOf(episode.copy(season = 2)))
+        assertFalse(picker.isCurrent())
+        shown = detail.copy(videos = listOf(episode, episode))
+        assertFalse(picker.isCurrent())
+        shown = detail.copy(id = "other")
+        assertFalse(picker.isCurrent())
+        shown = detail
+        mount.acceptPick(request, Any())
+        assertSame(picker, mount.picker)
+        val before = checkNotNull(mount.captureRefresh())
+        val renewed = fence.begin(viewer.profileId, episode.id)
+        before(renewed)
+        assertFalse(picker.isCurrent())
+        val fresh = checkNotNull(mount.picker)
+        assertTrue(fresh.isCurrent())
+        mount.acceptPick(request, profileAccess)
+        assertSame(fresh, mount.picker)
+        mount.acceptPick(renewed, profileAccess)
+        val remounted = checkNotNull(mount.current)
+        assertNull(mount.picker)
+        exit()
+        assertFalse(fresh.isCurrent())
+        assertFalse(remounted.canStart())
+        fence.begin(viewer.profileId, "series:1:3")
+        assertTrue(remounted.isCurrent())
+        mount.captureExit().invoke()
+        assertFalse(remounted.isCurrent())
+    }
+
+    @Test fun pickerCannotFollowAnEpisodeRoundTripLateRefreshOrAChangedViewer() {
+        for (reason in listOf("target", "profile", "exit", "selection", "safety", "owner")) {
+            var allowed = true
+            var owner = viewer
+            var profile = profileAccess
+            val opening = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,
+                row = { upNext }, viewer = { owner == viewer })
+            val mount = ContinueWatchingMount(opening) { profile }
+            val fence = SourceRequestFence(viewer.profileId)
+            val request = fence.begin(viewer.profileId, "two")
+            mount.accept(upNext.copy(continueWatchingAdmission = opening), profileAccess) { allowed }
+            mount.chooseEpisode(request) { fence.accepts(it, viewer.profileId) }
+            val picker = checkNotNull(mount.picker)
+            val refresh = checkNotNull(mount.captureRefresh())
+            when (reason) {
+                "target" -> {
+                    refresh(fence.begin(viewer.profileId, "three"))
+                    fence.begin(viewer.profileId, "two")
+                }
+                "profile" -> profile = Any()
+                "exit" -> mount.clear()
+                "selection" -> ContinueWatchingSelectionRevision.changed()
+                "safety" -> allowed = false
+                "owner" -> owner = viewer.copy(revision = viewer.revision + 1)
+            }
+            assertFalse(reason, picker.isCurrent())
+            val next = if (reason == "target") checkNotNull(fence.currentToken()) else fence.begin(viewer.profileId, "two")
+            refresh(next)
+            mount.acceptPick(next, profile)
+            assertFalse(reason, picker.isCurrent())
+            assertTrue(reason, mount.current === opening || mount.current === picker)
+        }
+    }
+
+    @Test fun restoredAccessCannotWinDuringTheLastPolicyOrViewerCallback() {
+        for (changePolicy in listOf(true, false)) {
+            var profile = profileAccess
+            var rotate = false
+            val opening = localContinueWatchingAdmission(checkNotNull(PlaybackOwnerEpoch.capture()), upNext,
+                row = { upNext }, viewer = {
+                    if (rotate && !changePolicy) ContinueWatchingSelectionRevision.changed()
+                    true
+                })
+            val mount = ContinueWatchingMount(opening) { profile }
+            mount.accept(upNext.copy(continueWatchingAdmission = opening), profile) {
+                if (rotate && changePolicy) profile = Any()
+                true
+            }
+            val grant = checkNotNull(mount.current)
+            assertTrue(grant.isCurrent())
+            rotate = true
+            assertFalse(grant.isCurrent())
+        }
+    }
+
+    @Test fun protectedEpisodeVisibilityRechecksNewRulesAndMetadataAfterAPositiveDecision() {
+        val episode = Episode("series:1:2", "Two", 1, 2)
+        val detail = MetaDetail(upNext.id, MediaType.SERIES, upNext.name, videos = listOf(episode))
+        val source = "source"
+        val blocked = LivePlaylistLocks(channels = setOf(guideDigest("live-id:other")))
+        val rules = LiveLockRules(playlists = mapOf(source to blocked))
+        var current = rules
+        val visibility = ContinueWatchingVisibility(upNext) { current }
+        assertTrue(visibility.allows(detail))
+        assertTrue(visibility.allows(detail))
+        current = LiveLockRules(unavailable = true)
+        assertFalse(visibility.allows(detail))
+        current = rules
+        assertFalse(visibility.allows(detail.copy(liveEvidence = true)))
+        assertFalse(visibility.allows(detail.copy(videos = listOf(episode.copy(id = "other")))))
+        val locked = LivePlaylistLocks(channels = setOf(guideDigest("live-id:" + episode.id)))
+        current = rules.withPlaylist(source, locked)
+        assertFalse(visibility.allows(detail))
+        current = rules.withPlaylist(source, LivePlaylistLocks(groups = mapOf("group" to emptySet()))).pending
+        assertFalse(visibility.allows(detail))
+        var initial = true
+        val changedDuringValidation = ContinueWatchingVisibility(upNext) {
+            if (initial) rules.also { initial = false } else current
+        }
+        assertFalse(changedDuringValidation.allows(detail))
+    }
+
+    @Test fun anotherViewerCannotRecoverTheMountedGrant() {
+        val epoch = checkNotNull(PlaybackOwnerEpoch.capture())
+        val grant = localContinueWatchingAdmission(epoch, upNext, row = { upNext }, viewer = { true })
+        val mount = ContinueWatchingMount(grant) { profileAccess }
+        mount.accept(upNext.copy(continueWatchingAdmission = grant), profileAccess) { true }
+        val accepted = checkNotNull(mount.current)
+        assertTrue(accepted.isCurrent())
+        PlaybackOwnerEpoch.invalidate()
+        assertFalse(accepted.isCurrent())
+        assertFalse(grant.canStart())
+    }
+
+    @Test fun remoteSourceChoiceDownloadedAndUnrelatedCardsNeverAcquireTheLocalGrant() {
+        val epoch = checkNotNull(PlaybackOwnerEpoch.capture())
+        val local = localContinueWatchingAdmission(epoch, upNext, row = { upNext }, viewer = { true })
+        val remote = ContinueWatchingAdmission { true }
+        val choice = ContinueWatchingAdmission(sourceChoice = upNext) { true }
+        val download = localContinueWatchingAdmission(epoch, upNext, row = { upNext }, viewer = { true },
+            renderedDownloadId = "download")
+        for (grant in listOf(remote, choice, download, local)) {
+            val mount = ContinueWatchingMount(grant) { profileAccess }
+            mount.accept(upNext.copy(continueWatchingAdmission = if (grant === local) remote else grant), profileAccess) { true }
+            assertSame(grant, mount.current)
+        }
+    }
 
     @Test fun `focus and home share a read and replacement cancels only the retired request`() = runBlocking {
         val owner = ContinueWatchingOwner("profile-a", "slot-a", "account-a", true, 1)

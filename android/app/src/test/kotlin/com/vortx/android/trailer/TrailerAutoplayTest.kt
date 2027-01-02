@@ -2,6 +2,7 @@ package com.vortx.android.trailer
 
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
+import com.vortx.android.model.MetaDetail
 import com.vortx.android.model.TrackPreferenceViewer
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.model.trackViewerKey
@@ -28,7 +29,7 @@ class TrailerAutoplayTest {
 
     private fun videos(vararg rows: JSONObject) = JSONObject().put("results", JSONArray(rows.toList()))
 
-    @Test fun upgradedViewersKeepTvAutoplayAndStartWithMutedAnyAndPhoneOff() {
+    @Test fun activeViewersDefaultToAutoplayAndIdleSoundWhileKeepingSavedOff() {
         val context = NativeAccountSyncTest.TestContext()
         fun viewer(owner: String, profile: String) = TrackPreferenceViewer(trackViewerKey(owner, profile), 1, Any())
         var active: TrackPreferenceViewer? = viewer("owner", "a")
@@ -37,7 +38,13 @@ class TrailerAutoplayTest {
         assertTrue(first.autoplayTrailers)
         val defaults = TrailerAutoplay()
         assertEquals(defaults, first.trailerAutoplay)
-        assertFalse(defaults.sound || defaults.teasersOnly || defaults.phoneEnabled)
+        assertTrue(defaults.sound && defaults.phoneEnabled)
+        assertFalse(defaults.teasersOnly)
+        assertEquals(0f, previewVolume(true, false, true, defaults.sound, false, 75.0))
+        assertEquals(0.75f, previewVolume(true, true, true, defaults.sound, false, 75.0))
+        first.trailerAutoplay = defaults.copy(sound = false, phoneEnabled = false)
+        assertEquals(TrailerAutoplay.DISABLED, mounted().trailerAutoplay)
+        assertEquals(TrailerAutoplay.DISABLED, TrailerAutoplay.decode("{"))
         assertEquals("any", defaults.order.storageValue)
         first.autoplayTrailers = false
         val chosen = oldest.copy(sound = true, teasersOnly = true, phoneEnabled = true,
@@ -51,7 +58,7 @@ class TrailerAutoplayTest {
         assertTrue(raw.getBoolean("trailerAutoplaySound"))
         assertTrue(raw.getBoolean("trailerAutoplayTeasersOnly"))
         active = viewer("owner", "b")
-        assertEquals(defaults, first.trailerAutoplay)
+        assertEquals(TrailerAutoplay.DISABLED, first.trailerAutoplay)
         assertEquals(defaults, mounted().trailerAutoplay)
         mounted().trailerAutoplay = latest
         active = viewer("other", "a")
@@ -64,14 +71,14 @@ class TrailerAutoplayTest {
         active = viewer("owner", "b")
         assertEquals(latest, mounted().trailerAutoplay)
         local.edit().putString(active.key, """{"trailerAutoplaySound":"true","trailerAutoplayOrder":"final"}""").apply()
-        assertEquals(defaults, mounted().trailerAutoplay)
+        assertEquals(defaults.copy(sound = false), mounted().trailerAutoplay)
         active = null
         mounted().trailerAutoplay = chosen
-        assertEquals(defaults, mounted().trailerAutoplay)
+        assertEquals(TrailerAutoplay.DISABLED, mounted().trailerAutoplay)
     }
 
     @Test fun anyPreservesTheExistingIdWithoutARequestEvenWithSound() = runBlocking {
-        for (option in listOf(TrailerAutoplay(), TrailerAutoplay(sound = true))) {
+        for (option in listOf(TrailerAutoplay(sound = false), TrailerAutoplay())) {
             assertEquals("manual00001", autoplayTrailerId(movie, option, "en") { error("unexpected lookup") })
             assertNull(autoplayTrailerId(movie.copy(trailerYouTubeId = null), option, "en") { error("unexpected lookup") })
         }
@@ -167,6 +174,21 @@ class TrailerAutoplayTest {
         assertEquals("german00001", autoplayTrailerId(phone, TrailerAutoplay(), "de", discoverMissing = true) { rows })
     }
 
+    @Test fun publicDetailDiscoveryAcceptsTypedSeriesButRejectsRestrictedAndPrivateRows() = runBlocking {
+        val detail = MetaDetail("tmdb:series:22", MediaType.SERIES, "Series", releaseInfo = "2026-")
+        val card = requireNotNull(detail.publicTrailerCard())
+        assertEquals("2026", card.year)
+        assertEquals("series00001", catalogueTrailerId(card, "en", { true }) {
+            assertTrue(it.startsWith("/tv/22/videos"))
+            videos(video("series00001"))
+        })
+        assertEquals("series00001", detail.copy(trailerYouTubeId = "series00001").publicTrailerCard()?.trailerYouTubeId)
+        for (invalid in listOf(detail.copy(type = MediaType.MOVIE), detail.copy(id = "private:1"),
+            detail.copy(liveEvidence = true), detail.copy(queueBlocked = true), detail.copy(id = "tt0000000"))) {
+            assertNull(invalid.publicTrailerCard())
+        }
+    }
+
     @Test fun lookupUsesOnlyTypedTitleIdsAndStopsBeforeAnyPrivateOrUnsupportedLookup() = runBlocking {
         val series = movie.copy(id = "tt1234567", type = MediaType.SERIES, trailerYouTubeId = null)
         val paths = mutableListOf<String>()
@@ -195,6 +217,33 @@ class TrailerAutoplayTest {
                 movie.copy(continueWatchingUnavailableMessage = "Unavailable"), movie.copy(inferredEditorialType = true))) {
             assertNull(autoplayTrailerId(item, TrailerAutoplay(), "en") { error("lookup") })
         }
+    }
+
+    @Test fun discoveringAClipDoesNotReinterpretInvalidProviderKeysOrPublicIds() = runBlocking {
+        val invalid = listOf(movie.copy(trailerYouTubeId = "../bad"),
+            movie.copy(trailerYouTubeId = null, id = "tt0000000"),
+            movie.copy(trailerYouTubeId = null, id = "tt9999999999999"))
+        for (item in invalid) {
+            val calls = mutableListOf<String>()
+            assertNull(autoplayTrailerId(item, TrailerAutoplay(), "en", discoverMissing = true) {
+                calls += it
+                null
+            })
+            assertTrue("Unexpected public request for invalid metadata", calls.isEmpty())
+        }
+    }
+
+    @Test fun titleOrProfileChangesCancelTheSecondCatalogueLookup() = runBlocking {
+        var active = true
+        val item = movie.copy(id = "tt1234567", trailerYouTubeId = null)
+        val requests = mutableListOf<String>()
+        val key = autoplayTrailerId(item, TrailerAutoplay(), "en", discoverMissing = true, current = { active }) {
+            requests += it
+            active = false
+            JSONObject("""{"movie_results":[{"id":42}]}""")
+        }
+        assertNull(key)
+        assertEquals(listOf("/find/tt1234567?external_source=imdb_id"), requests)
     }
 
     @Test fun theExistingPlayerMuteAndVolumeLimitEveryAudiblePreview() {

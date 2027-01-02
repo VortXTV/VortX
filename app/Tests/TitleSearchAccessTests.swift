@@ -9,10 +9,8 @@ import Foundation
     }
     struct Registry { var generation = UUID() }
     struct Viewer { var isCurrentViewer = true }
-    struct Owner {
-        let token: UUID
-        @MainActor func stillOwnsCurrentContext(core: SearchAccessFixture) -> Bool { token == core.currentOwner }
-    }
+    struct Owner: Equatable { let token: UUID }
+    func currentLibraryOwner() -> Owner { .init(token: currentOwner) }
     var currentOwner = UUID()
     var nativeRegistryBinding: Registry? = .init()
     var enginePublicationBlocked = false

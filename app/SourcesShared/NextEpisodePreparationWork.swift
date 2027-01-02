@@ -14,6 +14,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
     /// Player-owned generation minted before source work begins. Unlike the source deadline, this
     /// identity survives while an already-selected local AVPlayer remux waits for the one producer slot.
     let preparedRemuxGeneration: UInt64
+    let resumeOnNext: Bool
     /// Snapshot of the mounted playback route. The detail resolver has no player controller of its own, so it
     /// may prepare an on-device AVPlayer transport only when the player that requested this work says so.
     let prepareLocalAVPlayerRemux: Bool
@@ -29,6 +30,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         nearCredits: Bool,
         protectedTorrentHash: String?,
         preparedRemuxGeneration: UInt64 = 0,
+        resumeOnNext: Bool = false,
         prepareLocalAVPlayerRemux: Bool = false,
         retainedTorrentLease: PreparedTorrentEngineLease? = nil
     ) {
@@ -38,6 +40,7 @@ struct NextEpisodePreparationRequest: Equatable, Sendable {
         self.nearCredits = nearCredits
         self.protectedTorrentHash = protectedTorrentHash
         self.preparedRemuxGeneration = preparedRemuxGeneration
+        self.resumeOnNext = resumeOnNext
         self.prepareLocalAVPlayerRemux = prepareLocalAVPlayerRemux
         self.retainedTorrentLease = retainedTorrentLease
     }
@@ -118,6 +121,35 @@ enum BoundedPreloadWorkPool {
             }
             group.cancelAll()
             return results
+        }
+    }
+
+    /// A question that got lost never gets an answer. After `delay` the same question goes out once more beside it, and
+    /// the first useful answer counts. An answer before that ends it, whatever it says.
+    static func askingAgain<Output: Sendable>(
+        after delay: TimeInterval,
+        isUseful: @escaping @Sendable (Output) -> Bool,
+        ask: @escaping @Sendable (_ isSecond: Bool) async -> Output
+    ) async -> Output? {
+        await withTaskGroup(of: (isAnswer: Bool, value: Output?).self) { group in
+            group.addTask { (true, await ask(false)) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(delay))
+                return (false, nil)
+            }
+            var open = 1, last: Output?
+            for await (isAnswer, value) in group {
+                if isAnswer {
+                    open -= 1
+                    last = value
+                    if open == 0 || value.map(isUseful) == true { break }
+                } else if !Task.isCancelled {
+                    open += 1
+                    group.addTask { (true, await ask(true)) }
+                }
+            }
+            group.cancelAll()
+            return last
         }
     }
 
@@ -279,5 +311,42 @@ enum NextEpisodePreparationBudget {
             !$0.isEmpty && addon.caseInsensitiveCompare($0) == .orderedSame
         } ?? false
         return isWanted ? stickyAddonRequestTimeout : addonRequestTimeout
+    }
+}
+
+/// The engine and the player watchdog can both offer an accepted playhead.
+/// Bound repeated catalogue/ownership checks without delaying a jump into a
+/// new window. This clock never grants work or consumes the retry budget.
+@MainActor
+final class NextEpisodePreparationClock {
+    enum Block: String { case committed, offline, suppressed, inventory, registry, release, successor, provider, ownership, timeout, selection, buffer }
+    private var generation: Int?
+    private var nextPoll: TimeInterval = 0
+    private var window = 0
+    private var logged = Set<Block>()
+
+    private func resetIfNeeded(_ value: Int) {
+        guard value != generation else { return }
+        generation = value
+        nextPoll = 0
+        window = 0
+        logged.removeAll()
+    }
+
+    func claim(generation: Int, position: Double, duration: Double, now: TimeInterval) -> Bool {
+        guard position.isFinite, duration.isFinite, now.isFinite, position >= 0 else { return false }
+        resetIfNeeded(generation)
+        let media = NextEpisodePreparationBudget.inVideoWindow(position: position, duration: duration)
+        let credits = duration > 0 ? duration - position <= 100 : position >= 300
+        let stage = credits ? 2 : (media ? 1 : 0)
+        guard stage != window || now >= nextPoll else { return false }
+        window = stage
+        nextPoll = now + 2
+        return true
+    }
+
+    func first(_ block: Block, generation: Int) -> Bool {
+        resetIfNeeded(generation)
+        return logged.insert(block).inserted
     }
 }

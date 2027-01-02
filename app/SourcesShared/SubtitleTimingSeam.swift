@@ -21,6 +21,27 @@ struct PlayerSubtitleReferenceSnapshot: Equatable, Sendable {
     let facts: SubtitleReferenceFacts
 }
 
+// A decoder can publish the primary track before its reference is ready. Only poll
+// the read-only capability, never repeat an extraction or a subtitle mount.
+enum SubtitleReferenceProbeFailure: String, Error, Sendable {
+    case notReady, primaryPending, unsupported, invalidResponse, noEmbeddedTrack
+    case readRejected, readUnconfirmed, readTerminated, extractionFailed
+
+    func waitMilliseconds(after attempt: Int) -> Int? {
+        guard self == .notReady || self == .primaryPending else { return nil }
+        let waits = [120, 360, 800]
+        return waits.indices.contains(attempt) ? waits[attempt] : nil
+    }
+
+    var verdict: SubtitleTimingVerdict {
+        switch self {
+        case .unsupported: .playerCannot
+        case .noEmbeddedTrack: .noReference
+        default: .engineUnavailable
+        }
+    }
+}
+
 /// What one automatic attempt found.
 enum SubtitleTimingVerdict: Hashable, Sendable {
     case corrected(SubtitleCorrectionSummary, correctedSRT: Data, SubtitleReferenceFacts)
@@ -87,7 +108,7 @@ extension SubtitleTimingVerdict {
             return nil
         case .ended:
             if case .corrected = recorded { return .playerCannot }
-            return recorded ?? .noReference
+            return recorded ?? .engineUnavailable
         }
     }
 }

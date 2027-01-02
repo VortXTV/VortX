@@ -1,7 +1,7 @@
 package com.vortx.android.engine
 
 import com.vortx.android.iptv.liveAliases
-import com.vortx.android.iptv.liveEvidence
+import com.vortx.android.iptv.liveTitleEvidence
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaItem
 import org.json.JSONObject
@@ -43,7 +43,7 @@ internal object NativePreviouslyWatched {
                 val name = row.optString("name").takeIf { it.isNotEmpty() } ?: id
                 val poster = row.optString("poster").takeIf { row.has("poster") && !row.isNull("poster") && it.isNotEmpty() }
                 latest[id] = Triple(at, type, MetaItem(id, MediaType.fromId(type), name, poster = poster,
-                    liveEvidence = row.liveEvidence(), liveAliases = row.liveAliases()))
+                    liveEvidence = row.liveTitleEvidence(), liveAliases = row.liveAliases()))
             }
         }
         return latest.values.filter { (at, type, item) ->

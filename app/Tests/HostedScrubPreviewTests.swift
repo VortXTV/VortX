@@ -1,4 +1,4 @@
-// Compile with -D TRICKPLAY_E2E_POLICY_TESTING, CommunityTrickplay.swift and HostedScrubPreview.swift.
+// Compile with -D TRICKPLAY_E2E_POLICY_TESTING, CommunityTrickplay.swift, SeekPreviewTuning.swift and HostedScrubPreview.swift.
 // All responses are synthetic. Never reach a server or the viewer's settings.
 import Foundation
 import CryptoKit
@@ -121,7 +121,7 @@ enum HostedScrubPreviewTests {
                     "2.jpg?auth", "%32.jpg", "/2.jpg", "2.jpg\nother.jpg", "2.jpg#xywh=0,0,1,1"] {
             precondition(show.parse(Data(vtt.replacingOccurrences(of: "2.jpg", with: bad).utf8)) == nil)
         }
-        for (from, to) in [("00:01:00.000", "00:00:55.000"), ("WEBVTT", "WEBVTTx"),
+        for (from, to) in [("00:01:00.000", "00:03:31.000"), ("WEBVTT", "WEBVTTx"),
                            ("00:00:30.000 -->", "00:00:29.000 -->"), ("00:00:30.000 -->", "00:00:31.000 -->"),
                            ("160,0,160,90", "0,0,160,90"), ("160,0,160,90", "999999999999999999999999,0,160,90")] {
             precondition(show.parse(Data(vtt.replacingOccurrences(of: from, with: to).utf8)) == nil)
@@ -129,7 +129,12 @@ enum HostedScrubPreviewTests {
         precondition(show.parse(Data(repeating: 0x20, count: TrickplayDownloadBudget.indexBytes + 1)) == nil)
 
         let manifest = Data(vtt.utf8)
-        for shift in [0.001, -0.001, 0.5, -0.5] {
+        for shift in [0.001, -0.001, 0.5, -0.5, 2, -2, 2.49, -2.49, 40, -5, 150.49] {
+            let rounded = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2, duration: 60 + shift)!
+            let original = rounded.parse(manifest)
+            precondition(original?.cues.last?.end == 60, "Reuse the exact edition within the episode read window without retiming")
+        }
+        for shift in [150.5, 151, 300, 3600] {
             let otherTimeline = make(video: "tt1234567:1:2", type: "series", season: 1, episode: 2,
                                      duration: 60 + shift)!
             precondition(otherTimeline.parse(manifest) == nil, "A matching edition cannot authorize another timeline")
@@ -231,15 +236,20 @@ enum HostedScrubPreviewTests {
                      "httpCookieStorage = nil", "httpShouldHandleCookies = false", "body.append(byte)"] {
             precondition(client.contains(gate))
         }
+        precondition(!client.contains("allowsExpensiveNetworkAccess = false")
+                     && !client.contains("allowsConstrainedNetworkAccess = false"))
         precondition(!client.contains("VXProbe") && !client.contains("Authorization"))
         let store = try read("SourcesShared/ScrubThumbnails.swift")
         for gate in ["playableURL(isEpisode: isEpisode)?.absoluteString == mountedURL.absoluteString",
                      "mediaServerSelectionID == nil", "vortxProvider == nil", "nzbUrl == nil", "edition: edition",
                      "grant.viewer.target == target", "current() == claim", "claim.localKey == localCacheKey",
-                     "captureDurations.duration(for: claim.source) == claim.preview.duration",
-                     "self.activeScrubTime == time", "previewWindow?.allowsUnseen == true",
-                     "if !showHostedCrop(at: time) { show(time: time) }"] {
-            precondition(store.contains(gate))
+                     "hostedDuration(claim.preview.duration, for: claim.source) == claim.preview.duration",
+                     "let latest = self.activeScrubTime", "self.previewWindow?.permits(latest) == true",
+                     "self.showHostedCrop(at: latest)", "guard previewWindow != nil, let claim = current()",
+                     "show(time: time)\n        _ = showHostedCrop(at: time)",
+                     "if image != nil && savedFrameToken != showToken && hostedFrameToken != showToken { return true }",
+                     "self.pendingLocalReadLease === lease"] {
+            precondition(store.contains(gate), "Missing scrub-preview gate \(gate)")
         }
     }
 

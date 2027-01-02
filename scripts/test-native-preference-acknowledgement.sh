@@ -24,6 +24,13 @@ preference_finish() {
     fi
     printf 'exit_code=%s\nphase=%s\nscope=actual-profile-values-extracted-ack-methods-RAM-not-ProfileStore-or-native-session\n' \
         "$terminal_status" "$preference_phase" > "$test_dir/result.txt"
+    if [[ "$terminal_status" != 0 ]]; then
+        printf 'Preference acknowledgement failed in %s\n' "$preference_phase" >&2
+        case "$preference_phase" in
+            compile) tail -n 24 "$test_dir/compiler.log" >&2 ;;
+            runtime) tail -n 24 "$test_dir/runtime.log" >&2 ;;
+        esac
+    fi
     printf 'Preference acknowledgement exit %s; retained %s\n' "$terminal_status" "$test_dir"
     exit "$terminal_status"
 }

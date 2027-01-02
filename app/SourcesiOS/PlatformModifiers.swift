@@ -4,6 +4,17 @@ import Combine
 import AppKit
 #endif
 
+private struct PlayerCoverBottomSafeAreaKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
+extension EnvironmentValues {
+    var playerCoverBottomSafeArea: CGFloat {
+        get { self[PlayerCoverBottomSafeAreaKey.self] }
+        set { self[PlayerCoverBottomSafeAreaKey.self] = newValue }
+    }
+}
+
 /// Cross-platform shims for iOS-only SwiftUI modifiers, so the shared SourcesiOS views compile on
 /// macOS too (where these modifiers do not exist). On iOS they apply exactly as before; on macOS
 /// they are no-ops or the nearest macOS equivalent.
@@ -55,17 +66,24 @@ extension View {
     /// trailer); ordinary form sheets (e.g. the profile editor) should stay on `platformFullScreenCover`.
     @ViewBuilder func platformFullScreenPlayerCover<Item: Identifiable, C: View>(
         item: Binding<Item?>, onDismiss: (() -> Void)? = nil,
+        requiresVacancy: @escaping (Item) -> Bool = { _ in false },
         @ViewBuilder content: @escaping (Item) -> C) -> some View {
         #if os(iOS)
         // The player and anything it presents are on screen: never inherit the covered shell's closed gate.
-        self.fullScreenCover(item: item, onDismiss: onDismiss) { content($0).environment(\.engineObservationActive, true) }
+        self.fullScreenCover(item: item, onDismiss: onDismiss) { item in
+            GeometryReader { viewport in
+                content(item)
+                    .environment(\.playerCoverBottomSafeArea, viewport.safeAreaInsets.bottom)
+                    .environment(\.engineObservationActive, true)
+            }
+        }
         #else
         // macOS has no fullScreenCover, and a .sheet renders as a separate, mis-positioned window that
         // floats OUTSIDE the app (titlebar + nav chrome leak above the video, controls under the Dock).
         // Lift the player to the app window's ROOT via MacPlayerHost; MacRootPlayerOverlay (applied once
         // at the WindowGroup scene root, ABOVE any sheet) renders it full-window edge-to-edge. The bridge
         // only mirrors `item` into the host.
-        self.background(MacPlayerCoverBridge(item: item, content: content))
+        self.background(MacPlayerCoverBridge(item: item, requiresVacancy: requiresVacancy, content: content))
         #endif
     }
 
@@ -101,6 +119,7 @@ final class MacPlayerHost: ObservableObject {
     /// ever clear the player IT put up, never one another bridge owns, and a bridge being torn down
     /// (e.g. its detail page popped while the player was up) must be able to clean up after itself.
     private var ownerID: UUID?
+    func occupied(byOtherThan owner: UUID) -> Bool { content != nil && ownerID != owner }
     private init() {}
 
     func present(_ view: AnyView, owner: UUID) {
@@ -123,6 +142,7 @@ final class MacPlayerHost: ObservableObject {
 /// view tree (so its `onChange` fires when the player closes) without drawing anything itself.
 private struct MacPlayerCoverBridge<Item: Identifiable, C: View>: View {
     @Binding var item: Item?
+    let requiresVacancy: (Item) -> Bool
     @ViewBuilder let content: (Item) -> C
     /// Stable per-instance identity (persisted across re-renders by @State) so the host knows which bridge
     /// owns the on-screen player and a torn-down bridge clears only its own; see MacPlayerHost.ownerID.
@@ -137,6 +157,12 @@ private struct MacPlayerCoverBridge<Item: Identifiable, C: View>: View {
     }
     private func sync() {
         if let item {
+            // An explicit trailer can finish just before a poster or movie takes
+            // the window. Recheck on the actual presentation turn as well.
+            if requiresVacancy(item), MacPlayerHost.shared.occupied(byOtherThan: ownerID) {
+                self.item = nil
+                return
+            }
             MacPlayerHost.shared.present(AnyView(content(item)), owner: ownerID)
         } else {
             MacPlayerHost.shared.dismiss(owner: ownerID)
@@ -369,9 +395,11 @@ struct MacRootProfileCoverOverlay: ViewModifier {
 extension View {
     func episodePlayerCover<Item: Identifiable, Player: View>(
         item: Binding<Item?>, willChooseSources: @escaping () -> Void = {},
+        requiresVacancy: @escaping (Item) -> Bool = { _ in false },
         @ViewBuilder player: @escaping (Item) -> Player
     ) -> some View {
-        modifier(EpisodePlayerCover(item: item, willChooseSources: willChooseSources, player: player))
+        modifier(EpisodePlayerCover(item: item, willChooseSources: willChooseSources,
+                                    requiresVacancy: requiresVacancy, player: player))
     }
 }
 
@@ -380,6 +408,7 @@ extension View {
 private struct EpisodePlayerCover<Item: Identifiable, Player: View>: ViewModifier {
     @Binding var item: Item?
     let willChooseSources: () -> Void
+    let requiresVacancy: (Item) -> Bool
     let player: (Item) -> Player
     @ObservedObject private var gate = FullscreenPlaybackGate.shared
     @State private var pending: PlayerDestination?
@@ -388,7 +417,7 @@ private struct EpisodePlayerCover<Item: Identifiable, Player: View>: ViewModifie
 
     func body(content: Content) -> some View {
         content
-            .platformFullScreenPlayerCover(item: $item, onDismiss: playerDismissed) { launch in
+            .platformFullScreenPlayerCover(item: $item, onDismiss: playerDismissed, requiresVacancy: requiresVacancy) { launch in
                 player(launch)
                     .environment(\.chooseEpisodeSources, { stage(.sources($0), for: launch) })
                     .environment(\.choosePlayerTitle, { stage(.title($0), for: launch) })

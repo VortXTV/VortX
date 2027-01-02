@@ -32,7 +32,7 @@ direct = load_tool("verify-ci-direct-beta")
 aether = load_tool("verify-protected-apple-aether")
 # Only the job step names come from the previous release. All evidence belongs to this tag.
 BASELINE = direct.NATIVE_058_BETA2_TAG
-CURRENT = direct.NATIVE_058_BETA4_TAG
+CURRENT = direct.NATIVE_058_BETA5_TAG
 ENGINE = direct.receipt_engine(CURRENT)
 
 
@@ -51,7 +51,8 @@ def validate_inputs(lane, tag, rid, actual):
 
 def reviewed_tag(tag):
     assets.version(tag)
-    pins = {direct.NATIVE_058_BETA3_TAG: aether.AETHER_7_82, direct.NATIVE_058_BETA4_TAG: aether.AETHER_7_85}
+    pins = {direct.NATIVE_058_BETA3_TAG: aether.AETHER_7_82, direct.NATIVE_058_BETA4_TAG: aether.AETHER_7_85,
+            direct.NATIVE_058_BETA5_TAG: aether.AETHER_7_85}
     require(tag in pins and aether.PACKAGES_BY_REF.get("refs/tags/" + tag) == pins[tag],
             "missing or unsupported reviewed Aether package map for this exact future tag")
 
@@ -65,7 +66,8 @@ def source_build(tag, project, gradle):
     targets = sections[1].split("\nschemes:\n", 1)[0]
     blocks = re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:\n|\Z)", targets, re.M | re.S)
     builds = re.findall(r'^\s*CURRENT_PROJECT_VERSION:\s*"?([1-9][0-9]*)"?\s*$', project, re.M)
-    expected = {direct.NATIVE_058_BETA3_TAG: "307", direct.NATIVE_058_BETA4_TAG: "313"}[tag]
+    expected = {direct.NATIVE_058_BETA3_TAG: "307", direct.NATIVE_058_BETA4_TAG: "313",
+                direct.NATIVE_058_BETA5_TAG: "314"}[tag]
     require(len(builds) == len(names) and set(builds) == {expected},
             "all Apple targets require build " + expected)
     for name in names:
@@ -330,6 +332,8 @@ def frameworks(key, report, payload, app=None):
             binary = app / path
             require(binary.is_file() and binary.resolve() == app.resolve() / path and
                     direct.digest(binary) == row["rawSha256"], "packaged Aether framework bytes changed")
+            if name == "VortXAetherKit":
+                aether.verify_shipping_kit(report["ref"], binary)
 
 
 def apple_build_log(steps, log, tag):
@@ -346,7 +350,7 @@ def apple_build_log(steps, log, tag):
                               re.escape(prefix) + r"[1-9][0-9]{0,3} checks passed")
     direct.unique_step_marker(log, steps[direct.BETA12_LIVE_ABI], "app/Tests/VortxNativeLiveABITests.swift:",
                               r"app/Tests/VortxNativeLiveABITests\.swift: OK")
-    if tag == direct.NATIVE_058_BETA4_TAG:
+    if tag in (direct.NATIVE_058_BETA4_TAG, direct.NATIVE_058_BETA5_TAG):
         for marker in ("Portable watch history round trips, escaping, limits, owner-free export and merge fields passed",
                        "PASS history import is scoped, repeatable, preserves newer progress and survives reopening"):
             direct.unique_step_marker(log, steps[direct.BETA12_LIVE_ABI], marker, re.escape(marker))
@@ -448,7 +452,7 @@ def distribution(row, source, plans):
     for lane, plan in plans.items():
         assets.validate_plan(plan)
         require(plan["lane"] == lane and plan["source"] == source and plan["release_id"] == rid and
-                plan["tag"] == tag and plan["build"] == "313" and "recovery" not in plan,
+                plan["tag"] == tag and plan["build"] == "314" and "recovery" not in plan,
                 "approval belongs to another release")
         roster = assets.packages(tag, lane)
         sums, proof = assets.metadata(lane)

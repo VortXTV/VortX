@@ -458,9 +458,13 @@ check(ordered(slice(ios, '    private func presentSeriesDownloadPicker(_ video: 
 const tv = read('app/SourcesTV/DetailView.swift');
 check(count(tv, '@State private var sourcesOwner = NativeDownloadOwner()') === 1 && !tv.includes('let owner = NativeDownloadOwner()'),
   'the Apple TV source list keeps the owner its sources were requested for and never captures one at the tap');
-check(ordered(tv, ['downloadChip(ready: watchReady) {', 'let owner = sourcesOwner', 'guard owner.ownsDevice, owner.isCurrent else { return }',
-  'requestDownload {', 'guard owner.ownsDevice, owner.isCurrent, self.meta == meta',
-  'downloadSettings.candidates(groups, meta: meta, continuity: remembered,',
+const tvChip = slice(tv, 'if actionRows.showsDownload, best != nil, let meta {', 'WatchlistChip()');
+check(tvChip.indexOf('downloadChip(ready: watchReady) {') >= 0 &&
+  tvChip.indexOf('downloadSettings.candidates(') > tvChip.indexOf('downloadChip(ready: watchReady) {'),
+  'Apple TV drawing a Download button must not rank the entire list');
+check(ordered(tvChip, ['downloadChip(ready: watchReady) {', 'let owner = sourcesOwner', 'guard owner.ownsDevice, owner.isCurrent else { return }',
+  'let candidate = downloadSettings.candidates(', 'requestDownload {', 'guard owner.ownsDevice, owner.isCurrent, self.meta == meta',
+  'downloadSettings.candidates(sourceList.groups, meta: meta, continuity: remembered,',
   'pin: sourcePin, cached: debridCache.cachedHashes).first == candidate', 'else { return }',
   'Task { await downloadBest(candidate, owner: owner) }']),
   'Apple TV Download best refuses once the owner its list was requested for left');

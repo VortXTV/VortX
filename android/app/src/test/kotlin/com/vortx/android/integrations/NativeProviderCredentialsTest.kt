@@ -1,6 +1,12 @@
 package com.vortx.android.integrations
 
+import com.vortx.android.debrid.DebridKeys
+import com.vortx.android.debrid.DebridKeyValueStore
+import com.vortx.android.debrid.DebridOwnerScope
+import com.vortx.android.debrid.DebridOwnerToken
+import com.vortx.android.debrid.DebridService
 import com.vortx.android.engine.AccountFileLocalPresence
+import com.vortx.android.engine.AutomaticAccess
 import com.vortx.android.security.AccountFileProviderWriters
 import com.vortx.android.security.PersistentCredentialAvailability
 import com.vortx.android.security.PersistentCredentialSnapshot
@@ -115,6 +121,191 @@ class NativeProviderCredentialsTest {
     }
     private fun bind(store: NativeProviderTestStore, owner: Owner) = NativeProviderAccess.bind(NativeProviderVault(store), owner) {}
 
+    @Test fun `routine sync keeps provider playback identity but still commits and retires full record observations`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        bind(NativeProviderTestStore(), Owner(account))
+        val keys = setOf("realDebrid")
+        assertTrue(NativeProviderAccess.edit(mapOf("realDebrid" to "fixture")))
+        val pending = checkNotNull(NativeProviderAccess.captureProspective(account))
+        val guard = checkNotNull(NativeProviderAccess.capture(keys) { true }).first
+        val revision = NativeProviderAccess.revision.value
+        val exact = checkNotNull(NativeProviderAccess.read(keys)).revision
+        try {
+            val mirrored = checkNotNull(NativeProviderAccess.merge(account, JSONObject().put("progress", 42)))
+            assertEquals(42, mirrored.getInt("progress"))
+            assertNotNull(NativeProviderAccess.merge(account, mirrored))
+            assertEquals(revision, NativeProviderAccess.revision.value)
+            assertEquals(exact, checkNotNull(NativeProviderAccess.read(keys)).revision)
+            assertTrue(NativeProviderAccess.current(guard))
+            assertEquals(true, NativeProviderAccess.hasPending(account))
+            assertThrows(IllegalStateException::class.java) { pending.withCurrent(JSONObject()) { Unit } }
+        } finally { pending.close() }
+    }
+
+    @Test fun `ignored events are quiet while real relinks clears and account replacement retire playback`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        val owner = Owner(account)
+        val store = NativeProviderTestStore()
+        bind(store, owner)
+        fun receive(value: String?, clock: Long) = NativeProviderAccess.merge(account, JSONObject()
+            .put("nativeProviderCredentials", wire(mapOf("realDebrid" to value), clock)))
+        val start = NativeProviderAccess.revision.value
+        assertNotNull(receive("fixture", 10))
+        assertEquals(start + 1, NativeProviderAccess.revision.value)
+        val guard = checkNotNull(NativeProviderAccess.capture(setOf("realDebrid")) { true }).first
+        assertNotNull(receive("older", 9))
+        assertNotNull(receive("fixture", 10))
+        assertTrue(NativeProviderAccess.current(guard))
+        assertEquals(start + 1, NativeProviderAccess.revision.value)
+        assertNotNull(receive("fixture", 11))
+        assertFalse(NativeProviderAccess.current(guard))
+        assertEquals(start + 2, NativeProviderAccess.revision.value)
+        assertNotNull(receive(null, 12))
+        assertNotNull(receive(null, 12))
+        assertEquals(start + 3, NativeProviderAccess.revision.value)
+        assertTrue(NativeProviderAccess.edit(mapOf("realDebrid" to null)))
+        assertEquals(start + 4, NativeProviderAccess.revision.value)
+        owner.current = SessionOwnerSnapshot.Account(id, 2)
+        NativeProviderAccess.accountChanged()
+        assertNull(receive("late", 20))
+        assertEquals(start + 5, NativeProviderAccess.revision.value)
+        bind(store, owner)
+        assertEquals(start + 6, NativeProviderAccess.revision.value)
+    }
+
+    // Exercise the production native branch without constructing an Android Context or legacy store.
+    private fun nativeKeys(owner: Owner): DebridKeys {
+        val legacy = object : DebridKeyValueStore {
+            override fun snapshot(vararg keys: String): Nothing = error("Unexpected legacy read")
+            override fun write(values: Map<String, String?>): Nothing = error("Unexpected legacy write")
+            override fun legacyOwnerReservation(): Nothing = error("Unexpected legacy reservation")
+            override fun claimLegacyOwner(owner: String): Nothing = error("Unexpected legacy owner")
+        }
+        val active = { owner.current?.let { DebridOwnerToken(DebridOwnerScope.Account(it.id), it.generation) } }
+        return DebridKeys::class.java.getDeclaredConstructor(
+            DebridKeyValueStore::class.java, Function0::class.java, Boolean::class.javaPrimitiveType!!
+        ).apply { isAccessible = true }.newInstance(legacy, active, true)
+    }
+
+    @Test fun `watch reports metadata and picture refreshes preserve episode access and delivery checks`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        val owner = Owner(account)
+        val store = NativeProviderTestStore()
+        val secure = object : CredentialStoreAccess by store {
+            override fun replaceConfirmed(expected: Map<String, String?>, updates: Map<String, String?>) =
+                expected.all { (key, value) -> store.values[key] == value } && store.set(updates)
+        }
+        NativeProviderAccess.bind(NativeProviderVault(secure), owner) {}
+        val keys = nativeKeys(owner)
+        val service = DebridService.REAL_DEBRID
+        assertTrue(NativeProviderAccess.edit(mapOf(service.id to "fixture")))
+        val snapshot = keys.credentialSnapshot(service)
+        val access = AutomaticAccess(Any(), 0, "en", keys.currentCredentialRevision())
+        val ui = DebridKeys.credentialRevision.value
+        val full = NativeProviderAccess.revision.value
+        val tracker = checkNotNull(NativeProviderAccess.read(NativeProviderCredentials.GROUPS[0])).revision
+        fun stillCurrent() {
+            assertTrue(access.accepts(access.copy(credentialRevision = keys.currentCredentialRevision())))
+            assertEquals(ui, DebridKeys.credentialRevision.value)
+            assertEquals(snapshot.revision, keys.currentCredentialRevision())
+            assertTrue(snapshot == keys.credentialSnapshot(service))
+            assertEquals(snapshot.revision to listOf(service), keys.torrentServices(checkNotNull(snapshot.owner)))
+        }
+        assertTrue(NativeProviderAccess.oauthStore("trakt").set(mapOf(
+            "vortx.trakt.accessToken" to "local", "vortx.trakt.refreshToken" to "refresh",
+            "vortx.trakt.expiresAt" to "2000000000")))
+        stillCurrent()
+        assertNotEquals(tracker, checkNotNull(NativeProviderAccess.read(NativeProviderCredentials.GROUPS[0])).revision)
+        assertTrue(NativeProviderAccess.edit(mapOf("tmdb" to "picture")))
+        stillCurrent()
+        val remote = JSONObject().put("nativeProviderCredentials", wire(mapOf(
+            "simklAccess" to "remote", "simklExpiry" to "2000000000",
+            "mdblist" to "ratings", "fanart" to "artwork")))
+        assertNotNull(NativeProviderAccess.merge(account, remote))
+        stillCurrent()
+        assertEquals(full + 3, NativeProviderAccess.revision.value)
+        assertNull(NativeProviderAccess.readDelivery(setOf("tmdb")))
+        var calls = 0
+        assertTrue(keys.authorizeAndIssue(service, snapshot.key, snapshot.revision) { calls++ })
+        assertEquals(1, calls)
+        val release = ProviderSubmissionReceipt.digest("episode")
+        assertTrue(keys.reserveSubmission(service, snapshot, "viewer", release))
+        assertFalse(keys.reserveSubmission(service, snapshot, "viewer", release))
+    }
+
+    @Test fun `delivery relinks mixed edits clears and owner changes still retire prior grants`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        val owner = Owner(account)
+        val store = NativeProviderTestStore()
+        val vault = NativeProviderVault(store)
+        NativeProviderAccess.bind(vault, owner) {}
+        val keys = nativeKeys(owner)
+        assertEquals(DebridService.entries.map { it.id }.toSet(), NativeProviderCredentials.DELIVERY)
+        val service = DebridService.TOR_BOX
+        assertTrue(NativeProviderAccess.edit(mapOf(service.id to "fixture")))
+        fun mustRetire(change: () -> Unit) {
+            val before = keys.credentialSnapshot(service)
+            val ui = DebridKeys.credentialRevision.value
+            change()
+            assertEquals(ui + 1, DebridKeys.credentialRevision.value)
+            assertNotEquals(before.revision, keys.currentCredentialRevision())
+            assertFalse(keys.authorizeAndIssue(service, before.key, before.revision) { fail("Retired credential issued") })
+        }
+        mustRetire { assertTrue(NativeProviderAccess.edit(mapOf(service.id to "fixture", "tmdb" to "image"))) }
+        val remote = JSONObject().put("nativeProviderCredentials", wire(mapOf(service.id to "fixture", "fanart" to "other")))
+        mustRetire { assertNotNull(NativeProviderAccess.merge(account, remote)) }
+        val current = keys.currentCredentialRevision()
+        val signal = DebridKeys.credentialRevision.value
+        assertNotNull(NativeProviderAccess.merge(account, remote))
+        assertEquals(current, keys.currentCredentialRevision())
+        assertEquals(signal, DebridKeys.credentialRevision.value)
+        mustRetire { NativeProviderAccess.bind(vault, owner) {} }
+        mustRetire {
+            owner.current = account.copy(generation = 2)
+            NativeProviderAccess.accountChanged()
+        }
+        assertNull(NativeProviderAccess.readDelivery(emptySet(), account))
+        mustRetire { assertTrue(NativeProviderAccess.edit(mapOf(service.id to null))) }
+        owner.current = null
+        NativeProviderAccess.accountChanged()
+        assertEquals(-1L, keys.currentCredentialRevision())
+    }
+
+    @Test fun `legacy delivery changes between reads and replacement installations retire old credentials`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        val store = NativeProviderTestStore()
+        bind(store, Owner(account))
+        fun receive(value: String) = assertNotNull(NativeProviderAccess.merge(account,
+            JSONObject().put("apiKeys", JSONObject().put("realDebrid", value))))
+        fun revision() = checkNotNull(NativeProviderAccess.readDelivery(emptySet(), account)).revision
+        receive("first")
+        val before = revision()
+        receive("second")
+        receive("first")
+        assertNotEquals(before, revision())
+        val returned = revision()
+        val slot = store.values.keys.single()
+        store.values[slot] = JSONObject(checkNotNull(store.values[slot])).put("actor", actor).toString()
+        assertNotEquals(returned, revision())
+    }
+
+    @Test fun `legacy metadata baseline changes notify general observers only and same account polls stay quiet`() {
+        val account = SessionOwnerSnapshot.Account(id, 1)
+        bind(NativeProviderTestStore(), Owner(account))
+        val start = NativeProviderAccess.revision.value
+        val delivery = DebridKeys.credentialRevision.value
+        assertNotNull(NativeProviderAccess.merge(account, JSONObject()))
+        assertEquals(start, NativeProviderAccess.revision.value)
+        fun receive(value: String) = NativeProviderAccess.merge(account,
+            JSONObject().put("apiKeys", JSONObject().put("tmdb", value)))
+        assertNotNull(receive("fixture"))
+        assertNotNull(receive("fixture"))
+        assertEquals(start + 1, NativeProviderAccess.revision.value)
+        assertNotNull(receive("replacement"))
+        assertEquals(start + 2, NativeProviderAccess.revision.value)
+        assertEquals(delivery, DebridKeys.credentialRevision.value)
+    }
+
     @Test fun `Restore excludes lazy provider bootstrap direct writes and binding replacement`() {
         val account = SessionOwnerSnapshot.Account(id, 1)
         val owner = Owner(account)
@@ -128,6 +319,7 @@ class NativeProviderCredentialsTest {
         val reservation = checkNotNull(AccountFileProviderWriters.tryReserve())
         try {
             assertNull(NativeProviderAccess.read(setOf("tmdb")))
+            assertNull(NativeProviderAccess.readDelivery(emptySet()))
             assertNull(NativeProviderAccess.captureProspective(account))
             assertNull(NativeProviderAccess.capture(setOf("tmdb")) { error("Guarded read must not run") })
             assertFalse(NativeProviderAccess.authorize("tmdb", "synthetic", 0) { error("Issue must not run") })

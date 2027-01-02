@@ -271,7 +271,7 @@ internal fun HomeLayoutEditor(
                         tv, modifier = Modifier.fillMaxWidth().testTag("layout-hide-repeats").semantics { this.selected = layout.hideRepeats }) {
                         failed = !onSave(layout.copy(hideRepeats = !layout.hideRepeats))
                     }
-                    if (layout.rowStyles.isNotEmpty() || layout.hideRepeats) {
+                    if (layout.rowStyles.isNotEmpty() || !layout.hideRepeats) {
                         XperienceAction(stringResource(R.string.home_style_reset), tv, modifier = Modifier.fillMaxWidth()
                             .testTag("layout-reset-styles")) { save(layout.resetRowStyles(), null) }
                     }
@@ -282,7 +282,13 @@ internal fun HomeLayoutEditor(
                         XperienceAction(stringResource(R.string.home_releases_clear), tv,
                             detail = stringResource(R.string.home_releases_count, layout.releaseSources.size),
                             modifier = Modifier.fillMaxWidth().testTag("layout-release-clear")) {
-                            save(layout.copy(releaseSources = emptySet()), null)
+                            save(layout.copy(releaseSources = emptySet(), automaticReleases = false), null)
+                        }
+                    } else {
+                        val label = if (layout.automaticReleases) R.string.home_releases_all_on else R.string.home_releases_all_off
+                        XperienceAction(stringResource(label), tv, modifier = Modifier.fillMaxWidth()
+                            .testTag("layout-release-auto").semantics { this.selected = layout.automaticReleases }) {
+                            failed = !onSave(layout.copy(automaticReleases = !layout.automaticReleases))
                         }
                     }
                     if (entries.any { it.hidden }) Text(stringResource(R.string.home_layout_base_hidden), style = VortXTheme.type.label)

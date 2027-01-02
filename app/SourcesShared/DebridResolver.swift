@@ -127,8 +127,112 @@ struct DebridFile: Sendable, Equatable {
         }
     }
 
+    private static let firstSeason = try? NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9])(?:s(?:easons?)?[ ._-]*([0-9]{1,4})|([0-9]{1,4})(?:st|nd|rd|th)(?:[ ._-]+season|(?=[ ._-]*(?:to[ ._-]+)?[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season)))(?![a-z0-9])"#)
+    private static let nextSeason = try? NSRegularExpression(
+        pattern: #"(?i)[ ._]*(?:(\p{Pd}+|[−~→>]|to|thr(?:ough|u)|till|bis|al|[aà])|(?:,[ ._]*)?(?:and|[+&])|[,;])[ ._]*(?:s(?:easons?)?[ ._-]*|(?![0-9]{1,4}[ ._-]*ep(?:isode)?s?(?![a-z0-9])))([0-9]{1,4})(?:st|nd|rd|th)?(?![a-z0-9]|\.[0-9](?:[ ._]|$))"#)
+    private static let listedSeason = try? NSRegularExpression(
+        pattern: #"(?i)[ ._]+([0-9]{1,2})(?![a-z0-9]|\.[0-9](?:[ ._]|$)|[ ._-]*ep(?:isode)?s?(?![a-z0-9]))"#)
+
+    // A sequence such as "Seasons.1.2.3.4.5" is longer than a speaker
+    // layout. For shorter runs avoid treating "5.1" or "7.1.4" as seasons.
+    private static let dottedSeasons = try? NSRegularExpression(
+        pattern: #"^\.(?:[0-9]{1,2}\.){3,}[0-9]{1,2}(?![a-z0-9])"#, options: .caseInsensitive)
+
+    /// A directory can rule a season out, but can never identify an episode.
+    /// Read explicit lists and ranges first. If a different season is named
+    /// beyond a qualifier or unfamiliar separator, defer to the member.
+    static func permitsSeason(_ season: Int, in directory: String) -> Bool {
+        let text = directory as NSString
+        var remaining = NSRange(location: 0, length: text.length)
+        func seasonNumber(_ match: NSTextCheckingResult) -> Int? {
+            let field = match.range(at: 1).location == NSNotFound ? 2 : 1
+            return Int(text.substring(with: match.range(at: field)))
+        }
+        guard let first = firstSeason?.firstMatch(in: directory, range: remaining),
+              var previous = seasonNumber(first) else { return true }
+        if previous == season { return true }
+        var start = NSMaxRange(first.range)
+        while start < text.length {
+            remaining = NSRange(location: start, length: text.length - start)
+            let explicit = nextSeason?.firstMatch(in: directory, options: .anchored, range: remaining)
+            guard let next = explicit ?? listedSeason?.firstMatch(in: directory, options: .anchored, range: remaining),
+                  let number = Int(text.substring(with: next.range(at: explicit == nil ? 1 : 2))),
+                  !(1900...2099).contains(number) else {
+                // For example, "S01 (2008) - S05 (2013)" or "S01_S05".
+                if let list = dottedSeasons?.firstMatch(in: directory, options: .anchored, range: remaining),
+                   text.substring(with: list.range).split(separator: ".").contains(where: { Int($0) == season }) {
+                    return true
+                }
+                while let other = firstSeason?.firstMatch(in: directory, range: remaining) {
+                    if seasonNumber(other) != previous { return true }
+                    start = NSMaxRange(other.range)
+                    remaining = NSRange(location: start, length: text.length - start)
+                }
+                return false
+            }
+            if season == number || (explicit != nil && next.range(at: 1).location != NSNotFound && previous < season && season < number) {
+                return true
+            }
+            previous = number
+            start = NSMaxRange(next.range)
+        }
+        return false
+    }
+
+    private static let followingNumber = try? NSRegularExpression(
+        pattern: #"(?i)^(?:[ ._]+(0[0-9]{1,2})|[ ._]*\(\s*ep?[ ._-]*([0-9]{1,4})\s*\)|[ ._]*(?:[,~][ ._]*|\(\s*)ep?[ ._-]*[0-9]{1,4})(?![a-z0-9])"#)
+
+    /// A numbered file can repeat its episode, give a running number, or
+    /// start the title with a calendar date or clock. Don't treat adjacent
+    /// episodes or explicit range punctuation as any of those.
+    static func hasSecondEpisode(_ suffix: String, after episode: Int) -> Bool {
+        let text = suffix as NSString
+        guard let label = followingNumber?.firstMatch(in: suffix, range: NSRange(location: 0, length: text.length))
+        else { return false }
+        if label.range(at: 2).location != NSNotFound, let absolute = Int(text.substring(with: label.range(at: 2))) {
+            return absolute != episode && absolute <= episode + 1
+        }
+        guard label.range(at: 1).location != NSNotFound else { return true }
+        let token = text.substring(with: label.range(at: 1))
+        guard let value = Int(token), value != episode else { return false }
+        if token.count == 3 && value > episode + 1 { return false }
+        return suffix.range(of: #"(?i)^[ ._]+(?:0[1-9][. -](?:0[1-9]|[12][0-9]|3[01])[. -](?:19|20)[0-9]{2}|0[0-9][.:][0-5][0-9][ ._]*[ap]\.?m)(?![a-z0-9])"#,
+                            options: .regularExpression) == nil
+    }
+
+    // A season range describes the containing pack, never a playable member.
+    // Use the same separators as episodeExpression, including "S01 EP02".
+    static let packExpression = try? NSRegularExpression(
+        pattern: #"(?i)(?<![a-z0-9])s([0-9]{1,4})[ ._-]?(?:\(?ep?|ep?[ \t]*\()([0-9]{1,4})(?:(?:[ \t]*\p{Pd}[ \t]*|[ \t]+to[ \t]+)(?:s([0-9]{1,4})[ ._-]?)?ep?|\p{Pd})([0-9]{1,4})(?![a-z0-9])(?:[ \t]*\+[ \t]*ep?([0-9]{1,4})\p{Pd}ep?([0-9]{1,4})(?![a-z0-9]))?"#)
+
+    static func packCovers(_ text: String, season: Int, episode: Int, displayOnly: Bool = false) -> Bool {
+        guard let match = packExpression?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let span = Range(match.range, in: text) else { return false }
+        func number(_ index: Int) -> Int? {
+            Range(match.range(at: index), in: text).flatMap { Int(text[$0]) }
+        }
+        guard number(1) == season, (number(3) ?? season) == season,
+              let first = number(2), let last = number(4), first < last else { return false }
+        // A split season folder can name two runs. An episode in the gap is still absent.
+        var covered = (first...last).contains(episode)
+        if let start = number(5), let end = number(6) {
+            guard !displayOnly, last < start, start < end else { return false }
+            covered = covered || (start...end).contains(episode)
+        }
+        guard covered else { return false }
+        // A bare pair like "E02-03" may describe a double episode, not a folder.
+        if displayOnly, last == first + 1, let end = Range(match.range(at: 4), in: text),
+           text[text.index(before: end.lowerBound)].isPunctuation { return false }
+        // Removing the range must not hide another season, episode or range endpoint.
+        let rest = text.replacingCharacters(in: span, with: " ")
+        return episodeExpression?.firstMatch(in: rest, range: NSRange(rest.startIndex..., in: rest)) == nil
+            && rest.range(of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?|e(?:p(?:isode)?)?)[ ._-]*[0-9]{1,4}(?![a-z0-9])"#, options: .regularExpression) == nil
+            && text[span.upperBound...].range(of: #"^[ \t]*[\p{Pd}+&/\\][ \t]*[0-9]{1,4}(?![a-zA-Z0-9])"#, options: .regularExpression) == nil
+    }
+
     fileprivate static let episodeExpression = try? NSRegularExpression(
-        pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})e([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
+        pattern: #"(?i)(?<![0-9])(?:s([0-9]{1,4})[ ._-]?ep?([0-9]{1,4})|(?!(?:[0-9]{3,5})x[0-9]{3,5}(?![0-9]))([0-9]{1,4})x([0-9]{1,4})|season[ ._-]+([0-9]{1,4})[ ._-]+episode[ ._-]+([0-9]{1,4}))"#
     )
     private static let sample = try? NSRegularExpression(
         pattern: #"(?i)(?:^|[^\p{L}\p{N}]|[0-9][pik]?)sample(?:s|clip)?(?:[0-9]+[pik]?)?(?=$|[^\p{L}\p{N}])"#
@@ -685,38 +789,61 @@ enum DebridResolve {
         func matchesRecognizableEpisode(in name: String) -> Bool? {
             let text = name as NSString
             let matches = expression.matches(in: name, range: NSRange(location: 0, length: text.length))
-            guard matches.count <= 1 else { return false }
-            guard let match = matches.first else { return nil }
-            var suffix = text.substring(from: NSMaxRange(match.range))
-            // Strip only a bounded revision and a separated encoder token. Keep
-            // inspecting the rest of the suffix for ranges and second episodes.
-            if let tag = suffix.range(of: #"(?i)^v[0-9]{1,2}(?![a-z0-9])"#, options: .regularExpression) {
-                suffix.removeSubrange(tag)
+            guard !matches.isEmpty else { return nil }
+            // A heading, filename and summary may repeat the same episode. Check
+            // each label and its own suffix, including ranges before the last label.
+            var end = text.length
+            for match in matches.reversed() {
+                let start = NSMaxRange(match.range)
+                guard start < end || end == text.length else { return false }
+                var suffix = text.substring(with: NSRange(location: start, length: end - start))
+                end = match.range.location
+                // Strip only a bounded revision and a separated encoder token. Keep
+                // inspecting the rest of the suffix for ranges and second episodes.
+                if let tag = suffix.range(of: #"(?i)^v[0-9]{1,2}(?![a-z0-9])"#, options: .regularExpression) {
+                    suffix.removeSubrange(tag)
+                }
+                if let tag = suffix.range(of: #"(?i)^[ ._]+x26[45](?![a-z0-9])"#, options: .regularExpression) {
+                    suffix.removeSubrange(tag)
+                }
+                // Many series name an episode after its own number, as in S02E04.Episode.4. Any other number stays a claim.
+                if let title = suffix.range(of: #"(?i)^[ ._\p{Pd}]+ep(?:isode)?[ ._]*0*\#(expected.episode)(?:[ ._]+x26[45])?(?=[ex][0-9]|[^a-z0-9]|$)"#,
+                                            options: .regularExpression) {
+                    suffix.removeSubrange(title)
+                }
+                if let first = suffix.utf8.first,
+                   (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
+                    return false
+                }
+                if file.isVideo && DebridFile.hasSecondEpisode(suffix, after: expected.episode) { return false }
+                if suffix.range(of: continuation, options: .regularExpression) != nil {
+                    // An add-on can name both the catalogue episode and an independently supplied
+                    // absolute episode. Do not infer an absolute number from an ambiguous range.
+                    // On direct rows the same add-on supplies both fields. An adjacent end
+                    // point can be the end of a range even when the filename repeats it.
+                    guard let absolute = hint.absolute,
+                          !directRow || absolute - 1 > expected.episode,
+                          let dual = suffix.range(of: #"^\s+\p{Pd}\s+0*\#(absolute)(?=[ ._\[]|$)"#,
+                                                  options: .regularExpression),
+                          suffix[dual.upperBound...].range(of: continuation, options: .regularExpression) == nil else { return false }
+                }
+                let group = [1, 3, 5].first { match.range(at: $0).location != NSNotFound }!
+                guard Int(text.substring(with: match.range(at: group))) == expected.season,
+                      Int(text.substring(with: match.range(at: group + 1))) == expected.episode else { return false }
             }
-            if let tag = suffix.range(of: #"(?i)^[ ._]+x26[45](?![a-z0-9])"#, options: .regularExpression) {
-                suffix.removeSubrange(tag)
-            }
-            if let first = suffix.utf8.first,
-               (48...57).contains(first) || (65...90).contains(first) || (97...122).contains(first) {
-                return false
-            }
-            if suffix.range(of: continuation, options: .regularExpression) != nil {
-                // An add-on can name both the catalogue episode and an independently supplied
-                // absolute episode. Do not infer an absolute number from an ambiguous range.
-                // On direct rows the same add-on supplies both fields. An adjacent end
-                // point can be the end of a range even when the filename repeats it.
-                guard let absolute = hint.absolute,
-                      !directRow || absolute - 1 > expected.episode,
-                      let dual = suffix.range(of: #"^\s+\p{Pd}\s+0*\#(absolute)(?=[ ._\[]|$)"#,
-                                              options: .regularExpression),
-                      suffix[dual.upperBound...].range(of: continuation, options: .regularExpression) == nil else { return false }
-            }
-            let group = [1, 3, 5].first { match.range(at: $0).location != NSNotFound }!
-            guard Int(text.substring(with: match.range(at: group))) == expected.season,
-                  Int(text.substring(with: match.range(at: group + 1))) == expected.episode else { return false }
             return true
         }
 
+        // In a displayed label "S01E02/03" is a second episode. Check it
+        // before path parsing could hide the bare number as a new component.
+        if directRow {
+            for label in [file.name, file.shortName] where label.contains("/") || label.contains("%") || label.contains("\\") {
+                let decoded = label.removingPercentEncoding ?? label
+                if decoded.range(of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}[ ._-]*e(?:p(?:isode)?)?[ ._-]*|[0-9]{1,4}x)[0-9]{1,4}(?:v[0-9]{1,2})?[ \t]*[/\\][ \t]*[0-9]{1,4}(?:v[0-9]{1,2})?(?![a-z0-9]|(?:[.,][0-9]+)?[ \t]*[kmgt]i?b\b)"#, options: .regularExpression) != nil {
+                    return false
+                }
+            }
+        }
         let paths = [file.name, file.shortName].map(fileComponents)
         var recognizedBasename = false
         for path in paths {
@@ -732,16 +859,12 @@ enum DebridResolve {
         }
         // Check each directory independently. A season pack may enclose a proven member, but a
         // single conflicting parent or an out-of-range pack cannot confirm the same file.
-        let pack = #"(?i)(?<![0-9])s([0-9]{1,4})e([0-9]{1,4})\s*\p{Pd}\s*e?([0-9]{1,4})(?![a-z0-9])"#
         for directory in Set(paths.flatMap({ $0.dropLast() })) {
-            if directory.range(of: #"(?i)^(?:s|season[ ._-]*)[0-9]{1,4}$"#, options: .regularExpression) != nil,
-               Int(directory.filter(\.isNumber)) != expected.season { return false }
-            guard matchesRecognizableEpisode(in: directory) == false else { continue }
-            guard recognizedBasename, let range = directory.range(of: pack, options: .regularExpression),
-                  matchesRecognizableEpisode(in: directory.replacingCharacters(in: range, with: " ")) == nil else { return false }
-            let numbers = directory[range].split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-            guard numbers.count == 3, numbers[0] == expected.season,
-                  numbers[1] <= expected.episode, expected.episode <= numbers[2] else { return false }
+            guard DebridFile.permitsSeason(expected.season, in: directory) else { return false }
+            let pack = DebridFile.packExpression?.firstMatch(in: directory, range: NSRange(directory.startIndex..., in: directory))
+            guard pack != nil || matchesRecognizableEpisode(in: directory) == false else { continue }
+            guard recognizedBasename, DebridFile.packCovers(directory, season: expected.season, episode: expected.episode)
+            else { return false }
         }
         // A direct stream is already tied to the episode. Its optional label is a veto only.
         // For a provider inventory, neither a directory nor a sole file is positive proof.

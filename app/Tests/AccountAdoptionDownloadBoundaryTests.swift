@@ -171,6 +171,15 @@ enum AccountRestoreState: Equatable { case idle, restoring }
 }
 
 extension AdoptionFixture {
+    private enum UploadRejection {
+        @MainActor static func clearReminder() { Ledger.events.append("reminder cleared") }
+    }
+    private func withRemoteApplySuppressed(_ body: () -> Void) {
+        Ledger.events.append("suppressed")
+        body()
+        Ledger.events.append("restored")
+    }
+
     /* PRODUCTION_ADOPT */
 }
 
@@ -251,9 +260,14 @@ enum AccountAdoptionDownloadBoundaryTests {
                 && order("memory purge", before: "download prepare") && order("download prepare", before: "session saved"),
                "it prepares the downloads for B once, with the playback memory, ahead of the save")
 
+        expect(order("signed in published", before: "reminder cleared")
+                && order("suppressed", before: "reminder cleared") && order("reminder cleared", before: "restored"),
+               "only the adopted session clears the old reminder, without scheduling a write")
+
         // 3. The session was not saved: nothing changed owner.
         let saveFails: @MainActor (AdoptionFixture) -> Void = { fixture in fixture.saveResult = .failure }
         let unsaved = await adoptB(saveFails)
+        expect(!Ledger.events.contains("reminder cleared"), "a failed save retains the previous answer")
         expect(!unsaved.adopted && unsaved.fixture.savedAccountID == nil
                 && unsaved.fixture.boundScope == CredentialScope(canonicalRemoteAccountID: accountA.id),
                "an adoption whose save failed leaves A owning the device")

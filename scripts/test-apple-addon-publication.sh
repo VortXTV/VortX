@@ -41,6 +41,9 @@ sed -n '1,/^\/\/\/ The profile roster and the active selection\./{ /^\/\/\/ The 
 } > "$publication_test_dir/Discovery.swift"
 {
     printf '%s\n' 'import Foundation'
+    echo 'enum CoreMeta {'
+    sed -n '/^    struct LiveAllowance: /,/^    }$/p' app/SourcesShared/CoreModels.swift
+    echo '}'
     sed -n '/^struct CoreCtx:/,/^\/\/ MARK: assembled UI row/{ /^\/\/ MARK: assembled UI row/!p; }' app/SourcesShared/CoreModels.swift
 } > "$publication_test_dir/AddonModels.swift"
 {

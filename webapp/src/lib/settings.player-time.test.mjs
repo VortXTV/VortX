@@ -54,15 +54,15 @@ test("the canonical form keeps a known value and reads anything else as the defa
   for (const v of vectors.parseHoldSpeed) assert.equal(canonicalizeSettings({ ...base, holdSpeed: v.raw }).holdSpeed, v.holdSpeed, v.id);
   const { timeLabelMode: _m, showClock: _c, holdSpeed: _h, ...older } = base;
   const healed = canonicalizeSettings(older);
-  assert.deepEqual([healed.timeLabelMode, healed.showClock, healed.holdSpeed], ["total", false, 2], "a settings blob from before the fields");
+  assert.deepEqual([healed.timeLabelMode, healed.showClock, healed.holdSpeed], ["total", true, 2], "a settings blob from before the fields");
 });
 
 test("a stored choice survives a reload, and junk from an old or hostile backup reads as the default", async () => {
   const cases = [
     [{ timeLabelMode: "endsAt", showClock: true, holdSpeed: 3 }, ["endsAt", true, 3]],
     [{ timeLabelMode: "remaining", showClock: false, holdSpeed: 1.5 }, ["remaining", false, 1.5]],
-    [{ subtitleLang: "fr" }, ["total", false, 2]],
-    [{ timeLabelMode: "<img>", showClock: "yes", holdSpeed: 16 }, ["total", false, 2]],
+    [{ subtitleLang: "fr" }, ["total", true, 2]],
+    [{ timeLabelMode: "<img>", showClock: "yes", holdSpeed: 16 }, ["total", true, 2]],
   ];
   try {
     for (const [index, [saved, expected]] of cases.entries()) {

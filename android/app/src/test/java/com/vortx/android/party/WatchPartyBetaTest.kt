@@ -17,20 +17,21 @@ class WatchPartyBetaTest {
         assertEquals(build.toString(), WatchPartyBeta.request().header("X-VortX-Party-Build"))
     }
 
-    @Test fun onlyTheReviewedBuildCanUseTheOptOutFlag() {
-        for ((name, code) in listOf("0.5.8" to 304, "0.5.8" to 305, "0.5.8" to 306, "0.5.8" to 308, "0.5.7" to 307, "0.5.8-dev" to 307)) {
-            assertFalse(WatchPartyBeta.allowed(name, code) { _, _ -> true })
+    @Test fun readinessChecksTheClientBuildAndFeatureFlag() {
+        for (code in listOf(Int.MIN_VALUE, 0, 304, 305, 306, 1000000, Int.MAX_VALUE)) {
+            assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
         }
         assertTrue(WatchPartyBeta.allowed("0.5.8", 307) { key, fallback ->
             assertEquals("watchPartyBeta2", key)
             fallback
         })
-        for (code in listOf(307, 310, 311, 313)) {
+        for (code in listOf(307, 308, 309, 310, 311, 312, 313, 314, 999, 999999)) {
             assertTrue(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
             assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> false })
             if (code != BuildConfig.VERSION_CODE) assertFalse(accept(valid.replace(currentBuild, code.toString())))
         }
-        for (code in listOf(309, 312, 314)) assertFalse(WatchPartyBeta.allowed("0.5.8", code) { _, _ -> true })
+        assertTrue(WatchPartyBeta.allowed("0.5.9", 314) { _, _ -> true })
+        assertFalse(WatchPartyBeta.allowed("0.5.9", 314) { _, _ -> false })
     }
 
     @Test fun anonymousReadinessIsBoundToTheBetaRouteAndCannotSendCredentials() {

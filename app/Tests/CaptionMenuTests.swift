@@ -59,13 +59,103 @@ enum CaptionMenuTests {
         precondition(menu(mpv).alignedOnly != nil && menu(mpv).counts["en"] == 5)
         mpv.originalTrack = added.id
         precondition(menu(mpv).alignedTrack == added.id && menu(mpv).counts["en"] == 4)
+        // A manual adjustment belongs to the exact added file even after the viewer
+        // turns captions off and then returns to the second of two English tracks.
+        let another = AddonSubtitle(url: "https://example.invalid/other-en", lang: "eng", addonName: "Other")
+        mpv.alignedExternalSubtitle = nil
+        mpv.mountedURL = another.url
+        func mounted(_ engine: any PlayerEngine, _ row: MPVTrack, _ offers: [AddonSubtitle]) -> CaptionOffers.Choice? {
+            CaptionOffers.mountedChoice(player: engine, track: row, addons: offers, pooled: [pool])
+        }
+        guard case let .addon(reopened) = mounted(mpv, added, [file, another]) else { preconditionFailure() }
+        precondition(reopened == another)
+        precondition(mounted(mpv, added, [file]) == nil)
+        precondition(mounted(mpv, embedded, [another]) == nil)
+        precondition(mounted(mpv, added, [another, another]) == nil)
+        mpv.mountedURL = pool.url.absoluteString
+        guard case let .community(reopenedPool) = mounted(mpv, added, [file, another]) else { preconditionFailure() }
+        precondition(reopenedPool.id == pool.id)
+        mpv.activeLoadToken = nil
+        precondition(mounted(mpv, added, [file]) == nil)
+        mpv.activeLoadToken = 2
+        // The exact decoder receipt survives Off. Unknown Added tracks, stale identifiers,
+        // expired permissions and load changes cannot authorize a community timing post.
+        var own = CaptionOffers.MountedViewerFiles()
+        var permitted = true
+        let identity = URL(string: "https://abc.file.invalid/")!
+        let personal = ViewerSubtitleFile.Loaded(source: PlayerLocalSubtitleSource(
+            identityURL: identity, data: Data([1, 2, 3]), permitsUse: { permitted }), subtitleKey: "file:abc")
+        own.remember(personal, player: mpv, load: 2)
+        mpv.mountedURL = identity.absoluteString
+        mpv.subtitleRows = [added]
+        func authorized(_ key: String?) -> String? {
+            CaptionOffers.communityTimingKey(key, player: mpv, addons: [file, another], pooled: [pool])
+        }
+        precondition(own.file(added, on: mpv)?.subtitleKey == personal.subtitleKey)
+        precondition(own.file(embedded, on: mpv) == nil)
+        precondition(own.file(added, on: MPVMetalViewController()) == nil)
+        precondition(authorized(personal.subtitleKey) == nil && authorized(another.url) == nil)
+        mpv.mountedURL = another.url
+        precondition(authorized(another.url) == another.url && authorized(file.url) == nil)
+        precondition(own.file(added, on: mpv) == nil)
+        mpv.mountedURL = pool.url.absoluteString
+        precondition(authorized(String(pool.id)) == String(pool.id))
+        mpv.mountedURL = identity.absoluteString
+        mpv.activeLoadToken = 3
+        precondition(own.file(added, on: mpv) == nil)
+        mpv.activeLoadToken = 2
+        permitted = false
+        precondition(own.file(added, on: mpv) == nil)
+        permitted = true
+        mpv.subtitleRows = hidden
+        precondition(authorized(another.url) == nil)
+        mpv.subtitleRows = [MPVTrack(id: 3, type: "sub", title: "Main", lang: "eng", selected: true)]
+        precondition(authorized("eng:Main") == "eng:Main")
+        mpv.subtitleRows.append(added)
+        precondition(authorized("eng:Main") == nil)
+        mpv.supportsSecondarySubtitles = true
+        mpv.primarySubtitleID = added.id
+        precondition(authorized("eng:Main") == nil)
+        mpv.primarySubtitleID = embedded.id
+        precondition(authorized("eng:Main") == "eng:Main")
+        mpv.primarySubtitleID = -1
+        precondition(authorized("eng:Main") == nil)
+        mpv.subtitleRows = []
+        var cached = CaptionOffers.MountedAddons()
+        var current = true
+        func retain(_ choice: AddonSubtitle, bytes: Int) {
+            let source = PlayerLocalSubtitleSource(identityURL: URL(string: choice.url)!,
+                data: Data(count: bytes), permitsUse: { current })
+            cached.remember(choice, source: source, player: mpv, load: 2)
+        }
+        retain(file, bytes: 50)
+        precondition(cached.source(for: file, player: mpv, load: 2) != nil)
+        precondition(cached.source(for: file, player: MPVMetalViewController(), load: 2) == nil)
+        precondition(cached.source(for: file, player: mpv, load: 3) == nil)
+        retain(another, bytes: 40)
+        precondition(cached.source(for: file, player: mpv, load: 2) == nil)
+        precondition(cached.source(for: another, player: mpv, load: 2)?.data.count == 40)
+        current = false
+        precondition(cached.source(for: another, player: mpv, load: 2) == nil)
+        mpv.mountedURL = nil
+        mpv.alignedExternalSubtitle = .init(url: file.url, title: "Selected", lang: "en")
         let av = AVPlayerEngineController()
+        own.remember(personal, player: av, load: 2)
+        av.externalLocalSubtitleID = identity
+        precondition(own.file(added, on: av)?.source.data == personal.source.data)
         av.externalLocalSubtitleID = pool.url
+        precondition(own.file(added, on: av) == nil)
+        guard case .community = mounted(av, added, [file]) else { preconditionFailure() }
         precondition(menu(av).pooled.isEmpty && menu(av).addons.count == 2)
         av.externalLocalSubtitleID = URL(string: file.url)
         precondition(menu(av).pooled.count == 1 && menu(av).addons.count == 1)
         let native = AetherEngineController()
+        own.remember(personal, player: native, load: 2)
+        native.mountedCaptionURLs = [identity.absoluteString]
+        precondition(own.file(added, on: native)?.subtitleKey == personal.subtitleKey)
         native.mountedCaptionURLs = [file.url]
+        precondition(own.file(added, on: native) == nil)
+        guard case .addon = mounted(native, added, [another, file]) else { preconditionFailure() }
         precondition(menu(native).addons.count == 1)
         TrackSelector.preferred = "en"
         precondition(menu(native).addons.isEmpty && menu(native).counts["fr"] == 1)
@@ -105,13 +195,13 @@ enum CaptionMenuTests {
         let sdh = MPVTrack(id: 831, type: "sub", title: "Dialogue", lang: "en",
                            selected: true, hearingImpaired: true)
         precondition(CaptionMenu.presentation(sdh).title.contains("SDH"))
-        print("PASS caption menu sections, ISO aliases, retained Off, private labels, stable exact release priority before limit")
+        print("PASS caption menus, private file re-picks, primary timing identity, ISO aliases, retained Off, private labels and exact release priority")
     }
 }
 
 // Minimal host boundaries for the maintained menu policies. The values stay entirely local.
 struct PlayerAlignedSubtitleSelection { let url: String, title: String, lang: String }
-struct AddonSubtitle {
+struct AddonSubtitle: Equatable {
     let url: String, lang: String, addonName: String
     var releaseName: String?
 }
@@ -119,26 +209,57 @@ struct NetworkShareSubtitle: Equatable { var language: String?; var label = "Loc
 enum SubtitlePoolClient {
     struct PooledSubtitle { let id: Int, lang: String, url: URL }
 }
+typealias PlayerLoadToken = Int
+enum SubtitleFileBudget { static let maximumBytes = 64 }
+struct PlayerLocalSubtitleSource {
+    let identityURL: URL
+    let data: Data
+    let permitsUse: () -> Bool
+}
+enum ViewerSubtitleFile {
+    struct Loaded { let source: PlayerLocalSubtitleSource, subtitleKey: String }
+}
 @MainActor protocol PlayerEngine: AnyObject {
+    func tracks(ofType type: String) -> [MPVTrack]
+    var supportsSecondarySubtitles: Bool { get }
+    var primarySubtitleID: Int { get }
+    var activeLoadToken: Int? { get }
     var alignedExternalSubtitle: PlayerAlignedSubtitleSelection? { get }
 }
+extension PlayerEngine {
+    func tracks(ofType type: String) -> [MPVTrack] { [] }
+    var supportsSecondarySubtitles: Bool { false }
+    var primarySubtitleID: Int { -1 }
+}
 @MainActor final class MPVMetalViewController: PlayerEngine {
+    var supportsSecondarySubtitles = false
+    var primarySubtitleID = -1
+    var subtitleRows: [MPVTrack] = []
+    func tracks(ofType type: String) -> [MPVTrack] { subtitleRows }
     var activeLoadToken: Int? = 2
     var alignedExternalSubtitle: PlayerAlignedSubtitleSelection?
     var originalTrack: Int?
+    var mountedURL: String?
     func isMountedAddonSubtitle(track: Int, load: Int, url: URL, key: String) -> Bool {
-        load == activeLoadToken && track == originalTrack && url.absoluteString == alignedExternalSubtitle?.url
+        load == activeLoadToken && track == originalTrack && url.absoluteString == (mountedURL ?? alignedExternalSubtitle?.url)
     }
 }
 @MainActor final class AVPlayerEngineController: PlayerEngine {
     var alignedExternalSubtitle: PlayerAlignedSubtitleSelection?
+    var activeLoadToken: Int? = 2
+    static let externalSubtitleTrackID = 4
     var externalLocalSubtitleID: URL?
 }
 @MainActor final class AetherEngineController: PlayerEngine {
     var alignedExternalSubtitle: PlayerAlignedSubtitleSelection?
+    var activeLoadToken: Int? = 2
     var mountedCaptionURLs = Set<String>()
+    func isDownloadSubtitle(track: Int, file: URL) -> Bool {
+        track == 4 && mountedCaptionURLs.contains(file.absoluteString)
+    }
 }
 enum SubtitleTimingCoordinator {
+    static func embeddedKey(language: String, title: String) -> String { language + ":" + title }
     static func poolKey(id: String) -> String { id }
     static func addonKey(url: String) -> String { url }
 }

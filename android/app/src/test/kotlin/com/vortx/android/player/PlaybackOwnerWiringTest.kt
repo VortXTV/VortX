@@ -11,7 +11,8 @@ class PlaybackOwnerWiringTest {
         val policy = native.substringAfter("internal suspend fun downloadedPlaybackPolicy")
             .substringBefore("internal suspend fun downloadedResumePositionMs")
         assertTrue(policy.contains("val capturedOwner = read.owner"))
-        assertTrue(policy.contains("sessionProvider() === session && session.accepts(capturedOwner)"))
+        assertTrue(policy.contains("sessionProvider() === session && session.acceptsMediaOwner(capturedOwner)"))
+        assertTrue(policy.contains("!restricted || session.acceptsSelectionOwner(capturedOwner)"))
         val downloaded = appSource("main", "downloads/DownloadedPlayback.kt")
         val running = downloaded.substringAfter("internal fun isDownloadedPlaybackOwnerCurrent(")
             .substringBefore("internal fun isDownloadedPlaybackAdmissionCurrent(")
@@ -51,7 +52,7 @@ class PlaybackOwnerWiringTest {
         val approval = native.substringAfter("private fun hasApprovedPlaybackMetadata(")
             .substringBefore("override suspend fun beginPlaybackSession(")
         assertTrue(approval.contains("detailCache[type to context.contentId]"))
-        assertTrue(approval.contains("cachedOwner != read.owner"))
+        assertTrue(approval.contains("if (!cachedOwner.sameViewer(read.owner) || detail.type != type || detail.id != context.contentId) return@synchronized false"))
         assertTrue(approval.contains("it.id == context.videoId && it.season == context.season && it.episode == context.episode"))
         val downloaded = appSource("main", "downloads/DownloadedPlayback.kt")
         assertTrue(downloaded.contains("readDownloadedAdmission(context, current, admission.recordId, admission.selection)"))
@@ -139,6 +140,10 @@ class PlaybackOwnerWiringTest {
         val mediaSession = appSource("main", "player/PlayerMediaSession.kt")
         assertTrue(mediaSession.substringAfter("override fun handleSeek")
             .substringBefore("engine.seekTo").contains("onUserSeek()"))
+        val session = mediaSession.substringAfter("override fun handleSeek").substringBefore("override fun handleRelease")
+        assertTrue(session.substringAfter("} else seek()").contains("onSeekIssued(before, after)"))
+        assertTrue(screen.substringAfter("onSeekIssued = {").substringBefore("}").contains(
+            "viewerEndSeek.issued(before, after, playbackIntent.snapshot())"))
     }
 
     @Test fun mountedPhoneAndTvPlayerCaptureOnceUnderOriginalAccountAndProfileBeforeAsyncBuild() {
@@ -282,7 +287,13 @@ class PlaybackOwnerWiringTest {
         val receive = native.substringAfter("fun receiveOwnerHistory(").substringBefore("@Synchronized", "")
         assertTrue(receive.contains("changesPlaybackOwner = nativePlaybackOwnerChanged(originalPlaybackState, state)"))
         assertTrue(receive.contains("if (changesPlaybackOwner) com.vortx.android.player.PlaybackOwnerEpoch.invalidate()"))
-        assertTrue(receive.contains("invalidate(); changes.value += 1")) // Existing resource invalidation stays.
+        assertFalse(receive.contains("mediaChange = if (newOwner) NativePlaybackChange.VIEWER else"))
+        assertTrue(receive.contains("mediaChange = nativePlaybackChange(originalPlaybackState, state, scope.ownerProfileID)"))
+        assertTrue(receive.contains("try { oldRuntime.close() }"))
+        val mediaGate = receive.substringAfter("if (mediaChange == NativePlaybackChange.VIEWER) invalidate() else {", "").substringBefore("}")
+        assertTrue(mediaGate.contains("retireEdits(mediaChange)"))
+        assertTrue(mediaGate.contains("signalPlaylistInvalidation()"))
+        assertTrue(receive.indexOf("changes.value += 1") > receive.indexOf("retireEdits(mediaChange)"))
         val stateGate = appSource("main", "player/PlayerScreen.kt")
             .substringAfter("fun withCurrentSubtitleOwnerState(").substringBefore("fun withCurrentSubtitleOwner(")
         assertFalse(stateGate.contains("revision == subtitleProfileRevision"))

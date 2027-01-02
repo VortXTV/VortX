@@ -84,7 +84,10 @@ export interface NativePlayOptions {
   /** The checked file needs this ID, but its history cannot be shared across installations. */
   providerBound?: boolean;
   item?: NativeItem;
+  nextAfterFinish?: () => string | undefined;
   startSeconds?: number;
+  /** Previous and a specific episode selection resume. Next and automatic advance start at zero. */
+  episodeStart?: "drawer" | "next";
   canControl?: () => boolean;
   checkedFile?: CheckedTorrentFile;
   introSuggestions?: boolean;
@@ -111,6 +114,9 @@ const TIME_TEXT_STYLE = "align-self:center;padding:0 0.5rem;font-variant-numeric
 let session = 0;
 let retireWindow: (() => void) | undefined;
 let paused = false;
+let pausedAt: number | undefined;
+let totalPaused = 0;
+const playingTime = () => (pausedAt ?? performance.now()) - totalPaused;
 let pauseRevision = 0;
 let unlisten: (() => void) | null = null;
 let statusTimer: ReturnType<typeof setInterval> | null = null;
@@ -435,6 +441,8 @@ function teardown(keepProblem = false): void {
   autoHide = false;
   position = null;
   paused = false;
+  pausedAt = undefined;
+  totalPaused = 0;
 }
 
 /** End the native session without touching the overlay, for the in-page player taking over the same host.
@@ -472,6 +480,11 @@ async function togglePause(host: HTMLElement, current: () => boolean): Promise<v
 }
 
 function setPauseState(hold: boolean) {
+  if (hold && !paused) pausedAt = performance.now();
+  if (!hold && pausedAt !== undefined) {
+    totalPaused += performance.now() - pausedAt;
+    pausedAt = undefined;
+  }
   paused = hold;
   upcoming?.refresh();
   if (!paused) sound?.refresh();
@@ -517,7 +530,7 @@ function wireBackOnly(host: HTMLElement, ownsPlayback?: () => boolean): void {
   };
 }
 
-function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean,
+function wireControls(host: HTMLElement, mounted: () => boolean, current: () => boolean, changingEpisode: () => boolean,
   seekBy: (seconds: number) => void, showInfo: (from?: HTMLElement) => void, onNextEpisode?: () => void) {
   wiredHost = host;
   host.onclick = (event) => {
@@ -526,12 +539,12 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
     const action = button?.dataset.nativeAction;
     if (action === "close") {
       if (panelOpen() ? !dismissNativeBrowser() : !upcoming?.dismiss()) void closeNative();
-    } else if (!current()) return;
+    } else if (action === "next") onNextEpisode?.();
+    else if (!current()) return;
     else if (action === "info") showInfo(button ?? undefined);
     else if (action === "pause") void togglePause(host, current);
     else if (action === "back10") seekBy(-SEEK_STEP_SECONDS);
     else if (action === "fwd10") seekBy(SEEK_STEP_SECONDS);
-    else if (action === "next") onNextEpisode?.();
     else if (action === "time-label") updateSettings({ timeLabelMode: nextTimeLabelMode(getSettings().timeLabelMode) });
   };
   const reveal = () => {
@@ -650,7 +663,11 @@ function wireControls(host: HTMLElement, mounted: () => boolean, current: () => 
       event.stopImmediatePropagation();
       return;
     }
-    if (!isEscape && !allowed(event)) return;
+    if (!isEscape && !allowed(event)) {
+      if (!changingEpisode() || document.hidden || isNativeControlTarget(event.target)) return;
+      shortcut ??= keyboardShortcutKey(event);
+      if (shortcut !== "KeyN" && shortcut !== "n") return;
+    }
     shortcut ??= keyboardShortcutKey(event);
     if (event.repeat && discrete.has(shortcut)) return;
     let handled = true;
@@ -710,7 +727,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   host.setAttribute("aria-hidden", "false");
   setStatus(host, "Starting…");
   const live = options.live || isLiveType(options.item?.type);
-  const admitted = captureProgressAdmission(live || options.providerBound ? undefined : options.item);
+  const admitted = captureProgressAdmission(live || options.providerBound ? undefined : options.item, !!options.item && !live && !options.providerBound);
   const replayViewer = viewerLocal("player-actions");
   const displayViewer = !live && options.browse?.allowMiniPlayer && viewerLocal("player-display");
   const trackViewer = trackEditor(viewerLocal("track-preferences"));
@@ -731,9 +748,11 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   };
   const canAdvance = () => started && !requestedNext && current() && options.canControl?.() !== false;
   const canControl = () => session === mine && canAdvance();
+  const changingEpisode = () => session === mine && requestedNext && current() && !!options.browse?.changingEpisode?.();
   // Next and a deliberate drawer selection both belong to this file. A matching
   // EOF may finish the lookup, but Back or a replacement file revokes it.
-  const advanceTo = (start: (current: () => boolean) => void) => {
+  const advanceTo = (start: (current: () => boolean) => void, navigation = false) => {
+    if (navigation && changingEpisode()) return start(current);
     if (!canAdvance()) return;
     requestedNext = true;
     retireWindow?.();
@@ -750,15 +769,22 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     info?.dismiss(false);
     start(current);
   };
-  const advance = () => { if (options.onNextEpisode) advanceTo(options.onNextEpisode); };
+  const advance = () => {
+    if (!options.onNextEpisode || (!canAdvance() && !changingEpisode()) ||
+        options.browse?.acceptNextPress?.() === false) return false;
+    advanceTo(options.onNextEpisode, true);
+    return true;
+  };
   // Back must remain available during startup or when the bridge disappears, never for a replacement file.
   const ownsControls = () => mounted() && (!playbackCurrent || playbackCurrent() || !nativePlaybackOwned());
   let nearEnd: { at: number; duration: number } | null = null;
   const coverage = admitted.movieEnd ? desktopMovieCoverage() : null;
-  let seekRevision = 0;
+  let seekRevision = 0, confirmedSeek = false;
   let seeksPending = 0;
   let previousSample: number | undefined;
-  let episodeClock: typeof position = null;
+  type EpisodeTime = { seconds: number; duration: number; at: number };
+  let episodeClock: EpisodeTime | null = null;
+  let seekLanding: EpisodeTime | null = null;
   let stayHere = false;
   let atEnd = false;
   const ownsEnd = () => session === nextGeneration && el("player") === host && host.isConnected &&
@@ -775,10 +801,21 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let misses = 0;
   let readInfo = nativeInfoReader();
   let failedMount: (() => boolean) | undefined;
-  const move = async <T>(action: () => Promise<T>) => {
+  const move = async (action: () => Promise<boolean>, step?: number) => {
+    // Relative commands can overlap before the next five-second report. Accumulate
+    // them in input order. No estimate is usable until every command succeeds.
+    const clock = seekLanding ?? episodeClock;
+    const now = playingTime();
+    const age = clock ? now - clock.at : 0;
+    if (clock && step !== undefined && options.onNextEpisode && !options.live && !misses &&
+        age >= 0 && age < MAX_PROGRESS_AGE_MS) {
+      const from = Math.min(clock.duration, clock.seconds + (seeksPending ? 0 : age / 1000));
+      seekLanding = { seconds: Math.max(0, Math.min(clock.duration, from + step)), duration: clock.duration, at: now };
+    } else seekLanding = null;
     nearEnd = null;
     coverage?.interrupt();
-    seekRevision++;
+    const revision = ++seekRevision;
+    confirmedSeek = false;
     intro?.clear();
     episodeClock = null;
     upcoming?.clear();
@@ -788,9 +825,19 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     seeksPending++;
     seasonFiles?.setSeeking(true);
     problem?.sample();
-    try { return await action(); } finally {
+    let moved = false;
+    try {
+      moved = await action();
+      if (moved && seekRevision === revision) {
+        awaitingResume = false;
+        confirmedSeek = true;
+      }
+      return moved;
+    } finally {
+      if (!moved) seekLanding = null;
       seeksPending--;
       if (!seeksPending && canControl()) {
+        if (seekLanding) seekLanding.at = playingTime();
         seasonFiles?.setSeeking(false);
         void intro?.sample();
       }
@@ -802,10 +849,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     const tools = replay;
     const settled = tools?.seek();
     const transport = () => canControl() ? seekNative(seconds) : Promise.resolve(false);
-    return move(() => tools ? tools.manualSeek(seconds, transport) : transport()).then(moved => {
-      settled?.();
-      return moved;
-    });
+    return move(() => tools ? tools.manualSeek(seconds, transport) : transport(), seconds).finally(() => settled?.());
   };
   let refresh: (() => void) | undefined;
   const showInfo = (from?: HTMLElement) => {
@@ -826,7 +870,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     });
     refresh?.();
   };
-  const shortcuts = wireControls(host, ownsControls, canControl, seekBy, showInfo, options.onNextEpisode ? advance : undefined);
+  const shortcuts = wireControls(host, ownsControls, canControl, changingEpisode, seekBy, showInfo, options.onNextEpisode ? advance : undefined);
   if (!("privatePlayback" in options && options.privatePlayback)) {
     problem = mountPlaybackProblem(host, {
       desktop: () => ({
@@ -863,9 +907,11 @@ export async function playNative(stream: Stream, title: string, options: NativeP
 
   const item = options.item;
   const replayId = item?.id, replayType = item?.type, replayEpisode = item?.resumeId;
-  const resume = item && !live && !options.providerBound ? cwPosition(item.resumeId ?? item.id) : 0;
+  const resume = item && !live && !options.providerBound && options.episodeStart !== "next" ? cwPosition(item.resumeId ?? item.id) : 0;
   const start = options.startSeconds;
   const initialTime = start !== undefined && Number.isFinite(start) && start >= 0 ? start : resume > 5 ? resume : 0;
+  // mpv may publish the opening clock before --start has taken effect.
+  let awaitingResume = options.episodeStart === "drawer" && initialTime > 0;
   const soundViewer = viewerLocal("night-sound");
   let initialSound: PlaybackSound | undefined;
   try {
@@ -1007,9 +1053,9 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   }
   if (browse) browser = mountPlayerBrowser(host, {
     ...browse,
-    play: video => advanceTo(alive => browse.play(video, alive)),
+    play: video => advanceTo(alive => browse.play(video, alive), true),
   }, {
-    allowed: () => !info && !controlsMenu?.active() && canControl(), seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
+    allowed: () => !info && !controlsMenu?.active() && (canControl() || changingEpisode()), seconds: () => transferTime ?? initialTime, show: () => revealChrome(host),
     fromMenu: controlsMenu.fromMenu,
   });
   setStatus(host, "");
@@ -1018,12 +1064,22 @@ export async function playNative(stream: Stream, title: string, options: NativeP
 
   if (options.canControl) gamepadHandler = ({ action, repeat, multiplier }) => {
     shortcuts?.cancel();
-    if (!canControl() || document.hidden || (isTypingTarget(document.activeElement) &&
+    if ((!canControl() && !changingEpisode()) || document.hidden || (isTypingTarget(document.activeElement) &&
         !document.activeElement?.matches("input[data-scene], input[data-together]") && !browser?.panel()?.contains(document.activeElement))) return false;
     if (seasonFiles?.dialog()?.gamepad({ action, repeat })) return true;
     if (problem?.gamepad(action, repeat)) return true;
     if (info) return info.gamepad(action, repeat);
     if (browser?.panel()) return browser.gamepad({ action, repeat });
+    if (action === "previous" && !repeat && !controlsMenu?.active() && browse?.current()) {
+      const previous = browse.previous?.();
+      if (!previous) return false;
+      advanceTo(alive => browse.play(previous, alive), true);
+      return true;
+    }
+    if (!canControl()) {
+      if (action === "next" && !repeat) return advance();
+      return action === "moveDown" && !repeat && !!browser?.open("titles", true);
+    }
     const move = action === "moveLeft" || action === "moveUp" ? -1 : action === "moveRight" || action === "moveDown" ? 1 : 0;
     if (controlsMenu?.active()) {
       if (!move && action !== "select") return false;
@@ -1107,7 +1163,12 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     position = { seconds: progress.positionMs / 1000, duration: progress.durationMs / 1000 };
     renderTime(host);
     if (!sessionBound || requestedNext) return;
-    episodeClock = position;
+    seekLanding = null;
+    if (awaitingResume && position.seconds < initialTime - 0.25) return;
+    const landed = confirmedSeek;
+    confirmedSeek = false;
+    awaitingResume = false;
+    episodeClock = { ...position, at: playingTime() };
     intro?.progress({ ...progress, paused });
     upcoming?.refresh();
     // A launch or saved position alone says nothing about actual progress.
@@ -1143,7 +1204,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
       nearEnd = { at: performance.now(), duration: position.duration };
     } else {
       nearEnd = null;
-      if (item && !live && !options.providerBound) recordProgress(item, position.seconds, position.duration, admitted);
+      if (item && !live && !options.providerBound) recordProgress(item, position.seconds, position.duration, admitted, undefined, options.nextAfterFinish, landed);
     }
   }).then(off => {
     if (ownsMonitor()) unlisten = off;
@@ -1153,6 +1214,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
   let pending: { expired: boolean } | null = null;
   const missed = () => {
     nearEnd = null;
+    seekLanding = null;
     coverage?.interrupt();
     if (++misses === 2) {
       retireWindow?.();
@@ -1217,11 +1279,22 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     const finished = status.reason === "eof" && nearEnd && performance.now() - nearEnd.at < MAX_PROGRESS_AGE_MS;
     if (item && !live && !options.providerBound && finished && nearEnd && !requestedNext) {
       if (coverage?.sufficient()) admitted.movieEnd?.();
-      recordProgress(item, nearEnd.duration, nearEnd.duration, admitted);
+      recordProgress(item, nearEnd.duration, nearEnd.duration, admitted, undefined, options.nextAfterFinish);
     }
     const offer = finished && !requestedNext && !options.live && !options.onNextEpisode && browse?.postPlay &&
       !document.hidden && !browser?.panel() && !controlsMenu?.active() && !info && !problem?.panel();
-    const automatic = finished && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
+    // A seek alone never earns completion credit. nativeStatus verifies the
+    // EOF belongs to the active session before it reaches this handler.
+    const elapsed = seekLanding ? playingTime() - seekLanding.at : 0;
+    // mpv can confirm EOF after buffering without sending a final position while seeking.
+    // Give a jump into the last step more time. A real sample or a missed status retires it.
+    const tail = seekLanding ? seekLanding.duration - seekLanding.seconds : 0;
+    // Compare the inclusive deadline in microseconds. A fractional clock origin
+    // can otherwise put an exact 60-second interval just above 60,000 ms.
+    const seekEnd = status.reason === "eof" && seekLanding !== null && elapsed >= 0 &&
+      (tail <= SEEK_STEP_SECONDS ? Math.round(elapsed * 1000) <= 60_000_000 : elapsed < MAX_PROGRESS_AGE_MS) &&
+      tail * 1000 <= elapsed + STATUS_POLL_MS;
+    const automatic = (finished || seekEnd) && !requestedNext && options.onNextEpisode && !stayHere && !paused &&
       (options.upNext?.automatic() ?? true);
     const hide = (restore: boolean) => {
       postPlay = undefined;
@@ -1264,7 +1337,7 @@ export async function playNative(stream: Stream, title: string, options: NativeP
     // A manual Next may still be fetching. Only this session's natural end carries it over.
     if (status.reason === "eof") nextGeneration = session;
     if (automatic) void stopped.then(() => {
-      if (options.upNext?.automatic() ?? true) advance();
+      if ((options.upNext?.automatic() ?? true) && options.onNextEpisode) advanceTo(options.onNextEpisode);
     });
     if (offer && browse) void stopped.then(() => {
       // Wait for transport teardown without holding the host. A replacement play, bridge or viewer wins.

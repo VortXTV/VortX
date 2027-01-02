@@ -84,7 +84,7 @@ class MPVLib private constructor(private val delegate: MpvSeam) {
 
     fun seek(milliseconds: Long, relative: Boolean): Boolean = delegate.seek(milliseconds, relative)
 
-    fun loadFileWithEntryID(url: String): Long? = delegate.loadFileWithEntryID(url)
+    fun loadFileWithEntryID(url: String, language: String?): Long? = delegate.loadFileWithEntryID(url, language)
 
     /** Captures the exact original native v2 owner; retain/close the effect with its publication. */
     fun openSubtitleReference(expectedEntryID: Long): MpvReferenceSession? =

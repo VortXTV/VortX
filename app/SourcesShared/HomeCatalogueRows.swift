@@ -66,7 +66,8 @@ import SwiftUI
     var layout: HomeCatalogueLayout {
         guard let owner else { return .init() }
         if let cached, cached.key == owner.key { return cached.layout }
-        let document = UserDefaults.standard.data(forKey: owner.key).flatMap(HomeCatalogueLayout.read) ?? .init()
+        let document = UserDefaults.standard.data(forKey: owner.key)
+            .map { HomeCatalogueLayout.read($0) ?? .init() } ?? .fresh
         cached = (owner.key, document)
         return document
     }
@@ -88,7 +89,9 @@ import SwiftUI
         let watchChanged = previous.watching != layout.watching
         previous.watching = layout.watching
         let releasesChanged = previous.releaseSources != layout.releaseSources
+            || previous.useAllReleaseSources != layout.useAllReleaseSources
         previous.releaseSources = layout.releaseSources
+        previous.useAllReleaseSources = layout.useAllReleaseSources
         let beforeStyles = previous
         previous.adoptRowStyles(from: layout)
         guard layout.persist(in: .standard, key: original.key, current: { owner == original }) else { return false }
@@ -236,7 +239,7 @@ struct HomeCatalogueRows<Content: View>: View {
                                 expanded: expanded, history: watchHistory, filtered: filtered.compactMapValues { $0.read() },
                                 origins: filtered.mapValues(\.origin),
                                 region: preferences.homeCatalogueRegion)
-        if let original, !store.layout.releaseSources.isEmpty {
+        if let original, layout.showsReleases {
             HomeReleaseRail(owner: original, presentation: presentation, history: watchHistory,
                             watchRequest: watchRequest, filtered: releasePages, onOpen: onRelease)
                 .id(original.id).id(original.key).id(store.releaseRevision)

@@ -26,7 +26,7 @@ window.matchMedia = () => ({ matches: true });
 window.webOS = {};
 globalThis.location = { hash: "#/discover/movie" };
 globalThis.requestAnimationFrame = () => 0;
-globalThis.MutationObserver = class { observe() {} };
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
 globalThis.getComputedStyle = () => ({ visibility: "visible" });
 const saved = new Map();
 const writes = [];

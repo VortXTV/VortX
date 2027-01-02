@@ -11,6 +11,43 @@ struct AetherEngineView: PlatformViewRepresentable {
     @ObservedObject var coordinator: MPVMetalPlayerView.Coordinator
     private var resumeOriginSeconds = 0.0
     private var startsPaused = false
+    private var initialAudioLanguages: (@MainActor () -> [String])?
+    private var initialVOD: (@MainActor () -> VortXAetherCacheHint?)?
+    private var refillGate: (@MainActor () -> Bool)?
+
+    func refillWhenActive(_ active: Bool, permitted: @escaping @MainActor () -> Bool) -> Self {
+        var copy = self
+        copy.refillGate = active ? permitted : nil
+        return copy
+    }
+
+    func initialCache(_ read: @escaping @MainActor () -> VortXAetherCacheHint?) -> Self {
+        var copy = self
+        copy.initialVOD = read
+        return copy
+    }
+
+    @MainActor static func cacheHint(url: URL, stream: CoreStream?, seconds: Double?,
+                                     live: Bool, torrent: Bool, trailer: Bool, dv: Bool) -> VortXAetherCacheHint? {
+        guard !live, !torrent, !trailer, let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http", let host = url.host?.lowercased(),
+              !["localhost", "127.0.0.1", "[::1]", "::1"].contains(host),
+              ConnectivityMonitor.shared.networkUse.cost == .unmetered else { return nil }
+        // A handoff may still carry the last file's description. Never budget from it.
+        let row = stream?.playableURL == url ? stream : nil
+        let text = row.map { StreamRanking.signature($0).lowercased() } ?? ""
+        let disc = ["remux", "blu-ray", "bluray", "bdrip", "bdmv", "uhd disc"].contains { text.contains($0) }
+        return VortXAetherCacheHint(bytes: row?.behaviorHints?.videoSize, seconds: seconds, disc: disc,
+                                    dolbyVision: dv || StreamRanking.isDolbyVision(text),
+                                    dualDisk: RemoteConfig.snapshot.isFeatureOn("aetherDualDisk", default: true))
+    }
+
+
+    func initialAudio(_ read: @escaping @MainActor () -> [String]) -> Self {
+        var copy = self
+        copy.initialAudioLanguages = read
+        return copy
+    }
 
     init(coordinator: MPVMetalPlayerView.Coordinator) {
         self.coordinator = coordinator
@@ -47,6 +84,11 @@ struct AetherEngineView: PlatformViewRepresentable {
         let view = HostView()
         let engine = AetherEngineController()
         engine.playDelegate = coordinator
+        engine.ownsRefillSurface = { [weak coordinator, weak engine] in
+            guard let engine else { return false }
+            return coordinator?.player === engine
+        }
+        engine.permitsRefill = refillGate
         coordinator.player = engine            // weak; the host view retains the engine
         view.attach(engine)
         engine.contentIsDolbyVision = coordinator.contentIsDolbyVision
@@ -54,6 +96,8 @@ struct AetherEngineView: PlatformViewRepresentable {
             coordinator.prepareNativeLoad(url, lease: coordinator.nativePlaybackLease, on: engine)
             engine.configureResumeOrigin(seconds: resumeOriginSeconds)
             engine.holdsNextLoadPaused = startsPaused
+            engine.nextAudioLanguages = initialAudioLanguages?()
+            engine.nextCacheHint = initialVOD?()
             engine.loadFile(url, headers: coordinator.playHeaders, live: coordinator.playLive,
                             audioSidecar: coordinator.playAudioSidecar, reusing: nil)
         }
@@ -63,6 +107,7 @@ struct AetherEngineView: PlatformViewRepresentable {
     #if os(macOS)
     func makeNSView(context: Context) -> HostView { makeHostView() }
     func updateNSView(_ view: HostView, context: Context) {
+        view.engine?.permitsRefill = refillGate
         view.engine?.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
     }
     static func dismantleNSView(_ view: HostView, coordinator: MPVMetalPlayerView.Coordinator) {
@@ -96,6 +141,7 @@ struct AetherEngineView: PlatformViewRepresentable {
     #else
     func makeUIView(context: Context) -> HostView { makeHostView() }
     func updateUIView(_ view: HostView, context: Context) {
+        view.engine?.permitsRefill = refillGate
         view.engine?.subtitleOverlay.setControlsHeight(context.environment.captionTransportHeight)
     }
     static func dismantleUIView(_ view: HostView, coordinator: MPVMetalPlayerView.Coordinator) {

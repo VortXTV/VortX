@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 source scripts/native-watched-swift-inputs.sh
+source scripts/native-owner-history-fixture-inputs.sh
 
 # The caller supplies a reviewed, immutable macOS static SDK.  The harness never rebuilds or
 # regenerates it; all three digests are retained in the output receipt and checked after compile.
@@ -24,15 +25,12 @@ export VORTX_PROFILE_SWITCH_HEADER_SHA256="$switch_header_hash"
 export VORTX_PROFILE_SWITCH_MODULE_SHA256="$switch_module_hash"
 export VORTX_PROFILE_SWITCH_SDK_VERIFIED=1
 
-baseline_args=()
 extract_only=0
 case "${1:-}" in
     "") ;;
     --extract-only) extract_only=1; shift; test "$#" -eq 0 ;;
     --baseline-ref)
         test "$#" -eq 2
-        baseline_args=(--baseline-ref "$2")
-        shift 2
         ;;
     *) echo "usage: $0 [--extract-only | --baseline-ref <commit>]" >&2; exit 2 ;;
 esac
@@ -41,7 +39,9 @@ mkdir -p app/build
 switch_dir=$(mktemp -d "$PWD/app/build/native-profile-switch-admission.XXXXXX")
 export VORTX_PROFILE_SWITCH_SOURCE_HEAD
 VORTX_PROFILE_SWITCH_SOURCE_HEAD=$(git rev-parse HEAD)
+node scripts/extract-subtitle-proof-hosts.cjs "$PWD" bridge-extension "$switch_dir/NativeSubtitleProofHosts.swift" > "$switch_dir/native-subtitle-proof-hosts.json"
 switch_inputs=(
+    app/SourcesShared/LibraryGenreFacts.swift "$switch_dir/NativeSubtitleProofHosts.swift"
     app/SourcesShared/VortxNativeRuntime.swift app/SourcesShared/VortxResourceBridge.swift app/SourcesShared/VortxResourceProjection.swift
     app/SourcesShared/VortxNativeBootstrapArchive.swift app/SourcesShared/VortxNativeHostPreferences.swift "${native_watched_swift_inputs[@]}"
     app/SourcesShared/VortxNativeSession.swift app/SourcesShared/VortxNativeCoreFacade.swift app/SourcesShared/VortxNativePreviouslyWatched.swift app/SourcesShared/VortxNativeProfiles.swift
@@ -50,9 +50,19 @@ switch_inputs=(
     "$switch_dir/Combined.swift"
 )
 
+node test/xperience-harness-inputs.cjs --owner-history-carriers "$switch_dir" > /dev/null
+for history_source in "${native_owner_history_fixture_swift_inputs[@]}" "$switch_dir/OwnerHistoryFixtureCarriers.swift"; do
+    for switch_source in "${switch_inputs[@]}"; do
+        if [[ "$history_source" == "$switch_source" ]]; then continue 2; fi
+    done
+    switch_inputs+=("$history_source")
+done
+
 switch_conservation_inputs=(
     "$switch_library" "$switch_headers/vortx_ffi.h" "$switch_headers/module.modulemap"
     scripts/test-native-profile-switch-admission.sh scripts/native-watched-swift-inputs.sh
+    scripts/native-owner-history-fixture-inputs.sh test/xperience-harness-inputs.cjs "$switch_dir/OwnerHistoryFixtureCarriers.swift"
+    scripts/extract-subtitle-proof-hosts.cjs "$switch_dir/NativeSubtitleProofHosts.swift"
     test/native-profile-switch-admission.mjs app/Tests/NativeProfileSwitchAdmissionLiveTests.swift
     app/SourcesShared/Profiles.swift app/SourcesShared/CoreBridge.swift app/SourcesShared/VortXSyncManager.swift
     app/SourcesShared/ProfileDiscoveryPreferences.swift
@@ -73,7 +83,7 @@ switch_exit() {
     exit "$terminal_status"
 }
 trap switch_exit EXIT
-nice -n 15 node test/native-profile-switch-admission.mjs --extract "$switch_dir" "${baseline_args[@]}"
+nice -n 15 node test/native-profile-switch-admission.mjs --extract "$switch_dir" "$@"
 if [[ $extract_only -eq 1 ]]; then
     printf 'Retained exact profile-switch extraction %s\n' "$switch_dir"
     exit 0

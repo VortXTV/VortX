@@ -3,7 +3,7 @@
 // A source that sits buffering with no progress for STALL_HOP_SECONDS moves to another source of the same play, at
 // the same place. Never in the first LOAD_GRACE_SECONDS of a load (a seek loads afresh, so it gets the grace too),
 // never while the browser is offline (a dropped connection says nothing about the source, and a reconnect gets the
-// grace afresh), never in the last END_HOLD_SECONDS of a known length, at most once per play (the player keeps that
+// grace afresh). Ordinary hops avoid the final END_HOLD_SECONDS of a known length and run once per play (the player keeps that
 // count), and only to a later source in the play's chain that is not a P2P torrent and whose label proves it is at
 // or above the picture playing. With nothing known about the picture playing there is no hop. Kept free of imports
 // so the player and its tests load it as it is.
@@ -15,9 +15,7 @@ export const STALL_HOP_SECONDS = 30;
 /** Seconds from the start of a load (or a seek) during which a source is never left, however long it has waited. */
 export const LOAD_GRACE_SECONDS = 45;
 
-/** Seconds before a known end inside which a stalled source is never left: another source would load only for the
- *  last moments, and the player resumes a new source in place only up to five seconds before its end, so it would
- *  start the episode again. Waiting is what a play with no other source does too. */
+/** Hold ordinary source changes near the end. An admitted repair can still seek to the exact interruption. */
 export const END_HOLD_SECONDS = 10;
 
 /** How often the player samples its source while watching for a stall. */
@@ -35,9 +33,16 @@ export function lines(resolution: number | null | undefined): number {
   return resolution === 4000 ? 2160 : resolution;
 }
 
+/** A DVD can be labelled 480p and decode at 576 lines. Keep the actual
+ *  measurement for display and use the common SD class for matching. */
+export function pictureClass(resolution: number | null | undefined): number {
+  const height = lines(resolution);
+  return height >= 480 && height <= 576 ? 480 : height;
+}
+
 /** The decoded picture's width class: 3200 and wider is 2160, 1800 and wider 1080, 1200 and wider 720. There is no
  *  1440 width bucket, so an ultrawide 2560x1080 file stays 1080. */
-function widthClass(width: number): number {
+export function widthClass(width: number): number {
   if (width >= 3200) return 2160;
   if (width >= 1800) return 1080;
   if (width >= 1200) return 720;
@@ -84,7 +89,7 @@ export function hopTargetIndex(
   for (let at = index + 1; at < chain.length; at += 1) {
     const facts = factsOf(chain[at]);
     if (!facts || facts.p2p || facts.resolution === null) continue;
-    if (lines(facts.resolution) >= lines(floor)) return at;
+    if (pictureClass(facts.resolution) >= pictureClass(floor)) return at;
   }
   return -1;
 }
@@ -122,10 +127,10 @@ function inEndHold(position: number, duration: number): boolean {
 
 /** Read one sample. Progress, a pause, the end or data in hand marks the source as fine; a stall is the time since
  *  it last was, so it is measured from the last progress seen rather than from the first sample that saw none.
- *  Due once it has lasted the stall time and the load's grace is over, and never in the last seconds of a known
- *  length. A same-file resume that has not yet moved can still recover its exact position in the closing seconds.
+ *  Once the waiting and load grace have elapsed, only a same-file resume or a verified episode repair can
+ *  recover its exact position in the closing seconds.
  *  Offline, the watch starts again as for a new load, so nothing is due until the grace after reconnecting. */
-export function observeStall(clock: StallClock, sample: StallSample, resumingSameFile = false): { readonly clock: StallClock; readonly due: boolean } {
+export function observeStall(clock: StallClock, sample: StallSample, exactResume = false): { readonly clock: StallClock; readonly due: boolean } {
   const position = Number.isFinite(sample.currentTime) ? sample.currentTime : 0;
   if (!sample.online) return { clock: { ...startStallClock(sample.now), lastTime: position }, due: false };
   const moved = clock.lastTime !== null && Math.abs(position - clock.lastTime) > PROGRESS_EPSILON_SECONDS;
@@ -135,7 +140,7 @@ export function observeStall(clock: StallClock, sample: StallSample, resumingSam
   const due = waiting && !moved &&
     sample.now - fineAt >= STALL_HOP_SECONDS * 1000 &&
     sample.now - clock.loadAt >= LOAD_GRACE_SECONDS * 1000 &&
-    (resumingSameFile || !inEndHold(position, sample.duration));
+    (exactResume || !inEndHold(position, sample.duration));
   return { clock: next, due };
 }
 

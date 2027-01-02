@@ -247,7 +247,9 @@ enum HomeContinueWatchingSelection {
     @MainActor private static func noteWaiting(_ reason: WaitingReason?, source: ContinueWatchingService) {
         guard reason != loggedWaitingReason else { return }
         loggedWaitingReason = reason
+        // A settled row is logged once too, so a log shows whether Home ever left its waiting state.
         if let reason { DiagnosticsLog.log("cw", waitingDiagnostic(reason, source: source)) }
+        else { DiagnosticsLog.log("cw", "Home Continue Watching is back: source=\(source.rawValue)") }
     }
 
     @MainActor static func current(

@@ -551,7 +551,9 @@ enum TopShelfWideArtFetcher {
     /// redirect to one is. A request that fails or times out, or a temporary file that cannot be written,
     /// ends `transportError`; a cancelled task ends `cancelled`. Neither says anything about the image. The
     /// caller decides what a cancellation means for its pass, and whether a slot was reached at all.
-    static func fetch(_ address: String, to temporary: URL, maxPixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {
+    /// `measured` is told the pixel width of the source, read from its header, before anything is decoded.
+    static func fetch(_ address: String, to temporary: URL, maxPixelWidth: Int,
+                      measured: (@Sendable (Int) -> Void)? = nil) async -> TopShelfPlan.WideFetchEnd {
         if Task.isCancelled { return .cancelled }
         let status: Int
         let mime: String?
@@ -595,6 +597,7 @@ enum TopShelfWideArtFetcher {
             }
         }
         if Task.isCancelled { return .cancelled }
+        if let measured, let size = pixelSize(of: body) { measured(size.width) }
         let examined = await examineOffPool(statusCode: status, mimeType: mime, body: body, logo: logo,
                                             maxPixelWidth: maxPixelWidth)
         return write(examined, to: temporary)
@@ -602,12 +605,13 @@ enum TopShelfWideArtFetcher {
 
     /// Only the writer chooses the checked local backdrop and fresh temporary destination.
     /// A title never becomes a URL, a file name or a network request.
-    static func renderTitle(_ title: String, over source: URL, to temporary: URL,
-                            maxPixelWidth: Int) async -> TopShelfPlan.WideFetchEnd {
+    static func renderTitle(_ title: String, over source: URL, to temporary: URL, maxPixelWidth: Int,
+                            measured: (@Sendable (Int) -> Void)? = nil) async -> TopShelfPlan.WideFetchEnd {
         if Task.isCancelled { return .cancelled }
         guard temporary.isFileURL, source != temporary,
               source.deletingLastPathComponent() == temporary.deletingLastPathComponent(),
               let bytes = readBackdrop(source) else { return .transportError }
+        if let measured, let size = pixelSize(of: bytes) { measured(size.width) }
         let rendered = await examineOffPool(statusCode: 200, mimeType: "image/jpeg", body: bytes,
                                             maxPixelWidth: maxPixelWidth, title: title)
         return write(rendered, to: temporary)

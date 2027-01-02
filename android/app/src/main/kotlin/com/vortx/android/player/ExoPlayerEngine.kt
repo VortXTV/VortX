@@ -31,6 +31,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import com.vortx.android.engine.ArchiveReplayPolicy
+import com.vortx.android.trailer.TrailerPictureProgress
+import com.vortx.android.trailer.recordTrailerPlaylistError
+import com.vortx.android.trailer.retainTrailerBackBuffer
 import com.vortx.android.iptv.LiveProgrammeAccess
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.DefaultDataSource
@@ -185,7 +188,7 @@ internal fun mapMedia3Tracks(tracks: Tracks, serverFile: Boolean): MappedTracks 
 /// negotiates Atmos/E-AC3-JOC/TrueHD passthrough against the device's AudioCapabilities. That is exactly
 /// why the router sends DV/Atmos here.
 @UnstableApi
-class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource, PictureRenderer {
+class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, DownloadCaptionRenderer, StreamSubtitleRenderer, CaptionReadingSource, SceneOutput, PlaybackMeterSource, PictureRenderer, TvDisplayLoadOwner {
 
     private val appContext = context.applicationContext
 
@@ -197,6 +200,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     }
     private val routedAudio = Media3RoutedAudio()
     private val player: ExoPlayer = buildPlayer(appContext, initial)
+    private val episodeAudio = Media3EpisodeAudio()
 
     /**
      * Build the ExoPlayer. The renderers factory is always [DefaultRenderersFactory] (the DV/Atmos codec
@@ -211,7 +215,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             // Adaptive plan = merged RAM tier + viewer buffer intent + freshest link sweep. At the default
             // BALANCED intent with no sweep it reproduces the merged RAM-tier LoadControl exactly.
             val measured = AdaptiveTuning.measuredLink(context, initial)
-            builder.setLoadControl(VortxExoLoadControl.create(AdaptiveTuning.currentPlan(context, measured)))
+            val plan = AdaptiveTuning.currentPlan(context, measured)
+            builder.setLoadControl(VortxExoLoadControl.create(plan, initial.retainTrailerBackBuffer(plan.targetBufferBytes)))
             builder.setBandwidthMeter(
                 DefaultBandwidthMeter.Builder(context)
                     // The one-argument overload sets every network type. A Wi-Fi measurement must
@@ -227,6 +232,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                     }
                     .build(),
             )
+        } else if (initial.retainTrailerBackBuffer(24 * 1024 * 1024)) {
+            // Keep default forward loading when tuning is off. Use the planner's minimum budget here.
+            builder.setLoadControl(androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBackBuffer(VortxExoLoadControl.TRAILER_BACK_BUFFER_MS, true).build())
         }
         return builder.build()
     }
@@ -241,6 +250,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     private class PendingSidecar(val formatId: String, val original: PlayerSubtitleSelection)
     private var pendingSidecar: PendingSidecar? = null
     private var subtitleReleased = false
+    private var trailerProgress: TrailerPictureProgress? = null
 
     private var embeddedReference: Media3EmbeddedReferenceCapture? = null
     @Volatile private var embeddedReferenceLoad: Any? = null
@@ -379,7 +389,8 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (serverInterrupted || !validServerTimeline(playbackState == Player.STATE_ENDED)) return
+            if (metadataInputs.isReleased || serverInterrupted || playbackState != player.playbackState ||
+                !validServerTimeline(playbackState == Player.STATE_ENDED)) return
             if (playbackState == Player.STATE_ENDED) compatibleVideo?.close()
             if (playbackState == Player.STATE_BUFFERING) seekReceipt.moving(_state.value)
             if (playbackState == Player.STATE_READY) settleSeek()
@@ -390,7 +401,10 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             publish()
         }
 
-        override fun onIsPlayingChanged(isPlaying: Boolean) = publish()
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (!isPlaying) trailerProgress?.interrupted()
+            publish()
+        }
         override fun onCues(cueGroup: CueGroup) {
             updateCaptionClearance(cueGroup.cues, owned = false)
             if (sceneMask != null && ownedSubtitle == null) showSceneCues(cueGroup.cues)
@@ -423,12 +437,24 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             // only while nothing of this load has played.
             val origin = transportOrigin
             val failedLoad = embeddedReferenceLoad
-            if (origin != null && failedLoad != null && NextVideoPlayback.permitsOpen(origin) &&
-                transportFallback.takeFallback(failedLoad,
-                    _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING)) {
+            if (origin != null && origin === lastPlayable && failedLoad != null && displayMediaGeneration() != null &&
+                NextVideoPlayback.permitsOpen(origin) && transportFallback.takeFallback(failedLoad,
+                    _state.value.startupEvidence != PlaybackStartupEvidence.AWAITING) &&
+                subtitleSelections.beginSource() != null) {
                 DiagnosticsLog.log("binge", "final transport open failed; reopening the add-on link")
-                load(origin.copy(transportUrl = null))
+                pendingSidecar = null
+                sidecarIdentities.reset()
+                // Keep a viewer seek made before the first frame, otherwise use the original resume admission.
+                load(origin.copy(transportUrl = null), playWhenReady = player.playWhenReady,
+                    remountPositionMs = _state.value.seekTargetMs, retryOrigin = origin)
                 return
+            }
+            // A playlist runs outside the file proxy. Attribute only a terminal HTTP response
+            // to the current tagged delivery, never a timeout or an outgoing player callback.
+            if (original?.isTrailer == true && player.playerError === error && displayMediaGeneration() != null) {
+                generateSequence<Throwable>(error) { it.cause }.take(8)
+                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.let { original.recordTrailerPlaylistError(it.responseCode, it.dataSpec.uri.toString()) }
             }
             retireOwnedSubtitle()
             embeddedReference?.retire(); embeddedReference = null; embeddedReferenceLoad = null
@@ -553,6 +579,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 settleSeek(poll = true)
                 publish()
             }
+            trailerProgress?.let(::sampleTrailerPicture)
             mainHandler.postDelayed(this, POSITION_POLL_MS)
         }
     }
@@ -563,24 +590,50 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         mainHandler.postDelayed(ticker, POSITION_POLL_MS)
     }
 
-    /// Snapshot the current player state into an immutable [PlayerState] and republish. `buffering` /
-    /// `ended` are passed from the callback that knows them (they aren't cheap to derive otherwise);
-    /// tracks are re-read from [player] when a track callback fires.
-    private fun publish(
-        buffering: Boolean = _state.value.isBuffering,
-        ended: Boolean = _state.value.hasEnded,
-        tracks: Tracks? = null,
-    ) {
-        if (metadataInputs.isReleased || serverInterrupted) return
+    /** A fast audio clock can hide a frozen picture from the ordinary transport stall detector. */
+    private fun sampleTrailerPicture(progress: TrailerPictureProgress) {
+        val state = _state.value
+        val surface = (playerView?.videoSurfaceView as? SurfaceView)?.holder?.surface
+        if (subtitleReleased || !canControlPlayback() || embeddedReferenceLoad == null ||
+            player.currentMediaItem?.localConfiguration?.tag !== embeddedReferenceLoad ||
+            !player.isPlaying || player.isPlayingAd || state.seekPending || state.hasError || state.hasEnded ||
+            surface?.isValid != true
+        ) return progress.interrupted()
+        fun rendered(counters: DecoderCounters?): Long? = counters?.let {
+            it.ensureUpdated()
+            it.renderedOutputBufferCount.toLong()
+        }
+        val video = player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+        val audio = player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+        val frames = if (video) rendered(player.videoDecoderCounters) else null
+        val samples = if (audio) rendered(player.audioDecoderCounters)?.takeIf { it > 0L } else null
+        when (progress.sampleMedia3(SystemClock.elapsedRealtime(), player.currentPosition, state.durationMs,
+            frames, samples, audio)) {
+            TrailerPictureProgress.Action.RECOVER -> if (canReplay(state.seekLoad)) {
+                seekTo(progress.resumeMs)
+                return
+            }
+            TrailerPictureProgress.Action.STOP -> Unit
+            else -> return
+        }
+        if (trailerProgress !== progress || !canControlPlayback()) return
+        trailerProgress = null
+        player.pause()
+        _state.value = _state.value.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
+    }
+
+    /// Keep the startup indicator until READY or actual playback. A live playing tick can
+    /// retire a stale spinner, but never overwrite a terminal failure with a late sample.
+    private fun publish(tracks: Tracks? = null) {
         val current = _state.value
+        if (metadataInputs.isReleased || serverInterrupted || current.hasError) return
         val mapped = tracks?.let(::mapTracks)
         _state.value = current.copy(
             positionMs = player.currentPosition.coerceAtLeast(0L),
             durationMs = current.observedDurationMs(player.duration),
             bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L),
             isPaused = !player.playWhenReady,
-            isBuffering = buffering,
-            hasEnded = ended,
+            isBuffering = current.isBuffering && !player.isPlaying,
             audioTracks = mapped?.audio ?: current.audioTracks,
             subtitleTracks = mapped?.subs ?: current.subtitleTracks,
             unsupportedAudioTracks = mapped?.unsupportedAudio ?: current.unsupportedAudioTracks,
@@ -913,7 +966,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     }
 
     private fun load(playable: Playable, playWhenReady: Boolean, remountPositionMs: Long? = null,
-                     conversion: JellyfinVideoRoute? = null) {
+                     conversion: JellyfinVideoRoute? = null, retryOrigin: Playable? = null) {
         if (subtitleReleased || originalPlaybackOwner?.isActive != true) return
         if (conversion != null && (playable.playbackLease as? MediaServerPlayback)?.ownsConversion(conversion) != true) return
         pictureShade.clear()
@@ -940,15 +993,18 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         transportFallback.clear()
         embeddedReference = reference
         // A request scoped to a provider-selected byte range is not a complete reference resource.
-        // Playback keeps the exact existing headers; only the optional timing witness is refused.
-        if (playable.headers.keys.any { it.trim().equals("Range", ignoreCase = true) }) reference.fail()
+        // Keep all playback headers. Neither timing nor whole-file evidence is available for a range.
+        if (playable.headers.keys.any { it.trim().equals("Range", ignoreCase = true) }) reference.failTransport()
         val presentation = if (remountPositionMs != null && priorPresentation != PlaybackStartupEvidence.AWAITING &&
             priorPresentation != PlaybackStartupEvidence.UNAVAILABLE) PlaybackStartupEvidence.SAME_MEDIA_REMOUNT
             else PlaybackStartupEvidence.AWAITING
         val revision = seekReceipt.reset()
+        displayGeneration = media3DisplayGeneration(displayGeneration, revision, lastPlayable, playable,
+            remountPositionMs, retryOrigin)
         _state.value = freshPlayerStateForLoad().copy(isPaused = !playWhenReady, startupEvidence = presentation,
             seekLoad = revision, seekRevision = revision)
         lastPlayable = playable
+        trailerProgress = if (playable.isTrailer) TrailerPictureProgress(preview = false, playable = playable) else null
         liveMount = if (playable.isLive && playable.liveProgramme != null) ArchiveReplayPolicy.Mount() else null
         // A fresh stream starts with no chapters; the ID3 frames for the new file repopulate the store.
         chapterStore.clear()
@@ -966,6 +1022,12 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             _state.value = _state.value.withPlaybackError().copy(startupEvidence = PlaybackStartupEvidence.UNAVAILABLE)
             return
         }
+        val params = player.trackSelectionParameters
+        episodeAudio.onLoad(params.preferredAudioLanguages, playable.episodeOpeningLanguage())?.let { languages ->
+            player.trackSelectionParameters = params.buildUpon()
+                .setPreferredAudioLanguages(*languages.toTypedArray()).build()
+        }
+
         // Record this stream so the adaptive tuner can (when opted in, on an unmetered link) measure its
         // host in the background for the NEXT play. Fail-soft and gated inside noteStream.
         if (server == null) noteAdaptiveStreamIfTrusted(playable) { url, headers ->
@@ -1004,7 +1066,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             val item = MediaItem.Builder().setUri(conversion?.handle ?: playable.url).setTag(metadataLoad).build()
             val policy = com.vortx.android.mediaserver.ServerReadPolicy(server, conversion)
             if (conversion != null) {
-                reference.fail()
+                reference.failTransport()
                 // A private VOD manifest contains only local segment handles. No fallback HTTP transport.
                 val source = HlsMediaSource.Factory(input.metered { JellyfinVideoSource(conversion) })
                     .setLoadErrorHandlingPolicy(policy).createMediaSource(item)
@@ -1017,7 +1079,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
             } else {
                 // A single window keeps all player seeks, progress, remounts and terminal events on one clock.
                 // Per-file timing references and single-period external media sources cannot span this window.
-                reference.fail()
+                reference.failTransport()
                 val stack = ConcatenatingMediaSource2.Builder().setMediaItem(item)
                 val factory = ProgressiveMediaSource.Factory(reader).setLoadErrorHandlingPolicy(policy)
                 for (part in server.periods) {
@@ -1140,6 +1202,17 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
                 DefaultDataSource.Factory(appContext, http)
             },
         )
+    }
+
+    override fun completedEpisodeInput(playable: Playable, end: PlayerState): Boolean {
+        val mounted = lastPlayable ?: return false
+        val load = embeddedReferenceLoad ?: return false
+        return !subtitleReleased && Looper.myLooper() === player.applicationLooper && canControlPlayback() &&
+            playable.mountIdentity != null && mounted.mountIdentity === playable.mountIdentity && mounted.url == playable.url &&
+            end.stillEnded(_state.value) && player.playbackState == Player.STATE_ENDED &&
+            player.currentMediaItem?.localConfiguration?.tag === load && !player.isPlayingAd &&
+            !player.isCurrentMediaItemLive && !player.isCurrentMediaItemDynamic && player.currentTimeline.periodCount == 1 &&
+            embeddedReference?.playbackEndWitness?.readToEnd(load) == true
     }
 
     override fun opensFinalTransport(playable: Playable): Boolean =
@@ -1282,6 +1355,7 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         if (!canControlPlayback() || player.isPlayingAd ||
             !player.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) return
         val target = positionMs.coerceIn(0L, player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        trailerProgress?.interrupted()
         // Media3 can send callbacks synchronously and already expose the requested position.
         _state.value = _state.value.copy(seekRevision = seekReceipt.begin(target), seekPending = true,
             seekTargetMs = target, seekLandingMs = null)
@@ -1338,6 +1412,12 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
     // appended. App-drawn files (add-on, community, own) never take that path: they go to the overlay, whose
     // clock carries the subtitle delay (Media3 itself has no live sub-delay knob).
     private var lastPlayable: Playable? = null
+    private var displayGeneration = 0L
+
+    override fun displayMediaGeneration(): Long? = displayGeneration.takeIf {
+        !subtitleReleased && Looper.myLooper() === player.applicationLooper && canControlPlayback() &&
+            embeddedReferenceLoad != null && player.currentMediaItem?.localConfiguration?.tag === embeddedReferenceLoad
+    }
 
     // The hosted PlayerView, kept so [applySubtitleStyle] can restyle its SubtitleView after creation.
     private var playerView: PlayerView? = null
@@ -2091,6 +2171,14 @@ class ExoPlayerEngine(context: Context, initial: Playable) : PlayerEngine, Downl
         return VideoFrameProfile(v.frameRate.toDouble(), v.width.coerceAtLeast(0), v.height.coerceAtLeast(0))
     }
 
+    /** A stored seek image can support HDR, but never an unidentified or protected item. */
+    internal fun permitsStoredPreview(load: Long): Boolean {
+        if (!canReplay(load)) return false
+        val video = player.videoFormat ?: return false
+        val item = player.currentMediaItem?.localConfiguration ?: return false
+        return video.cryptoType == C.CRYPTO_TYPE_NONE && video.drmInitData == null && item.drmConfiguration == null
+    }
+
     /** Read only an identified, unprotected SDR frame from the current video surface. */
     override suspend fun captureFrameJpeg(maxWidth: Int): ByteArray? {
         val load = state.value.seekLoad
@@ -2248,12 +2336,9 @@ internal fun selectMedia3DataSourceFactory(
     trusted: () -> DataSource.Factory,
 ): DataSource.Factory = if (communityJsTransport) restricted() else trusted()
 
-/** Apply a Media3 playback status while preserving the terminal-state exclusivity contract. */
-internal fun PlayerState.withPlaybackStatus(buffering: Boolean, ended: Boolean): PlayerState = copy(
-    isBuffering = buffering && !ended,
-    hasEnded = ended,
-    hasError = if (ended) false else hasError,
-)
+/** Only a fresh load can clear an error. Delayed callbacks must never turn one into an episode end. */
+internal fun PlayerState.withPlaybackStatus(buffering: Boolean, ended: Boolean): PlayerState =
+    if (hasError) this else copy(isBuffering = buffering && !ended, hasEnded = ended)
 
 /** Apply an unrecoverable Media3 failure. A failed item is neither buffering nor successfully ended. */
 internal fun PlayerState.withPlaybackError(): PlayerState = copy(
@@ -2346,6 +2431,28 @@ internal fun media3RequestHeaderPlan(
     subtitleHeaders = subtitles.map { it.headers },
 )
 
+/** A new play always starts a new generation. Only explicit same-video remounts retain the TV hold. */
+internal fun media3DisplayGeneration(
+    previousGeneration: Long,
+    revision: Long,
+    previous: Playable?,
+    next: Playable,
+    remountPositionMs: Long?,
+    retryOrigin: Playable? = null,
+): Long {
+    if (previous == null || previous.mountIdentity !== next.mountIdentity ||
+        previous.playbackLease !== next.playbackLease) return revision
+    if (retryOrigin != null) {
+        // This reference comes only from the current item's consumed, pre-presentation fallback.
+        return if (retryOrigin === previous && !previous.transportUrl.isNullOrBlank() &&
+            previous.copy(transportUrl = null) == next) previousGeneration else revision
+    }
+    if (remountPositionMs == null) return revision
+    if (previous === next) return previousGeneration
+    return if (previous.copy(externalSubtitles = next.externalSubtitles,
+            externalSubtitleTracks = next.externalSubtitleTracks) == next) previousGeneration else revision
+}
+
 internal fun normalizedExternalSubtitles(playable: Playable): List<com.vortx.android.model.ExternalSubtitle> =
     playable.externalSubtitleTracks.ifEmpty {
         playable.externalSubtitles.map { com.vortx.android.model.ExternalSubtitle(url = it) }
@@ -2426,5 +2533,19 @@ private fun PlayerView.applyEmberScrubber(argb: Int) {
     if (bar is androidx.media3.ui.DefaultTimeBar) {
         bar.setPlayedColor(argb)
         bar.setScrubberColor(argb)
+    }
+}
+
+/** Media3 keeps its language list across loads. Undo only a preference we still own. */
+internal class Media3EpisodeAudio {
+    private var original: List<String>? = null
+    private var applied: List<String>? = null
+
+    fun onLoad(current: List<String>, language: String?): List<String>? {
+        if (current != applied) original = null
+        val fallback = original ?: current
+        applied = language?.let { listOf(it) }
+        original = fallback.takeIf { applied != null }
+        return (applied ?: fallback).takeUnless { it == current }
     }
 }

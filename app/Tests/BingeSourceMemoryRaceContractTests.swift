@@ -533,7 +533,9 @@ enum BingeSourceMemoryRaceContractTests {
                "caller clock: episode/CW/refind collection uses an owned absolute settlement deadline")
         expect(!callerSource.contains("secondsSinceFirstPlayable"),
                "caller clock: no production raw settle loop retains the first-playable reset")
-        expect(callerSource.components(separatedBy: ".startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 5
+        expect(callerSource.components(separatedBy: "NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 5
+               && callerSource.components(separatedBy: ".startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon:").count - 1 == 2
+               && callerSource.components(separatedBy: "resolutionBudget.firstDeadline(").count - 1 == 3
                && callerSource.contains("slotPolicy.settlementStartedAt")
                && collector.contains("deadline - ProcessInfo.processInfo.systemUptime"),
                "caller clock: raw requests and batch slot own an absolute settlement start")
@@ -936,6 +938,24 @@ enum BingeSourceMemoryRaceContractTests {
             headers: nil, torrent: false, infoHash: nil, fileIdx: nil, debridService: nil, debridFileId: nil,
             debridTorrentId: nil, preparedAt: Date(), stickyAddon: "Same", stickyBingeGroup: "cut",
             stickyAudioLanguage: "en", stickyResolution: 2160, installation: token)
+        for (query, accepted) in [("s=1&e=2", true), ("season=01&episode=02", true),
+                                  ("s=1&e=3", false), ("season=0&episode=2", false),
+                                  ("s=1&e=2&filename=Show.S01E03.mkv", false),
+                                  ("name=Show.S01E02.mkv&file=Show.S01E03.mkv", false),
+                                  ("path=Show%2FS02E02.mkv", false), ("name=Show.S01E03.mkv", false),
+                                  ("file=Show.S01E02.mkv", true), ("s=opaque&e=4102444800", true),
+                                  ("s=1&season=1&e=2", false), ("season=1&e=2&episode=2", false),
+                                  ("s=1&e=2&token=opaque", false), ("s=1&e=2&expire=1", false),
+                                  ("s=1&e=2&exp=4102444800&sig=x", true), ("s=1&e=2&redirect=other", false)] {
+            var offer = saved
+            offer.url += "?" + query
+            expect(proof.admits(saved: offer) == accepted, "saved next episode query " + query)
+            let row = stream(#"{"url":"https://fixture.invalid/Show.S01E02.mkv?\#(query)","name":"2160p English","behaviorHints":{"bingeGroup":"cut"}}"#)
+            let allowed = proof.admits(row) && WatchedRelease.matchesEpisode(row, season: 1, episode: 2)
+            expect(allowed == accepted, "source selection must agree with prepared episode for " + query)
+        }
+        expect(!WatchedRelease.admitsDirectURL(URL(string: "https://fixture.invalid/a.mkv?s=1&e=2")!, signedQueryOnly: true),
+               "an episode pair cannot bypass the per-file query whitelist")
         expect(!fileProof.admits(saved: saved) && proof.admits(saved: saved), "legacy pick cannot bypass a newer file anchor")
         saved.fileEvidence = .init(height: 2160, sourceGrade: "bluRay", releaseTeamKey: watchedFile.teamKey)
         expect(fileProof.admits(saved: saved), "a matching saved file can still start immediately")
@@ -1220,11 +1240,12 @@ enum BingeSourceMemoryRaceContractTests {
         expect(anchored(refresh(firstRefresh).evidence) && !anchored(refresh(resume, title: "other").evidence)
                && !anchored(refresh(resume, video: "E3").evidence),
                "later same-episode refreshes keep the resume proof without leaking to a neighbour")
-        expect(opening([fromChosen([watched, watched])]) == nil &&
+        expect(opening([fromChosen([watched, watched])])?.resumeInstallation == token &&
+               opening([fromChosen([watched, contradiction])]) == nil &&
                opening([fromChosen([watched]), CoreStreamSourceGroup(id: other, addon: "Same", streams: [watched])]) == nil &&
                opening([fromChosen([contradiction])]) == nil &&
                opening([fromChosen([watched])], url: URL(string: "https://fixture.invalid/e1.mkv")) == nil,
-               "must prove a single mounted row before the first refresh")
+               "must prove one mounted file from one add-on before the first refresh")
         expect(opening([fromChosen([watched])], registry: []) == nil &&
                opening([fromChosen([watched])], registry: installed + installed) == nil,
                "an absent or duplicate installation cannot establish launch authority")
@@ -1264,15 +1285,16 @@ enum BingeSourceMemoryRaceContractTests {
                "complete and repeated panel refreshes do not duplicate the winner")
         expect(!anchored(panel([fromChosen([contradiction])])) &&
                !anchored(panel([fromChosen([watched, contradiction])])) &&
-               !anchored(panel([partial], old: [fromChosen([watched, watched])])) &&
+               anchored(panel([partial], old: [fromChosen([watched, watched])])) &&
+               !anchored(panel([partial], old: [fromChosen([watched, contradiction])])) &&
                !anchored(panel([partial], old: [fromChosen([different])])) &&
                !anchored(panel([partial], selected: nil)) && !anchored(panel([partial], owner: "other")),
-               "a panel cannot manufacture proof for a conflict, duplicate, absent row, stale profile or missing installation")
+               "a panel cannot manufacture proof for a conflict, absent row, stale profile or missing installation")
         let indexed = WatchedRelease.refreshingPanel([fromChosen([sibling])], previous: [fromChosen([confirmed])],
             stream: confirmed, url: nil, resolvedHash: "abcdef", profile: profile, installation: token)
         expect(indexed.first?.streams == [confirmed, sibling] &&
                WatchedRelease.refreshingPanel([fromChosen([wrongFile])], previous: indexed, stream: confirmed,
-                   url: nil, resolvedHash: "abcdef", profile: profile, installation: token) == [fromChosen([wrongFile])],
+                   url: nil, resolvedHash: "abcdef", profile: profile, installation: token).isEmpty,
                "an indexed file is identified by hash and index, including conflicting replies")
         expect(proof.groups([fromChosen([watched, contradiction])]).isEmpty
                && proof.groups([fromChosen([contradiction]), fromChosen([watched])]).isEmpty,

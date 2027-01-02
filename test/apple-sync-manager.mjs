@@ -39,7 +39,7 @@ if (process.argv[2] === '--extract') {
   const hasCompletePull = source.includes('case doc(doc: [String: Any], version: Int, plaintext: Data, observation: UUID?');
   const hasPreparedRead = source.includes('prepared: VortxNativeOwnerHistoryIngress.Legacy?');
   const reconnectMembers = ['accountReconnectRequired', 'clearAccountReconnectFailure', 'backupUploadReconnectRequired',
-    'finishSyncWaiters', 'recoverInitialBackupWinner', 'activeSyncOperation']
+    'finishSyncWaiters', 'recoverInitialBackupWinner', 'activeSyncOperation', 'rememberAcceptedUpload', 'nativeSettingCanAdvance']
     .filter(name => source.includes(`${name}(`));
   const activeMembers = [...members, ...(hasCompleteReceiptFeature ? [...receiptMembers, ...receiptDependencies] : []), ...reconnectMembers];
   const selected = activeMembers.flatMap(name => {
@@ -59,19 +59,45 @@ if (process.argv[2] === '--extract') {
   }
   selected.push(block(source, '    private enum VersionedPull '),
     block(source, '    private enum PushOutcome '));
+  if (source.includes('UploadRejection.expired(')) {
+    selected.push(...['    private struct RenewalClaims {', '    private static func decodeCanonicalBase64URL(',
+      '    private static func exactSafeUnsignedInteger(', '    private static func sessionNowMilliseconds()'].map(marker => block(source, marker)));
+  }
+  if (source.includes('    private struct UploadRejection {')) selected.push(block(source, '    private struct UploadRejection {'));
   const observation = xperienceInputs.observationProperty(source);
   if (observation) selected.push(observation);
+  // Keep --baseline-ref able to compile pre-worker managers without making the
+  // validating closure or authenticated input optional in the current fixture.
+  if (source.includes('private func nativeLegacyWatchlists(_ document: [String: Any]) throws')) {
+    selected.push(`    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }`);
+  }
+  const checksWebsite = source.includes('    private func checkedWebsiteEdits(');
   const usesWebsiteAdoption = selected.some(value => value.includes('authorizedWebsiteAccountAdoption('));
   if (usesWebsiteAdoption) {
     selected.push(block(source, '    private struct NativeWebsiteAccountAdoption {'));
     selected.push(`    // Existing upload scenarios have no separately authenticated website-roster checkpoint.
     private func authorizedWebsiteAccountAdoption(_ document: [String: Any], plaintext: Data, revision: Int,
-        capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }
-    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
-        websiteAdoption: NativeWebsiteAccountAdoption?) async throws -> NativeLegacyPreparation {
+        capture: CredentialScopeRegistry.Capture, requiringCheckpoint: Bool) throws -> NativeWebsiteAccountAdoption? { nil }`);
+    if (block(source, '    private func prepareNativeLegacyMaterial(').includes('websiteAdoption: NativeWebsiteAccountAdoption?')) {
+      selected.push(`    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
+        websiteAdoption: NativeWebsiteAccountAdoption?, carriers: VortxNativeOwnerHistoryIngress.Carriers? = nil) async throws -> NativeLegacyPreparation {
         precondition(websiteAdoption == nil)
         return try await prepareNativeLegacyMaterial(document, capture: capture)
     }`);
+    } else {
+      selected.push(`    private func prepareNativeLegacyMaterial(_ document: [String: Any], capture: CredentialScopeRegistry.Capture,
+        sourcePlaintext: Data, cloudAuthority: ReceivedProviderCloudAuthority,
+        carriers: VortxNativeOwnerHistoryIngress.Carriers?) async throws -> NativeLegacyPreparation {
+        try cloudAuthority.withActive {}
+        guard let carriers else { throw VortxNativeError.invalidSnapshot }
+        let strict = try Self.decodeDecryptedSyncDocument(sourcePlaintext)
+        precondition((carriers.native != nil) == (strict["nativeSync"] != nil))
+        precondition((carriers.host != nil) == (strict["nativeHostPreferences"] != nil))
+        ${checksWebsite ? `let (archiveCapture, _, website) = try await LegacyArchiveWorker.shared.project(sourcePlaintext)
+        return NativeLegacyPreparation(website: website, material: Data(), archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)`
+          : 'return try await prepareNativeLegacyMaterial(document, capture: capture)'}
+    }`);
+    }
   }
   const profiles = await readFile('app/SourcesShared/Profiles.swift', 'utf8');
   const preferenceFixture = await readFile('app/Tests/NativePreferenceAcknowledgementTests.swift', 'utf8');
@@ -101,6 +127,28 @@ if (process.argv[2] === '--extract') {
       block(backup, '    static func fileDomain(')
     ] : [])].join('\n');
   let peerSource = await readFile('app/Tests/AppleSyncManagerPeer.swift', 'utf8');
+  // Keep historical peers byte-identical. The current worker needs the original bytes,
+  // real event admission and a mounted owner on both sides of the actor hop.
+  if (checksWebsite) {
+    selected.push(...['    private actor LegacyArchiveWorker {', '    private func checkedLegacyRead<Value: Sendable>(',
+      '    nonisolated private static func nativeWebsiteEvents(', '    nonisolated private static func nativeWebsiteAddonEvents(',
+      '    nonisolated private static func decodeDecryptedSyncDocument(', '    private func checkedWebsiteEdits(']
+      .map(marker => block(source, marker)));
+    for (const marker of ['    private func prepareNativeLegacyMaterial(', '    static func nativeWebsiteEvents(',
+      '    static func nativeWebsiteAddonEvents(', '    nonisolated static func decodeDecryptedSyncDocument(']) {
+      peerSource = peerSource.replace(block(peerSource, marker), '');
+    }
+    peerSource = peerSource.replaceAll('websiteEvents: [Int], websiteAddonEvents: [Int]',
+      'websiteEvents: [VortxJSON], websiteAddonEvents: [VortxJSON]')
+      + '\nprivate typealias VortXSyncManager = ManagerHarness\n'
+      + 'extension ContinueWatchingPreferences { static var selectionEpoch: UInt64 { 0 } }\n';
+    commitGeneration += '\n' + exactDeclaration(source, /^    private var nativeCheckpointGeneration = UUID\(\)$/gm, 'checkpoint generation');
+  }
+  if (!selected.some(value => value.includes('acceptedSyncUp'))) {
+    peerSource = peerSource.replace(/^[ \t]*\/\/ MERGE PROBE START\n[\s\S]*?^[ \t]*\/\/ MERGE PROBE END\n/gm, '');
+  } else {
+    commitGeneration += '\n' + exactDeclaration(source, /^    private var acceptedSyncUp: \(id: UUID, generation: UInt64\)\?$/gm, 'accepted upload');
+  }
   if (!legacyPreparation.includes('let archiveCapture: VortxNativeBootstrapArchive.LegacyCapture')) {
     const currentFixture = '        let archiveCapture = try VortxNativeBootstrapArchive.captureLegacyDocument(doc)\n'
       + '        return NativeLegacyPreparation(material: Data(), archiveCapture: archiveCapture, authority: nil, sourceArchive: nil)';
@@ -115,7 +163,9 @@ if (process.argv[2] === '--extract') {
       currentPattern.replace(', _, _, _)', hasCompletePull ? ', _, _)' : ')'));
   }
   const credentialValues = await readFile('app/SourcesShared/CredentialScope.swift', 'utf8');
-  const durableRead = xperienceInputs.extractDeclaration(credentialValues, 'enum CredentialDurableReadResult: Equatable, Sendable {');
+  const durableRead = xperienceInputs.extractDeclaration(credentialValues, 'enum CredentialDurableReadResult: Equatable, Sendable {')
+    + (source.includes('UploadRejection.expired(') ? '\n' + xperienceInputs.extractDeclaration(credentialValues,
+      'enum CredentialScope: Equatable, Hashable, Sendable {') : '');
   // The current WHOLE Session always needs these actual carrier declarations, even when
   // a historical manager is selected. Do not substitute the baseline manager's old ABI.
   const currentManager = await readFile('app/SourcesShared/VortXSyncManager.swift', 'utf8');
@@ -414,6 +464,11 @@ try {
       preferenceCommand: 'prepare-theme', preferenceValue: 'violet'
     });
     check(interruptedAdmission.pendingPreferenceIntentCount === 1, 'startup wake case persists the intent before simulated process exit');
+    for (const command of ['retained-flush', 'retained-plus-global', 'retained-plus-roster', 'retained-bad-value', 'retained-unattributed']) {
+      const snapshot = await peer(command, 'inspect', { preferenceCommand: command });
+      check(snapshot.retainedUnsent && snapshot.retainedDirty && snapshot.startupFlushQueuedPush === (command === 'retained-plus-global'),
+        command + ': keep device library history, wake only when the pending changes can be delivered');
+    }
     const startupFlush = await peer('intent-startup-wake', 'inspect', { preferenceCommand: 'startup-flush' });
     check(!startupFlush.startupHadDirtySettings && !startupFlush.startupHadQueuedPush && startupFlush.startupFlushQueuedPush,
       'new process flushes a reopened durable intent even with no dirty settings or preexisting queued push');
@@ -610,6 +665,23 @@ try {
 
     // Actual extracted manager receipt methods over the same loopback CAS transport.
     if (process.env.VORTX_SYNC_TEST_BASELINE !== '1') {
+    check(preferences.completedMerges === 2 && preferences.putVersions.length === 1,
+      'real preference replay refreshes the native receipt exactly once before upload');
+    for (const [scenario, count] of [['merge-unchanged', 2], ['scalar', 1], ['merge-value', 2], ['merge-stamp', 2], ['merge-generation', 2]]) {
+      stored = null; replyMode = 'normal';
+      const result = await peer(scenario, 'push', { globalScenario: scenario });
+      const key = 'stremiox.autoSkip';
+      check(result.accepted && result.completedMerges === count && result.putVersions.length === 1
+        && (scenario === 'scalar'
+          ? result.globalDirtyStamps[key] === 11 && result.host.globals.fields[key] === undefined
+          : !(key in result.globalDirtyStamps) && result.host.globals.fields[key]?.value === (scenario === 'merge-value')),
+        `${scenario} performs ${count} native merge(s) and acknowledges exactly the exported global`);
+    }
+    stored = null; replyMode = 'normal';
+    const generationOnly = await peer('merge-generation-only', 'push', { globalScenario: 'merge-generation-only' });
+    check(generationOnly.accepted && generationOnly.completedMerges === 2 && generationOnly.putVersions.length === 1
+      && !Object.keys(generationOnly.globalDirtyStamps).length,
+      'a generation change alone refreshes the snapshot even without a host edit');
     stored = null; replyMode = 'normal';
     const receiptSeed = await peer('playlist-receipt-seed', 'playlist-receipt', { playlistReceiptCase: 'accepted' });
     check(receiptSeed.receiptUploadAccepted && receiptSeed.receiptFirstSaved && receiptSeed.lastVersion === 0,

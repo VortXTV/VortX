@@ -60,8 +60,10 @@ private enum PlayerSoundProfileTests {
         precondition(preview.previewVolume(100) == nil)
         print("PASS  preview cap and stale owner rejection at reveal and retry")
         let beforeKids = profile()
+        precondition(beforeKids.outputDelaySlot != nil)
         ProfileStore.shared.active?.isKids = true
         precondition(!beforeKids.save(.init()) && !profile().canEdit)
+        precondition(beforeKids.outputDelaySlot == nil && profile().outputDelaySlot == nil, "a child hears only the shared speaker delay")
         print("PASS  kids cannot raise the limit or change receiver policy")
         ProfileStore.shared.active?.isKids = false
         let opening = PlayerSoundOpening(viewer: core.current, core: core, level: 100, muted: true,

@@ -169,8 +169,8 @@ struct iOSSettingsView: View {
     @AppStorage("vortx.streams.compactLabels") private var compactStreamLabels = false
     @AppStorage("vortx.streams.showSourceExplanations") private var showSourceExplanations = false
     // Remember filters: the source list's chips carry to the next title for this profile on this device.
-    // Off by default and device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.
-    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = false
+    // Device-local (SettingsBackup.deviceLocalKeys). SAME key tvOS and Android bind.
+    @AppStorage(SourceQuickFilterMemory.enabledKey) private var rememberQuickFilters = true
     #if os(iOS) || os(macOS)
     @AppStorage(PlayerEngineRouter.overrideKey) private var playerEngine = PlayerEngineRouter.Override.auto.rawValue
     // Dolby Vision for MKV (Beta): in-app remux -> AVPlayer. Stored as an OPTIONAL Bool for the same reason
@@ -189,7 +189,7 @@ struct iOSSettingsView: View {
     @AppStorage(SourceIndexClient.serveKey) private var singularityServe = true
     @AppStorage(SkipTimestampService.providerKey) private var skipProvider = "both"
     @AppStorage("stremiox.autoplayTrailers") private var autoplayTrailers = true
-    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = false
+    @AppStorage("stremiox.trailerAutoplaySound") private var trailerAutoplaySound = true
     @AppStorage("stremiox.trailerAutoplayOrder") private var trailerAutoplayOrder = "any"
     @AppStorage("stremiox.trailerAutoplayTeasersOnly") private var trailerAutoplayTeasersOnly = false
     /// Trailer language (D11): the ISO-639-1 code the trailer picker prefers when choosing the YouTube id.
@@ -871,7 +871,12 @@ struct iOSSettingsView: View {
 
     // Keep the live sync state with the backup actions, including changes still pending.
     @ViewBuilder private var backupStatus: some View {
-        if vortxSync.hasCompletedFirstSync {
+        if let warning = vortxSync.syncWarningMessage {
+            Label(warning, systemImage: "exclamationmark.icloud.fill")
+                .foregroundStyle(.orange)
+                .font(.subheadline.weight(.semibold))
+            PushLink(vortxSync.accountSignInAgainRequired ? "Sign in again" : "Review sync") { SyncSettingsView() }
+        } else if vortxSync.hasCompletedFirstSync {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(MoveSeeding.backedUpLine(
@@ -926,7 +931,10 @@ struct iOSSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            PushLink("VortX account & sync") { SyncSettingsView() }
+            if let warning = vortxSync.syncWarningMessage {
+                Label(warning, systemImage: "exclamationmark.icloud.fill").foregroundStyle(.orange)
+            }
+            PushLink(vortxSync.accountSignInAgainRequired ? "Sign in again" : "VortX account & sync") { SyncSettingsView() }
             // Optional imports and services that enrich VortX (Stremio, Trakt, SIMKL, Nuvio).
             PushLink("Integrations") { IntegrationsSettingsView() }
             ServiceHealthView.SettingsLink()
@@ -1071,7 +1079,7 @@ struct iOSSettingsView: View {
             PushLink("Your preview server") { HostedPreviewSettings() }
             Toggle("Community scrub previews", isOn: $communityTrickplay)
                 .tint(Theme.Palette.accent)
-            Text("Contribute captured thumbnails and title timing to the community when sharing is enabled. This player only shows your own frames or verified previews from your server.")
+            Text("When sharing is enabled, use saved previews for the same movie or episode and contribute missing thumbnails and timing. Different cuts may vary.")
                 .font(.caption).foregroundStyle(.secondary)
             NetworkUseSettings()
             Toggle("Autoplay trailers", isOn: $autoplayTrailers)

@@ -97,6 +97,8 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
 }
 /* HOLDER */
 @MainActor final class FixtureEngine {
+ struct DisplayHold { func invalidate() {} }
+ let displayHold = DisplayHold()
  func retireSubtitleContributionLoad() {}
  func publishSubtitleContributionLoad(for token: PlayerLoadToken) {}
  var nativeMediaAdmission: (@Sendable () -> Bool)?
@@ -123,7 +125,7 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
  func recoverAudioReplacementIfNeeded(generation: UInt64, reason: String) -> Bool { rollback }
  func emit(_ name: String, _ message: String, loadToken: PlayerLoadToken) { errors.append(message) }
  #if os(tvOS) || !REAL_SDK
- func beginNativeDVPreAttach(asset: AVURLAsset, item: AVPlayerItem, output: AVPlayerItemVideoOutput, loadToken: PlayerLoadToken, generation: UInt64) {
+ func beginNativeDVPreAttach(asset: AVURLAsset, item: AVPlayerItem, output: AVPlayerItemVideoOutput?, loadToken: PlayerLoadToken, generation: UInt64) {
   attachPreparedItem(item, output: output, loadToken: loadToken, generation: generation)
  }
  #endif
@@ -163,23 +165,30 @@ final class VortXRemuxHLSServer: @unchecked Sendable {
                          wantsDVRemux: false, loadToken: native.activeLoadToken!, generation: 1)
   check(native.item?.outputs.isEmpty == true && native.item?.appliesPerFrameHDRDisplayMetadata == true,
         "native tvOS Dolby Vision starts with only the display renderer and per-frame metadata")
-  check(native.videoOutput?.wide == true && native.videoOutput?.forcedPixelFormat == false,
-        "native Dolby Vision preview never requests an eight-bit pixel format")
-  check(native.previewOutputForCurrentItem() == nil && native.item?.outputs.isEmpty == true,
-        "a preview cannot force a native tap ahead of the first displayed frame")
+  check(native.videoOutput == nil && native.previewOutputForCurrentItem() == nil,
+        "no video output before first picture")
   native.hasProducedPlayableVideoFrame = true
-  HDRDisplayMode.nativeDisplaySwitchSettled = false
-  check(native.previewOutputForCurrentItem() == nil && native.item?.outputs.isEmpty == true,
-        "an unsettled output still blocks the preview tap after a first frame")
   HDRDisplayMode.nativeDisplaySwitchSettled = true
-  check(native.previewOutputForCurrentItem() === native.videoOutput
-        && native.previewOutputForCurrentItem() === native.videoOutput && native.item?.outputs.count == 1,
-        "settled previews share exactly one wide-colour tap on the same native item")
+  check(native.previewOutputForCurrentItem() == nil && native.item?.outputs.isEmpty == true,
+        "settled native Dolby Vision never acquires a video output")
+  let remux = FixtureEngine()
+  remux.remuxHLSServer = plan.server
+  remux.finishLoadAsset(AVURLAsset(url: movie), url: movie, headers: nil, live: false,
+                        wantsDVRemux: true, loadToken: remux.activeLoadToken!, generation: 1)
+  check(remux.item?.outputs.isEmpty == true && remux.videoOutput == nil
+        && remux.item?.appliesPerFrameHDRDisplayMetadata == true,
+        "a Dolby Vision remux without a filename hint stays display-only")
   native.activeLoadToken = nil
   check(native.previewOutputForCurrentItem() == nil, "a retired item cannot return a preview output")
   let ordinary = FixtureEngine()
   ordinary.finishLoadAsset(AVURLAsset(url: movie), url: movie, headers: nil, live: false,
                            wantsDVRemux: false, loadToken: ordinary.activeLoadToken!, generation: 1)
+  check(ordinary.item?.outputs.isEmpty == true, "native item awaits format evidence")
+  if let item = ordinary.item {
+   check(ordinary.preparePreviewOutput(for: item, dolbyVision: true, verifiedNativeFormat: true) == nil
+         && item.outputs.isEmpty, "unlabelled Dolby Vision never gets a preview tap")
+   ordinary.videoOutput = ordinary.preparePreviewOutput(for: item, dolbyVision: false, verifiedNativeFormat: true)
+  }
   check(ordinary.item?.outputs.count == 1 && ordinary.videoOutput?.forcedPixelFormat == true
         && engine.item?.outputs.count == 1, "ordinary movies and local remux retain their existing tap")
   let revoked = FixtureEngine(); let blocked = FactoryPlan(); VortXRemuxHLSServer.store.set("revoked",blocked)

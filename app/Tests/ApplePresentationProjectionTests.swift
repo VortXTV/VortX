@@ -34,6 +34,10 @@ struct ApplePresentationProjectionTests {
             description: "Description \(index)", releaseInfo: "2026",
             links: links)
     }
+    static func typed(_ index: Int, _ type: String, _ name: String) -> CoreMeta {
+        CoreMeta(id: "\(type)-\(index)", type: type, name: name, poster: nil, posterShape: nil, logo: nil,
+                 background: nil, description: nil, releaseInfo: nil, links: nil)
+    }
     static func main() throws {
         let core = CoreBridge()
         let profiles = ProfileStore()
@@ -120,6 +124,16 @@ struct ApplePresentationProjectionTests {
         core.searchResults = replacement
         expect(resultBuilds == 3, "same-count interior replacement is an accepted result publication")
         expect(presentation.results.sections.last?.items[1].name == "Replacement", "interior replacement reaches its existing rail")
+
+        func rows(_ films: [String], _ shows: [String], _ query: String) -> [AppleSearchResultProjection.Group] {
+            AppleSearchResultProjection(films.enumerated().map { typed($0.offset, "movie", $0.element) }
+                + shows.enumerated().map { typed($0.offset, "series", $0.element) }).ordered(for: query).map(\.id)
+        }
+        let films = ["Demon Slayer: Kimetsu No Yaiba Infinity Castle", "Demon Slayer: Kimetsu no Yaiba - Mugen Train"]
+        expect(rows(films, ["Demon Slayer: Kimetsu no Yaiba"], "demon slayer") == [.series, .movies], "a show leads the films made from it")
+        expect(rows(films, ["Demon Slayer: Kimetsu no Yaiba"], "demon slayer mugen train") == [.movies, .series], "a named film still leads")
+        expect(rows(["From Here", "From"], ["From"], "from") == [.series, .movies], "an exact show still leads")
+        expect(rows(["Dune", "Dune: Part Two"], ["Dune: Prophecy"], "dune") == [.movies, .series], "an exact film still leads")
 
         let fence = CoreSearchPublicationFence()
         let first = fence.prepare("alpha").token

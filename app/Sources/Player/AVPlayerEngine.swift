@@ -542,6 +542,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func replaceContributionPlayerItem(with replacement: AVPlayerItem?) {
+        #if os(tvOS)
+        displayHold.invalidate()
+        #endif
         retireSubtitleContributionLoad()
         player.replaceCurrentItem(with: replacement)
     }
@@ -705,6 +708,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private var nativeStartupClock = ApplePlaybackStartPolicy.NativeClockProgress()
+    private var pictureProbe: PlaybackPictureProbe?
     var playbackStartEvidence: ApplePlaybackStartPolicy.AVPlayerEvidence {
         .init(requiresVideoFrame: contentIsDolbyVision || isRemuxMounted,
               renderedVideoFrame: hasProducedPlayableVideoFrame,
@@ -771,6 +775,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if videoFrameEverProduced { return true }
         guard hasProducedPicture(atClock: seconds) else { return false }
         videoFrameEverProduced = true
+        if let item, player.currentItem === item,
+           VortXRemuxForwardBufferPolicy.enableWaitingAfterFirstFrame(
+               mount: forwardBufferMount, live: lastLoadLive, url: lastLoadURL) {
+            player.automaticallyWaitsToMinimizeStalling = true
+        }
         mountDVPictureProof.notePicture(
             mountIdentity: playbackMountIdentity,
             itemGeneration: itemGeneration,
@@ -810,6 +819,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// by the periodic time observer (end, only once the media clock proves forward progress). Reset alongside
     /// the other item-scoped latches in `loadFile`.
     private var stallEpisode = AVPlayerStallEpisodeState()
+    private var bufferedWait = AVPlayerBufferedWait()
     /// Last producer sample used by the engine-owned mid-play recovery contract. It is deliberately item
     /// generation scoped: a previous title's byte or playlist movement must never suppress recovery here.
     private var lastMidPlaybackRecoveryProgress: VortXMKVRemuxStream.MountProgress?
@@ -828,6 +838,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// User transport intent, independent of AVPlayer's transient status during item failure and replacement.
     /// A recovery item must not turn a deliberate pause into autoplay.
     private var playbackRequested = true
+    #if os(tvOS)
+    private let displayHold = TVDisplayPlaybackHold()
+    #endif
     private var timeObserver: Any?
     /// SECOND periodic observer, delivered OFF the main queue, whose only job is the DV/remux playhead receipt.
     /// The receipt is the single input that lets the local HLS server slide its published window and reclaim
@@ -870,6 +883,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// output after presentation settles, leaving colour conversion to the JPEG renderer.
     private var videoOutput: AVPlayerItemVideoOutput?
     private lazy var captureContext = CIContext(options: nil)
+    private var keyframeCaptureInFlight = false
     private(set) var videoSizeMode = UserDefaults.standard.string(forKey: "stremiox.videoSize") ?? "original"
     // Cached AVMediaSelection groups + their MPVTrack views (loaded async once the item is ready). The
     // MPVTrack.id is the option's index in the group; mpv's -1 = off (deselect the group).
@@ -885,6 +899,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private var badgeVideoRange: PlaybackMetadataFacts.DynamicRange = .unknown
     private var badgeNativeAudioChannels = 0
     private var infoFormat = AVPlaybackInfo.Format()
+    private var infoNativeProfile: Int?
     private var subTracks: [MPVTrack] = []
     /// Source-container audio identities published by the active remux. Unlike AVMediaSelection options these
     /// IDs survive replacement mounts and include every deliverable track without spawning parallel muxers.
@@ -1056,8 +1071,19 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     func acceptsBufferedVideo(_ source: URL, stream: CoreStream) -> Bool {
-        guard !StreamRanking.isDolbyVision(StreamRanking.signature(stream)) else { return false }
+        if StreamRanking.isDolbyVision(StreamRanking.signature(stream)) {
+            return canMountBufferedDVRemux(source)
+        }
         return PlayerEngineRouter.shouldPlainRemux(url: source) ? canMountBufferedVideo : canMountDirectMovie(source)
+    }
+
+    // The normal remuxer may probe extensionless links. Speculative reads are limited to explicit MKVs.
+    private func canMountBufferedDVRemux(_ source: URL) -> Bool {
+        source.scheme?.lowercased() == "https" && source.pathExtension.lowercased() == "mkv"
+            && canMountBufferedVideo && !DirectMovieOutput.airPlayActive
+            && PlayerEngineRouter.shouldDVRemux(url: source)
+            && RemoteConfig.snapshot.isFeatureOn(PreparedTransportPolicy.remoteConfigKey,
+                                                  default: PreparedTransportPolicy.bakedDefault)
     }
 
     private func canMountDirectMovie(_ source: URL) -> Bool {
@@ -1115,6 +1141,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// second. The target remains set until the replacement publishes and restores its playback intent, so a
     /// failed replacement still exposes the requested source position to the chrome's libmpv fallback.
     private var remuxSeekRemountTarget: Double?
+    // Keep the identity of a replacement until its owned seek settles. Ready clears the
+    // pending mount before admission, which must not recursively start that same mount.
+    private var restoringSeekMountTarget: Double?
+    private var retriedMountedLanding = false
     /// Whether the forward-only remux is mounted for the CURRENT item (either delivery). A mounted origin can
     /// begin part-way through the source, but later seeks remain bounded to the bytes produced from that point.
     var isRemuxMounted: Bool { remuxLoader != nil || remuxHLSServer != nil || remuxRemoteMount != nil }
@@ -1178,9 +1208,13 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             terminalProof = .none
         }
         let playerSeconds = item?.currentTime().seconds ?? 0
-        let publishedAhead = playerSeconds.isFinite
-            ? max(0, mountedPlayerWindowBounds.producedEdge - playerSeconds)
-            : 0
+        let window = mountedPlayerWindowBounds
+        let publishedAhead = playerSeconds.isFinite ? max(0, window.producedEdge - playerSeconds) : 0
+        let finalizedWindowContainsPosition = terminalProof == .producerEnded
+            && remuxHLSServer?.isMountHealthy == true && !seekEndBoundary.isPending
+            && pendingPlaybackIntent == nil && recoveryPinnedSourceSeconds == nil
+            && VortXRemuxItemEndPolicy.canResumeFinalizedWindow(
+                position: playerSeconds, servedStart: window.servedStart, producedEdge: window.producedEdge)
         let inputOpenInFlight = progress?.inputOpenInFlight == true
         let hardStallObserved = surfaceStalled
             && !producerProgressed
@@ -1206,7 +1240,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             surfaceStalled: surfaceStalled,
             surfaceStallElapsedSeconds: surfaceStallElapsed,
             publishedAheadSeconds: publishedAhead,
-            terminalProof: terminalProof
+            terminalProof: terminalProof,
+            finalizedWindowContainsPosition: finalizedWindowContainsPosition
         )
         lastMidPlaybackRecoveryProgress = progress
         midPlaybackRecoveryProgressGeneration = itemGeneration
@@ -1223,6 +1258,64 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     private func recordMidPlaybackRecoveryProgressSnapshot() {
         lastMidPlaybackRecoveryProgress = remuxMountProgress
         midPlaybackRecoveryProgressGeneration = itemGeneration
+    }
+
+    /// Use the screen's existing watchdog so scrubbing, transitions and lifecycle holds
+    /// still own admission. Never seek, change wait policy or open another input here.
+    func inspectBufferedWait(expectedItemGeneration: UInt64) -> AVPlayerBufferedWait.Action {
+        guard let started = bufferedWait.timer.sinceUptime, itemGeneration == expectedItemGeneration else { return .none }
+        guard let item, let token = activeLoadToken, owns(item, loadToken: token),
+              nativeMediaAdmission?() != false, videoFrameEverProduced, !lastLoadLive,
+              playbackRequested, requestedRate > 0, player.rate == requestedRate,
+              isReady, item.status == .readyToPlay, item.error == nil,
+              player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              player.reasonForWaitingToPlay == .toMinimizeStalls,
+              !player.isExternalPlaybackActive, !player.isOutputObscuredDueToInsufficientExternalProtection,
+              !fatalErrorEmitted, !terminalLatch.hasEmitted, eventOwnedRecoveryTask == nil,
+              deferredEventOwnedRecovery == nil, pendingPlaybackIntent == nil,
+              remuxSeekRemountTarget == nil, replayInterstitials.currentEvent == nil,
+              pendingRequestedSourcePositionSeconds == nil, recoveryPinnedSourceSeconds == nil,
+              !seekEndBoundary.isPending, !nativeStartupClock.isSeekPending(generation: itemGeneration)
+        else {
+            bufferedWait.end()
+            return .none
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - started >= PlayerMidPlaybackStallPolicy.pollIntervalSeconds else { return .none }
+        let position = item.currentTime().seconds
+        let ahead = AVPlaybackInfo.bufferAhead(at: position, ranges: item.loadedTimeRanges.map {
+            let range = $0.timeRangeValue
+            return (range.start.seconds, range.end.seconds)
+        }) ?? 0
+        let empty = item.isPlaybackBufferEmpty
+        var window: ClosedRange<Double>?
+        var finalized = false
+        if forwardBufferMount == .localRemux, !midPlaybackRecoveryBudget.replacementUsed,
+           let server = remuxHLSServer, let progress = remuxMountProgress,
+           !progress.inputOpenInFlight, !progress.failed, progress.initPublished,
+           server.isMountHealthy {
+            finalized = progress.ended
+            window = server.publishedPlayerWindowSeconds
+        }
+        let action = bufferedWait.poll(
+            generation: expectedItemGeneration, position: position, now: now, rate: Double(requestedRate),
+            loadedAhead: ahead, bufferEmpty: empty, healthyWindow: window, finalized: finalized)
+        if action != .none {
+            let seconds = String(format: "wait=%.1f position=%.2f loaded=%.2f published=%.2f",
+                                 now - started, position, ahead, window.map { $0.upperBound - position } ?? -1)
+            DiagnosticsLog.log("avplayer", "buffer wait \(seconds) empty=\(empty) action=\(action.rawValue)")
+        }
+        switch action {
+        case .resume:
+            player.playImmediately(atRate: requestedRate)
+        case .requestReplacement:
+            // Only carry the measured, uninterrupted interval. The existing transaction
+            // rechecks ownership, producer state and budget, and restores source time.
+            midPlaybackSurfaceStallTimer = bufferedWait.timer
+        case .observe, .none:
+            break
+        }
+        return action
     }
 
     private func resetSurfaceStallEvidence() {
@@ -1244,9 +1337,15 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             expectedItemGeneration: expectedItemGeneration,
             surfaceStalled: surfaceStalled)
         guard action == .replaceFreshItem else { return action }
+        let receipt: EventOwnedRecoveryReceipt?
+        if let item, let activeLoadToken {
+            receipt = makeEventOwnedRecoveryReceipt(for: item, loadToken: activeLoadToken, allowFinalized: true)
+        } else {
+            receipt = nil
+        }
         guard retryFreshItemOnHealthyMount(
             reason: "proven AVPlayer surface stall",
-            claimsPublishedTailRetry: false) else {
+            claimsPublishedTailRetry: false, finalizedReceipt: receipt) else {
             return .retain(.insufficientPublishedTail)
         }
         midPlaybackRecoveryBudget.recordReplacement(for: playbackMountIdentity)
@@ -1350,6 +1449,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         cancelColdLocalRemuxPreparation()
         nativePreflightState.retire()
         #if os(tvOS)
+        displayHold.invalidate()
         nativePreAttachTask?.cancel()
         nativePreAttachTask = nil
         nativePreAttachDeadlineTask?.cancel()
@@ -1415,12 +1515,25 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             seekItem?.cancelPendingSeeks()
             DiagnosticsLog.log("avplayer", "seek completion deadline: aborting owned seek and restoring requested target")
             let repairSourceSeconds = recoveryRepair?.sourceSeconds ?? sourceSeconds
+            if self.retryMountedLanding(repairSourceSeconds) { return }
             if !self.remountForSeek(sourceSeconds: repairSourceSeconds), let loadToken {
                 // A direct asset cannot use the remux seek replacement. Expose a failure instead of
                 // leaving the chrome frozen or manufacturing an EOF that would advance the episode.
                 self.emitUnfinishedSeekFailure(sourceSeconds: repairSourceSeconds, loadToken: loadToken)
             }
         }
+    }
+
+    /// An interrupted landing on the replacement can be transient. Give the
+    /// mounted item one fresh seek transaction without reopening the producer.
+    private func retryMountedLanding(_ seconds: Double) -> Bool {
+        guard !retriedMountedLanding, isRemuxMounted, item?.status == .readyToPlay,
+              nativeMediaAdmission?() != false,
+              RemuxResumePolicy.ownsSeekMount(restoringSeekMountTarget, target: seconds) else { return false }
+        retriedMountedLanding = true
+        DiagnosticsLog.log("avplayer", "retrying interrupted seek on existing mount")
+        seek(to: seconds, recoveryTicket: nil)
+        return true
     }
 
     /// Invalidating the failed native request must not discard its destination before the chrome
@@ -1654,6 +1767,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         // The new logical request becomes active before any mount failure or observer can emit.
         invalidateLoadToken()
         activeLoadToken = issuedToken
+        #if os(tvOS)
+        // The remux server can request a display mode on behalf of this load.
+        HDRDisplayMode.claimDisplay(for: self)
+        #endif
         multipartPlayback?.didLoad(url, token: issuedToken, on: self)
         nativePreflightState = AppleAVStartWatchdogPolicy.NativePreflightState()
         externalMountTask?.cancel()
@@ -1680,6 +1797,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         publishedTailRecoveryBudget = VortXPublishedTailRecoveryBudget()
         if !isIntentRemount {
             pendingPlaybackIntent = nil
+            restoringSeekMountTarget = nil
             remuxSeekRemountTarget = nil
         }
         if !sameLogicalRequest {
@@ -1830,7 +1948,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // URL for playback identity, retries, seek recovery and audio changes.
             let bufferedInput = buffered?.take(
                 source: url, headers: headers, live: live, audioSidecar: audioSidecar,
-                plainRemux: wantsPlainRemux, localMount: canMountBufferedVideo)
+                remux: wantsPlainRemux ? .plain : .dolbyVision,
+                localMount: wantsPlainRemux ? canMountBufferedVideo :
+                    (wantsDVRemux && contentIsDolbyVision && !sameLogicalRequest
+                        && preparedCandidate == nil && canMountBufferedDVRemux(url)))
             if bufferedInput != nil { mountedNextVideo = buffered }
             beginColdLocalRemuxMount(
                 url: url, headers: headers, bufferedInput: bufferedInput,
@@ -1972,17 +2093,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
              loadToken: loadToken)
     }
 
-    private func preparePreviewOutput(for item: AVPlayerItem) -> AVPlayerItemVideoOutput {
-        #if os(tvOS)
-        // Let native Dolby Vision negotiate its display before attaching a wide-colour preview tap.
-        if contentIsDolbyVision && !isRemuxMounted {
+    /// Adding any video output, including a wide-colour one after first frame,
+    /// can change the display renderer's Dolby Vision processing for this item.
+    private func preparePreviewOutput(for item: AVPlayerItem, dolbyVision: Bool,
+                                      verifiedNativeFormat: Bool = false) -> AVPlayerItemVideoOutput? {
+        guard !contentIsDolbyVision, !dolbyVision else {
             item.appliesPerFrameHDRDisplayMetadata = true
-            return AVPlayerItemVideoOutput(outputSettings: [
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                AVVideoAllowWideColorKey: true
-            ])
+            return nil
         }
-        #endif
+        // A native file can be unlabelled. Let the selected track prove its
+        // format before attaching an output. Remuxes have already been classified.
+        guard isRemuxMounted || verifiedNativeFormat else { return nil }
         let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
             kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
         ])
@@ -2012,7 +2133,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     mount: forwardBufferMount,
                     hasProducedFirstFrame: false)
         }
-        let output = preparePreviewOutput(for: newItem)
+        let output = preparePreviewOutput(for: newItem, dolbyVision: wantsDVRemux)
         #if os(tvOS)
         // TRUE DOLBY VISION: switch the panel into DV mode BEFORE the item is attached (Apple Tech Talk 503:
         // "perform this switch before assigning the AVPlayerItem"; current tvOS can even reject mismatched
@@ -2077,7 +2198,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// The only initial-item attach point. There is no suspension inside this main-actor method, but each
     /// side effect still rechecks token + generation so the ownership contract stays explicit and auditable.
     private func attachPreparedItem(_ newItem: AVPlayerItem,
-                                    output: AVPlayerItemVideoOutput,
+                                    output: AVPlayerItemVideoOutput?,
                                     loadToken: PlayerLoadToken,
                                     generation: UInt64) {
         guard pendingLoadIsCurrent(loadToken: loadToken, generation: generation) else { return }
@@ -2104,7 +2225,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     #if os(tvOS)
     private func beginNativeDVPreAttach(asset: AVAsset,
                                         item newItem: AVPlayerItem,
-                                        output: AVPlayerItemVideoOutput,
+                                        output: AVPlayerItemVideoOutput?,
                                         loadToken: PlayerLoadToken,
                                         generation: UInt64) {
         nativePreAttachTask?.cancel()
@@ -2144,7 +2265,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
 
     private func completeNativeDVPreAttach(criteria: AVDisplayCriteria?,
                                           item newItem: AVPlayerItem,
-                                          output: AVPlayerItemVideoOutput,
+                                          output: AVPlayerItemVideoOutput?,
                                           loadToken: PlayerLoadToken,
                                           generation: UInt64,
                                           reason: String) {
@@ -2192,7 +2313,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func finishNativeDVAttachment(_ newItem: AVPlayerItem,
-                                          output: AVPlayerItemVideoOutput,
+                                          output: AVPlayerItemVideoOutput?,
                                           loadToken: PlayerLoadToken,
                                           generation: UInt64,
                                           reason: String) {
@@ -2346,10 +2467,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             VortXRemuxForwardBufferPolicy.preferredDuration(
                 mount: .remoteRemux,
                 hasProducedFirstFrame: false)
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        newItem.add(output)
+        let output = preparePreviewOutput(for: newItem, dolbyVision: signalling.dolbyVision)
         #if os(tvOS)
         if !wantsPlainRemux, signalling.dolbyVision, signalling.frameRate > 0,
            signalling.width > 0, signalling.height > 0 {
@@ -2632,11 +2750,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             VortXRemuxForwardBufferPolicy.preferredDuration(
                 mount: forwardBufferMount,
                 hasProducedFirstFrame: false)
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        freshItem.add(output)
-        videoOutput = output
+        videoOutput = preparePreviewOutput(
+            for: freshItem, dolbyVision: remuxHLSServer?.signaling?.dolbyVision == true
+                || remuxRemoteMount?.carriesDolbyVision == true)
 
         #if os(tvOS)
         // A hosted server is a Mac, so it cannot switch the Apple TV panel when this master is requested.
@@ -2739,11 +2855,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             VortXRemuxForwardBufferPolicy.preferredDuration(
                 mount: forwardBufferMount,
                 hasProducedFirstFrame: false)
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-        ])
-        freshItem.add(output)
-        videoOutput = output
+        videoOutput = preparePreviewOutput(
+            for: freshItem, dolbyVision: remuxHLSServer?.signaling?.dolbyVision == true
+                || remuxRemoteMount?.carriesDolbyVision == true)
         replaceContributionPlayerItem(with: freshItem)
         publishSubtitleContributionLoad(for: loadToken)
         armReplacementReadyDeadline(for: freshItem, loadToken: loadToken)
@@ -2756,7 +2870,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     /// prove that this exact owner remains mounted before it can consume a fresh-item budget.
     private func makeEventOwnedRecoveryReceipt(
         for eventItem: AVPlayerItem,
-        loadToken: PlayerLoadToken
+        loadToken: PlayerLoadToken,
+        allowFinalized: Bool = false
     ) -> EventOwnedRecoveryReceipt? {
         guard activeLoadToken == loadToken,
               item === eventItem,
@@ -2764,7 +2879,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
               remuxHLSServer?.isMountHealthy == true,
               let progress = remuxMountProgress,
               progress.initPublished,
-              !progress.ended,
+              !progress.ended || allowFinalized,
               !progress.failed,
               let publishedURL = localRemuxPlaylistURL,
               let eventURL = (eventItem.asset as? AVURLAsset)?.url,
@@ -3049,7 +3164,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             authoritativeSourceDurationSeconds: sourceDuration,
             playerDurationSeconds: item?.duration.seconds ?? 0,
             servedStartPlayerSeconds: mountedWindow.servedStart,
-            producedEdgePlayerSeconds: mountedWindow.producedEdge) {
+            producedEdgePlayerSeconds: mountedWindow.producedEdge,
+            finalized: remuxHLSServer?.hasServedFinalVideoWindow(endingAt: mountedWindow.producedEdge) == true,
+            restoringMountTarget: restoringSeekMountTarget) {
         case .seekPlayer:
             return false
         case .remountAtSource(let sourceSeconds):
@@ -3064,6 +3181,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             playbackRequested: playbackRequested,
             requestedRate: requestedRate) {
         case .play(let rate):
+            #if os(tvOS)
+            guard !displayHold.isHolding else { return }
+            #endif
             // Explicit play() then pin the rate. Direct mounts keep prompt-start behavior; remux mounts wait
             // only for their explicit bounded startup policy.
             player.play()
@@ -3086,6 +3206,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
 
     func play() {
         playbackRequested = true
+        #if os(tvOS)
+        _ = displayHold.updateIntent(paused: false)
+        #endif
         refreshPendingIntentTransport()
         if let loadToken = activeLoadToken,
            let deferred = deferredTerminal.consume(generation: itemGeneration) {
@@ -3150,6 +3273,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             emit(MPVProperty.pause, false)
             return
         }
+        #if os(tvOS)
+        if displayHold.isHolding {
+            emit(MPVProperty.pause, false)
+            return
+        }
+        #endif
         player.rate = requestedRate
         logTransport("play")
         // OPTIMISTIC TRANSPORT PUBLISH. The chrome's pause glyph hangs off this property, and its only other
@@ -3162,6 +3291,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     func pause() {
         playbackRequested = false
+        #if os(tvOS)
+        _ = displayHold.updateIntent(paused: true)
+        #endif
+        bufferedWait.end()
         // A deliberate pause is an intent boundary, not a frozen-consumer receipt. Any later Play observes a
         // fresh surface interval and can never spend a recovery from before the pause.
         resetSurfaceStallEvidence()
@@ -3172,6 +3305,12 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
     func togglePause() {
         logTransport("togglePause")
+        #if os(tvOS)
+        if let paused = displayHold.requestedPause {
+            paused ? play() : pause()
+            return
+        }
+        #endif
         playbackRequested ? pause() : play()
     }
 
@@ -3185,6 +3324,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
               !lastLoadLive else { return false }
 
         let requestedTarget = sourceSeconds.isFinite ? max(0, sourceSeconds) : 0
+        guard !RemuxResumePolicy.ownsSeekMount(restoringSeekMountTarget, target: requestedTarget) else {
+            return false
+        }
         let mountOrigin = RemuxResumePolicy.originRequest(resumeSeconds: requestedTarget)
         var intent = beginPlaybackRemountIntent(from: item)
         intent.updateSourceSeconds(requestedTarget)
@@ -3231,10 +3373,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if let recoveryTicket {
             guard recoverySeekSettlement.owns(recoveryTicket) else { return }
         } else {
+            if !RemuxResumePolicy.ownsSeekMount(restoringSeekMountTarget, target: seconds) {
+                restoringSeekMountTarget = nil
+            }
             // A viewer seek is newer intent than a remount restore, even if the old AVFoundation completion
             // arrives later. `supersedeSeekRequest` below fences its native work and HLS receipt ownership.
             recoverySeekSettlement.supersede()
         }
+        bufferedWait.end()
         let seekRequestID = supersedeSeekRequest()
         if let recoveryTicket,
            !recoverySeekSettlement.bind(requestID: seekRequestID, ticket: recoveryTicket) {
@@ -3313,7 +3459,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 authoritativeSourceDurationSeconds: sourceDuration,
                 playerDurationSeconds: dur,
                 servedStartPlayerSeconds: mountedWindow.servedStart,
-                producedEdgePlayerSeconds: mountedWindow.producedEdge) {
+                producedEdgePlayerSeconds: mountedWindow.producedEdge,
+                finalized: remuxHLSServer?.hasServedFinalVideoWindow(endingAt: mountedWindow.producedEdge) == true,
+                restoringMountTarget: restoringSeekMountTarget) {
             case .seekPlayer(let playerSeconds):
                 clamped = playerSeconds
             case .remountAtSource(let sourceSeconds):
@@ -3433,6 +3581,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     seekItem?.cancelPendingSeeks()
                     DiagnosticsLog.log("avplayer", "seek completion interrupted: restoring requested target")
                     let repairSourceSeconds = recoveryRepair?.sourceSeconds ?? sourceSeconds
+                    if self.retryMountedLanding(repairSourceSeconds) { return }
                     if !self.remountForSeek(sourceSeconds: repairSourceSeconds), let seekLoadToken {
                         self.emitUnfinishedSeekFailure(sourceSeconds: repairSourceSeconds, loadToken: seekLoadToken)
                     }
@@ -3442,6 +3591,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 self.nativeStartupClock.finishSeek(generation: seekGeneration, requestID: requestID)
                 self.seekDestination.finish(ownership: self.seekDestinationOwnership)
                 _ = self.recoverySeekSettlement.finish(requestID: requestID)
+                self.restoringSeekMountTarget = nil
                 if let preparedServer {
                     self.completeSeekAdmission(
                         requestID: requestID,
@@ -3705,9 +3855,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         teardownObservers()
         teardownRemux()
         #if os(tvOS)
-        // Return the TV from any Dolby Vision display mode this session requested (idempotent no-op when it
-        // was not DV; only this lane sets DV criteria, and one engine is live at a time).
-        HDRDisplayMode.reset(in: nil)
+        HDRDisplayMode.releaseDisplay(for: self, in: nil)
         #endif
         disableExternalSubtitle(discardingCues: true)   // full teardown: nothing survives the session
         player.pause()
@@ -3719,6 +3867,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         pendingPlaybackIntent = nil
         pendingMediaSelectionIntent = nil
         remuxSeekRemountTarget = nil
+        restoringSeekMountTarget = nil
         audioReplacement = nil
         remuxSourceAudioTracks = []
         remuxSourceSubtitleTracks = []
@@ -3994,6 +4143,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         selectionIntent.bind(generation: itemGeneration, mountIdentity: playbackMountIdentity)
         pendingMediaSelectionIntent = selectionIntent
         pendingPlaybackIntent = nil
+        if let target = remuxSeekRemountTarget {
+            restoringSeekMountTarget = target
+            retriedMountedLanding = false
+        }
         remuxSeekRemountTarget = nil
 
         // Input-seek admission may accept an origin slightly after the requested source timestamp. A recovery
@@ -5226,6 +5379,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         badgeMetadataAttempted = false; badgeMetadataItem = nil; badgeMetadataSelection = nil
         badgeVideoRange = .unknown; badgeNativeAudioChannels = 0
         infoFormat = .init()
+        infoNativeProfile = nil
     }
 
     /// Owned KVO events invalidate both successful and unavailable samples. No self-published retry loop.
@@ -5254,7 +5408,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 dolbyVision: remuxHLSServer?.signaling?.dolbyVision
                     ?? remuxRemoteMount?.carriesDolbyVision ?? false,
                 hdrFallback: usingHDRFallbackItem,
-                videoRange: remuxHLSServer?.signaling?.videoRange ?? remuxRemoteMount?.videoRange)
+                videoRange: remuxHLSServer?.signaling?.displayVideoRange ?? remuxRemoteMount?.videoRange)
             switch range {
             case .dolbyVision: badgeVideoRange = .dolbyVision
             case .hdr10: badgeVideoRange = .pq
@@ -5274,6 +5428,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     && self.selectedRemuxAudioSourceIndex == sourceAudioIndex
             }
             var info = AVPlaybackInfo.Format(sourceAudioIndex: sourceAudioIndex)
+            var nativeProfile: Int?
             var range = self.badgeVideoRange
             let enabledVideo = item.tracks.filter {
                 $0.isEnabled && $0.assetTrack?.mediaType == .video
@@ -5289,7 +5444,17 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 guard current() else { return }
                 let ranges = Set(formats.map { format -> String in
                     let codec = CMFormatDescriptionGetMediaSubType(format)
-                    if codec == 0x64766831 || codec == 0x64766865 {
+                    let atoms = CMFormatDescriptionGetExtension(
+                        format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms)
+                        as? [String: Any]
+                    if !self.isRemuxMounted, formats.count == 1,
+                       let config = DVPlaybackPolicy.NativeDVConfiguration(
+                           dvcC: atoms?["dvcC"] as? Data, dvvC: atoms?["dvvC"] as? Data),
+                       config.hasRPU, config.hasBaseLayer {
+                        nativeProfile = config.profile
+                    }
+                    if codec == 0x64766831 || codec == 0x64766865
+                        || atoms?["dvvC"] != nil || atoms?["dvcC"] != nil || atoms?["dvwC"] != nil {
                         return PlaybackMetadataFacts.DynamicRange.dolbyVision.rawValue
                     }
                     let transfer = CMFormatDescriptionGetExtension(
@@ -5302,8 +5467,25 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     }
                     return PlaybackMetadataFacts.DynamicRange.unknown.rawValue
                 })
+                if !self.isRemuxMounted, !formats.isEmpty, self.videoOutput == nil {
+                    self.videoOutput = self.preparePreviewOutput(
+                        for: item,
+                        dolbyVision: ranges.contains(PlaybackMetadataFacts.DynamicRange.dolbyVision.rawValue),
+                        verifiedNativeFormat: true)
+                }
                 if ranges.count == 1, let observed = ranges.first {
-                    range = PlaybackMetadataFacts.DynamicRange(rawValue: observed) ?? .unknown
+                    let base = PlaybackMetadataFacts.DynamicRange(rawValue: observed) ?? .unknown
+                    #if os(tvOS) || os(iOS)
+                    // HDR eligibility alone does not distinguish DV from HDR10-only displays.
+                    let supportsDV = range == .dolbyVision && AVPlayer.availableHDRModes.contains(.dolbyVision)
+                    #else
+                    let supportsDV = range == .dolbyVision && DVDisplaySupport.isCapable
+                    #endif
+                    // A fallback master excludes the DV variant even when the init still carries a DV atom.
+                    if !self.usingHDRFallbackItem {
+                        range = PlaybackMetadataFacts.avRange(observed: base, mounted: range,
+                                                             supportsDolbyVision: supportsDV)
+                    }
                 } else if !formats.isEmpty {
                     range = .unknown // Mixed format descriptions are not proof of a currently selected range.
                 }
@@ -5325,6 +5507,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             // A default SDR display request does not prove the stream is SDR.
             if range != .unknown, range != .sdr { info.range = range }
             self.infoFormat = info
+            self.infoNativeProfile = nativeProfile
             self.badgeVideoRange = range; self.badgeNativeAudioChannels = channels
             self.badgeMetadataTask = nil
             // Through the topology gate: readyToPlay starts this load before the audio and subtitle groups
@@ -5363,8 +5546,9 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             && infoFormat.sourceAudioIndex == selectedRemuxAudioSourceIndex
         let format = current ? infoFormat : AVPlaybackInfo.Format()
         let signaling = remuxHLSServer?.signaling
-        if remuxHLSServer != nil || remuxRemoteMount != nil { add("Container", "HLS · fMP4") }
-        else if isRemuxMounted { add("Container", "fMP4") }
+        add("Container", PlaybackInfo.container(signaling?.sourceContainer))
+        if remuxHLSServer != nil || remuxRemoteMount != nil { add("Video path", "AVPlayer · HLS remux") }
+        else if isRemuxMounted { add("Video path", "fMP4") }
         if let width = Int(exactly: item.presentationSize.width), let height = Int(exactly: item.presentationSize.height) {
             add("Resolution", PlaybackInfo.resolution(width, height))
         }
@@ -5376,7 +5560,27 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         if playingRates.count == 1 {
             add("Measured FPS", PlaybackInfo.fps(Double(playingRates[0].currentVideoFrameRate)))
         }
-        add("Input range", PlaybackInfo.range(format.range.rawValue))
+        // A Profile 7 source can be served as 8.1 and then fall back to only its HDR base.
+        let nativeProfile = !isRemuxMounted && format.range == .dolbyVision ? infoNativeProfile : nil
+        let profile = (signaling?.sourceDolbyVisionProfile ?? nativeProfile).flatMap {
+            (1...10).contains($0) ? $0 : nil
+        }
+        let carriesDV = signaling?.dolbyVision ?? remuxRemoteMount?.carriesDolbyVision ?? false
+        let inputRange = profile != nil || carriesDV ? "dolbyVision" : signaling?.sourceTransfer ?? format.range.rawValue
+        add("Input range", PlaybackInfo.range(inputRange))
+        add("Dolby Vision profile", profile.map(String.init))
+        if isRemuxMounted {
+            let delivered: String?
+            if usingHDRFallbackItem {
+                let base = signaling?.videoRange ?? remuxRemoteMount?.videoRange
+                delivered = base?.utf8.count == 3 && base?.uppercased() == "HLG" ? "HLG" : "PQ"
+            } else if format.range != .unknown {
+                delivered = format.range.rawValue
+            } else {
+                delivered = carriesDV ? "dolbyVision" : signaling?.sourceTransfer
+            }
+            add("Renderer range", PlaybackInfo.range(delivered))
+        }
         if let selectedRemuxAudioSourceIndex,
            let source = remuxSourceAudioTracks.first(where: { $0.sourceIndex == selectedRemuxAudioSourceIndex }) {
             if source.delivery == .transcode {
@@ -5582,7 +5786,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             ?? remuxRemoteMount?.authoritativeFrameRate ?? 0
         if let fps = DVPlaybackPolicy.frameRate(
             classified: classifiedFPS, assetTrack: assetFPS) {
-            let videoRange = remuxHLSServer?.signaling?.videoRange
+            let videoRange = remuxHLSServer?.signaling?.displayVideoRange
                 ?? remuxRemoteMount?.videoRange
             let range = DVPlaybackPolicy.remuxDisplayRange(
                 dolbyVision: remuxHLSServer?.signaling?.dolbyVision
@@ -5620,18 +5824,14 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         guard let output = videoOutput, let item, player.currentItem === item,
               let token = activeLoadToken, pendingLoadIsCurrent(loadToken: token, generation: itemGeneration),
               !fatalErrorEmitted, !terminalLatch.hasEmitted else { return nil }
-        #if os(tvOS)
-        if contentIsDolbyVision, !isRemuxMounted, !item.outputs.contains(where: { $0 === output }) {
-            guard HDRDisplayMode.nativeDisplaySwitchSettled, hasProducedPlayableVideoFrame else { return nil }
-            item.add(output)
-            DiagnosticsLog.log("dv", "native preview output attached after presentation wideColor=true")
-        }
-        #endif
         return output
     }
 
     func captureFrameJPEGData(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) {
-        guard let output = previewOutputForCurrentItem() else { completion(nil); return }
+        guard let output = previewOutputForCurrentItem() else {
+            captureRemuxKeyframe(maxWidth: maxWidth, completion: completion)
+            return
+        }
         let time = player.currentTime()
         // Protected (FairPlay) or not-yet-rendered frames return nil here; fail soft (skip this capture tick).
         guard let pixelBuffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else {
@@ -5646,6 +5846,38 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         DispatchQueue.global(qos: .utility).async {
             let data = Self.encodeJPEG(from: image, maxWidth: maxWidth, context: ctx)
             DispatchQueue.main.async { delivery.deliver(data) }
+        }
+    }
+
+    /// Decode one base picture outside AVPlayer from the local mux's closed
+    /// segment. Native and hosted streams without local bytes use saved previews.
+    private func captureRemuxKeyframe(maxWidth: CGFloat, completion: @escaping (Data?) -> Void) {
+        let generation = itemGeneration
+        let seconds = player.currentTime().seconds
+        guard !keyframeCaptureInFlight, let server = remuxHLSServer, let token = activeLoadToken,
+              pendingLoadIsCurrent(loadToken: token, generation: generation),
+              let item, player.currentItem === item, !fatalErrorEmitted, !terminalLatch.hasEmitted,
+              !player.isOutputObscuredDueToInsufficientExternalProtection, hasProducedPlayableVideoFrame,
+              !seekEndBoundary.isPending, seconds.isFinite else { completion(nil); return }
+        keyframeCaptureInFlight = true
+        let context = captureContext
+        let delivery = AVPlayerFrameCaptureCompletion(completion)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let data: Data? = autoreleasepool {
+                guard let frame = server.previewKeyframe(at: seconds),
+                      let image = RemuxPreviewDecoder.image(configuration: frame.configuration, sample: frame.sample)
+                else { return nil }
+                return Self.encodeJPEG(from: image, maxWidth: maxWidth, context: context)
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.keyframeCaptureInFlight = false
+                guard let self, self.remuxHLSServer === server,
+                      self.pendingLoadIsCurrent(loadToken: token, generation: generation),
+                      let current = self.item, self.player.currentItem === current,
+                      !self.player.isOutputObscuredDueToInsufficientExternalProtection,
+                      !self.fatalErrorEmitted, !self.terminalLatch.hasEmitted else { delivery.deliver(nil); return }
+                delivery.deliver(data)
+            }
         }
     }
 
@@ -5817,6 +6049,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         #endif
         let observedGeneration = itemGeneration
         nativeStartupClock.reset(generation: observedGeneration)
+        pictureProbe = VXProbe.enabled ? PlaybackPictureProbe() : nil
         observations.append(item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
             Task { @MainActor in self?.handleStatus(observedItem, loadToken: loadToken) }
         })
@@ -5851,9 +6084,15 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             Task { @MainActor in
                 guard let self, self.owns(item, loadToken: loadToken) else { return }
-                // Diagnostic: a player stuck at .waitingToPlayAtSpecifiedRate (2) with a buffering wait-reason
+                // Diagnostic: a player stuck at .waitingToPlayAtSpecifiedRate (1) with a buffering wait-reason
                 // is the "mounts but never plays" signature; logging the reason pinpoints it in one test.
                 DiagnosticsLog.log("avplayer", "timeControlStatus=\(player.timeControlStatus.rawValue) waitReason=\(player.reasonForWaitingToPlay?.rawValue ?? "none")")
+                #if os(tvOS)
+                if self.displayHold.isHolding {
+                    if player.timeControlStatus != .paused { player.pause() }
+                    return
+                }
+                #endif
                 // AUTO-RESUME GUARD. The DV / remux lane is served to AVPlayer as a LIVE, indefinite-duration
                 // HLS (a sliding window with no EXT-X-ENDLIST) with automaticallyWaitsToMinimizeStalling on, and
                 // AVFoundation does not honor an indefinite user pause on a live item: after roughly a forward-
@@ -5883,6 +6122,11 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 // only proven media-clock progress does, in the periodic time observer below.
                 if waiting {
                     let baseline = player.currentTime().seconds
+                    if self.videoFrameEverProduced, !self.lastLoadLive, self.playbackRequested,
+                       !self.seekEndBoundary.isPending, self.recoveryPinnedSourceSeconds == nil {
+                        self.bufferedWait.begin(generation: observedGeneration, position: baseline,
+                                                now: ProcessInfo.processInfo.systemUptime)
+                    }
                     switch self.stallEpisode.enteredWaiting(
                         reason: player.reasonForWaitingToPlay,
                         position: baseline.isFinite ? baseline : 0
@@ -5892,6 +6136,8 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     case .reasonChanged, .none, .ended:
                         break
                     }
+                } else {
+                    self.bufferedWait.end()
                 }
                 self.emit(
                     MPVProperty.pausedForCache, waiting,
@@ -5935,6 +6181,21 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     generation: observedGeneration, playerSeconds: time.seconds,
                     transportRunning: self.playbackRequested && self.player.timeControlStatus == .playing,
                     positionSettled: positionSettled)
+                if let probe = self.pictureProbe, positionSettled,
+                   probe.take(at: DispatchTime.now().uptimeNanoseconds, ready: self.playerLayer?.isReadyForDisplay == true) {
+                    let enabled = VXProbe.enabled
+                    if probe.finished || !enabled { self.pictureProbe = nil }
+                    if enabled {
+                        let fields = PlaybackPictureProbe.display(
+                            metadata: item.appliesPerFrameHDRDisplayMetadata, view: self.subtitleOverlay)
+                        let outputs = item.outputs.compactMap { $0 as? AVPlayerItemVideoOutput }
+                        let pixelFormat = outputs.isEmpty ? "none" : (outputs.first === self.videoOutput ? "BGRA" : "unknown")
+                        let picture = "\(fields) outputs=\(outputs.count)/\(pixelFormat)"
+                        if probe.changed(picture) {
+                            VXProbe.log("avplayer", "stage=picture \(picture)")
+                        }
+                    }
+                }
                 self.emit(
                     MPVProperty.timePos,
                     PlayerTimePositionEvent(seconds: position, loadToken: loadToken,
@@ -5951,6 +6212,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 // `.playing` transitions never end the episode on their own; only actual forward movement of
                 // this clock does.
                 if case .ended = self.stallEpisode.mediaAdvanced(to: time.seconds) {
+                    self.bufferedWait.end()
                     VXProbe.event("player", "stall end")
                 }
                 if self.midPlaybackRecoveryBudget.recordMediaPosition(
@@ -7248,6 +7510,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     }
 
     private func teardownObservers() {
+        bufferedWait.end()
         audioCaptionSnapshot = nil
         movieRouteObservation = nil
         replacementReadyDeadlineTask?.cancel()
@@ -7350,6 +7613,33 @@ private final class NativeSubtitleSelectionWitness {
     /// The item's native subtitle is off.
     var isCleared: Bool { item.currentMediaSelection.selectedMediaOption(in: group) == nil }
 }
+
+#if os(tvOS)
+extension AVPlayerEngineController: TVDisplayPlaybackParticipant {
+    func holdForDisplaySwitch(until settled: @escaping @MainActor () -> Bool) {
+        // An already-mounted item can be paused or waiting for ready
+        // when the display goes black. Gate any Play during that interval.
+        guard !lastLoadLive, !displayHold.isHolding,
+              let item, let owner = activeLoadToken, owns(item, loadToken: owner),
+              nativeMediaAdmission?() != false, !fatalErrorEmitted, !terminalLatch.hasEmitted else { return }
+        let generation = itemGeneration
+        // Interruption and PiP pauses are observed without changing the
+        // app's last command. Leave an already-paused ready item alone
+        // unless Play arrives while black. Pre-ready rate zero is normal.
+        let alreadyPaused = didStart && player.timeControlStatus == .paused
+        displayHold.begin(paused: !playbackRequested || alreadyPaused, until: settled) { [weak self, weak item] paused in
+            guard !paused, let self, let item, self.owns(item, loadToken: owner),
+                  self.itemGeneration == generation, self.nativeMediaAdmission?() != false,
+                  self.didStart, self.playbackRequested, !self.fatalErrorEmitted,
+                  !self.terminalLatch.hasEmitted else { return }
+            // Re-evaluate any outstanding restore or terminal work, and use
+            // the most recent explicit Play/Pause and rate.
+            self.play()
+        }
+        if player.timeControlStatus != .paused { player.pause() }
+    }
+}
+#endif
 
 extension AVPlayerEngineController: PlexMultipartDecoder {
     func loadPlexPart(_ url: URL, origin: Double) -> PlayerLoadToken {

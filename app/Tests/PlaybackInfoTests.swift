@@ -55,9 +55,15 @@ struct MPVDemuxerCacheSnapshot {
         let outputCodec: String?, activeChannels: Int?
     }
     var remuxSourceAudioTracks: [AudioTrack] = []
-    struct Signaling { let fps: Double, videoCodec: String }
+    var usingHDRFallbackItem = false
+    var infoNativeProfile: Int?
+    struct Signaling {
+        var fps: Double = 24, videoCodec = "hvc1"
+        var dolbyVision = false, videoRange: String?
+        var sourceContainer: String?, sourceDolbyVisionProfile: Int?, sourceTransfer: String?
+    }
     struct Server { var signaling: Signaling? }
-    struct Remote { let authoritativeFrameRate: Double }
+    struct Remote { var authoritativeFrameRate: Double = 24, carriesDolbyVision = false, videoRange: String? }
     var remuxHLSServer: Server?, remuxRemoteMount: Remote?
 }
 
@@ -78,6 +84,29 @@ private final class MeterSplitItem: AVPlayerItem, @unchecked Sendable {
             if !condition { failures += 1 }
             print(condition ? "PASS" : "FAIL", label)
         }
+        let samples = PlaybackPictureProbe()
+        check(!samples.take(at: 0, ready: false), "a missing picture does not consume the sample")
+        var readyChecks = 0
+        func pictureReady() -> Bool { readyChecks += 1; return true }
+        let times = (0...70).filter { samples.take(at: UInt64($0) * 1_000_000_000, ready: pictureReady()) }
+        check(readyChecks == 5, "display sampling avoids polling player state between readings")
+        check(times == [0, 2, 6, 15, 60] && samples.finished, "display snapshots retire after five readings")
+        check(samples.changed("A") && !samples.changed("A") && samples.changed("B"),
+              "unchanged display snapshots stay quiet")
+        check(PlaybackPictureProbe.fields(metadata: false, current: 1.42, potential: 2.0)
+            == "per_frame_hdr=false edr=1.42 potential_edr=2.00", "display headroom is separate from the item's metadata flag")
+        check(PlaybackPictureProbe.fields(metadata: nil, current: .nan, potential: .infinity)
+            == "per_frame_hdr=unknown edr=unknown potential_edr=unknown", "missing or invalid display readings stay unknown")
+        // Use an isolated suite without asking a display to switch modes.
+        let key = FrameRateFixture.matchFrameRateKey
+        let defaults = FrameRateFixture.UserDefaults.standard
+        defer { defaults.removePersistentDomain(forName: FrameRateFixture.suite) }
+        check(FrameRateFixture.enabled, "match frame rate on by default")
+        defaults.set(false, forKey: key)
+        check(!FrameRateFixture.enabled, "match frame rate preserves explicit off")
+        defaults.set(true, forKey: key)
+        check(FrameRateFixture.enabled, "match frame rate reads the next choice")
+
         let mpv = MPVFixture()
         func read() -> [String: String] { Dictionary(uniqueKeysWithValues: mpv.playbackStats()) }
         mpv.strings = ["video-format": "hevc", "file-format": "matroska,webm",
@@ -158,8 +187,59 @@ private final class MeterSplitItem: AVPlayerItem, @unchecked Sendable {
         _ = apple.playbackStats(readMeter: { measured = $0 })
         check(measured?.cached == 48...59 && measured?.ahead == 9,
               "native remux bounds follow the achieved source origin without counting a future island")
+        apple.remuxHLSServer = .init(signaling: .init(dolbyVision: true, videoRange: "PQ",
+            sourceContainer: "matroska,webm", sourceDolbyVisionProfile: 7, sourceTransfer: "PQ"))
+        var picture = native()
+        check(picture["Input range"] == "Dolby Vision" && picture["Dolby Vision profile"] == "7"
+              && picture["Renderer range"] == "HDR (PQ)" && picture["Container"] == "Matroska / WebM"
+              && picture["Video path"] == "AVPlayer · HLS remux",
+              "Profile 7 source stays separate from a base-layer observation and remux transport")
+        apple.infoFormat.range = .dolbyVision
+        check(native()["Renderer range"] == "Dolby Vision", "observed DV renderer keeps its own range")
+        apple.usingHDRFallbackItem = true
+        picture = native()
+        check(picture["Input range"] == "Dolby Vision" && picture["Dolby Vision profile"] == "7"
+              && picture["Renderer range"] == "HDR (PQ)", "HDR fallback does not rewrite the file")
+        apple.remuxHLSServer?.signaling?.videoRange = "HLG"
+        apple.remuxHLSServer?.signaling?.sourceDolbyVisionProfile = 8
+        check(native()["Renderer range"] == "HLG" && native()["Dolby Vision profile"] == "8",
+              "HLG fallback keeps the source profile")
+        apple.remuxHLSServer = nil
+        apple.remuxRemoteMount = .init(carriesDolbyVision: true, videoRange: "PQ")
+        picture = native()
+        check(picture["Input range"] == "Dolby Vision" && picture["Renderer range"] == "HDR (PQ)"
+              && picture["Dolby Vision profile"] == nil && picture["Container"] == nil,
+              "a hosted mount never invents missing container and profile facts")
+        apple.remuxRemoteMount?.videoRange = nil
+        check(native()["Renderer range"] == "HDR (PQ)", "a missing fallback range matches the master’s PQ default")
+        apple.remuxRemoteMount?.videoRange = "dolbyVision"
+        check(native()["Renderer range"] == "HDR (PQ)", "a malformed fallback hint cannot restore a DV label")
+        apple.remuxRemoteMount = nil
+        apple.usingHDRFallbackItem = false
+        apple.infoFormat.range = .unknown
+        for (tag, label) in [("PQ", "HDR (PQ)"), ("HLG", "HLG"), ("SDR", "SDR")] {
+            apple.remuxHLSServer = .init(signaling: .init(sourceContainer: "mov,mp4,m4a,3gp,3g2,mj2",
+                sourceTransfer: tag))
+            picture = native()
+            check(picture["Input range"] == label && picture["Renderer range"] == label
+                  && picture["Container"] == "QuickTime / MP4" && picture["Dolby Vision profile"] == nil,
+                  "plain remux retains its proven " + tag + " without a playlist range")
+        }
+        apple.remuxHLSServer = .init(signaling: .init(sourceContainer: "/private/title.mkv",
+            sourceDolbyVisionProfile: Int.max, sourceTransfer: "private"))
+        picture = native()
+        check(picture["Container"] == nil && picture["Input range"] == nil &&
+              picture["Renderer range"] == nil && picture["Dolby Vision profile"] == nil,
+              "malformed remux facts never become a display label")
+        apple.remuxHLSServer = nil
         apple.isRemuxMounted = false
         apple.remuxTimelineOrigin = 0
+        apple.infoFormat.range = .dolbyVision
+        apple.infoNativeProfile = 8
+        check(native()["Dolby Vision profile"] == "8" && native()["Video path"] == nil,
+              "direct native DV uses its own profile without an HLS label")
+        apple.infoFormat.range = .pq
+        check(native()["Dolby Vision profile"] == nil, "a retired native profile cannot label an ordinary item")
         let revoked = apple.playbackStats(readMeter: { _ in apple.nativeMediaAdmission = { false } })
         check(revoked.isEmpty, "revocation before publication retires the sample")
         apple.nativeMediaAdmission = nil

@@ -59,6 +59,52 @@ struct PreparedEpisodePick: Codable, Equatable, Sendable {
     }
     var fileEvidence: FileEvidence? = nil
 
+    /// Retain only a comparison with a newly authorised provider reply across launches.
+    /// This can prefer an exact address but can never recreate one.
+    private(set) var addressDigest: Data? = nil
+
+    private func digest(_ address: String) -> Data? {
+        guard let installation, let scope = Data(base64Encoded: installation), scope.count == 32,
+              !address.isEmpty, address.utf8.count <= 16_384 else { return nil }
+        return Data(SHA256.hash(data: scope + Data(address.utf8)))
+    }
+
+    func matchesAddress(_ address: String) -> Bool {
+        guard let expected = addressDigest ?? digest(url) else { return false }
+        return digest(address) == expected
+    }
+
+    fileprivate var durable: Self? {
+        func valid(_ id: String) -> Bool {
+            !id.isEmpty && id.utf8.count <= 2048 &&
+                id.range(of: #"(?i)://|%3a%2f|(?:bearer|basic)\s+|(?:token|auth(?:orization)?|key|cookie|signature|password|credential)\s*[:=]"#,
+                         options: .regularExpression) == nil
+        }
+        guard valid(seriesID), valid(originVideoID), valid(videoID), type == "series" else { return nil }
+        var saved = self
+        if !url.isEmpty { saved.addressDigest = digest(url) }
+        if let installation, Data(base64Encoded: installation)?.count != 32 { saved.installation = nil }
+        // A cold pick is a hint for the exact successor. Only a fresh reply supplies
+        // its transport, artwork, labels, service permissions and release proof.
+        saved.url = ""
+        saved.headers = nil
+        saved.name = ""
+        saved.title = ""
+        saved.poster = nil
+        saved.qualityText = nil
+        saved.bingeGroup = nil
+        saved.infoHash = nil
+        saved.debridService = nil
+        saved.debridOrigin = nil
+        saved.stickyAddon = nil
+        saved.stickyBingeGroup = nil
+        saved.stickyAudioLanguage = nil
+        saved.supplyingAddon = nil
+        saved.watchedClass = nil
+        saved.fileEvidence = nil
+        return saved
+    }
+
     /// Whether the pick still fits the watched source. The caller checks the anchor it was ranked under; the
     /// watched add-on and release are an order, not a filter, so a pick from another add-on or release is the
     /// binge's own fallback. A legacy pick with no recorded supplier proves nothing, and the class must hold.
@@ -143,6 +189,7 @@ enum PreparedEpisodePickPolicy {
         guard pick.seriesID == seriesID else { return .fallback("series") }
         guard let finishedVideoID, pick.originVideoID == finishedVideoID,
               pick.videoID != pick.originVideoID else { return .fallback("episodeMoved") }
+        if pick.url.isEmpty, pick.addressDigest != nil { return .fallback("refresh") }
         guard let url = URL(string: pick.url), let scheme = url.scheme, !url.isFileURL,
               scheme == "http" || scheme == "https" else { return .fallback("badURL") }
         if pick.torrent && torrentsDisabled { return .fallback("torrentDisabled") }
@@ -211,13 +258,20 @@ enum PreparedEpisodePickStore {
 
     static func key(_ profileID: UUID) -> String { keyPrefix + profileID.uuidString }
 
+    private static var live: [UUID: [String: PreparedEpisodePick]] = [:]
+
+    static func invalidateCache(where isOwned: (String) -> Bool) {
+        live = live.filter { !isOwned(key($0.key)) }
+    }
+
     static func pick(
         for seriesID: String,
         profileID: UUID?,
         defaults: UserDefaults = .standard
     ) -> PreparedEpisodePick? {
-        guard let profileID else { return nil }
-        return load(profileID, defaults: defaults)[seriesID]
+        guard let profileID, let saved = load(profileID, defaults: defaults)[seriesID] else { return nil }
+        if let request = live[profileID]?[seriesID], request.durable == saved { return request }
+        return saved
     }
 
     static func record(
@@ -225,20 +279,23 @@ enum PreparedEpisodePickStore {
         profileID: UUID?,
         defaults: UserDefaults = .standard
     ) {
-        guard let profileID else { return }
+        guard let profileID, let durable = pick.durable else { return }
         var picks = load(profileID, defaults: defaults)
-        picks[pick.seriesID] = pick
+        picks[pick.seriesID] = durable
         if picks.count > maxSeries {
             picks = Dictionary(uniqueKeysWithValues: picks
                 .sorted { $0.value.preparedAt > $1.value.preparedAt }
                 .prefix(maxSeries)
                 .map { ($0.key, $0.value) })
         }
+        live[profileID, default: [:]][pick.seriesID] = pick
+        live[profileID] = live[profileID]?.filter { picks[$0.key] != nil }
         save(picks, profileID: profileID, defaults: defaults)
     }
 
     static func remove(seriesID: String, profileID: UUID?, defaults: UserDefaults = .standard) {
         guard let profileID else { return }
+        live[profileID]?[seriesID] = nil
         var picks = load(profileID, defaults: defaults)
         guard picks.removeValue(forKey: seriesID) != nil else { return }
         save(picks, profileID: profileID, defaults: defaults)
@@ -246,7 +303,16 @@ enum PreparedEpisodePickStore {
 
     private static func load(_ profileID: UUID, defaults: UserDefaults) -> [String: PreparedEpisodePick] {
         guard let data = defaults.data(forKey: key(profileID)) else { return [:] }
-        return (try? JSONDecoder().decode([String: PreparedEpisodePick].self, from: data)) ?? [:]
+        guard let decoded = try? JSONDecoder().decode([String: PreparedEpisodePick].self, from: data) else {
+            defaults.removeObject(forKey: key(profileID))
+            live[profileID] = nil
+            return [:]
+        }
+        let clean = decoded.filter { $0.key == $0.value.seriesID }.compactMapValues(\.durable)
+        if decoded != clean {
+            save(clean, profileID: profileID, defaults: defaults)
+        }
+        return clean
     }
 
     private static func save(_ picks: [String: PreparedEpisodePick], profileID: UUID, defaults: UserDefaults) {

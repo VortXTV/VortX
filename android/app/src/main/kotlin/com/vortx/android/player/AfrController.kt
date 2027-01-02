@@ -23,35 +23,59 @@ data class VideoFrameProfile(
     val height: Int,
 )
 
-/**
- * "Match Frame Rate" preference. Byte-for-byte the SAME key and default as the Apple app
- * (`HDRDisplayMode.matchFrameRateKey = "vortx.player.matchFrameRate"`, default `false`), so the toggle
- * rides the exact same cross-device settings blob as every other `vortx.*` / `stremiox.*` player key and
- * the account restores ONE key, not one per platform (the settings-parity mandate). Stored in the shared
- * `vortx_settings` file, the same store the sibling player settings use.
- *
- * There is no bespoke Settings UI wired here yet (the key is flippable via the shared settings file and
- * the account restore), exactly like [BadSourceAutoRetrySetting] / [BufferTuningSetting] shipped their
- * kill switches. Read fresh per play so a change applies to the next title without an app restart, which
- * is what Apple gets for free from `@AppStorage`.
- */
+/** Shared with Apple. Read per play, and only applied when the display offers a matching mode. */
 object MatchFrameRateSetting {
     const val KEY = "vortx.player.matchFrameRate"
-
-    /** Apple `HDRDisplayMode.defaultMatchFrameRate`. OFF until the viewer opts in. */
-    const val DEFAULT = false
+    const val DEFAULT = true
 
     private const val SETTINGS_FILE = "vortx_settings"
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
 
-    /** Whether AFR is armed. Read at player start, per play. Defaults to [DEFAULT] (OFF). */
+    /** Whether AFR is armed. Read at player start, per play. Defaults to [DEFAULT]. */
     fun isEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY, DEFAULT)
 
     /** Persist the viewer's choice. The write side of [isEnabled]. */
     fun setEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY, enabled).apply()
+    }
+}
+
+/** Some engines remount the current video when adding a subtitle or changing its output route. */
+internal interface TvDisplayLoadOwner {
+    fun displayMediaGeneration(): Long?
+}
+
+internal fun PlayerEngine.displayLoad(): Long? =
+    if (this is TvDisplayLoadOwner) displayMediaGeneration() else state.value.seekLoad
+
+/** A preferred mode is only a request. Hold the clock once this TV reports the requested mode. */
+internal class TvDisplaySwitch(
+    private val intent: PlaybackIntentController,
+    private val engine: PlayerEngine,
+    private val displayId: Int,
+    private val targetModeId: Int,
+) {
+    private val load = engine.displayLoad()
+    private var confirmed = false
+    private var finished = false
+
+    private fun validLoad() = engine.state.value.run {
+        load != null && engine.displayLoad() == load && !hasError && !hasEnded && engineFallbackReason == null
+    }
+
+    fun observe(display: Int, mode: Int): Boolean {
+        if (finished || display != displayId || mode != targetModeId) return false
+        if (!confirmed && validLoad()) intent.beginDisplayChange(this, engine)
+        confirmed = true
+        return true
+    }
+
+    fun finish(resume: Boolean) {
+        if (finished) return
+        finished = true
+        intent.endDisplayChange(this, resume && validLoad())
     }
 }
 
@@ -77,7 +101,12 @@ object MatchFrameRateSetting {
  * All window writes hop to the main thread; frame-rate readback polls the live engine until the rate is
  * known (the demuxer reports it a beat after the first frames), then applies once.
  */
-class AfrController(private val activity: Activity) {
+class AfrController internal constructor(
+    private val activity: Activity,
+    private val tvIntent: PlaybackIntentController?,
+    private val currentLoad: () -> Boolean,
+) {
+    constructor(activity: Activity) : this(activity, null, { true })
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -87,6 +116,7 @@ class AfrController(private val activity: Activity) {
     private var applied = false
     private var stopped = false
     private var pollAttempts = 0
+    private var tvSwitch: TvDisplaySwitch? = null
 
     /**
      * Begin matching: poll [engine] for its [VideoFrameProfile] and, once the rate is known, switch the
@@ -98,7 +128,7 @@ class AfrController(private val activity: Activity) {
     // and the clock can appear frozen. Anything sampling playback health in that window (the stall/start
     // watchdog, trickplay capture) would misread hardware transition as a dead source or bank an
     // unrendered frame. Apple gets this for free: AVDisplayManager coordinates the switch with playback.
-    // Android has no such coordination, so the controller publishes a short settling window instead.
+    // Also hold TV playback during a confirmed rate change so the panel can relock without losing dialogue.
     @Volatile
     private var settlingUntilElapsedMs = 0L
 
@@ -106,16 +136,20 @@ class AfrController(private val activity: Activity) {
     fun isSettling(): Boolean = SystemClock.elapsedRealtime() < settlingUntilElapsedMs
 
     fun start(engine: PlayerEngine) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { start(engine) }
+            return
+        }
         if (stopped) return
         pollAttempts = 0
         pollForRate(engine)
     }
 
     private fun pollForRate(engine: PlayerEngine) {
-        if (stopped || applied) return
+        if (stopped || applied || !currentLoad()) return
         val profile = runCatching { engine.videoFrameProfile() }.getOrNull()
         if (profile != null && profile.fps > 0.0) {
-            applyMatch(profile)
+            applyMatch(profile, engine)
             return
         }
         pollAttempts += 1
@@ -123,7 +157,7 @@ class AfrController(private val activity: Activity) {
         handler.postDelayed({ pollForRate(engine) }, POLL_INTERVAL_MS)
     }
 
-    private fun applyMatch(profile: VideoFrameProfile) {
+    private fun applyMatch(profile: VideoFrameProfile, engine: PlayerEngine) {
         if (stopped || applied) return
         val display = displayOf(activity) ?: return
         val current = display.mode ?: return
@@ -136,21 +170,46 @@ class AfrController(private val activity: Activity) {
             originalPreferredModeId = activity.window.attributes.preferredDisplayModeId
             captured = true
         }
-        setPreferredModeId(target.modeId)
+        if (!setPreferredModeId(target.modeId)) return
         applied = true
         settlingUntilElapsedMs = SystemClock.elapsedRealtime() + SETTLE_WINDOW_MS
+        if (tvIntent != null && current.refreshRate != target.refreshRate) {
+            val change = TvDisplaySwitch(tvIntent, engine, display.displayId, target.modeId)
+            tvSwitch = change
+            observeSwitch(change)
+        }
         Log.i(
             TAG,
-            "AFR: switched to mode ${target.modeId} " +
+            "AFR: requested mode ${target.modeId} " +
                 "(${target.physicalWidth}x${target.physicalHeight}@${"%.3f".format(target.refreshRate)}) " +
                 "for source ${"%.3f".format(profile.fps)}fps",
         )
     }
 
+    private fun observeSwitch(change: TvDisplaySwitch) {
+        if (stopped || !currentLoad() || !isSettling()) return
+        // HDMI negotiation can briefly detach the display. Keep observing until the deadline.
+        val display = displayOf(activity)
+        val modeId = runCatching { display?.mode?.modeId }.getOrNull()
+        if (display != null && modeId != null && change.observe(display.displayId, modeId)) {
+            settlingUntilElapsedMs = SystemClock.elapsedRealtime() + SETTLE_WINDOW_MS
+            handler.postDelayed({ change.finish(resume = !stopped && currentLoad()) }, SETTLE_WINDOW_MS)
+        } else {
+            handler.postDelayed({ observeSwitch(change) }, MODE_CHECK_MS)
+        }
+    }
+
     /** Revert to the display mode the window had before AFR touched it. Safe to call repeatedly. */
     fun stop() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { stop() }
+            return
+        }
         stopped = true
         handler.removeCallbacksAndMessages(null)
+        tvSwitch?.finish(resume = false)
+        tvSwitch = null
+        settlingUntilElapsedMs = 0L
         if (captured && applied) {
             setPreferredModeId(originalPreferredModeId)
             Log.i(TAG, "AFR: reverted to mode $originalPreferredModeId")
@@ -158,24 +217,22 @@ class AfrController(private val activity: Activity) {
         applied = false
     }
 
-    private fun setPreferredModeId(modeId: Int) {
-        val write = Runnable {
-            runCatching {
-                val params = activity.window.attributes
-                params.preferredDisplayModeId = modeId
-                activity.window.attributes = params
-            }.onFailure { Log.w(TAG, "AFR: could not set preferredDisplayModeId=$modeId (${it.message})") }
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) write.run() else handler.post(write)
-    }
+    private fun setPreferredModeId(modeId: Int): Boolean = runCatching {
+        val params = activity.window.attributes
+        params.preferredDisplayModeId = modeId
+        activity.window.attributes = params
+        true
+    }.onFailure { Log.w(TAG, "AFR: could not set preferredDisplayModeId=$modeId (${it.message})") }
+        .getOrDefault(false)
 
     companion object {
         private const val TAG = "VortxAfr"
 
         /** Poll cadence + ceiling while waiting for the demuxer to report the container rate (~5s total). */
         private const val POLL_INTERVAL_MS = 250L
+        private const val MODE_CHECK_MS = 50L
 
-        /** Generous panel-relock budget; expiring early only re-opens verdicts, it never fakes progress. */
+        /** Upper bound on confirmation, then a separate bounded hold for the panel to relock. */
         private const val SETTLE_WINDOW_MS = 2_500L
         private const val MAX_POLL_ATTEMPTS = 20
 

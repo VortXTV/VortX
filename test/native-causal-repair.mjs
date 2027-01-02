@@ -13,11 +13,11 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const managerMarkers = [
   '    private func dirtySettingsKey(', '    private var dirtySettings:', '    private var nativeDurablePushPending:', '    private var hasPendingPush:',
   '    private func currentSyncableDomain(', '    private func refreshSettingsShadow(', '    private func noteLocalSettingsChange(',
-  '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
+  '    private func observeDefaultsChange(', '    func nativeMutationDidCommit(', '    private func bindNativePushQueue(', '    private func drainNativeMutationPush(', '    private func drainLocalRosterPush(',
   '    func withRemoteApplySuppressed(', '    nonisolated static func suppressHousekeeping(', '    func requestSyncSoon(',
   '    private func nativeGlobalEdits(', '    private func nativeGlobalValue(', '    private func nativeDirtySettingsForExport(', '    private func nativeDirtySettingIsExported(', '    private func nativePreferenceStampIsAttributed(',
   '    private static var nativePreferenceProjectionKeys:',
-  '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
+  '    private func clearPushedDirtySettings(', '    func syncUp(', '    private func rememberAcceptedUpload(', '    private func finishSyncUp(', '    private func recoverInitialBackupWinner(',
   // The worker waits for this account's upload or receive already in flight instead of colliding with it.
   '    private func activeSyncOperation(', '    private func awaitSyncCompletion(_ operationID: UUID) async {',
   '    private func mergeLocalIntoDoc(',
@@ -201,12 +201,14 @@ if (process.argv[2] === '--extract') {
   // Reuse its DTO/constants, not the standalone receive entrypoint whose synthetic
   // writable queue/defaults are replaced by production accessors in this harness.
   replace(member(combined, 'app/Tests/AppleSyncReceivePublicationPeer.swift', '    static func main() async {'), '');
+  replace(member(combined, 'app/Tests/AppleSyncReceivePublicationPeer.swift', '    func refuseUploadsForFixture() {'), '');
   replace('"pendingPush": manager.hasPendingPush', '"pendingPush": manager.fixtureState()["pending"]!');
   replace('manager.dirtySettings[CatalogPrefsStore.widthKey] != nil',
     '(manager.fixtureState()["dirty"] as? [String])?.contains(CatalogPrefsStore.widthKey) == true');
   combined += '\nextension VortXSyncManager {\n' + managerMarkers.map(marker => member(source, 'app/SourcesShared/VortXSyncManager.swift', marker)).join('\n') + '\n}\n';
   const core = await production('app/SourcesShared/CoreBridge.swift');
-  const coreMarkers = ['    func settleResidentNativeSession(', '    func nativeWatchlistTargetIsCurrent(',
+  // The receive harness already includes the production watchlist target check.
+  const coreMarkers = ['    func settleResidentNativeSession(',
     '    @MainActor func nativePlaylistReceiptOwnerIsCurrent('];
   combined += '\nextension CoreBridge {\n'
     + coreMarkers.map(marker => member(core, 'app/SourcesShared/CoreBridge.swift', marker)).join('\n') + '\n}\n';
@@ -381,8 +383,8 @@ try {
   const current = await b.send('wait', 100);
   check(current.version === 9 && !current.pending && !current.durable, 'current credential generation alone clears its accepted upload');
   const suppressed = await b.send('suppressed');
-  check(suppressed.changedDomain && suppressed.waitedDuringSuppression && !suppressed.deferred && !suppressed.suppressed && suppressed.generation === suppressed.beforeGeneration + 2,
-    'real suppression retains one receipt and drains one worker admission after re-baselining');
+  check(suppressed.changedDomain && suppressed.waitedDuringSuppression && !suppressed.deferred && !suppressed.suppressed && suppressed.generation === suppressed.beforeGeneration + 1,
+    'one deferred commit wakes its worker without creating another generation');
   const observed = await b.send('observe');
   check(observed.generation === suppressed.generation && observed.dirty.length === 0, 'suppressed remote write never becomes a new observer echo admission');
   await until(() => stored.version === 10, 'suppressed admission never uploaded');

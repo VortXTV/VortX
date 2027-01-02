@@ -14,6 +14,33 @@
 # with top-level symlinks into it; both go, so no symlink is left pointing at a removed folder.
 set -euo pipefail
 
+# The dynamically loaded player also needs SwiftPM's resource bundle at Bundle.main's
+# resource URL. The decoder primer calls Bundle.module before starting playback.
+bundle=AetherEngine_AetherEngine.bundle
+product="${BUILT_PRODUCTS_DIR}/$bundle"
+resources="${TARGET_BUILD_DIR:?}/${UNLOCALIZED_RESOURCES_FOLDER_PATH:?}"
+if [[ "$UNLOCALIZED_RESOURCES_FOLDER_PATH" == *.app/Contents/Resources ]]; then
+  plist=Contents/Info.plist
+  primer=Contents/Resources/silent-atmos.mp4
+else
+  plist=Info.plist
+  primer=silent-atmos.mp4
+fi
+[[ -d "$product" && ! -L "$product" && ! -L "$resources" &&
+   -f "$product/$plist" && -s "$product/$plist" &&
+   -f "$product/$primer" && -s "$product/$primer" &&
+   -z "$(find -P "$product" -type l -print -quit)" ]] || {
+  echo "error: missing or invalid AetherEngine resource bundle (Info.plist and silent-atmos.mp4 required)" >&2
+  exit 1
+}
+case "/$UNLOCALIZED_RESOURCES_FOLDER_PATH/" in
+  *"/../"*|//* ) echo "error: invalid app resource path" >&2; exit 1 ;;
+esac
+mkdir -p "$resources"
+rm -rf "${resources:?}/$bundle"
+ditto "$product" "$resources/$bundle"
+cmp "$product/$primer" "$resources/$bundle/$primer"
+
 frameworks=(AetherLibavcodec AetherLibavfilter AetherLibavformat AetherLibavutil AetherLibdav1d
             AetherLibswresample AetherLibswscale AetherLibzimg AetherLibzvbi)
 destination="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"

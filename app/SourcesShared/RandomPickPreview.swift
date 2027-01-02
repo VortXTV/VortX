@@ -83,7 +83,7 @@ struct RandomPickEpisodeRoute {
         guard let details = core.metaDetails else { return nil }
         if core.usesNativeProfileState {
             guard details.watchedVideoIds != nil,
-                  core.nativePlaybackTargetIsCurrent(.capture(core: core)) else { return nil }
+                  core.nativeViewerTargetIsCurrent(.capture(core: core)) else { return nil }
         }
         let local = core.usesNativeProfileState || profiles.activeUsesEngineHistory
             ? core.effectiveWatchedVideoIDs(for: details)

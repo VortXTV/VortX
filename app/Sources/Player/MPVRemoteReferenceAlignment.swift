@@ -171,16 +171,22 @@ enum MPVRemoteReferenceTransport {
         ])
 
     static func capability(_ handle: OpaquePointer, expectedEntry: Int64) -> Capture? {
+        try? probe(handle, expectedEntry: expectedEntry).get()
+    }
+
+    static func probe(_ handle: OpaquePointer, expectedEntry: Int64) -> Result<Capture, SubtitleReferenceProbeFailure> {
         var node = mpv_node()
-        guard mpv_get_property(handle, "vortx-subtitle-reference-capability", MPV_FORMAT_NODE, &node) >= 0 else {
-            return nil
+        let status = mpv_get_property(handle, "vortx-subtitle-reference-capability", MPV_FORMAT_NODE, &node)
+        guard status >= 0 else {
+            if status == MPV_ERROR_PROPERTY_NOT_FOUND.rawValue { return .failure(.unsupported) }
+            if status == MPV_ERROR_PROPERTY_UNAVAILABLE.rawValue { return .failure(.notReady) }
+            return .failure(.invalidResponse)
         }
         defer { mpv_free_node_contents(&node) }
         guard let fields = exactFields(node, names: commonKeys),
-              integer(fields["version"]) == 2,
-              let capture = capture(fields),
-              capture.entry == expectedEntry else { return nil }
-        return capture
+              integer(fields["version"]) == 2, let capture = capture(fields) else { return .failure(.invalidResponse) }
+        guard capture.entry == expectedEntry else { return .failure(.notReady) }
+        return .success(capture)
     }
 
     static func active(_ handle: OpaquePointer, grant: Int64, ticket: Int64) -> Bool {

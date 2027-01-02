@@ -107,11 +107,13 @@ contract('static-cover-below-gestures-chrome-and-error-back', f => {
       'playerExitRequested, hostActivity, currentPlayable, emberAccent, problem)', 'return') &&
     ordered(connecting, 'val showStartup = rememberStartupCoverWindow(startupWindow, subtitleProfileRevision,',
       'if (showStartup) PlayerStartupCover(startupArtwork)', 'CircularProgressIndicator(') &&
-    ordered(video, 'engine.VideoSurface(', 'if (showStartupCover) PlayerStartupCover(startupArtwork)', 'PlayerChrome(') &&
+    ordered(video, 'engine.VideoSurface(', 'if (showStartupCover || admission.verifyingDecoder) PlayerStartupCover(startupArtwork)', 'PlayerChrome(') &&
     !/\.clickable\(|\.pointerInput\(|\.focusable\(|BackHandler\(/.test(cover);
 }, [['screen', 'ConnectingPlayer(modifier, gamepad, controllerEnabled, startupWindow, subtitleProfileRevision,', 'REMOVED_CONNECTING_PLAYER('],
     ['screen', 'if (showStartup) PlayerStartupCover(startupArtwork)', 'REMOVED_CONNECTING_LAYER'],
-    ['screen', 'if (showStartupCover) PlayerStartupCover(startupArtwork)', 'REMOVED_STARTUP_LAYER'],
+    ['screen', 'if (showStartupCover || admission.verifyingDecoder) PlayerStartupCover(startupArtwork)', 'REMOVED_STARTUP_LAYER'],
+    ['screen', 'if (showStartupCover || admission.verifyingDecoder) PlayerStartupCover(startupArtwork)',
+      'if (showStartupCover) PlayerStartupCover(startupArtwork)'],
     ['screen', 'BackHandler(enabled = !playerExitRequested) { exitPlayer() }', 'REMOVED_BACK']]);
 
 contract('owner-deadline-pip-terminal-and-unsupported-fail-open', f =>
@@ -198,12 +200,13 @@ contract('mpv-fresh-native-samples-final-admission-not-restart-pixels', f => {
   const read = block(f.mpv, 'private fun readStartupSample()');
   const restart = block(f.mpv, 'MPVLib.Event.PLAYBACK_RESTART ->');
   return has(f.mpv, 'private fun sampleStartupPresentation() = synchronized(subtitleGenerationGate)') &&
-    has(sample, 'startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering)',
+    has(sample, 'startupSampleBudget.take(SystemClock.elapsedRealtime(), playing = !state.isPaused && !state.isBuffering,',
+      'background = videoInBackground)', 'if (released.get() || videoInBackground) { startupSample = null; return@synchronized }',
       'metadataLoadIdentity.capture(generation, currentPlayingEntryID())', 'withAdmittedStartupRead(read',
       'sample = ::readStartupSample', 'startupSample?.takeIf { it.first == read }',
       'mpvStartupEvidence(previous, sample, startupSampleBudget.intervalMs)', 'if (released.get() || !metadataLoadIdentity.accepts(read, subtitleLoadGeneration.get(), currentPlayingEntryID())) it',
       'settledStartupEvidence(it.startupEvidence, evidence)') &&
-    has(f.policy, 'private var remaining = 60', 'if (!playing || remaining == 0) return false',
+    has(f.policy, 'private var remaining = 60', 'if (background || !playing || remaining == 0) return false',
       'nowMs - previous < 200L', 'remaining -= 1', 'if (intervalMs !in 200L..2_000L) return null',
       'current.clockSeconds - previous.clockSeconds > maxAdvance', 'audio - priorAudio <= maxAdvance') &&
     has(read, 'if (flag(PROP_PAUSE) != false) return null', 'mpv.getPropertyDouble(PROP_TIME_POS)', 'mpv.getPropertyDouble("audio-pts")',
@@ -214,6 +217,8 @@ contract('mpv-fresh-native-samples-final-admission-not-restart-pixels', f => {
 }, [['mpv', 'sample = ::readStartupSample', 'sample = { eventValue }'],
     ['mpv', 'playing = !state.isPaused && !state.isBuffering', 'playing = true'],
     ['mpv', 'mpvStartupEvidence(previous, sample, startupSampleBudget.intervalMs)', 'mpvStartupEvidence(previous, sample, 200L)'],
+    ['mpv', 'background = videoInBackground)', 'background = false)'],
+    ['policy', 'if (background || !playing || remaining == 0) return false', 'if (!playing || remaining == 0) return false'],
     ['policy', 'remaining -= 1', 'remaining -= 0'],
     ['policy', 'if (intervalMs !in 200L..2_000L) return null', 'REMOVED_GAP_CHECK'],
     ['policy', 'current.clockSeconds - previous.clockSeconds > maxAdvance', 'false'],
@@ -222,7 +227,7 @@ contract('mpv-fresh-native-samples-final-admission-not-restart-pixels', f => {
 
 const declaredPolicy = (files.policyTest.match(/@Test\b/g) ?? []).length;
 const declaredExo = (files.exoTest.match(/@Test\b/g) ?? []).length;
-assert.equal(declaredPolicy, 18, 'Review actual policy count changes');
+assert.equal(declaredPolicy, 19, 'Review actual policy count changes');
 assert.equal(declaredExo, 4, 'Review actual SDK count changes');
 const inputs = Object.entries(paths).map(([key, relative]) => ({ key, file: path.join(repo, relative), sha256: sha256(files[key]), bytes: Buffer.byteLength(files[key]) }));
 writeFileSync(path.join(receipt, 'source-contracts.json'), JSON.stringify({

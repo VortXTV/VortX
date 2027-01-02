@@ -28,7 +28,7 @@ export const PLAYER_TIME_WEB_FIELDS = {
 } as const;
 
 export const DEFAULT_TIME_LABEL_MODE: TimeLabelMode = "total";
-export const DEFAULT_SHOW_CLOCK = false;
+export const DEFAULT_SHOW_CLOCK = true;
 export const DEFAULT_HOLD_SPEED = 2;
 export const HOLD_SPEED_CHOICES: readonly number[] = [1.5, 2, 2.5, 3];
 

@@ -46,7 +46,7 @@ receive_conservation_inputs=(
     test/addon-guarded-presentation-inputs.cjs app/Tests/AppleHistoryFixture.swift test/mpv-bounded-child.mjs
     test/apple-sync-receive-publication.mjs app/Tests/AppleSyncReceivePublicationPeer.swift
     app/SourcesShared/Profiles.swift app/SourcesShared/CoreBridge.swift app/SourcesShared/VortXSyncManager.swift app/SourcesShared/CredentialScope.swift
-    app/SourcesShared/ProfileDiscoveryPreferences.swift app/SourcesShared/CoreModels.swift
+    app/SourcesShared/ProfileDiscoveryPreferences.swift app/SourcesShared/CoreModels.swift app/SourcesShared/LiveStationLocks.swift
     app/SourcesShared/StremioAccount.swift app/SourcesShared/CatalogPreferences.swift app/SourcesShared/HomeRailPreferences.swift
     app/SourcesShared/TraktHomeNextEpisodeProducer.swift app/SourcesShared/TraktNextEpisodeConsumer.swift
     app/SourcesShared/TraktPlaybackShadow.swift app/SourcesShared/SIMKLContinueWatching.swift app/SourcesShared/SIMKLContinueWatchingShadow.swift

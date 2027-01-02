@@ -1,5 +1,5 @@
 import { bindSearchIntent } from "./searchIntent";
-import { searchPageKey, type SearchVisit } from "../lib/searchIntent";
+import { foldTitle, searchPageKey, type SearchVisit } from "../lib/searchIntent";
 import { bindPosterOwner } from "../lib/posterOwner";
 import { addonOrder } from "../lib/addonOrder";
 import type { Addon, MetaItem } from "../lib/types";
@@ -14,7 +14,9 @@ import { acceptNewLocalViewer } from "../lib/profiles";
 import { onSessionAuthority } from "../lib/vault";
 import { escapeHtml } from "../lib/dom";
 import { posterCard, updatePageAction } from "./board";
-import { addRecentSearch, recentSearches } from "../lib/store";
+import { addRecentSearch, libraryText, recentSearches } from "../lib/store";
+import { isSchedule } from "../lib/series";
+import { releaseWithheld } from "../lib/liveMultiviewPolicy";
 
 // Search: query the searchable catalogs across installed add-ons and show a merged poster grid. The
 // query lives in the URL (#/search/<q>) so a search is shareable and survives a refresh.
@@ -141,7 +143,84 @@ let unwatchSearch: (() => void) | undefined;
 // Detail may leave the old form in the DOM underneath its overlay.
 let formRevision = 0;
 type OpenHit = (visit: SearchVisit) => boolean;
-const searchForms = new WeakMap<HTMLElement, { mounted(): boolean; open: OpenHit }>();
+interface SearchForm {
+  mounted(): boolean;
+  open?: OpenHit;
+  // Only the visible first page of the same active form can narrow with the next keystroke.
+  prior: Map<CatalogRef["def"], { query: string; current(): boolean; ref: CatalogRef; items: MetaItem[] }>;
+}
+const searchForms = new WeakMap<HTMLElement, SearchForm>();
+const titleKey = (item: MetaItem) => JSON.stringify([item.type, item.id]);
+
+function titleMatches(items: MetaItem[], prefix: string) {
+  const exact: MetaItem[] = [], starts: MetaItem[] = [], other: MetaItem[] = [];
+  for (const item of items) {
+    const title = prefix && (item.type === "movie" || item.type === "series") ? foldTitle(item.name) : "";
+    if (title && title === prefix) exact.push(item);
+    else if (title && title.startsWith(prefix)) starts.push(item);
+    else other.push(item);
+  }
+  return { exact, starts, other };
+}
+
+// A franchise can fill the first screen with films named after a longer-running series.
+// Move just that series, keeping exact matches and every other poster in their original order.
+function promoteSeries(items: MetaItem[], prefix: string): number {
+  if (!prefix) return -1;
+  const films = new Set<string>(), shows: { name: string; index: number }[] = [];
+  for (const [index, item] of items.entries()) {
+    if ((item.type !== "movie" && item.type !== "series") || isSchedule(item)) continue;
+    const name = foldTitle(item.name);
+    if (name === prefix) return -1;
+    if (item.type === "movie") films.add(name);
+    else if (shows.length < 3) shows.push({ name, index });
+  }
+  const first = films.values().next().value;
+  if (!first) return -1;
+  const lead = / (anime|series)$/.test(prefix) ? shows[0] :
+    shows.find(({ name }) => name.includes(prefix) && first.startsWith(name + " ") && !films.has(name));
+  if (!lead || !lead.index) return -1;
+  items.unshift(...items.splice(lead.index, 1));
+  return lead.index;
+}
+
+// Draw available titles before the network debounce. Never reuse a different viewer, a
+// dedicated query or a catalogue that no longer accepts the current text.
+function instantTitles(form: SearchForm, addons: Addon[], query: string) {
+  const prefix = foldTitle(query);
+  if (!prefix) { form.prior.clear(); return; }
+  const selection = searchOrder(addons, query);
+  const viewer = selection.bound && openHomeViewer();
+  const profile = viewer && viewer.current();
+  if (!profile || !selection.current()) return;
+  const types = new Set(selection.refs.map(ref => searchType(ref.def.type)));
+  if (!types.has("movie") && !types.has("series")) return;
+  const items = [...profile.saves(), ...profile.history()].filter(item => types.has(item.type) &&
+    !isSchedule(item) && libraryText(item.id) && libraryText(item.name));
+  const sources = new Map<MetaItem, number>();
+  for (const [key, page] of form.prior) {
+    const index = selection.refs.findIndex(ref => ref.addon === page.ref.addon && ref.def === page.ref.def);
+    if (!prefix.startsWith(page.query) || !page.current() || index < 0) form.prior.delete(key);
+    else for (const item of page.items) {
+      items.push(item);
+      sources.set(item, index);
+    }
+  }
+  const { exact, starts } = titleMatches(items, prefix);
+  // A better spelling from a prior response must not displace the user's own
+  // matching save. Only a fresh provider result can replace that card.
+  const saved = new Set(starts.filter(item => !sources.has(item)).map(titleKey));
+  const eligible = exact.filter(item => !sources.has(item) || !saved.has(titleKey(item)));
+  const hits = distinctTitles(eligible.concat(starts), new Set());
+  if (!selection.custom) promoteSeries(hits, prefix);
+  hits.length = Math.min(hits.length, 12);
+  const current = () => form.mounted() && selection.current() && !!viewer.current();
+  return hits.length && current() ? { hits, sources, current } : undefined;
+}
+
+function clearProvisional(grid: HTMLElement | null) {
+  grid?.querySelectorAll("[data-prior-hit]").forEach(card => card.remove());
+}
 
 /** Live search and typeahead share the same form, viewer and installed add-ons.
  * A queued timer from a replaced form must never use its replacement's providers. */
@@ -155,11 +234,18 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
   const mounted = () => binding === formRevision && document.getElementById("search-form") === form &&
     document.getElementById("search-input") === input && getAddons() === addons && viewer();
   const grid = document.getElementById("search-grid");
-  if (grid && open) searchForms.set(grid, { mounted, open });
-  let timer = 0, revision = 0;
+  const visit: SearchForm = { mounted, open, prior: new Map() };
+  if (grid) searchForms.set(grid, visit);
+  let timer = 0, revision = 0, blurTimer = 0, blurRevision = 0;
+  const cancelBlur = () => {
+    window.clearTimeout(blurTimer);
+    blurRevision++;
+  };
   const cancel = () => {
     window.clearTimeout(timer);
+    timer = 0;
     revision++;
+    cancelBlur();
     cancelSuggestions();
   };
   // A different tab can change exclusions while this page is visible. Retire the entire
@@ -182,19 +268,25 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
     unsubscribe();
     offSession();
     cancel();
+    clearProvisional(grid);
+    visit.prior.clear();
   };
   const defer = (ms: number, perform: () => void) => {
     if (!mounted()) return;
     cancel();
     const token = revision, route = location.hash;
     timer = window.setTimeout(() => {
-      if (token === revision && location.hash === route && mounted()) perform();
+      if (token !== revision) return;
+      timer = 0;
+      if (location.hash === route && mounted()) perform();
+      else clearProvisional(grid);
     }, ms);
   };
   form.addEventListener("submit", ev => {
     ev.preventDefault();
     if (!mounted()) return;
     cancel();
+    clearProvisional(grid);
     hideSuggestions();
     const query = input.value.trim();
     if (bingecat) void queryCatalogs(addons, query, { bingecat: bingecat(query) });
@@ -224,7 +316,21 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
   shell?.addEventListener("click", stopStaleLink, true);
   shell?.addEventListener("auxclick", stopStaleLink, true);
   input.addEventListener("input", () => {
+    if (!mounted() || !grid) return;
     const q = input.value.trim();
+    if (paging?.grid === grid && paging.query === q) return;
+    hideSuggestions();
+    let instant: ReturnType<typeof instantTitles>;
+    try { instant = instantTitles(visit, addons, q); }
+    catch { visit.prior.clear(); } // Local data cannot block the regular catalogue lookup.
+    if (!paging) {
+      if (instant) bindPosterOwner(grid, instant.current);
+      grid.innerHTML = instant?.hits.map(item => posterCard(item)).join("") ?? (q ? "" : recentChips());
+      instant?.hits.forEach((item, i) => {
+        const source = instant.sources.get(item);
+        if (source !== undefined) grid.children[i].setAttribute("data-prior-hit", String(source));
+      });
+    }
     defer(220, () => {
       if (q !== input.value.trim()) return;
       try {
@@ -232,21 +338,30 @@ export function bindSearchForm(getAddons: () => Addon[], submit: (query: string)
       } catch {
         /* hash routing still works without replaceState */
       }
-      void queryCatalogs(addons, q, { suggest: true });
+      void queryCatalogs(addons, q, { suggest: document.activeElement === input, instant });
     });
   });
   input.addEventListener("focus", () => {
     if (!mounted()) return;
-    cancel();
-    void updateSearchSuggestions(addons, input.value.trim());
+    cancelBlur();
+    if (!timer) void updateSearchSuggestions(addons, input.value.trim());
   });
   input.addEventListener("keydown", ev => {
     if (ev.key !== "Escape" || !mounted()) return;
     cancel();
+    if (!paging) clearProvisional(grid);
     hideSuggestions();
   });
-  // Allow the suggestion's click to land before hiding the panel.
-  input.addEventListener("blur", () => defer(150, hideSuggestions));
+  // Moving down to a poster must not cancel its pending catalogue query. Allow an
+  // already visible suggestion's click to land, without publishing another reply.
+  input.addEventListener("blur", () => {
+    if (!mounted()) return;
+    cancelSuggestions();
+    const token = ++blurRevision;
+    blurTimer = window.setTimeout(() => {
+      if (token === blurRevision && mounted()) hideSuggestions();
+    }, 150);
+  });
 }
 
 // A repeated provider page ends only that source. Merge titles across sources separately.
@@ -257,6 +372,7 @@ interface SearchPaging {
   catalogues: CatalogRef[];
   installed: Addon[];
   seen: Set<string>;
+  hits: MetaItem[];
   loading: boolean;
   current: () => boolean;
   grid: HTMLElement;
@@ -267,6 +383,7 @@ let paging: SearchPaging | null = null;
 function cancelGrid(): void {
   paging?.intent?.dispose();
   paging?.controller.abort();
+  if (paging) clearProvisional(paging.grid);
   paging = null;
 }
 
@@ -311,13 +428,65 @@ async function readResults(p: SearchPaging, index: number) {
   return items && liveCatalogue(p.catalogues[index], items, p.current, p.installed, live);
 }
 
+// A provider can withdraw a card on a duplicate row, or veto a whole response.
+// Check before projecting metadata, which otherwise loses these restrictions.
+function reusableTitles(candidates: MetaItem[], rows: MetaItem[]) {
+  const permitted = new Set(candidates.map(titleKey));
+  for (const row of rows) {
+    const key = titleKey(row);
+    if (permitted.has(key) && releaseWithheld(row)) permitted.delete(key);
+  }
+  return candidates.filter(item => permitted.has(titleKey(item)));
+}
+
+// Only fresh provider results reserve identities in p.seen. An earlier prefix
+// expires with its own provider, while saved and in-progress titles can stand alone.
+function reconcile(p: SearchPaging, fresh: MetaItem[], settled?: Set<number>) {
+  const removed: MetaItem[] = [];
+  let lostFocus = false;
+  if (p.hits.length) for (const card of p.grid.querySelectorAll<HTMLElement>("[data-quick-hit]")) {
+    const hit = p.hits[Number(card.dataset.quickHit)];
+    const index = fresh.findIndex(item => hit.type === item.type && hit.id === item.id);
+    const source = card.dataset.priorHit;
+    if (index < 0 && (source === undefined || !settled?.has(Number(source)))) continue;
+    const focused = card === document.activeElement;
+    if (index >= 0 && (focused || !settled)) {
+      // Preserve the actual anchor for keyboard and TV focus. Once confirmed, it
+      // is no longer provisional and a later provider cannot remove it.
+      const row = document.createElement("div");
+      row.innerHTML = posterCard(fresh.splice(index, 1)[0]);
+      const updated = row.children[0];
+      for (const name of ["title", "data-poster-name", "data-focus-movie", "data-trailer-title"]) {
+        const value = updated.getAttribute(name);
+        if (value === null) card.removeAttribute(name);
+        else card.setAttribute(name, value);
+      }
+      card.removeAttribute("data-prior-hit");
+      card.removeAttribute("data-quick-hit");
+      card.textContent = "";
+      for (const child of [...updated.childNodes]) card.appendChild(child);
+      continue;
+    }
+    lostFocus ||= focused;
+    removed.push(hit);
+    card.remove();
+  }
+  return { removed, lostFocus };
+}
+
 /** Keep healthy cursors independent of an unavailable catalog and its pending offset. */
 async function fetchPage(p: SearchPaging, retry: boolean, action?: HTMLElement): Promise<MetaItem[]> {
   const active = p.refs.filter((page, index) => !page.done && page.failed === retry &&
     (!retry || !action || action.dataset.provider === String(index)));
   const results = await Promise.all(active.map(page => readResults(p, p.refs.indexOf(page))));
   if (!p.current()) return [];
-  results.forEach((items, index) => { if (items) p.intent?.append(p.refs.indexOf(active[index]), items); });
+  results.forEach((items, index) => {
+    if (!items) return;
+    const source = p.refs.indexOf(active[index]);
+    const prior = searchForms.get(p.grid)?.prior.get(p.catalogues[source].def);
+    if (prior) prior.items = reusableTitles(prior.items, items);
+    p.intent?.append(source, items);
+  });
   return distinctTitles(results.flatMap(items => items ?? []), p.seen);
 }
 
@@ -341,8 +510,8 @@ function bingePrompt(): string {
   return '<p class="muted">Press Search to send your query only to BingeCat. Searches here stay out of your recent searches.</p>';
 }
 
-async function queryCatalogs(addons: Addon[], query: string, { record, suggest, bingecat }: {
-  record?: boolean; suggest?: boolean; bingecat?: BingeSearch;
+async function queryCatalogs(addons: Addon[], query: string, { record, suggest, bingecat, instant }: {
+  record?: boolean; suggest?: boolean; bingecat?: BingeSearch; instant?: ReturnType<typeof instantTitles>;
 }): Promise<void> {
   cancelGrid();
   const grid = document.getElementById("search-grid");
@@ -357,7 +526,8 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   const selection = bingecat ?? searchOrder(addons, query);
   const { refs, custom, current } = selection;
   if (record && refs.length && "bound" in selection && selection.bound && current()) addRecentSearch(query);
-  grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
+  const hits = instant?.current() ? instant.hits : [];
+  if (!hits.length) grid.innerHTML = `<p class="muted">Searching for “${escapeHtml(query)}”…</p>`;
   if (wrap) wrap.innerHTML = "";
   const route = globalThis.location?.hash;
   const p: SearchPaging = {
@@ -374,6 +544,7 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
       return page;
     }),
     seen: new Set<string>(),
+    hits,
     loading: true,
     current: () => paging === p && document.getElementById("search-grid") === grid &&
       globalThis.location?.hash === route && current(),
@@ -384,9 +555,9 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
   // The typed query has already selected and ordered these exact catalogues. Reuse the
   // same first pages for suggestions. Hiding the panel must leave the grid running.
   const pages = p.refs.map((_, index) => readResults(p, index));
-  if (suggest) void updateSearchSuggestions(addons, query, { pages, current: p.current });
+  if (suggest) void updateSearchSuggestions(addons, query, { pages, current: p.current, custom });
   const form = searchForms.get(grid);
-  if (form && (bingecat ? refs.length : "bound" in selection && selection.bound) && current()) {
+  if (form?.open && (bingecat ? refs.length : "bound" in selection && selection.bound) && current()) {
     p.intent = bindSearchIntent(grid, { refs, query, labels: selection.labels, installed: addons,
       dedicated: !!bingecat, current: () => p.current() && form.mounted(), owner: current, open: form.open, hideSuggestions });
   }
@@ -402,30 +573,82 @@ async function queryCatalogs(addons: Addon[], query: string, { record, suggest, 
     return;
   }
   // Request in parallel. Wait for the initial skips before offering another page.
-  let painted = false;
+  let painted = hits.length > 0;
+  hits.forEach((_, i) => grid.children[i]?.setAttribute("data-quick-hit", String(i)));
+  const prefix = custom ? "" : foldTitle(query);
+  let exactCount = titleMatches(hits, prefix).exact.length, prefixCount = hits.length;
+  // Insert only new nodes. A late series can beat broad movie hits without replacing
+  // posters a viewer may already be navigating, or overriding a custom catalogue order.
+  let visible = [...hits];
+  function insert(items: MetaItem[], at = visible.length) {
+    if (!items.length) return;
+    const before = p.grid.children[at];
+    visible = visible.slice(0, at).concat(items, visible.slice(at));
+    const html = items.map(item => posterCard(item)).join("");
+    if (!before) return p.grid.insertAdjacentHTML("beforeend", html);
+    const row = document.createElement("div");
+    row.innerHTML = html;
+    for (const card of [...row.children]) p.grid.insertBefore(card, before);
+  }
   let settled = 0;
   // Ordered searches paint each ready prefix once. The default still streams on arrival.
   const ready = new Map<number, { index: number; metas: MetaItem[] }>();
   let next = 0;
   await Promise.all(
     pages.map(async (page, index) => {
-      const metas = await page;
-      if (!metas || !p.current()) return;
+      const metas = await page ?? [];
+      if (!p.current()) {
+        if (paging === p) clearProvisional(grid);
+        return;
+      }
       ready.set(custom ? index : next, { index, metas });
       const fresh: MetaItem[] = [];
+      const completed = new Set<number>();
       while (ready.has(next)) {
         const page = ready.get(next)!;
         p.intent?.append(page.index, page.metas);
+        const ref = refs[page.index];
+        completed.add(page.index);
+        if (form && !bingecat && "bound" in selection && selection.bound && form.mounted() &&
+            ["movie", "series"].includes(searchType(ref.def.type))) {
+          form.prior.set(ref.def, { ref, query: foldTitle(query), current,
+            items: reusableTitles(page.metas.slice(0, 80), page.metas)
+              .filter(item => !isSchedule(item) && item.type === searchType(ref.def.type))
+              .map(({ id, type, name, poster }) => ({ id, type, name, poster })) });
+        }
         for (const item of distinctTitles(page.metas, p.seen)) fresh.push(item);
         ready.delete(next++);
       }
+      const { removed, lostFocus } = reconcile(p, fresh, completed);
+      for (const hit of removed) {
+        visible.splice(visible.indexOf(hit), 1);
+        if (prefix && foldTitle(hit.name) === prefix) exactCount--;
+        prefixCount--;
+      }
+      if (removed.length) painted = !!grid.querySelector("a.poster");
       if (fresh.length) {
         if (!painted) {
           painted = true;
           grid.innerHTML = "";
         }
-        grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
+        const { exact, starts, other } = titleMatches(fresh, prefix);
+        insert(exact, exactCount);
+        exactCount += exact.length;
+        prefixCount += exact.length;
+        insert(starts, prefixCount);
+        prefixCount += starts.length;
+        insert(other);
       }
+      const lead = !exactCount && (fresh.length || removed.length) ? promoteSeries(visible, prefix) : -1;
+      if (lead > 0) {
+        const card = grid.children[lead] as HTMLElement;
+        const focused = card === document.activeElement;
+        grid.insertBefore(card, grid.children[0]);
+        if (lead >= prefixCount) prefixCount++;
+        if (focused) card.focus({ preventScroll: true });
+      }
+      if (lostFocus) (grid.querySelector<HTMLElement>("a.poster") ??
+        document.querySelector<HTMLElement>("#search-form button"))?.focus();
       p.intent?.refresh();
       settled++;
       if (settled === p.refs.length && !painted && !p.refs.some(page => page.failed)) {
@@ -450,10 +673,11 @@ export async function loadMoreSearch(retry = false, action?: HTMLElement): Promi
   p.loading = false;
   if (p !== paging || !p.current()) return; // a new query superseded this page
   if (document.getElementById("search-grid") !== p.grid) return;
+  reconcile(p, fresh);
   if (fresh.length) {
     if (!p.grid.querySelector("a.poster")) p.grid.innerHTML = "";
     p.grid.insertAdjacentHTML("beforeend", fresh.map(item => posterCard(item)).join(""));
-  } else if (!p.seen.size && p.refs.every(page => page.done)) {
+  } else if (!p.seen.size && !p.grid.querySelector("a.poster") && p.refs.every(page => page.done)) {
     p.grid.textContent = "No results.";
   }
   const wrap = document.getElementById("search-more-wrap");
@@ -475,6 +699,7 @@ export async function loadMoreSearch(retry = false, action?: HTMLElement): Promi
 // grid below: this lets you jump straight to a title's Detail or repeat a recent query while typing.
 
 interface SearchPreview {
+  custom: boolean;
   pages: Promise<MetaItem[] | null>[];
   current: () => boolean;
 }
@@ -488,17 +713,17 @@ function cancelSuggestions(): void {
 /** Top title suggestions for `query` from the first one or two searchable catalogs (fast; suggestions do
  *  not need every source). De-duped by id, capped at `limit`. [] on any failure. */
 async function fetchSuggestions(addons: Addon[], query: string, mounted: () => boolean, signal: AbortSignal,
-  preview?: SearchPreview, limit = 6): Promise<MetaItem[] | null> {
-  const { refs, current: owner, allows } = searchOrder(addons, query);
+  limit = 6): Promise<MetaItem[] | null> {
+  const { refs, current: owner, allows, custom } = searchOrder(addons, query);
   const current = () => mounted() && owner();
   if (!refs.length) return [];
   const seen = new Set<string>();
   const out: MetaItem[] = [];
-  for (const [index, ref] of refs.slice(0, 2).entries()) {
+  for (const ref of refs.slice(0, 2)) {
     if (!current()) return null;
     let metas: MetaItem[] = [];
     try {
-      metas = preview ? (await preview.pages[index] ?? []) : liveCatalogue(ref, await fetchSearchPage(ref, query, 0, current, signal), current, addons, live);
+      metas = liveCatalogue(ref, await fetchSearchPage(ref, query, 0, current, signal), current, addons, live);
     } catch {
       metas = [];
     }
@@ -507,10 +732,12 @@ async function fetchSuggestions(addons: Addon[], query: string, mounted: () => b
       if (seen.has(m.id) || (allows && !allows(ref.addon, m.type))) continue;
       seen.add(m.id);
       out.push(m);
-      if (out.length >= limit) return out;
+      if (out.length >= (custom ? limit : Math.max(80, limit))) break;
     }
+    if (out.length >= limit) break;
   }
-  return out;
+  if (!custom) promoteSeries(out, foldTitle(query));
+  return out.slice(0, limit);
 }
 
 function recentRow(q: string): string {
@@ -560,7 +787,23 @@ export async function updateSearchSuggestions(addons: Addon[], query: string, pr
   const controller = suggestions = new AbortController();
   const mounted = () => !controller.signal.aborted && document.getElementById("search-suggest") === panel &&
     (!preview || preview.current());
-  const titles = await fetchSuggestions(addons, q, mounted, controller.signal, preview);
+  if (preview) {
+    // The grid already requested these exact pages. Let a fast series lookup show up
+    // even if the movie catalogue is slow or has six less relevant suggestions.
+    const pages: MetaItem[][] = [[], []];
+    await Promise.all(preview.pages.slice(0, 2).map(async (reply, index) => {
+      const items = await reply;
+      if (!items || !mounted()) return;
+      pages[index] = items.slice(0, 80);
+      const prefix = preview.custom ? "" : foldTitle(q);
+      const { exact, starts, other } = titleMatches(pages.flat(), prefix);
+      const top = distinctTitles(exact.concat(starts, other), new Set());
+      promoteSeries(top, prefix);
+      paintSuggest(recentHtml + top.slice(0, 6).map(titleRow).join(""));
+    }));
+    return;
+  }
+  const titles = await fetchSuggestions(addons, q, mounted, controller.signal);
   if (!titles || !mounted()) return;
   paintSuggest(recentHtml + titles.map(titleRow).join(""));
 }

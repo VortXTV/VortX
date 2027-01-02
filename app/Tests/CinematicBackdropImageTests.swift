@@ -370,7 +370,7 @@ private enum CinematicBackdropImageTests {
         }
 
         guard let backdrop = detail.range(of: "private func backdrop(height: CGFloat) -> some View {"),
-              let trailer = detail.range(of: "/// H3 / #44", range: backdrop.upperBound..<detail.endIndex) else {
+              let trailer = detail.range(of: "private var detailTrailerGateKey: String {", range: backdrop.upperBound..<detail.endIndex) else {
             print("FAIL  source gate can isolate the detail backdrop")
             exit(1)
         }

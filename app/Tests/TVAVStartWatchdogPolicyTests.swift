@@ -534,9 +534,12 @@ private enum TVAVStartWatchdogPolicyTests {
             let source = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
             check("\(label): first frame at zero is shared", source.contains("ApplePlaybackStartPolicy.hasStarted(")
                 && source.contains("playbackStartEvidence"))
-            check("\(label): startup and incoming-episode commit both require settled engine proof",
-                source.components(separatedBy: "positionSettled: event.transportSettled").count == 3
-                    && source.components(separatedBy: "avPlayerEvidence: avStartEvidence").count == 3)
+            check("\(label): startup, incoming-episode commit and same-load watchdog transfer require settled engine proof",
+                source.components(separatedBy: "positionSettled: event.transportSettled").count == 4
+                    && source.components(separatedBy: "avPlayerEvidence: avStartEvidence").count == 4
+                    && source.contains("avStallWatchdogItemGeneration != av.currentItemGeneration,")
+                    && source.contains("callbackBelongsToCommittedMedia(event.loadToken),")
+                    && source.components(separatedBy: "rearmAVStallWatchdogItemGenerationIfOwned(by: event.loadToken)").count == 3)
             check("\(label): load timers defer to the remux owner", source.contains("ApplePlaybackStartPolicy.genericLoadTimeoutDefersToRemuxWatchdog("))
             if let start = source.range(of: "private func startAVStartWatchdog()") {
                 let watchdog = String(source[start.lowerBound...])

@@ -52,6 +52,7 @@ import com.vortx.android.ui.theme.VortXAccents
 import com.vortx.android.ui.theme.VortXIcons
 import com.vortx.android.ui.theme.VortXMotion
 import com.vortx.android.ui.theme.VortXTheme
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,13 +66,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
-import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
+import java.net.URI
+import java.time.LocalDate
 
 /** The badge sits outside the clipped artwork and stays clear of even a compact monogram. */
 @Composable
@@ -270,10 +271,12 @@ class ProfilePickerArtworkController(
     /** Cache probes never use HTTP and a missing/purged image is not a persistent candidate failure. */
     private suspend fun seedFromCache() {
         if (didAttemptCache || _movie.value != null) return
-        val cached = try { readCachedCandidates().take(CANDIDATE_LIMIT) }
+        val saved = try { readCachedCandidates().take(CANDIDATE_LIMIT) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { emptyList() }
         currentCoroutineContext().ensureActive()
+        // The previous launch warmed its successor. Try that image first, then wrap to the old cover.
+        val cached = if (saved.size > 1) saved.drop(1) + saved.first() else saved
         candidates = cached
         for ((index, candidate) in cached.withIndex()) {
             for (url in candidate.artworkURLs) {
@@ -303,9 +306,12 @@ class ProfilePickerArtworkController(
         // A failed refresh must not remove already visible public artwork or its title.
         if (fetched.isEmpty()) return
         val visible = _movie.value
-        candidates = if (visible == null) fetched else
-            (listOf(visible) + fetched.filterNot { it.id == visible.id }).take(CANDIDATE_LIMIT)
-        currentIndex = visible?.let { current -> candidates.indexOfFirst { it.id == current.id } } ?: -1
+        candidates = if (visible == null) fetched else {
+            val at = fetched.indexOfFirst { it.id == visible.id }
+            val remaining = if (at < 0) fetched else fetched.drop(at + 1) + fetched.take(at)
+            (listOf(visible) + remaining).take(CANDIDATE_LIMIT)
+        }
+        currentIndex = if (visible == null) -1 else 0
         if (visible != null) persistReady()
     }
 
@@ -343,7 +349,8 @@ class ProfilePickerArtworkController(
 
     private suspend fun persistReady() {
         val visible = _movie.value ?: return
-        val snapshot = (listOf(visible) + candidates.filterNot { it.id == visible.id }.map { candidate ->
+        val following = candidates.drop(currentIndex + 1) + candidates.take(currentIndex)
+        val snapshot = (listOf(visible) + following.map { candidate ->
             readyURLs[candidate.id]?.let { candidate.copy(artworkURLs = listOf(it)) } ?: candidate
         }).take(CANDIDATE_LIMIT)
         try { writeCachedCandidates(snapshot) }
@@ -381,19 +388,24 @@ internal object ProfilePickerPublicArtworkCacheCodec {
     private const val SCHEMA = 1
     private const val SOURCE = "cinemeta-family-public-v1"
     private const val MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    private val imdb = Regex("tt[0-9]{5,12}")
     private val imageHosts = setOf("images.metahub.space", "image.tmdb.org", "m.media-amazon.com")
 
-    private fun valid(candidate: ProfilePickerArtworkCandidate): ProfilePickerArtworkCandidate? {
-        if (!Regex("tt[0-9]{5,12}").matches(candidate.id)) return null
+    fun valid(candidate: ProfilePickerArtworkCandidate): ProfilePickerArtworkCandidate? {
+        if (!imdb.matches(candidate.id) || candidate.id.none { it in '1'..'9' }) return null
         val name = candidate.name.trim()
         if (name.isEmpty() || name.length > 200 || name.any { it.code < 32 || it.code == 127 }) return null
-        val urls = candidate.artworkURLs.distinct().filter(::isPublicArtworkURL).take(2)
+        val urls = candidate.artworkURLs.distinct().filter { url ->
+            isPublicArtworkURL(url) && (url == "https://images.metahub.space/background/big/" + candidate.id + "/img" ||
+                pickerTmdbImage.matches(url) && "/original/" in url ||
+                url.startsWith("https://m.media-amazon.com/images/") && ".." !in url)
+        }.take(2)
         return if (urls.isEmpty()) null else candidate.copy(name = name, artworkURLs = urls)
     }
 
     private fun isPublicArtworkURL(url: String): Boolean {
         if (url.length !in 1..1024) return false
-        val uri = try { java.net.URI(url) } catch (_: Exception) { return false }
+        val uri = try { URI(url) } catch (_: Exception) { return false }
         return uri.scheme.equals("https", ignoreCase = true) &&
             uri.host?.lowercase(java.util.Locale.ROOT) in imageHosts &&
             uri.rawUserInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
@@ -431,9 +443,13 @@ internal object ProfilePickerPublicArtworkCacheCodec {
                 val name = row.opt("name") as? String ?: error("Invalid public artwork name")
                 val urls = row.getJSONArray("urls")
                 require(urls.length() in 1..2)
-                val original = ProfilePickerArtworkCandidate(id, name, (0 until urls.length()).map {
+                // The previous Family cache paired a good backdrop with this small poster.
+                // Discard only that known fallback. Any other invalid field fails the full read.
+                val wide = (0 until urls.length()).map {
                     urls.get(it) as? String ?: error("Invalid public artwork URL")
-                })
+                }.filterNot { it == "https://images.metahub.space/poster/medium/$id/img" }
+                if (wide.isEmpty()) continue
+                val original = ProfilePickerArtworkCandidate(id, name, wide)
                 val accepted = valid(original) ?: error("Invalid public artwork record")
                 require(accepted == original && ids.add(id))
                 output += accepted
@@ -441,6 +457,60 @@ internal object ProfilePickerPublicArtworkCacheCodec {
             output
         }
     } catch (_: Exception) { emptyList() }
+}
+
+/** Only landscape stills at HD width may be promoted from either cache or network. */
+internal fun usablePickerBackdrop(width: Int, height: Int) =
+    width >= 1280 && height >= 540 && width.toDouble() / height in 1.4..2.5
+
+private val pickerTmdbImage = Regex("https://image[.]tmdb[.]org/t/p/(?:original|w[0-9]+)/([a-zA-Z0-9_-]+[.](?:jpg|png|webp))")
+
+/** Both inputs come from the public Family top charts. No profile or personalized catalog is consulted. */
+internal fun publicPickerCandidates(
+    movies: JSONArray, shows: JSONArray, day: LocalDate, launch: Int,
+): List<ProfilePickerArtworkCandidate> {
+    val offset = day.toEpochDay() + launch
+    val restricted = listOf("adult", "private", "explicit", "nsfw", "live")
+    fun rotate(rows: List<ProfilePickerArtworkCandidate>): List<ProfilePickerArtworkCandidate> {
+        if (rows.size < 2) return rows
+        val start = Math.floorMod(offset, rows.size.toLong()).toInt()
+        return rows.drop(start) + rows.take(start)
+    }
+    fun chart(rows: JSONArray, type: String): List<ProfilePickerArtworkCandidate> {
+        val recent = mutableListOf<ProfilePickerArtworkCandidate>()
+        val trending = mutableListOf<ProfilePickerArtworkCandidate>()
+        val seen = mutableSetOf<String>()
+        for (index in 0 until minOf(rows.length(), 100)) {
+            val row = rows.optJSONObject(index) ?: continue
+            if (row.opt("type") != type || restricted.any { row.has(it) && row.opt(it) != false }) continue
+            val id = row.opt("id") as? String ?: continue
+            val name = row.opt("name") as? String ?: continue
+            val year = (row.opt("year") ?: row.opt("releaseInfo") ?: row.opt("released"))
+                ?.toString()?.take(4)?.toIntOrNull()
+            if (year != null && year > day.year) continue
+            val wide = (row.opt("background") as? String)?.trim()?.let { url ->
+                pickerTmdbImage.matchEntire(url)?.let { "https://image.tmdb.org/t/p/original/" + it.groupValues[1] } ?: url
+            }
+            val urls = listOfNotNull(wide, "https://images.metahub.space/background/big/$id/img")
+            val candidate = ProfilePickerPublicArtworkCacheCodec.valid(ProfilePickerArtworkCandidate(id, name, urls))
+                ?: continue
+            if (!seen.add(id)) continue
+            if (year != null && year >= day.year - 2) recent += candidate else trending += candidate
+        }
+        // Keep current releases prominent alongside older titles still in the public top chart.
+        return rotate(recent.take(CANDIDATE_LIMIT)).zipAlternating(rotate(trending.take(CANDIDATE_LIMIT)))
+    }
+    val films = chart(movies, "movie")
+    val series = chart(shows, "series")
+    val mixed = if (offset % 2 == 0L) films.zipAlternating(series) else series.zipAlternating(films)
+    return mixed.distinctBy { it.id }.take(CANDIDATE_LIMIT)
+}
+
+private fun List<ProfilePickerArtworkCandidate>.zipAlternating(other: List<ProfilePickerArtworkCandidate>) = buildList {
+    for (index in 0 until maxOf(this@zipAlternating.size, other.size)) {
+        this@zipAlternating.getOrNull(index)?.let { add(it) }
+        other.getOrNull(index)?.let { add(it) }
+    }
 }
 
 /** A replace-only bounded app-cache file. Old good data survives a failed write or refresh. */
@@ -501,7 +571,9 @@ private suspend fun loadCachedPickerArtwork(context: Context, imageLoader: Image
                     .scale(coil3.size.Scale.FIT)
                     .precision(coil3.size.Precision.INEXACT)
                     .build()
-                val loaded = imageLoader.execute(request) is SuccessResult
+                val loaded = (imageLoader.execute(request) as? SuccessResult)?.image?.let { image ->
+                    usablePickerBackdrop(image.width, image.height)
+                } == true
                 currentCoroutineContext().ensureActive()
                 loaded
             }
@@ -539,7 +611,7 @@ internal fun rememberProfilePickerMovie(
     }
     val controller = remember(context, imageLoader, publicCache) {
         ProfilePickerArtworkController(
-            fetchCandidates = ::fetchPublicFamilyMovies,
+            fetchCandidates = ::fetchPublicFamilyArtwork,
             loadArtwork = { url -> loadPickerArtwork(context, imageLoader, url) },
             readCachedCandidates = publicCache::read,
             loadCachedArtwork = { url -> loadCachedPickerArtwork(context, imageLoader, url) },
@@ -598,40 +670,30 @@ internal fun ProfilePickerCinematicBackdrop(
     }
 }
 
-private suspend fun fetchPublicFamilyMovies(): List<ProfilePickerArtworkCandidate> = withContext(Dispatchers.IO) {
+private suspend fun fetchPublicFamilyArtwork(): List<ProfilePickerArtworkCandidate> = withContext(Dispatchers.IO) {
+    val movies = async { fetchFamilyChart("movie") }
+    val shows = async { fetchFamilyChart("series") }
+    publicPickerCandidates(movies.await(), shows.await(), LocalDate.now(), kotlin.random.Random.nextInt(CANDIDATE_LIMIT))
+}
+
+private fun fetchFamilyChart(type: String): JSONArray {
     var connection: HttpURLConnection? = null
-    try {
-        val genre = URLEncoder.encode("Family", "UTF-8").replace("+", "%20")
-        connection = (URL("https://v3-cinemeta.strem.io/catalog/movie/top/genre=$genre.json").openConnection() as HttpURLConnection).apply {
+    return try {
+        val chart = URI("https://v3-cinemeta.strem.io/catalog/$type/top/genre=Family.json")
+        connection = (chart.toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = CATALOG_TIMEOUT_MILLIS
             readTimeout = CATALOG_TIMEOUT_MILLIS
             useCaches = true
             setRequestProperty("accept", "application/json")
         }
-        if (connection.responseCode != HttpURLConnection.HTTP_OK) return@withContext emptyList()
-        val text = connection.inputStream.use(::readBoundedUtf8) ?: return@withContext emptyList()
-        val metas = runCatching { JSONObject(text).optJSONArray("metas") }.getOrNull() ?: return@withContext emptyList()
-        val seen = mutableSetOf<String>()
-        buildList {
-            for (index in 0 until metas.length()) {
-                val row = metas.optJSONObject(index) ?: continue
-                if (!row.optString("type").equals("movie", ignoreCase = true)) continue
-                val id = row.optString("id").takeIf { it.startsWith("tt") } ?: continue
-                val name = row.optString("name").trim().takeIf(String::isNotEmpty) ?: continue
-                val poster = row.optString("poster").trim().takeIf(::isHttpsUrl) ?: continue
-                if (!seen.add(id)) continue
-                val background = row.optString("background").trim().takeIf(::isHttpsUrl)
-                    ?: "https://images.metahub.space/background/big/$id/img"
-                add(ProfilePickerArtworkCandidate(id, name, listOf(background, poster).distinct()))
-            }
-        }.shuffled().take(CANDIDATE_LIMIT)
+        if (connection.responseCode != HttpURLConnection.HTTP_OK) return JSONArray()
+        val text = connection.inputStream.use(::readBoundedUtf8) ?: return JSONArray()
+        JSONObject(text).optJSONArray("metas") ?: JSONArray()
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: IOException) {
-        emptyList()
-    } catch (_: RuntimeException) {
-        emptyList()
+    } catch (_: Exception) {
+        JSONArray()
     } finally {
         connection?.disconnect()
     }
@@ -646,17 +708,15 @@ private suspend fun loadPickerArtwork(context: Context, imageLoader: ImageLoader
                 .scale(coil3.size.Scale.FIT)
                 .precision(coil3.size.Precision.INEXACT)
                 .build()
-            imageLoader.execute(request) is SuccessResult
+            (imageLoader.execute(request) as? SuccessResult)?.image?.let { image ->
+                usablePickerBackdrop(image.width, image.height)
+            } == true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
             false
         }
     }
-
-private fun isHttpsUrl(value: String): Boolean =
-    runCatching { URL(value).protocol.equals("https", ignoreCase = true) && URL(value).host.isNotBlank() }
-        .getOrDefault(false)
 
 private fun readBoundedUtf8(input: InputStream): String? {
     val output = ByteArrayOutputStream()
@@ -674,6 +734,6 @@ private fun readBoundedUtf8(input: InputStream): String? {
 
 private const val PICKER_ARTWORK_DECODE_PX = 1920
 private const val ARTWORK_FADE_MILLIS = 800
-private const val CATALOG_TIMEOUT_MILLIS = 12_000
+private const val CATALOG_TIMEOUT_MILLIS = 4_000
 private const val CATALOG_MAX_BYTES = 512 * 1024
 private const val CANDIDATE_LIMIT = 12

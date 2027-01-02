@@ -64,13 +64,18 @@ struct ProfileTrackOptions: Codable, Sendable, Equatable {
         if let explicitAudio {
             // Episode continuity remembers a base language. Refine that base only if the
             // viewer supplied no explicit variant and this profile has a matching one.
-            result.audioLanguages = explicitAudio.map { value in
+            let own = result.audioLanguages
+            let heard = explicitAudio.map { value in
                 guard let code = TrackLanguage(value), !code.isVariant,
-                      let matching = result.audioLanguages.compactMap(TrackLanguage.init).first(where: {
+                      let matching = own.compactMap(TrackLanguage.init).first(where: {
                           $0.base == code.base && $0.isVariant
                       }) else { return value }
                 return matching.code
             }
+            // A file without that language plays in the viewer's next one, not in whatever it starts with.
+            let bases = Set(heard.compactMap { TrackLanguage($0)?.base })
+            result.audioLanguages = heard + own.filter { !bases.contains(TrackLanguage($0)?.base ?? $0) }
+            result.viewerAudioLanguages = own
         }
         return result
     }

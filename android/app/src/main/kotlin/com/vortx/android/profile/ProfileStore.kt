@@ -38,6 +38,28 @@ import org.json.JSONArray
 internal fun preparedProfileChanged(before: UserProfile?, after: UserProfile?, pickerBefore: Boolean, pickerAfter: Boolean): Boolean =
     before?.id != after?.id || before?.isKids != after?.isKids || before?.pin != after?.pin || pickerBefore != pickerAfter
 
+/** Only an admitted content surface can start this launch-local continuity. A cold
+ * multi-profile roster, a pending handoff and an unshown single profile cannot. */
+internal class SingleProfileUse {
+    private var viewer: PickerLaunchSelection? = null
+    val active get() = viewer != null
+
+    fun presented(shown: AdmittedPickerRoster, current: AdmittedPickerRoster?) {
+        if (shown === current && !shown.selectionPending && !shown.launchConfirmed &&
+            shown.profiles.singleOrNull()?.id == shown.activeID)
+            viewer = PickerLaunchSelection(shown.account, shown.activeID)
+    }
+
+    fun retain(previous: AdmittedPickerRoster?, mount: Any?, account: SessionOwnerSnapshot.Account?,
+               profiles: List<UserProfile>, activeID: String?, pending: Boolean): Boolean {
+        val admitted = viewer ?: return false
+        val keep = previous != null && admitted.matches(previous.account, previous.activeID) &&
+            !previous.needsSelection && !pending && previous.sameViewer(mount, account, profiles, activeID)
+        if (!keep) viewer = null
+        return keep
+    }
+}
+
 /** One process lane for actual direct profile, overlay and tombstone writes. */
 internal object RestoreProfileDirectWriters {
     internal class Reservation {
@@ -248,6 +270,7 @@ class ProfileStore private constructor(context: Context) {
     private val _pickerRoster = MutableStateFlow<AdmittedPickerRoster?>(null)
     internal val pickerRoster = _pickerRoster.asStateFlow()
     private var launchSelection: PickerLaunchSelection? = null
+    private val singleProfileUse = SingleProfileUse()
     private var pickedThisLaunch: Boolean = false
         set(value) {
             val pickerBefore = needsPicker
@@ -279,22 +302,50 @@ class ProfileStore private constructor(context: Context) {
     var deletedProfileIDs: Set<String> = emptySet()
         private set(value) { noteRestoreProfileWrite(); field = value }
 
+    internal fun profileContentPresented(roster: AdmittedPickerRoster) {
+        if (!selectionPending && roster.mount === nativeProjectionMount && roster.account == acknowledgedNativeAccount &&
+            roster.profiles === profiles && roster.activeID == activeID)
+            singleProfileUse.presented(roster, _pickerRoster.value)
+    }
+
+    // Run before changing profiles. Opening the picker even briefly would retire the
+    // running player's prepared access before the new roster could be published.
+    private fun retainSingleViewer(account: SessionOwnerSnapshot.Account?, next: List<UserProfile>, id: String?) {
+        if (singleProfileUse.active)
+            pickedThisLaunch = singleProfileUse.retain(_pickerRoster.value, nativeProjectionMount,
+                account, next, id, selectionPending)
+    }
+
     private fun publishPickerRoster(
         account: SessionOwnerSnapshot.Account?, projection: NativeProfileGateway.Projection? = null,
+    ) = publishPickerRoster(account, projection, ownPinEdit = false)
+
+    private fun publishPickerRoster(
+        account: SessionOwnerSnapshot.Account?, projection: NativeProfileGateway.Projection?, ownPinEdit: Boolean,
     ) {
         val mount = nativeProjectionMount
         val selected = active
+        if (!ownPinEdit) retainSingleViewer(account, profiles, activeID)
         if (mount == null || account == null || selected == null) {
+            // A replacement session is unavailable until it publishes its own admitted
+            // roster. Only an explicit launch choice can be checked again on that mount.
+            if (mount != null || selectionPending) launchSelection = null
             _pickerRoster.value = null
             badgeMirror.publish(prefs, null, null)
             return
         }
-        pickedThisLaunch = launchSelection?.matches(account, selected.id) == true
         val previous = _pickerRoster.value
-        val roster = if (previous != null && previous.mount === mount && previous.account == account && previous.profiles === profiles &&
-            previous.activeID == selected.id && previous.selectionPending == selectionPending &&
-            previous.launchConfirmed == pickedThisLaunch) previous else AdmittedPickerRoster(
-                mount, account, profiles, selected.id, selectionPending, pickedThisLaunch)
+        val sameViewer = previous?.sameViewer(mount, account, profiles, selected.id) == true
+        val access = (mount as? VortxNativeSession)?.pickerAccess
+        if (previous != null && !sameViewer) preparedProfileToken.value = Any()
+        launchSelection = launchSelection?.renewed(account, selected.id, access, previous, sameViewer, ownPinEdit, selectionPending)
+        val confirmed = launchSelection != null
+        val continued = singleProfileUse.active && profiles.size > 1
+        pickedThisLaunch = confirmed || continued
+        val roster = if (previous != null && sameViewer && previous.profiles === profiles &&
+            previous.selectionPending == selectionPending &&
+            previous.launchConfirmed == confirmed && previous.viewerContinues == continued) previous else AdmittedPickerRoster(
+                mount, account, profiles, selected.id, selectionPending, confirmed, continued)
         // Include remote removals. Only a complete, authenticated roster can retire local choices.
         if (previous?.account != account || previous.profiles !== profiles) {
             com.vortx.android.home.HomeRailPreferences.shared(appContext)
@@ -316,8 +367,8 @@ class ProfileStore private constructor(context: Context) {
 
     internal fun completePickerSelection() {
         val roster = checkNotNull(_pickerRoster.value)
-        check(selectionPending && roster.mount === nativeProjectionMount &&
-            roster.profiles === profiles && roster.activeID == activeID)
+        check(selectionPending && roster.profiles === profiles &&
+            roster.sameViewer(nativeProjectionMount, acknowledgedNativeAccount, profiles, activeID))
         launchSelection = PickerLaunchSelection(roster.account, roster.activeID)
         selectionPending = false
         publishPickerRoster(roster.account)
@@ -590,6 +641,7 @@ class ProfileStore private constructor(context: Context) {
                 transition == PlaylistScopeTransition.AUTHORITY_BOUNDARY) {
                 ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
                     retireViewerPreferences(effects.account, value.profiles)
+                    retainSingleViewer(effects.account, value.profiles, value.activeID)
                     profiles = value.profiles; activeID = value.activeID
                     active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                         ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }
@@ -636,7 +688,8 @@ class ProfileStore private constructor(context: Context) {
     private fun applyNativeProjection(value: NativeProfileGateway.Projection, forceSettings: Boolean = false) = ContinueWatchingOwnerGate.serialized {
         checkNotNull(nativeGateway).withProjection(value) { applyNativeProjectionLocked(value, forceSettings) }
     }
-    private fun applyNativeProjectionLocked(value: NativeProfileGateway.Projection, forceSettings: Boolean) {
+    private fun applyNativeProjectionLocked(value: NativeProfileGateway.Projection, forceSettings: Boolean,
+                                            pinEditor: AdmittedPickerRoster? = null) {
         noteRestoreProfileWrite()
         var acknowledged = value
         val beforeBinding = captureActiveProfileBinding(profiles, activeID)
@@ -685,14 +738,17 @@ class ProfileStore private constructor(context: Context) {
             publishPickerRoster(providerGuard?.owner, acknowledged)
             return
         }
+        val ownPinEdit = pinEditor != null && pinEditor === _pickerRoster.value && pinEditor.mount === nativeProjectionMount &&
+            pinEditor.account == providerGuard?.owner && pinEditor.activeID == acknowledged.activeID && !needsPicker
         ContinueWatchingOwnerGate.transition(::captureActiveProfileBinding) {
             retireViewerPreferences(providerGuard?.owner, acknowledged.profiles)
+            if (!ownPinEdit) retainSingleViewer(providerGuard?.owner, acknowledged.profiles, acknowledged.activeID)
             profiles = acknowledged.profiles; activeID = acknowledged.activeID
             active?.let { activateProfileState(it, resetUnset = true, playlistTransition = transition) }
                 ?: run { notifyHomeTransitionListeners(); notifyPlaylistScopeListeners(transition) }
             acknowledgedNativeAccount = providerGuard?.owner; acknowledgedNativeTraktEpoch = traktEpoch
         }
-        publishPickerRoster(providerGuard?.owner, acknowledged)
+        publishPickerRoster(providerGuard?.owner, acknowledged, ownPinEdit)
     }
 
     /** State-only capture in the established CW -> native Session -> account admission order. */
@@ -973,7 +1029,30 @@ class ProfileStore private constructor(context: Context) {
     }
 
     fun update(profile: UserProfile) = withDirectProfileWrite {
-        applyNativeProjection(checkNotNull(nativeGateway).save(profile, adding = false))
+        val gateway = checkNotNull(nativeGateway)
+        val roster = _pickerRoster.value
+        val selected = active
+        val session = roster?.mount as? VortxNativeSession
+        if (roster == null || session == null || roster.needsSelection || needsPicker || selected == null ||
+            selected.id != profile.id || selected.pin == profile.pin) {
+            return@withDirectProfileWrite applyNativeProjection(gateway.save(profile, adding = false))
+        }
+        // Only this synchronous editor transaction may keep the chooser closed.
+        // The session still retires the old player and prepared media on a PIN change.
+        gateway.withCurrentProjection { before ->
+            check(roster === _pickerRoster.value && before.activeID == profile.id &&
+                roster.sameViewer(nativeProjectionMount, acknowledgedNativeAccount, before.profiles, before.activeID))
+            val access = session.pickerAccess
+            val saved = gateway.save(profile, adding = false)
+            gateway.withProjection(saved) {
+                val editor = roster.takeIf {
+                    saved.activeID == profile.id && saved.profiles.singleOrNull { it.id == profile.id }?.let {
+                        it.pin == profile.pin && it.isKids == selected.isKids
+                    } == true && access?.onlyPinChanged(session.pickerAccess) == true
+                }
+                applyNativeProjectionLocked(saved, false, editor)
+            }
+        }
     }
 
     private fun updateLocked(profile: UserProfile, idx: Int, reactivateOverlay: Boolean) {

@@ -22,6 +22,30 @@ class BingeCandidatesTest {
     private val fourth = StreamSource("fourth", "Fourth", "Show S01E02 1080p WEB-DL", url = "https://cdn.invalid/4")
     private val refused = IllegalStateException("This episode has no matching cached link. Choose a source to continue.")
 
+    @Test fun verifiedDirectFilesPreserveOrderRetryFailuresAndStopAtThree() = runTest {
+        val rows = List(5) { rival.copy(id = "next#$it", nativePlaybackToken = "row$it", url = "https://video.invalid/$it") }
+        for (success in listOf(1, 2, 3, 4)) {
+            val seen = mutableListOf<StreamSource>()
+            val pick = BingeCandidates.firstVerified(rows, { row, result -> row.url == result.url }) { row ->
+                seen += row
+                when {
+                    seen.size == success -> Result.success(Playable(requireNotNull(row.url), "Next"))
+                    seen.size == 1 -> Result.failure(refused)
+                    else -> Result.success(Playable("https://video.invalid/wrong", "Other"))
+                }
+            }
+            assertEquals(rows.take(minOf(success, 3)), seen)
+            assertEquals(rows[success - 1].url.takeIf { success <= 3 }, pick?.second?.getOrNull()?.url)
+        }
+        var tries = 0
+        val cancelled = BingeCandidates.firstVerified(rows, { _, _ -> true }) {
+            tries++
+            Result.failure(CancellationException("expired"))
+        }
+        assertTrue(cancelled?.second?.exceptionOrNull() is CancellationException)
+        assertEquals(1, tries)
+    }
+
     @Test
     fun theOrderIsThePickThenTheNextDistinctRankedRowsBounded() {
         val ranked = listOf(watchedHash.copy(id = "watched#2"), rival, third, fourth)

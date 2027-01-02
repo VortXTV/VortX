@@ -347,10 +347,30 @@ enum StreamRanking {
     /// All explicit heights count when deciding whether a file meets a promised minimum.
     static func minimumEpisodeHeight(_ name: String) -> Int? {
         // A lower explicit size in the basename wins over marketing labels such as UHD.
-        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)[pi]?(?![a-z0-9])"#)
+        let sizes = regex(#"(?<![a-z0-9])(?:[0-9]{3,5}\s*[x×]\s*|(?=[0-9]{3,4}[pi]))(2160|1440|1080|720|576|540|480|360|240)(?:[pi][0-9]{0,3})?(?![a-z0-9])"#)
         return sizes?.matches(in: name, range: NSRange(name.startIndex..., in: name)).compactMap { match in
             Range(match.range(at: 1), in: name).flatMap { Int(name[$0]) }
         }.min() ?? (boundedMatch(name, "4k|uhd") ? 2160 : nil)
+    }
+
+    /// Only an explicit picture tag can contradict a measured resolution.
+    /// Audio package names such as DTS-HD do not describe video height.
+    static func watchedPictureHeight(_ text: String) -> Int? {
+        let text = text.lowercased()
+        if let height = minimumEpisodeHeight(text) { return height }
+        if boundedMatch(text, #"ultra[ ._-]*hd"#) { return 2160 }
+        let tags = text.replacingOccurrences(of: #"\b(?:(?:dts(?::x)?|true|dolby)[ ._-]*hd|hd[ ._-]+(?:audio|ma))\b"#,
+                                             with: " ", options: .regularExpression)
+        if boundedMatch(tags, "sd") { return 480 }
+        if boundedMatch(tags, #"fhd|full[ ._-]?hd|hd[ ._-]?1080[pi]?"#) { return 1080 }
+        return boundedMatch(tags, "hd") ? 720 : nil
+    }
+
+    // A 4K heading cannot override a conflicting member or description.
+    static func watchedPictureHeight(_ stream: CoreStream) -> Int? {
+        [stream.name, stream.description, stream.behaviorHints?.filename, perFileURLLabel(stream)]
+            .compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }
+            .compactMap { watchedPictureHeight(perFileTags($0.lowercased())) }.min()
     }
 
     private static func episodeBasename(_ stream: CoreStream) -> String {
@@ -380,22 +400,69 @@ enum StreamRanking {
         fileTeam(file) ?? firstMatch(file, #"(?<=\b(?:8|10|12)bit )[a-z][a-z0-9]{2,23}(?=\)\.(?:mkv|mp4|m4v|webm|mov)$)"#)
     }
 
+    private static let episodeMarker = #"(?i)(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]?ep?|[0-9]{1,3}x)[0-9]{1,4}(?:v[0-9]+)?(?![a-z0-9])"#
+
     /// Read each numbered member on its own. A provider's quality-only heading
     /// cannot turn the series title on the next line into a technical tag.
     static func perFileTags(_ text: String, audioOnly: Bool = false) -> String {
-        guard let episode = firstMatch(text, #"(?<![a-z0-9])(?:s[0-9]{1,4}e|[0-9]{1,3}x)[0-9]{1,4}(?![a-z0-9])"#),
+        guard let episode = firstMatch(text, episodeMarker),
               let end = text.range(of: episode)?.upperBound else { return text }
         let suffix = String(text[end...])
-        guard audioOnly, let marker = technicalTagsStart(suffix) else { return suffix }
+        guard audioOnly else { return suffix }
+        guard let marker = technicalTagsStart(suffix) else { return suffix }
         // A descriptive episode title can intervene before the height. A
         // language alongside a release or encoding tag is technical evidence
         // regardless of which order the provider printed those tags in.
         let prefix = suffix[..<marker].trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
-        if declaredAudioCodes[prefix] != nil || sourceGrade(prefix) != nil || hdrTag(prefix) != nil
+        if bareEpisodeCodes.contains(prefix) { return String(suffix[marker...]) }
+        if prefix.hasPrefix("german"), matches(prefix, #"^german[._ -]+dl[0-9]+$"#) { return suffix }
+        if declaredAudioCodes[prefix] != nil || episodeAudioLabels[prefix] != nil || sourceGrade(prefix) != nil || hdrTag(prefix) != nil
             || boundedMatch(prefix, #"audio|[xh][ ._-]?26[45]|hevc|avc|av1|[0-9]{1,2}bit|aac|e-?ac3|ac3|dts|truehd|atmos"#) {
             return suffix
         }
-        return String(suffix[marker...])
+        let technical = String(suffix[marker...])
+        guard !prefix.isEmpty, matches(technical, #"^(?:2160|1080|720|480)p?(?![0-9])"#) else { return technical }
+        // Keep a run of language tags next to the height, including a
+        // trailing REPACK. Earlier words still belong to the episode title.
+        // The first language can be inside a technical block following
+        // the episode title, e.g. "Half Loop (FRENCH 1080p WEB-DL)".
+        var words = prefix.split(whereSeparator: { " ._-+/([{".contains($0) })[...]
+        if words.last == "repack" || words.last == "proper" { words = words.dropLast() }
+        var start: String.Index?
+        while let word = words.last, word.count != 2 || word == "cz",
+              sceneAudioLabels.contains(String(word)) || episodeAudioLabels[String(word)] != nil {
+            start = word.startIndex
+            words = words.dropLast()
+        }
+        guard let start else { return technical }
+        let labels = String(prefix[start...])
+        // Names such as "Pol" and phrases such as "Going Dutch" precede the
+        // height too. Keep explicit audio badges, lists and technical tags.
+        if bareEpisodeCodes.contains(labels)
+            || (!words.isEmpty && episodeAudioLabels[labels] != nil && sceneLanguages[labels] == nil
+                && declaredAudioCodes[labels] == nil
+                && labels.count > 3 && labels.first?.isLetter == true) {
+            return technical
+        }
+        guard withoutSubtitleLabels(prefix, pattern: episodeSubtitleLabelPattern).hasSuffix(labels) else { return technical }
+        return labels + "." + technical
+    }
+
+    // A prefix such as ITA.ENG.1080p can name the audio, even when a bare
+    // three-letter token elsewhere could be the release team. Only strip a
+    // complete language list containing the requested track, before height.
+    static func afterAudioList(_ tags: String, including language: String) -> String? {
+        guard let digit = tags.firstIndex(where: \.isNumber), digit != tags.startIndex,
+              matches(String(tags[digit...]), #"^(?:2160|1080|720|480)p?(?![0-9])"#) else { return nil }
+        let labels = tags[..<digit].split(whereSeparator: { " ._-+/".contains($0) })
+        guard !labels.isEmpty, let code = TrackLanguage(language)?.base else { return nil }
+        var heard = false
+        for word in labels {
+            let label = String(word)
+            guard word.count >= 3, let track = declaredAudioCodes[label] ?? episodeAudioLabels[label] else { return nil }
+            if track == code { heard = true }
+        }
+        return heard ? String(tags[digit...]) : nil
     }
 
     static func perFileTags(_ stream: CoreStream) -> String {
@@ -416,11 +483,12 @@ enum StreamRanking {
 
     /// A ranking preference can choose the first service it recognizes. An
     /// automatic change of file must account for every service claim instead.
-    static func perFileService(_ stream: CoreStream, addon: String) -> PerFileService? {
-        guard let url = stream.playableURL else { return nil }
-        let raw = [signature(stream), addon, url.host ?? "", url.path].joined(separator: " ").lowercased()
-        let tags = [perFileTags(stream), addon, url.host ?? "", url.deletingLastPathComponent().path,
-                    perFileTags(url.lastPathComponent.lowercased())].joined(separator: " ").lowercased()
+    static func perFileService(_ stream: CoreStream, addon: String, includeTorrent: Bool = false) -> PerFileService? {
+        let url = stream.playableURL
+        guard url != nil || (includeTorrent && stream.isTorrent) else { return nil }
+        let raw = [signature(stream), addon, url?.host ?? "", url?.path ?? ""].joined(separator: " ").lowercased()
+        let tags = [perFileTags(stream), addon, url?.host ?? "", url?.deletingLastPathComponent().path ?? "",
+                    perFileTags(url?.lastPathComponent.lowercased() ?? "")].joined(separator: " ").lowercased()
         var claims = Set<String>()
         let services: [(String, String?)] = [
             ("rd", "real[ ._-]?debrid|rd"), ("ad", "all[ ._-]?debrid"), ("pm", "premiumize"),
@@ -434,7 +502,7 @@ enum StreamRanking {
         }
         for (code, name) in services {
             if name.map({ boundedMatch(tags, $0) }) == true
-                || matches(raw, #"\[\#(code)(?![a-z0-9])|(?<![a-z0-9])\#(code)\s*[+⚡⏳⬇🔄)]"#) {
+                || matches(raw, #"\[\#(code)(?![a-z0-9])|(?<![a-z0-9])\#(code)\s*[+⚡⏳⬇🔄]|\(\s*\#(code)\s*\)"#) {
                 claims.insert(code)
             }
         }
@@ -442,9 +510,31 @@ enum StreamRanking {
         return claims.first.map(PerFileService.identified) ?? .unlabelled
     }
 
+    // The engine stream endpoint names an opaque handle, not a release.
+    // A plainly numbered file or an explicit quality claim still has weight.
+    private static func isStreamHandle(_ url: URL) -> Bool {
+        guard url.pathComponents.suffix(3).dropLast().elementsEqual(["engine", "stream"]),
+              ["", "mkv", "mp4", "m4v", "webm", "mov", "avi", "ts", "m2ts", "m3u8", "mpd"]
+                .contains(url.pathExtension.lowercased()) else { return false }
+        let token = url.deletingPathExtension().lastPathComponent
+        guard (20...4096).contains(token.utf8.count),
+              token.utf8.contains(where: { (65...90).contains($0) }),
+              token.utf8.contains(where: { (97...122).contains($0) }),
+              token.utf8.contains(where: { (48...57).contains($0) }) else { return false }
+        let key = token.lowercased()
+        return matches(key, #"^[a-z0-9_-]+$"#) && !matches(key, #"s[0-9]{1,4}[_-]*e[0-9]{1,4}"#) &&
+            !boundedMatch(key, #"season|episode|(?:s|ep?)?[0-9]{1,4}|[0-9]{1,3}x[0-9]{1,4}|sample|trailer|audio"#) &&
+            !namesFrenchDub(key) && !langTokens.keys.contains(where: { claimsAudioLanguage(key, $0) }) &&
+            minimumEpisodeHeight(key) == nil && sourceGrade(key) == nil
+    }
+
     static func perFileURLLabel(_ stream: CoreStream) -> String? {
+        stream.playableURL.flatMap { perFileURLLabel($0) }
+    }
+
+    static func perFileURLLabel(_ url: URL) -> String? {
         // A simple opaque transport key such as play.mkv supplies no title.
-        guard let url = stream.playableURL else { return nil }
+        if isStreamHandle(url) { return nil }
         let key = url.deletingPathExtension().lastPathComponent.lowercased()
         if matches(key, #"^[a-z0-9]+$"#) || UUID(uuidString: key) != nil { return nil }
         if key.contains("-"), key.contains("_"), matches(key, #"^[a-z0-9]+(?:[-_][a-z0-9]+)+$"#),
@@ -453,30 +543,316 @@ enum StreamRanking {
         return url.lastPathComponent
     }
 
-    /// Compare each release independently. The display filter uses the best
-    /// line, which would let a correct filename hide a different show elsewhere.
-    static func perFileSeries(_ stream: CoreStream, title: String, required: Bool) -> Bool {
+    static func withoutReleasePrefix(_ name: String) -> String {
+        name.replacingOccurrences(of: #"^\[[a-zA-Z0-9_-]{2,24}\][ ._-]+"#, with: "", options: .regularExpression)
+    }
+
+    // A year before the episode belongs to the series. The catalogue's display
+    // scorer instead treats a year as the end of the title. Keep that distinction
+    // local to continuation. The caller still has to prove the actual coordinates.
+    static func numberedTitle(_ label: String) -> String? {
+        let range = NSRange(label.startIndex..., in: label)
+        // An absolute number can end the title or lead into file tags. A
+        // decimal size or a channel count after a dash is not an episode.
+        let absolute = #"(?i)[ _]+\p{Pd}[ _]+[0-9]{1,3}(?:v[0-9]+)?(?=$|[._](?![0-9])|[ _]*[\[(]|[ ._]+(?:4k|[0-9]{3,4}[pi]))"#
+        let marker = regex(episodeMarker)?.firstMatch(in: label, range: range)
+            ?? regex(absolute)?.firstMatch(in: label, range: range)
+        guard let marker, let match = Range(marker.range, in: label) else { return nil }
+        var prefix = String(label[..<match.lowerBound].drop { !$0.isLetter && !$0.isNumber && $0 != "[" })
+        if prefix.hasPrefix("[") { prefix = withoutReleasePrefix(prefix) }
+        let name = SourceTitleMatch.normalized(prefix)
+        if name == "episode", prefix.contains(":") { return nil }
+        return name.isEmpty ? nil : name
+    }
+
+    // A display line may use a site tag, different separators/container or
+    // an episode name between the coordinate and the same technical tags.
+    static func isEpisodeDisplayName(_ leaf: String, of member: String) -> Bool {
+        if leaf.hasSuffix(member) {
+            let lead = leaf.dropLast(member.count)
+            let words = lead.filter { $0.isLetter || $0.isNumber }
+            if words.isEmpty || words == "file" || words == "filename" || words == "name" { return true }
+            // A pack heading may share a line with the exact member. Keep the
+            // separator, so a longer filename cannot pass by its suffix alone.
+            let prefix = lead.trimmingCharacters(in: .whitespaces)
+            if let separator = prefix.last, ">›»→➜➤➡|:–—-".contains(separator),
+               !matches(prefix, episodeMarker),
+               !matches(prefix, #"(?i)(?<![a-z0-9])(?:e(?:p(?:isode)?)?[ ._-]*[0-9]{1,4})(?![a-z0-9])|\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|wmv|flv|m4v)(?![a-z0-9])"#) {
+                return true
+            }
+        }
+        func tokens(_ file: String) -> [Substring] {
+            let stem = (file as NSString).deletingPathExtension.replacingOccurrences(
+                of: #"^\[(?:[a-z0-9-]+\.)+[a-z]{2,12}\]|\[(?:[a-z0-9-]+\.)+[a-z]{2,12}\]$"#,
+                with: " ", options: .regularExpression)
+            return SourceTitleMatch.normalized(stem).split(separator: " ")
+        }
+        let expected = tokens(member), shown = tokens(leaf)
+        if expected == shown { return true }
+        guard shown.count > expected.count,
+              let index = expected.firstIndex(where: { matches(String($0), #"^s[0-9]{1,4}ep?[0-9]{1,4}$"#) }),
+              index + 1 < expected.count, matches(String(expected[index + 1]), #"^(?:[0-9]{3,4}[pi]|4k)$"#),
+              shown.starts(with: expected[...index]), shown.suffix(expected.count - index - 1).elementsEqual(expected[(index + 1)...])
+        else { return false }
+        return shown[(index + 1)...].prefix(shown.count - expected.count).allSatisfy { $0.allSatisfy(\.isLetter) }
+    }
+
+    /// Check each direct filename and numbered line independently. A pack
+    /// heading without an episode cannot overrule a proven numbered member.
+    static func perFileSeries(_ stream: CoreStream, title: String, required: Bool, watchedYear: Int? = nil) -> Bool {
         let target = SourceTitleMatch.Target(title: title)
+        let expected = SourceTitleMatch.normalized(title)
+        var year = watchedYear ?? SourceTitleMatch.year(from: expected)
+        let file = episodeBasename(stream)
         var proven = false
-        for case let field? in [stream.behaviorHints?.filename, stream.description, stream.name, perFileURLLabel(stream)] {
+        var numberedFile = false
+        for (field, direct) in [(file, true), (perFileURLLabel(stream) ?? "", true),
+                                (stream.description ?? "", false), (stream.name ?? "", false)] {
             for line in field.split(whereSeparator: \.isNewline) {
-                guard let score = SourceTitleMatch.score(texts: [String(line)], target: target) else { continue }
-                guard score == 100 else { return false }
+                if numberedFile && line.lowercased() == file { continue }
+                var label = String(line)
+                if !direct && numberedFile {
+                    let display = label.trimmingCharacters(in: .whitespaces).lowercased()
+                    if !file.isEmpty, (display.hasPrefix("[") || display.hasSuffix(file)),
+                       isEpisodeDisplayName(display, of: file) { continue }
+                    // A display heading can surround the number with an episode
+                    // title or a size. EpisodeHeadings compares the edition.
+                    func coordinates(_ marker: String) -> [Int] {
+                        marker.split(whereSeparator: { !$0.isNumber }).prefix(2).compactMap { Int($0) }
+                    }
+                    if let marker = firstMatch(label, episodeMarker), let member = firstMatch(file, episodeMarker),
+                       coordinates(marker) == coordinates(member),
+                       label.contains(where: \.isWhitespace) || field.lowercased().contains(file),
+                       !matches(label, #"(?i)^\s*(?:file|folder)\s*:|[/\\]|\.(?:mkv|mp4|avi|mov|ts|m2ts|webm|wmv|flv|m4v)(?![a-z0-9])"#) {
+                        continue
+                    }
+                    // Strip only presentation labels. The series and episode after
+                    // them still veto the file when either conflicts.
+                    if let tag = label.range(of: #"(?i)^\s*(?:folder|file|title)\s*:\s*"#, options: .regularExpression) {
+                        label.removeSubrange(tag)
+                    }
+                    if matches(label, #"(?i)^\s*file\s+s[0-9]{1,4}[ ._-]?ep?[0-9]{1,4}(?:\s+[0-9.,]+\s*[kmgt]i?b)?\s*$"#)
+                        || matches(label, #"(?i)^\s*(?:web[ ._-]?dl|blu[ ._-]?ray|webrip)\s*-\s*[0-9.,]+\s*\([kmgt]i?b\)\s*$"#) {
+                        continue
+                    }
+                }
+                let name = numberedTitle(label)
+                if let name {
+                    if let stated = SourceTitleMatch.year(from: name) {
+                        if let year, year != stated { return false }
+                        // The display matcher stops at the first year. An
+                        // intervening year must not hide additional title words.
+                        guard name == expected || name.hasSuffix(" \(stated)") else { return false }
+                        year = stated
+                    }
+                    if direct { numberedFile = true }
+                    if name == expected { proven = true; continue }
+                } else if (!direct && numberedFile) || matches(label, #"(?i)^\s*episode\s*:\s*s[0-9]{1,4}e[0-9]{1,4}\s*$"#) {
+                    continue
+                }
+                guard let score = SourceTitleMatch.score(texts: [label], target: target) else {
+                    if name != nil { return false }
+                    continue
+                }
+                guard score == 100 || SourceTitleMatch.score(texts: [withoutReleasePrefix(label)], target: target) == 100
+                else { return false }
                 proven = true
             }
         }
         return proven || !required
     }
 
+    /// Compute the watched side once for this reply. A translated name must
+    /// be corroborated by both numbered files, including any edition year.
+    // A country or remake year can be stated only on the folder line. Compare
+    // it with the catalogue and observed edition, never with a provider name.
+    private struct EpisodeHeadings {
+        let names: Set<String>
+        let watched: Set<String>
+        let year: Int?
+
+        private static func years(_ name: String) -> ClosedRange<Int>? {
+            guard let first = SourceTitleMatch.year(from: name) else { return nil }
+            // Heading punctuation has already been normalized to spaces.
+            if let last = Int(name.suffix(4)), first < last, last <= 2099, name.hasSuffix(" \(first) \(last)") {
+                return first...last
+            }
+            return first...first
+        }
+
+        private static func edition(_ name: String) -> String {
+            var title = name
+            if let span = years(name), name.hasSuffix(" \(span.upperBound)") {
+                title.removeLast(span.lowerBound == span.upperBound ? 5 : 10)
+            }
+            if title.hasSuffix(" usa") { title.removeLast() }
+            return title
+        }
+
+        private static let regions = Set(Locale.Region.isoRegions.map { $0.identifier.lowercased() })
+            .union(["uk", "usa", "aus"]).subtracting(["tv", "nf"])
+
+        private static func base(_ name: String) -> String {
+            guard let space = name.lastIndex(of: " "),
+                  regions.contains(String(name[name.index(after: space)...])) else { return name }
+            return String(name[..<space])
+        }
+
+        private static func labels(_ row: CoreStream, for catalogue: String) -> [String] {
+            var titles: [String] = []
+            for case let field? in [row.name, row.description] where field.utf8.count <= 4096 {
+                for line in field.split(whereSeparator: \.isNewline) {
+                    if let filename = row.behaviorHints?.filename, line == filename { continue }
+                    let label = String(line.drop { !$0.isLetter && !$0.isNumber && $0 != "[" })
+                    let number = label.range(of: episodeMarker, options: .regularExpression)
+                    let season = label.range(
+                        of: #"(?i)(?<![a-z0-9])(?:s(?:eason)?[ ._-]*[0-9]{1,4}|[0-9]{1,4}(?:st|nd|rd|th)[ ._-]+season|season[ ._-]+(?:one|two|three|four|five|six|seven|eight|nine|ten))(?![a-z0-9])"#,
+                        options: .regularExpression)
+                    let marker = [season?.lowerBound, number?.lowerBound].compactMap { $0 }.min()
+                    let explicit = label.range(of: #"(?i)^(?:folder|title)\s*:\s*"#, options: .regularExpression)
+                    if marker == nil && explicit == nil &&
+                        !label.contains(where: { $0.isWhitespace || "(._-".contains($0) }) { continue }
+                    var prefix = withoutReleasePrefix(String(label[..<(marker ?? label.endIndex)]))
+                    if marker == nil {
+                        if let tag = prefix.range(of: #"(?i)(?<![a-z0-9])(?:[0-9]{3,4}[pi]|4k|web[ ._-]?(?:dl|rip)|blu[ ._-]?ray)\b"#,
+                                                  options: .regularExpression) {
+                            prefix = String(prefix[..<tag.lowerBound])
+                        }
+                    }
+                    prefix = prefix.replacingOccurrences(
+                        of: #"(?i)^(?:(?:folder|file|title)\s*:\s*|(?:www\.)?[\w.-]+\.[a-z]{2,}\s+-\s+)"#,
+                        with: "", options: .regularExpression)
+                    let name = SourceTitleMatch.normalized(prefix.replacingOccurrences(
+                        of: #"(?i)\b(?:complete(?:[ ._-]+series)?|serie[ ._-]+completa)[ ._-]*$"#,
+                        with: "", options: .regularExpression))
+                    guard !name.isEmpty, !["file", "episode", "folder", "season"].contains(name),
+                          minimumEpisodeHeight(name) == nil else { continue }
+                    if marker == nil && explicit == nil {
+                        guard !catalogue.isEmpty, name.hasPrefix(catalogue + " ") else { continue }
+                        let tail = String(name.dropFirst(catalogue.count + 1))
+                        guard matches(tail, #"^(?:[a-z]{2,3}(?: (?:19|20)[0-9]{2})?|(?:19|20)[0-9]{2})$"#) else { continue }
+                    }
+                    titles.append(name)
+                }
+            }
+            return titles
+        }
+
+        let catalogue: String
+        init(title: String, filename: String?, watching current: CoreStream? = nil) {
+            let name = filename.flatMap(numberedTitle)
+            let title = SourceTitleMatch.normalized(title)
+            let base = Self.edition(title)
+            catalogue = base
+            let labels = current.map { Self.labels($0, for: base) } ?? []
+            watched = Set(labels)
+            year = SourceTitleMatch.year(from: name) ?? SourceTitleMatch.year(from: title)
+                ?? labels.lazy.compactMap { SourceTitleMatch.year(from: $0) }.first
+            names = Set(([title, name].compactMap { $0 } + labels).map(Self.edition))
+        }
+
+        enum Match { case plain, unfamiliar, conflict }
+
+        func match(_ row: CoreStream) -> Match {
+            var unfamiliar = false
+            for label in Self.labels(row, for: catalogue) {
+                if watched.contains(label) { continue }
+                let edition = Self.edition(label)
+                let base = Self.base(edition)
+                let known = names.contains(edition)
+                if names.contains(where: { Self.base($0) == base }) {
+                    if !known && base != edition { return .conflict }
+                    if let year, let stated = Self.years(label), !stated.contains(year) {
+                        // Providers can use a production or premiere year. A
+                        // stated run of seasons must include the known year.
+                        if stated.lowerBound != stated.upperBound || abs(year - stated.lowerBound) > 1 { return .conflict }
+                    }
+                }
+                if !known { unfamiliar = true }
+            }
+            guard unfamiliar else { return .plain }
+            // A folder label, duration or episode title is weaker evidence than
+            // a matching numbered filename. It cannot prove a bare member.
+            guard let name = numberedTitle(episodeBasename(row)), names.contains(Self.edition(name)) else { return .conflict }
+            return .unfamiliar
+        }
+    }
+
+    /// The watched row can carry a translated heading of its own. The same one above the next file is no conflict.
+    static func permitsEpisodeHeadings(_ row: CoreStream, title: String, watchedFilename: String?,
+                                       watching current: CoreStream? = nil) -> Bool {
+        EpisodeHeadings(title: title, filename: watchedFilename, watching: current).match(row) != .conflict
+    }
+
+    static func preferringPlainHeadings(_ rows: [CoreStream], watching current: CoreStream?, title: String? = nil) -> [CoreStream] {
+        let file = current.map(episodeBasename)
+        guard rows.count > 1, let title = title ?? file.flatMap(numberedTitle) else { return rows }
+        let headings = EpisodeHeadings(title: title, filename: file, watching: current)
+        let plain = rows.filter { headings.match($0) == .plain }
+        return plain.isEmpty ? rows : plain
+    }
+
+    static func sameSeriesSpelling(_ rows: [CoreStream], watching current: CoreStream) -> [CoreStream] {
+        guard rows.count > 1, let name = numberedTitle(episodeBasename(current)) else { return rows }
+        let rows = preferringPlainHeadings(rows, watching: current, title: name)
+        let identical = rows.filter { numberedTitle(episodeBasename($0)) == name }
+        return identical.isEmpty ? rows : identical
+    }
+
+    struct WatchedSeries {
+        private let headings: EpisodeHeadings
+        private let title: String
+        private let witnessed: String?
+        private let year: Int?
+        private let matchesCatalogue: Bool
+
+        init(watching current: CoreStream, title: String) {
+            self.title = title
+            let file = episodeBasename(current)
+            let name = numberedTitle(file)
+            headings = EpisodeHeadings(title: title, filename: name != nil ? file : perFileURLLabel(current), watching: current)
+            year = headings.year
+            matchesCatalogue = perFileSeries(current, title: title, required: false)
+            let catalogueYear = SourceTitleMatch.year(from: title)
+            if !matchesCatalogue, let name, year == nil || catalogueYear == nil || year == catalogueYear,
+               perFileSeries(current, title: name, required: true) {
+                witnessed = name
+            } else {
+                witnessed = nil
+            }
+        }
+
+        func admits(_ stream: CoreStream) -> Bool {
+            guard headings.match(stream) != .conflict else { return false }
+            if let witnessed {
+                return numberedTitle(episodeBasename(stream)) == witnessed &&
+                    perFileSeries(stream, title: witnessed, required: true)
+            }
+            return matchesCatalogue && perFileSeries(stream, title: title, required: true, watchedYear: year)
+        }
+
+        func hasPlainHeading(_ stream: CoreStream) -> Bool { headings.match(stream) == .plain }
+    }
+
+    static func witnessedSeries(_ stream: CoreStream, watching current: CoreStream, title: String) -> Bool {
+        WatchedSeries(watching: current, title: title).admits(stream)
+    }
+
+    private static let sceneAudioLabels = Set(declaredAudioCodes.keys).union(sceneLanguages.keys)
+        .union(["multi", "dual", "multiaudio", "dualaudio", "vff", "vfq", "vfi"])
+    private static let sceneTeamSuffix: String = {
+        let audio = sceneAudioLabels.sorted().map { NSRegularExpression.escapedPattern(for: $0) }.joined(separator: "|")
+        return #"(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)(?:[ ._](?:\#(audio))){0,2}-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)"#
+    }()
+
     private static func fileTeam(_ file: String) -> String? {
         // Fansub prefix or a terminal scene suffix after a codec. Bracketed
         // checksums, language, audio and encoding tags are not team names.
         let prefix = firstMatch(file, #"(?<=^\[)[a-z][a-z0-9]{2,23}(?:-raws)?(?=\][ ._-])"#)
-        let suffix = firstMatch(file, #"(?<![a-z0-9])(?:[xh]\.?26[45]|hevc|avc|av1)-[a-z][a-z0-9]{2,23}(?=\.(?:mkv|mp4|m4v|webm|mov)$)"#)?
-            .split(separator: "-").last.map(String.init)
+        let suffix = firstMatch(file, sceneTeamSuffix)?.split(separator: "-").last.map(String.init)
         let teams = Set([prefix, suffix].compactMap { $0 }.filter { value in
             !matches(value, #"^(?:[a-f0-9]{8}|[xh]26[45]|hevc|avc|av1|web|webrip|bluray|remux|aac\d*|ac3|eac3|flac|opus|dts|truehd|hdr\d*|uhd|sdr|(?:dual|multi)(?:audio|subs?|dub)?|audio|subs?|dub(?:bed)?|eng|jpn|ita|rus|fre|fra|deu|ger|spa|hin|[a-z]{3}dub)$"#)
-                && !langTokens.values.contains { $0.contains(value) }
+                && !sceneAudioLabels.contains(value) && !subtitleContextTokens.contains(value)
         })
         return teams.isEmpty ? nil : teams.sorted().joined(separator: "|")
     }
@@ -672,7 +1048,7 @@ enum StreamRanking {
     /// The positive hints go through `callerBonuses`, whose ceiling is what keeps their SUM from crossing more
     /// than one step of the user's source-type order.
     static func best(_ groups: [CoreStreamSourceGroup], continuity hint: String?, binge: String? = nil,
-                     pin: ResolvedPin? = nil, sticky: (addon: String?, bingeGroup: String?)? = nil,
+                     pin: ResolvedPin? = nil, episodeTitle: String? = nil, sticky: (addon: String?, bingeGroup: String?)? = nil,
                      stickyAuthoritative: Bool = true,
                      preserveChosenRelease: Bool = false,
                      desiredAudioLanguage: String? = nil,
@@ -687,7 +1063,7 @@ enum StreamRanking {
                                     keepInstantSource: keepInstantSource,
                                     providerPenalty: providerPenalty, debridCachedHashes: debridCachedHashes).first
         }
-        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
+        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes, episodeTitle: episodeTitle)
         if SourcePreferences.reading.useAddonOrder {
             // Add-on order is the user's explicit "don't re-rank" choice, but a pin is an even more
             // explicit "play THIS" - so an applicable pin still wins, falling back to add-on order.
@@ -700,7 +1076,7 @@ enum StreamRanking {
         // alone must keep this scoring path instead of falling through to the plain best().
         let hasSticky = sticky?.addon?.isEmpty == false || sticky?.bingeGroup?.isEmpty == false
         guard hasHint || hasBinge || pin != nil || hasSticky || providerPenalty != nil else {
-            return best(groups, pin: pin, debridCachedHashes: debridCachedHashes)
+            return best(groups, pin: pin, episodeTitle: episodeTitle, debridCachedHashes: debridCachedHashes)
         }
         let candidates = playablePairs(groups)
         return candidates.max { lhs, rhs in
@@ -733,18 +1109,18 @@ enum StreamRanking {
                                  desiredAudioLanguage: String? = nil,
                                  qualityFloor: Int? = nil,
                                  keepInstantSource: Bool = false,
-                                 strictEpisode: Bool = false,
+                                 strictEpisode: Bool = false, episodeTitle: String? = nil,
                                  providerPenalty: ((String) -> Bool)? = nil,
                                  debridCachedHashes: Set<String> = []) -> [CoreStream] {
         // The actual selected audio owns binge ranking, including the optional preferred-audio filter.
         // Install it for this synchronous transaction without changing the viewer's saved global setting.
-        if preserveChosenRelease, let desiredAudioLanguage,
+        if preserveChosenRelease, let desiredAudioLanguage, TrackLanguage(desiredAudioLanguage) != nil,
            TrackPreferences.current.audioLanguages != [desiredAudioLanguage] {
             return TrackPreferences.$audioLanguagesOverride.withValue([desiredAudioLanguage]) {
                 rankedCandidates(groups, continuity: hint, binge: binge, pin: pin, sticky: sticky,
                                  stickyAuthoritative: stickyAuthoritative, preserveChosenRelease: true,
                                  desiredAudioLanguage: desiredAudioLanguage, qualityFloor: qualityFloor,
-                                 keepInstantSource: keepInstantSource, strictEpisode: strictEpisode,
+                                 keepInstantSource: keepInstantSource, strictEpisode: strictEpisode, episodeTitle: episodeTitle,
                                  providerPenalty: providerPenalty, debridCachedHashes: debridCachedHashes)
             }
         }
@@ -753,7 +1129,8 @@ enum StreamRanking {
         // incomplete watched add-on never strands the viewer at the source list.
         let eligible = strictEpisode ? automaticEpisodeGroups(groups, qualityFloor: qualityFloor,
             keepInstantSource: keepInstantSource) : groups
-        let groups = applyUserFilters(eligible, debridCachedHashes: debridCachedHashes)
+        let groups = applyUserFilters(eligible, debridCachedHashes: debridCachedHashes,
+                                      episodeTitle: strictEpisode ? episodeTitle : nil)
         let pairs = playablePairs(groups)
         // Only binge/preload and batch callers opt in. Source-list presentation and fresh auto-picks
         // retain their normal ordering. This partition orders only candidates that passed admission.
@@ -846,7 +1223,7 @@ enum StreamRanking {
     ) -> [CoreStream] {
         let binge = anchoredReleaseHint(binge, anchoredAddon: sticky?.addon, pairs: pairs)
         let anchorRelease = [sticky?.bingeGroup, binge].lazy.compactMap { $0 }.first { !$0.isEmpty }
-        return pairs.enumerated().map { entry in
+        let ordered = pairs.enumerated().map { entry in
             let stream = entry.element.stream
             let addon = entry.element.addon
             let rank = SourcePreferences.reading.useAddonOrder ? 0 :
@@ -870,7 +1247,345 @@ enum StreamRanking {
                 rank: $0.rank, offset: $0.offset,
                 otherLanguageCompatible: $1.compatible, otherInstant: $1.instant, otherPinned: $1.pinned,
                 otherWatched: $1.watched, otherRank: $1.rank, otherOffset: $1.offset)
-        }.map(\.stream)
+        }
+        guard ordered.count > 1 else { return ordered.map(\.stream) }
+        // Refine only the slots already earned by equivalent copies. Comparing
+        // audio conditionally inside the global sort would not be transitive.
+        struct Copies: Hashable {
+            let source: String, addon: String, release: String
+            let resolution: Int
+            let instant: Bool, pinned: Bool, compatible: Bool
+        }
+        var positions: [Copies: [Int]] = [:]
+        for (index, row) in ordered.enumerated() {
+            // Without a group, the same named team tells equal copies apart from other releases.
+            let group = row.stream.behaviorHints?.bingeGroup ?? ""
+            guard let release = group.isEmpty ? episodeFile(row.stream).teamKey.map({ "team " + $0 }) : group else { continue }
+            let pair = pairs[row.offset]
+            let key = Copies(source: pair.groupID, addon: pair.addon, release: release,
+                             resolution: resolutionRank(row.stream), instant: row.instant, pinned: row.pinned,
+                             compatible: row.compatible)
+            positions[key, default: []].append(index)
+        }
+        var result = ordered.map(\.stream)
+        for slots in positions.values where slots.count > 1 {
+            let largest = slots.compactMap { ordered[$0].stream.behaviorHints?.videoSize }.max() ?? 0
+            let copies = slots.map { index in
+                let stream = ordered[index].stream
+                // With no previous size, only an explicit clip label can
+                // affect ordering. All the original rows remain selectable.
+                let extra = isEpisodeSupplement(stream, watched: largest)
+                return (index: index, extra: extra, audio: episodeAudioPriority(stream, desired: desiredAudioLanguage),
+                        picture: pictureChange(qualityText(stream), from: hint))
+            }.sorted {
+                if $0.extra != $1.extra { return !$0.extra }
+                if $0.audio != $1.audio { return $0.audio > $1.audio }
+                if $0.picture != $1.picture { return $0.picture < $1.picture }
+                return $0.index < $1.index
+            }
+            for (slot, copy) in zip(slots, copies) { result[slot] = ordered[copy.index].stream }
+        }
+        return result
+    }
+
+    private static let episodeExtra = #"(?:inside|behind|about|after|beyond|making[ ._-]+of)[ ._-]+(?:the[ ._-]+)?episode"#
+    private static let supplementLabel = episodeExtra + #"|behind[ ._-]+the[ ._-]+scenes|deleted[ ._-]+scenes?|featurettes?"#
+    private static let competingLabel = #"interviews?|previously[ ._-]+on"#
+    private static let shortLabel = #"recap|teaser|promo|preview|trailers?|sneak[ ._-]+peek|making[ ._-]+of|bloopers?"#
+
+    // A short label needs a size comparison, or a competing full episode
+    // when sizes are missing. The catalogue can name a real episode.
+    static func isEpisodeSupplement(_ stream: CoreStream, watched: Int64, episodeTitle: String? = nil,
+                                    competing: Bool = false) -> Bool {
+        let size = stream.behaviorHints?.videoSize ?? 0
+        let short = competing || (size > 0 && size <= watched / 2)
+        var labels = short ? supplementLabel + "|" + shortLabel : supplementLabel
+        if competing { labels += "|" + competingLabel }
+        let name = episodeBasename(stream)
+        let file = name.isEmpty ? perFileURLLabel(stream)?.lowercased() ?? "" : name
+        guard boundedMatch(file, labels) else { return false }
+        let longForm = #"(?<![a-z0-9])season[ ._-]+[0-9]{1,4}[ ._-]+episode[ ._-]+[0-9]{1,4}(?![a-z0-9])"#
+        guard let marker = firstMatch(file, episodeMarker) ?? firstMatch(file, longForm),
+              let end = file.range(of: marker)?.upperBound else { return false }
+        let tags = String(file[end...])
+        let extraTitle = #"(?:[\[(]\s*)?(?:bonus[ ._-]+)?(?:the[ ._-]+)?(?:\#(labels))(?![a-z0-9])"#
+        let title = String(tags[..<(technicalTagsStart(tags) ?? tags.endIndex)])
+        // This label also follows the episode's own title or REPACK.
+        if matches(tags, #"^[ ._-]+\#(extraTitle)"#) || boundedMatch(title, episodeExtra) {
+            guard let episodeTitle else { return true }
+            return SourceTitleMatch.normalized(episodeTitle) != SourceTitleMatch.normalized(title)
+        }
+        // A provider can put the label after the height. Ignore captions
+        // and preserve a hyphenated team credit such as HEVC-Preview.
+        guard let start = technicalTagsStart(tags) else { return false }
+        let technical = withoutSubtitleLabels(String(tags[start...]), pattern: episodeSubtitleLabelPattern)
+        return matches(technical, #"[ ._]+\#(extraTitle)"#)
+    }
+
+    static func isExtra(_ stream: CoreStream, largest: Int64, watched: Int64, watchedFile: CoreStream? = nil,
+                        episodeTitle: String? = nil) -> Bool {
+        if isEpisodeSupplement(stream, watched: watched, episodeTitle: episodeTitle) { return true }
+        let size = stream.behaviorHints?.videoSize ?? 0
+        guard size > 0 && size <= watched / 4 && size < largest / 4 else { return false }
+        guard let watchedFile else { return true }
+        let titles = [episodeTitle].compactMap { $0 }
+        return !isNamedLike(watchedFile, stream, episodeTitles: titles, allowRevisedEdition: true)
+    }
+
+    /// A whole pack can dwarf an individual member. Keep a named episode, but
+    /// never rescue an apparent sample under 100 MB on the strength of its name.
+    static func isNamedLike(_ watched: CoreStream, _ stream: CoreStream, episodeTitles: [String],
+                            allowRevisedEdition: Bool = false) -> Bool {
+        func parts(_ row: CoreStream) -> (words: String, technical: Substring)? {
+            let name = episodeBasename(row)
+            let file = name.isEmpty ? perFileURLLabel(row)?.lowercased() ?? "" : name
+            guard let marker = firstMatch(file, episodeMarker), let end = file.range(of: marker)?.upperBound else { return nil }
+            let tags = String(file[end...])
+            guard let start = technicalTagsStart(tags) else { return nil }
+            return (SourceTitleMatch.normalized(String(tags[..<start])), tags[start...])
+        }
+        guard stream.behaviorHints?.videoSize ?? 0 >= 100_000_000,
+              let last = parts(watched), let next = parts(stream) else { return false }
+        let named = next.words.isEmpty || episodeTitles.contains { SourceTitleMatch.normalized($0) == next.words }
+        if named && last.technical == next.technical { return true }
+        // The prior size may be the whole season. Allow a revised member from
+        // the same team only for Next, never to establish a remembered link.
+        guard allowRevisedEdition, let team = episodeFile(watched).teamKey, team == episodeFile(stream).teamKey else { return false }
+        // A real episode title precedes the height. A clip label among
+        // the technical tags cannot justify the season-pack size allowance.
+        let labels = supplementLabel + "|" + shortLabel + "|" + competingLabel
+            + "|sample|bonus|extras?|clips?|(?:audio[ ._-]+|cast[ ._-]+)?commentary|gag[ ._-]+reel"
+            + "|outtakes?|bts|after[ ._-]?show|table[ ._-]+read|webisodes?|minisodes?|podcast"
+        let suffix = withoutSubtitleLabels(String(next.technical), pattern: episodeSubtitleLabelPattern)
+        if matches(suffix, #"[ ._]+(?:[\[(]\s*)?(?:\#(labels))(?![a-z0-9])"#) { return false }
+        if named { return true }
+        let revisions = ["repack", "proper", "real", "rerip", "internal", "hdr", "hdr10", "atmos"]
+        var words = next.words.split(separator: " ")
+        while let tag = words.last, revisions.contains(String(tag)) || (tag.count > 2 && sceneAudioLabels.contains(String(tag))) {
+            words.removeLast()
+        }
+        return words.isEmpty || episodeTitles.contains { SourceTitleMatch.normalized($0) == words.joined(separator: " ") }
+    }
+
+    // Single-language labels help order continuation copies and enforce the
+    // explicit audio filter on numbered files. They do not prove a decoded track.
+    private static let bareEpisodeCodes: Set<String> = [
+        "nld", "dut", "pol", "tur", "swe", "heb", "hrv", "srp", "bul", "slk"
+    ]
+    private static let sceneLanguages = [
+        "🇮🇹": "it", "🇪🇸": "es", "🇷🇺": "ru", "🇨🇿": "cs", "🇫🇷": "fr", "🇩🇪": "de",
+        "🇹🇷": "tr", "🇳🇱": "nl", "🇵🇱": "pl", "🇸🇪": "sv", "🇵🇹": "pt", "🇧🇷": "pt",
+        "🇯🇵": "ja", "🇰🇷": "ko", "🇨🇳": "zh", "czech": "cs", "čeština": "cs", "ces": "cs", "cze": "cs", "cz": "cs",
+        "hungarian": "hu", "hun": "hu", "ukrainian": "uk", "ukr": "uk", "danish": "da", "dan": "da",
+        "greek": "el", "ell": "el", "gre": "el", "romanian": "ro", "ron": "ro", "rum": "ro",
+        "thai": "th", "tha": "th", "tamil": "ta", "tam": "ta"
+    ]
+
+    // More audio names can occur in a track list than in a release suffix.
+    // A new alias must not invalidate a previously saved team fingerprint.
+    private static let episodeAudioLabels = sceneLanguages.merging([
+        "dutch": "nl", "nederlands": "nl", "flemish": "nl", "nld": "nl", "dut": "nl",
+        "polish": "pl", "polski": "pl", "pol": "pl", "turkish": "tr", "türkçe": "tr", "tur": "tr",
+        "swedish": "sv", "svenska": "sv", "swe": "sv", "norwegian": "no", "norsk": "no",
+        "finnish": "fi", "suomi": "fi", "hebrew": "he", "heb": "he",
+        "vietnamese": "vi", "indonesian": "id",
+        "croatian": "hr", "hrv": "hr", "serbian": "sr", "srp": "sr", "bulgarian": "bg", "bul": "bg",
+        "slovak": "sk", "slk": "sk", "icelandic": "is",
+        "telugu": "te", "malayalam": "ml",
+        "kannada": "kn", "bengali": "bn", "vf2": "fr"
+    ]) { existing, _ in existing }
+
+    // These short codes have historically been accepted on the watched member.
+    // Do not use two-letter words as general filename evidence.
+    private static let watchedAudioAliases = ["tr", "nl", "pl", "sv"]
+
+    /// Read language claims without counting the show or episode name as a
+    /// track. This is only a view of the text. The actual file, URL, group and
+    /// identity checks continue to use the untouched provider response.
+    struct EpisodeAudioText {
+        private static let languageWords = Set(episodeAudioLabels.keys).union(declaredAudioCodes.keys)
+            .union(watchedAudioAliases)
+
+        let name: String?
+        let description: String?
+        let filename: String?
+        let leaf: String?
+
+        init?(_ stream: CoreStream, series: String?, episode: String?) {
+            let file = stream.behaviorHints?.filename
+            let last = stream.playableURL.flatMap { isStreamHandle($0) ? nil : $0.lastPathComponent }
+            let seriesInFile = (file ?? last).flatMap { $0.utf8.count <= 1024 ? numberedTitle($0) : nil }
+            // The add-on may join the words in the file (Dandadan) but
+            // separate them in a heading (Dan Da Dan S01).
+            let packSuffix = #"(?=[^\p{L}\p{N}\r\n]++(?:(?:(?:19|20)\d{2}|the|complete|series)[^\p{L}\p{N}\r\n]++){0,4}s(?:easons?[ \t._-]*)?\d{1,4}(?:e\d+)?(?![\p{L}\p{N}]))"#
+            func heading(_ field: String?) -> String? {
+                guard let field, field.utf8.count <= 8192, field.utf8.contains(32),
+                      let re = regex(#"(?i)(?<=[^\p{L}\p{N}\r\n])s(?:easons?[ \t._-]*+)?\d{1,4}(?:e\d++)?(?![\p{L}\p{N}])"#),
+                      let match = re.firstMatch(in: field, range: NSRange(field.startIndex..., in: field)),
+                      let start = Range(match.range, in: field)?.lowerBound else { return nil }
+                // Read only the line that actually names a season.
+                let prefix = field.utf8[..<start].suffix(256)
+                let lineStart = prefix.lastIndex { $0 == 10 || $0 == 13 }.map { prefix.index(after: $0) } ?? prefix.startIndex
+                let line = String(decoding: prefix[lineStart...], as: UTF8.self)
+                var words = line.lowercased().split { !$0.isLetter && !$0.isNumber }
+                let names = [series, seriesInFile].compactMap { name -> String? in
+                    guard let name, !name.isEmpty, name.utf8.count <= 256 else { return nil }
+                    return name.lowercased().filter { $0.isLetter || $0.isNumber }
+                }
+                for _ in 0...4 {
+                    for key in names {
+                        var start = words.endIndex, length = 0
+                        while start > 0, length < key.count {
+                            start -= 1
+                            length += words[start].count
+                        }
+                        if length > 0, words[start...].joined() == key { return words[start...].joined(separator: " ") }
+                    }
+                    guard let last = words.last, ["the","complete","series"].contains(String(last)) ||
+                            (last.count == 4 && (1900...2099).contains(Int(last) ?? 0)) else { break }
+                    words.removeLast()
+                }
+                return nil
+            }
+            var names = Set<String>()
+            var patterns = [NSRegularExpression]()
+            let titles = [series, seriesInFile, episode, heading(stream.name), heading(stream.description)]
+            for case let title? in titles where !title.isEmpty && title.utf8.count <= 256 {
+                let words = title.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { $0 != "and" }.map(String.init)
+                guard !words.isEmpty, words.count <= 32, names.insert(words.joined(separator: " ")).inserted,
+                      words.contains(where: Self.languageWords.contains) else { continue }
+                // Keep the separator (including a flag), and leave real language
+                // tags after the height and in explicit audio fields untouched.
+                // Metadata and file names can alternate between "and", "&"
+                // and punctuation. Never join a title across metadata lines.
+                let phrase = words.map(NSRegularExpression.escapedPattern(for:))
+                    .joined(separator: #"[^\p{L}\p{N}\r\n]+(?:and[^\p{L}\p{N}\r\n]+)?"#)
+                // Search for the title first. Scanning every character with
+                // the full episode and season patterns stalls long catalogues.
+                let after = title == episode ? "" : "(?:(" + packSuffix + "))?"
+                if let re = regex(#"(?i)(?<![\p{L}\p{N}])"# + phrase + #"(?![\p{L}\p{N}])"# + after) {
+                    patterns.append(re)
+                }
+            }
+            let position = #"(?i)(?:(?:^|(?<=[\r\n\u2028\u2029\u0085]))(?:[^\p{L}\p{N}\n]*+title[ \t]*+:)?|"# + episodeMarker + #")[^\p{L}\p{N}\n]*+\z"#
+            guard !patterns.isEmpty, let prefix = regex(position) else { return nil }
+            func read(_ field: String?) -> String? {
+                guard var text = field, text.utf8.count <= 8192 else { return field }
+                for pattern in patterns {
+                    let hits = pattern.matches(in: text, range: NSRange(text.startIndex..., in: text))
+                    var previous = 0
+                    let remove = hits.filter { hit in
+                        // An earlier occurrence already contains a word, so
+                        // no longer prefix could lead up to this title.
+                        let window = NSRange(location: previous, length: hit.range.location - previous)
+                        previous = hit.range.location
+                        return (hit.numberOfRanges > 1 && hit.range(at: 1).location != NSNotFound) ||
+                            prefix.firstMatch(in: text, range: window) != nil
+                    }
+                    for hit in remove.reversed() {
+                        if let r = Range(hit.range, in: text) { text.removeSubrange(r) }
+                    }
+                }
+                return text
+            }
+            name = read(stream.name)
+            description = read(stream.description)
+            filename = read(file)
+            leaf = last == file ? filename : read(last)
+        }
+    }
+
+    static func episodeAudioPriority(_ stream: CoreStream, desired: String?, text: EpisodeAudioText? = nil) -> Int {
+        guard let desired, let code = TrackLanguage(desired)?.base,
+              let label = singleEpisodeAudio(in: [text?.name ?? stream.name, text?.description ?? stream.description,
+                                                  text?.filename ?? stream.behaviorHints?.filename])
+        else { return 0 }
+        return label == code ? 1 : -1
+    }
+
+    private static func episodeAudioEvidence(_ line: String) -> String {
+        var suffix = perFileTags(line, audioOnly: true)
+        // A release credit after the picture codec is a team name, even if
+        // it happens to spell a language. Keep the untouched file for identity.
+        if suffix.contains("-"),
+           matches(suffix, #"(?:[xh][._ ]?26[45]|hevc|avc|av1)-[\p{L}\p{N}]+(?:\.(?:mkv|mp4|m4v|webm|mov))?\s*$"#),
+           let dash = suffix.lastIndex(of: "-") {
+            suffix = String(suffix[..<dash])
+        }
+        // GERMAN.DL denotes a dual-language release, with the other track
+        // unspecified. Do not infer a second track from WEB-DL or DL2.
+        if suffix.contains("german"), let pair = regex(#"(?<![\p{L}\p{N}])german[._ -]+dl(?![\p{L}\p{N}])"#) {
+            suffix = pair.stringByReplacingMatches(in: suffix, range: NSRange(suffix.startIndex..., in: suffix), withTemplate: " ")
+        }
+        return suffix
+    }
+
+    /// Whether a file is labelled with a language, alone or beside others as in "iTA.ENG".
+    static func labelsEpisodeAudio(_ stream: CoreStream, language: String) -> Bool {
+        guard let code = TrackLanguage(language)?.base else { return false }
+        return episodeAudioLanguages(in: [stream.name, stream.description, stream.behaviorHints?.filename]).contains(code)
+    }
+
+    /// Whether a label says that the file has several languages, without having to name them.
+    static func labelsSeveralLanguages(_ stream: CoreStream) -> Bool {
+        [stream.name, stream.description, stream.behaviorHints?.filename].contains { text in
+            // "MULTi.SUBS" speaks of subtitles. It has to go before the word for them is taken out.
+            let audio = (text ?? "").lowercased().replacingOccurrences(
+                of: #"(?<![a-z0-9])(?:multi|dual)(?:[ ._-]*(?:lang(?:uages?)?|soft|e))?[ ._-]*(?:sub[a-z]*|srt)(?![a-z0-9])"#, with: " ", options: .regularExpression)
+            return withoutSubtitleLabels(audio, pattern: episodeSubtitleLabelPattern).split(whereSeparator: \.isNewline)
+                .contains { boundedMatch(episodeAudioEvidence(String($0)), severalLanguages) }
+        }
+    }
+
+    private static let severalLanguages = #"multi(?:lang|audio)?|dual(?:audio)?"#
+
+    private static func singleEpisodeAudio(in fields: [String?]) -> String? {
+        let languages = episodeAudioLanguages(in: fields)
+        return languages.count == 1 ? languages.first : nil
+    }
+
+    /// Every language that the labels name. Empty when one of them says that there are more.
+    private static func episodeAudioLanguages(in fields: [String?]) -> Set<String> {
+        var languages = Set<String>()
+        for case let text? in fields {
+            let audio = withoutSubtitleLabels(text.lowercased(), pattern: episodeSubtitleLabelPattern)
+            for line in audio.split(whereSeparator: \.isNewline) {
+                if let tracks = declaredAudioTracks(in: line) { languages.formUnion(tracks); continue }
+                let tags = episodeAudioEvidence(String(line))
+                if boundedMatch(tags, severalLanguages) { return [] }
+                for word in tags.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+                    let key = String(word)
+                    if let code = episodeAudioLabels[key] { languages.insert(code) }
+                    else if word.count > 2 || word == line, let code = declaredAudioCodes[key] { languages.insert(code) }
+                }
+                for flag in tags where !flag.isASCII && !flag.isLetter {
+                    let key = String(flag)
+                    if let code = episodeAudioLabels[key] ?? declaredAudioCodes[key] { languages.insert(code) }
+                }
+            }
+        }
+        return languages
+    }
+
+    // A flag alone does not mean the parser recognizes the language's name
+    // in a mixed release. Preserve unrecognized viewer preferences (#136).
+    private static let namedEpisodeLanguages = Set(langTokens.keys).union(
+        episodeAudioLabels.compactMap { $0.key.count > 1 ? $0.value : nil })
+
+    private static func episodeFilenameAudio(_ stream: CoreStream, text: EpisodeAudioText?) -> String? {
+        if let file = text?.filename ?? stream.behaviorHints?.filename, matches(file, episodeMarker) {
+            return singleEpisodeAudio(in: [file])
+        }
+        // Some providers show the filename on its own line and deliver a handle.
+        for case let field? in [text?.description ?? stream.description, text?.name ?? stream.name] where field.utf8.count <= 4096 {
+            for line in field.split(whereSeparator: \.isNewline) {
+                let file = String(line)
+                if matches(file, #"(?i)\.(?:mkv|mp4|m4v|webm|mov)\s*$"#), matches(file, episodeMarker) {
+                    return singleEpisodeAudio(in: [file])
+                }
+            }
+        }
+        return nil
     }
 
     /// The release hint an automatic pick may use: with a known anchored add-on, only a group that add-on's own
@@ -1250,7 +1965,7 @@ enum StreamRanking {
     /// only exempted the literal words "multi"/"dual", so a release tagging several real languages
     /// it could not perfectly match was wrongly sunk below a single-language lower resolution.
     private static func languageScore(_ s: CoreStream, text: String,
-                                      preferredAudioLanguages preferred: Set<String>) -> Int {
+                                      preferredAudioLanguages preferred: Set<String>, audio: EpisodeAudioText? = nil) -> Int {
         guard !preferred.isEmpty else { return 0 }
         // Carries the viewer's selected language (anywhere): rank normally.
         if preferred.contains(where: { claimsLanguage(text, $0) }) { return 0 }
@@ -1272,7 +1987,8 @@ enum StreamRanking {
         // ("The French Dispatch" / "The Italian Job" are English). Conservative: if no year or
         // resolution marker is present, the whole text is treated as tags (current behaviour).
         // streamTechnicalTags also skips the title after an add-on name that carries only the quality.
-        let tags = streamTechnicalTags(s)
+        let sourceTags = streamTechnicalTags(s, text: audio)
+        let tags = s.behaviorHints?.bingeGroup == nil ? sourceTags : withoutSubtitleLabels(sourceTags)
         let foreign = langTokens.keys.filter { !preferred.contains($0) }
         return foreign.contains(where: { claimsAudioLanguage(tags, $0) }) ? -5000 : 0
     }
@@ -1282,17 +1998,27 @@ enum StreamRanking {
     /// A release counts as foreign only when both readings agree: the whole text's tags, and the reading the
     /// source list ranks, filters and labels with (streamTechnicalTags). So binge never drops a release the
     /// list showed as fine, and the second reading can only remove a rejection, never add one.
-    static func continuityLanguageMismatch(_ stream: CoreStream, desired: String?) -> Bool {
+    static func continuityLanguageMismatch(_ stream: CoreStream, desired: String?, text: EpisodeAudioText? = nil) -> Bool {
         guard let desired else { return false }
         let code = AudioLanguagePolicy.canonical(desired)
         guard langTokens[code] != nil else { return false }
-        return continuityLanguageMismatch(tags: technicalTags(qualityText(stream)), code: code)
-            && continuityLanguageMismatch(tags: streamTechnicalTags(stream), code: code)
+        let quality = text.map { cleanedText([$0.name, $0.description, $0.filename]) } ?? qualityText(stream)
+        guard continuityLanguageMismatch(tags: technicalTags(quality), code: code),
+              continuityLanguageMismatch(tags: streamTechnicalTags(stream, text: text), code: code) else { return false }
+        // A filename echoed in the description puts a second copy of the
+        // episode title after the first resolution. Read its technical tags
+        // once, keeping every independent audio declaration.
+        if let name = text?.filename ?? stream.behaviorHints?.filename, let description = text?.description ?? stream.description,
+           description.utf8.count <= 4096, description.split(whereSeparator: \.isNewline).contains(Substring(name)) {
+            let tags = technicalTags(cleanedText([text?.name ?? stream.name])) + " " + technicalTags(cleanedText([description]))
+            return continuityLanguageMismatch(tags: tags, code: code)
+        }
+        return true
     }
 
     /// Positive audio evidence for automatic playback, independent of source score bonuses.
-    static func advertisesAudio(_ stream: CoreStream, language: String) -> Bool {
-        advertisesAudio(in: streamTechnicalTags(stream), language: language)
+    static func advertisesAudio(_ stream: CoreStream, language: String, text: EpisodeAudioText? = nil) -> Bool {
+        advertisesAudio(in: streamTechnicalTags(stream, text: text), language: language)
     }
 
     static func advertisesAudio(in text: String, language: String) -> Bool {
@@ -1352,6 +2078,29 @@ enum StreamRanking {
         return tracks.count == fields.count ? tracks : nil
     }
 
+    /// The slash in "Japanese / English" opens no folder. Only the slash goes, and only in front of a known language.
+    static func joiningLanguageLists(_ text: String) -> String {
+        let fields = text.components(separatedBy: " / ")
+        return fields.dropFirst().reduce(into: fields[0]) { joined, field in
+            let word = field.split(whereSeparator: \.isWhitespace).first.map {
+                $0.lowercased().replacingOccurrences(of: "\u{FE0F}", with: "")
+            } ?? ""
+            let language = declaredAudioCodes[word] != nil || episodeAudioLabels[word] != nil
+            joined += (language && !field.prefix { !$0.isNewline }.contains(where: \.isNumber) ? " " : " / ") + field
+        }
+    }
+
+    static func groupAudioTracks(_ fields: ArraySlice<Substring>) -> [String]? {
+        guard !fields.isEmpty, fields.count <= 12 else { return nil }
+        let line = "Audio: " + fields.joined(separator: "|")
+        if let tracks = declaredAudioTracks(in: line[...]) { return tracks }
+        let tracks = fields.compactMap { field -> String? in
+            let word = field.trimmingCharacters(in: .whitespaces).lowercased()
+            return declaredAudioCodes[word] ?? episodeAudioLabels[word]
+        }
+        return tracks.count == fields.count ? tracks : nil
+    }
+
     private static let declaredAudioCodes: [String: String] = {
         var codes: [String: String] = [:]
         for (code, tokens) in langTokens {
@@ -1361,8 +2110,11 @@ enum StreamRanking {
         return codes
     }()
 
-    private static let subtitleLabelPattern: String = {
-        let names = langTokens.values.flatMap { $0 }.map { NSRegularExpression.escapedPattern(for: $0) }
+    private static let subtitleLabelPattern = makeSubtitleLabelPattern(adding: [])
+    private static let episodeSubtitleLabelPattern = makeSubtitleLabelPattern(adding: Array(episodeAudioLabels.keys))
+
+    private static func makeSubtitleLabelPattern(adding labels: [String]) -> String {
+        let names = (langTokens.values.flatMap { $0 } + labels).map { NSRegularExpression.escapedPattern(for: $0) }
         let languages = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"
         let separator = #"[^\p{L}\p{N}]+"#
         let trailingList = languages + #"(?:\s*[,/+&|]\s*"# + languages + "){0,11}"
@@ -1379,11 +2131,20 @@ enum StreamRanking {
         let marker = "(?:" + suffix + "|" + status + "|" + label + ")" + end
         let audio = #"(?<![\p{L}\p{N}])audio(?:\s*[:=：＝]|[ .:_=-]+"# + languages + end + ")"
         return #"(?<![\p{L}\p{N}])"# + marker + #"(?s:.*?)(?="# + audio + #"|\z)"#
+    }
+
+    // Keep explicit audio declarations. A store before WEB-DL, an embedded
+    // subtitle label and a commentary credit do not identify the main track.
+    private static let nonAudioLabel: String = {
+        let names = (langTokens.values.flatMap { $0 } + episodeAudioLabels.keys).map { NSRegularExpression.escapedPattern(for: $0) }
+        let language = "(?:" + (names + Array(audioAliases.values)).sorted().joined(separator: "|") + ")"
+        return #"(?<![\p{L}\p{N}])(?:sub(?:s|titles?)?\#(language)|\#(language)[ ._-]+(?:subbed|commentar(?:y|ies))|(?<!audio[ ._:=\-])it(?=[ ._-]+web(?:[ ._-]?(?:dl|rip))?\b))(?![\p{L}\p{N}])"#
     }()
 
-    private static func withoutSubtitleLabels(_ text: String) -> String {
-        guard let subtitles = regex(subtitleLabelPattern) else { return "" }
-        return subtitles.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+    private static func withoutSubtitleLabels(_ text: String, pattern: String = subtitleLabelPattern) -> String {
+        guard let subtitles = regex(pattern), let labels = regex(nonAudioLabel) else { return "" }
+        let audio = labels.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+        return subtitles.stringByReplacingMatches(in: audio, range: NSRange(audio.startIndex..., in: audio), withTemplate: " ")
     }
 
     private static func continuityLanguageMismatch(tags text: String, code: String) -> Bool {
@@ -1396,25 +2157,74 @@ enum StreamRanking {
         return true
     }
 
+    static func namesFrenchDub(_ tags: String) -> Bool {
+        boundedMatch(tags, "vff|vfq|vfi|truefrench")
+    }
+
+    // Only the exact watched release can rely on its upcoming track inventory.
+    // A caption list or a codec is not an assertion about available dubs.
+    private static func permitsWatchedAudio(_ line: String, code: String) -> Bool {
+        let text = withoutSubtitleLabels(episodeAudioEvidence(line), pattern: episodeSubtitleLabelPattern)
+        let raw = withoutSubtitleLabels(perFileTags(line), pattern: episodeSubtitleLabelPattern)
+        // Short ISO codes in ordinary prose can be a pronoun or preposition.
+        // Keep explicit track fields, language words, flags and technical labels.
+        let prose = matches(text, #"^\s*[\p{L}’']+(?:\s+[\p{L}’']+){2,}\s*$"#)
+            && !boundedMatch(text, #"audio|dub(?:bed)?|lang(?:uage)?|tracks?|dual|multi|web|blu[ ._-]?ray"#)
+        var labels = Set(langTokens.keys.filter {
+            claimsAudioLanguage(text, $0) || (!prose && boundedMatch(text, audioAliases[$0] ?? $0))
+        })
+        if namesFrenchDub(raw) { labels.insert("fr") }
+        for word in text.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            let key = String(word)
+            if let language = episodeAudioLabels[key] { labels.insert(language) }
+            else if watchedAudioAliases.contains(key) { labels.insert(key) }
+        }
+        for flag in text where !flag.isASCII && !flag.isLetter {
+            if let language = episodeAudioLabels[String(flag)] { labels.insert(language) }
+        }
+        if labels.isEmpty || labels.contains(code) { return true }
+        return labels.count == 1 && boundedMatch(raw, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#)
+    }
+
     /// A per-file group gives no cross-episode audio assurance. Check the original
     /// fields too, including complete Audio lines before the first quality tag.
-    static func permitsPerFileAudio(_ stream: CoreStream, language: String, advertised: Bool) -> Bool {
-        guard let code = TrackLanguage(language)?.base, langTokens[code] != nil else { return false }
-        if !advertised && (code != "en" || SourcePreferences.reading.preferredAudioOnly) { return false }
-        for case let field? in [stream.name, stream.description, stream.behaviorHints?.filename,
-                               stream.playableURL?.lastPathComponent] {
+    static func permitsPerFileAudio(_ stream: CoreStream, language: String, advertised: Bool,
+                                    confirmingSelection: Bool = false, watchedMember: Bool = false,
+                                    text: EpisodeAudioText? = nil) -> Bool {
+        guard let code = TrackLanguage(language)?.base, confirmingSelection || langTokens[code] != nil else { return false }
+        // My audio keeps unknown and multi-language files (#117). Only a
+        // witnessed member can carry that exception through to the decoder.
+        if !advertised {
+            if !confirmingSelection && code != "en" { return false }
+            if SourcePreferences.reading.preferredAudioOnly && !(confirmingSelection && watchedMember) { return false }
+        }
+        let leaf = stream.playableURL.flatMap { isStreamHandle($0) ? nil : $0.lastPathComponent }
+        for case let field? in [text?.name ?? stream.name, text?.description ?? stream.description,
+                                text?.filename ?? stream.behaviorHints?.filename, text?.leaf ?? leaf] {
             for line in field.lowercased().split(whereSeparator: \.isNewline) {
                 if let tracks = declaredAudioTracks(in: line) {
                     guard tracks.contains(code) else { return false }
                     continue
                 }
-                let tags = perFileTags(String(line), audioOnly: true)
+                if confirmingSelection && watchedMember {
+                    guard permitsWatchedAudio(String(line), code: code) else { return false }
+                    continue
+                }
+                let tags = episodeAudioEvidence(String(line))
                 // Each independent claim must support the observed language. An
                 // English/French member does not override a French-only URL.
                 if advertisesTaggedAudio(in: tags, language: code) { continue }
-                if !advertised && (isMultiLanguage(tags) || flagCount(tags) != 0 ||
-                    boundedMatch(tags, #"audio|dub(?:bed)?|sub(?:title)?s?"#)) { return false }
+                if tags != line, let tail = afterAudioList(tags, including: code),
+                   permitsWatchedAudio(tail, code: code) { continue }
+                if !advertised {
+                    // A known service may omit its track list or say MULTi. Actual
+                    // selection must still be observed. Never infer audio from subtitles.
+                    let pendingMix = confirmingSelection && boundedMatch(tags, #"multi(?:lang|[ ._-]?audio)?|dual(?:[ ._-]?audio)?"#)
+                    if boundedMatch(tags, #"sub(?:title)?s?"#) || flagCount(tags) != 0
+                        || (!pendingMix && (isMultiLanguage(tags) || boundedMatch(tags, #"audio|dub(?:bed)?"#))) { return false }
+                }
                 let text = withoutSubtitleLabels(tags)
+                if confirmingSelection && code != "fr" && namesFrenchDub(perFileTags(String(line))) { return false }
                 // The other common picker languages have no positive ranker aliases.
                 if boundedMatch(text, #"tr|tur|turkish|türkçe|nl|nld|dut|dutch|nederlands|pl|pol|polish|polski|sv|swe|swedish|svenska"#) { return false }
                 if langTokens.keys.contains(where: {
@@ -1444,11 +2254,11 @@ enum StreamRanking {
     /// year or resolution, the title words between the two are skipped too and "The.French.Harbor.2026" claims
     /// no French. Tags in the name after its quality still count. Otherwise it reads the whole text as
     /// technicalTags does. Matches the web's streamTechnicalTags and Android's, read by the shared vectors.
-    private static func streamTechnicalTags(_ s: CoreStream) -> String {
-        let name = cleanedText([s.name])
-        let rest = cleanedText([s.description, s.behaviorHints?.filename])
+    private static func streamTechnicalTags(_ s: CoreStream, text: EpisodeAudioText? = nil) -> String {
+        let name = cleanedText([text?.name ?? s.name])
+        let rest = cleanedText([text?.description ?? s.description, text?.filename ?? s.behaviorHints?.filename])
         guard let nameStart = technicalTagsStart(name), let restStart = technicalTagsStart(rest) else {
-            return technicalTags(qualityText(s))
+            return technicalTags(text.map { cleanedText([$0.name, $0.description, $0.filename]) } ?? qualityText(s))
         }
         return String(name[nameStart...]) + " " + String(rest[restStart...])
     }
@@ -1682,10 +2492,12 @@ enum StreamRanking {
     /// among ties). Scores are computed once per stream, not per comparison.
     /// Whether a stream survives the user's keyword + safety filters (Settings > Streams). Default
     /// preferences pass everything, so this is a no-op until the user opts in.
-    static func passesUserFilters(_ s: CoreStream, debridCachedHashes: Set<String> = []) -> Bool {
+    static func passesUserFilters(_ s: CoreStream, debridCachedHashes: Set<String> = [],
+                                  episodeTitle: String? = nil) -> Bool {
         passesUserFilters(s, debridCachedHashes: debridCachedHashes,
             preferences: SourcePreferences.reading,
-            preferredAudioLanguages: Set(canonicalAudioLanguagePreference()), kids: ProfileStore.activeIsKids())
+            preferredAudioLanguages: Set(canonicalAudioLanguagePreference()), kids: ProfileStore.activeIsKids(),
+            episodeTitle: episodeTitle)
     }
 
     /// Capture once per manual listing, including during a filter or audio preference change.
@@ -1704,7 +2516,7 @@ enum StreamRanking {
     /// owner or profile; the protocol witness here is their immutable Snapshot.
     private static func passesUserFilters(_ s: CoreStream, debridCachedHashes: Set<String>,
                                           preferences prefs: SourcePrefsReading,
-                                          preferredAudioLanguages: Set<String>, kids: Bool) -> Bool {
+                                          preferredAudioLanguages: Set<String>, kids: Bool, episodeTitle: String? = nil) -> Bool {
         if !kids, prefs.noFiltersActive { return true }   // fast path: nothing opted in (and not a Kids profile)
         let text = qualityText(s)
         if kids {
@@ -1749,11 +2561,17 @@ enum StreamRanking {
            res < prefs.minResolution { return false }   // floor KNOWN resolutions; unlabelled sources are kept (#117)
         if prefs.hideUnknownResolution, knownResolution(text) == nil { return false }  // no recognizable resolution token (#117)
         // Best-effort audio-language filter (#117): drop ONLY when the parse POSITIVELY identifies a
-        // single foreign-audio release (languageScore's conservative -5000 case). A release with no
-        // language stated, the viewer's language, or multiple languages scores 0 and is always kept,
-        // so untagged add-on output can never be emptied by this toggle.
-        if prefs.preferredAudioOnly,
-           languageScore(s, text: text, preferredAudioLanguages: preferredAudioLanguages) < 0 { return false }
+        // single foreign-audio release. A subtitle in the preferred language
+        // must not mask a different dub in the episode's technical tags.
+        if prefs.preferredAudioOnly {
+            let audio = EpisodeAudioText(s, series: nil, episode: episodeTitle)
+            let labels = audio.map { cleanedText([$0.name, $0.description, $0.filename]) } ?? text
+            if languageScore(s, text: labels, preferredAudioLanguages: preferredAudioLanguages, audio: audio) < 0 { return false }
+            if !preferredAudioLanguages.isEmpty, let label = episodeFilenameAudio(s, text: audio) {
+                let wanted = Set(preferredAudioLanguages.compactMap { TrackLanguage($0)?.base })
+                if !wanted.contains(label), !wanted.isDisjoint(with: namedEpisodeLanguages) { return false }
+            }
+        }
         if prefs.maxFileSizeGB > 0 {                                                          // cap advertised file size
             let gb = sizeGB(text) > 0 ? sizeGB(text) : sizeMB(text) / 1024
             if gb > 0, gb > prefs.maxFileSizeGB { return false }                              // unknown-size sources pass
@@ -1817,14 +2635,15 @@ enum StreamRanking {
         return kept.contains { group in group.streams.contains { $0.archive == nil } } ? kept : groups
     }
 
-    static func applyUserFilters(_ groups: [CoreStreamSourceGroup], debridCachedHashes: Set<String> = []) -> [CoreStreamSourceGroup] {
+    static func applyUserFilters(_ groups: [CoreStreamSourceGroup], debridCachedHashes: Set<String> = [],
+                                 episodeTitle: String? = nil) -> [CoreStreamSourceGroup] {
         let groups = stripNonVideo(groups)   // always: diagnostic/info pseudo-streams are never real video
         let prefs = SourcePreferences.reading
         // A Kids profile must run passesUserFilters even with zero manual filters (its content guard
         // lives there), so only take the no-op fast path when not a Kids profile.
         guard !prefs.noFiltersActive || ProfileStore.activeIsKids() else { return groups }
         return groups.compactMap { group in
-            let kept = group.streams.filter { passesUserFilters($0, debridCachedHashes: debridCachedHashes) }
+            let kept = group.streams.filter { passesUserFilters($0, debridCachedHashes: debridCachedHashes, episodeTitle: episodeTitle) }
             return kept.isEmpty ? nil : CoreStreamSourceGroup(id: group.id, addon: group.addon, streams: kept)
         }
     }
@@ -1845,8 +2664,8 @@ enum StreamRanking {
 
     /// The single best playable stream across all groups, for the one-press "Watch Now".
     static func best(_ groups: [CoreStreamSourceGroup], pin: ResolvedPin? = nil,
-                     debridCachedHashes: Set<String> = []) -> CoreStream? {
-        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes)
+                     episodeTitle: String? = nil, debridCachedHashes: Set<String> = []) -> CoreStream? {
+        let groups = applyUserFilters(groups, debridCachedHashes: debridCachedHashes, episodeTitle: episodeTitle)
         if SourcePreferences.reading.useAddonOrder {
             if pin != nil, let hit = firstPinned(groups, pin: pin) { return hit }
             return firstPlayable(groups)
@@ -1884,6 +2703,7 @@ enum StreamRanking {
         guard playable.count > 1 else { return playable.map { (qualityLabel($0), $0) } }
         var bestByLabel: [String: (stream: CoreStream, score: Int)] = [:]
         for s in playable {
+            if Task.isCancelled { return [] }
             let label = qualityLabel(s)
             let rank = scoring(s)
             if let existing = bestByLabel[label], existing.score >= rank { continue }
@@ -2804,6 +3624,18 @@ enum StreamRanking {
         return boundedMatch(text, "(?:dv|dovi)?hdr") ? "HDR" : nil
     }
 
+    /// How far a copy is from the kind of picture being watched. One team often posts an episode with and without
+    /// HDR or Dolby Vision, and a switch between them makes the screen change mode in the middle of a series.
+    static func pictureChange(_ text: String, from watched: String?) -> Int {
+        guard let watched, !watched.isEmpty else { return 0 }
+        func kind(_ value: String) -> (vision: Bool, range: Bool) {
+            let value = value.lowercased()
+            return (isDolbyVisionDisplay(value), hdrTag(value) != nil || boundedMatch(positiveRangeEvidence(value), "hlg"))
+        }
+        let before = kind(watched), after = kind(text)
+        return (before.vision == after.vision ? 0 : 1) + (before.range == after.range ? 0 : 1)
+    }
+
     private static func advertisedHDR(_ text: String) -> Bool {
         hdrTag(text) != nil || isDolbyVisionDisplay(text)
     }
@@ -2929,7 +3761,7 @@ enum StreamRanking {
             || (text.utf8.contains(91) && matches(text, #"\[(rd|ad|pm|tb|dl|oc|ed|st|db|pp|putio)\s+download\]"#))
     }
 
-    private static func advertisesCache(_ text: String) -> Bool {
+    static func advertisesCache(_ text: String) -> Bool {
         // "[RD+]"-style plus tags, "⚡" bolt, "(Instant RD)" (instant bound to a service code, so the movie
         // title "Instant Family" is not read as cached, T9), a bounded "cached" inside the technical tags
         // (after the year/resolution marker, so a title word does not force it), "🎫" ticket.

@@ -1,4 +1,6 @@
+import Combine
 import Foundation
+import os
 import TVServices
 import UIKit
 
@@ -71,6 +73,28 @@ enum TopShelfSnapshotWriter {
     /// The profile whose titles the wide folder may hold, as `uuidString` ("" with no active profile), or nil
     /// when it holds no composition's files. Another profile's composition wipes the folder first.
     @MainActor private static var wideFolderOwner: String?
+    /// Whose titles the parts last composed hold, read when they were composed: a later look at the account could
+    /// name the next one.
+    @MainActor private static var wideHolder: TopShelfPlan.WideHolder?
+    /// Where the pictures of a shared group wait while the selection is not current. Its first use in a process
+    /// removes what an earlier run left there.
+    @MainActor private static var wideShelter = TopShelfWideShelter(
+        home: (FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory).appendingPathComponent("top-shelf-kept", isDirectory: true))
+    /// Why the pass is waiting, from the moment it was refused or stopped until it starts again.
+    @MainActor private static var waitingWidePass: TopShelfPlan.WidePassWait? {
+        didSet { if waitingWidePass == nil { wideWaitObserver = nil } }
+    }
+    @MainActor private static var wideWaitObserver: AnyCancellable?
+    /// A preview moved or stopped. Watched only while a pass waits.
+    @MainActor private static let previewsChanged = PassthroughSubject<Void, Never>()
+    /// The pages that show a moving preview now.
+    @MainActor private static var movingPreviews: Set<UUID> = []
+    /// The app left the foreground, where a player or preview can stay mounted without showing anything.
+    @MainActor private static var inBackground = false
+    /// How long players and previews stay quiet before a waiting pass is asked for again, so the change from one
+    /// episode or preview to the next starts nothing in between.
+    private static let wideWaitSettleDelay: TimeInterval = 2
     /// The width every wide image is encoded at on this Apple TV: its display's own width, read on the main actor,
     /// within the fetcher's bounds. An Apple TV showing 1080p never decodes, encodes or stores a 4K image.
     @MainActor private static var wideStoredPixelWidth: Int {
@@ -84,6 +108,7 @@ enum TopShelfSnapshotWriter {
     @MainActor private static var selectedIntent: HomeContinueWatchingSelection.Intent?
     @MainActor private static var lastEmptyIntent: HomeContinueWatchingSelection.Intent?
     @MainActor private static var lastPublicationID: TopShelfSnapshot.PublicationID?
+    @MainActor private static var publishedSpotlight = false
     @MainActor private static var verifiedLocalSettings: ShelfSettings?
     static let statusDidChange = Notification.Name("TopShelfSnapshotWriter.statusDidChange")
     @MainActor private static var needsProfileRefresh = false
@@ -596,6 +621,7 @@ enum TopShelfSnapshotWriter {
     /// On the way back to Apple TV Home, let the next successful write retry an unconfirmed update.
     @MainActor
     static func prepareForHome() {
+        inBackground = true
         contentNotification.prepareForHome(publicationID: lastPublicationID, last: TopShelfSnapshot.lastProviderReceipt())
     }
 
@@ -604,6 +630,7 @@ enum TopShelfSnapshotWriter {
     /// A newer publication or an explicit clear has already invalidated the pending request.
     @MainActor
     static func refreshPendingPublication() {
+        defer { resumeWidePass() }
         guard needsProfileRefresh || syncRefresh != nil, !CoreBridge.shared.hasUnappliedTopShelfProfile else { return }
         publishCurrent()
     }
@@ -614,6 +641,7 @@ enum TopShelfSnapshotWriter {
     /// active under the same gate the parts were composed for.
     @MainActor
     static func sceneDidBecomeActive() {
+        inBackground = false
         guard let parts = lastComposition, ownsComposition(parts) else { return }
         if lastSpotlightDay != currentSpotlightDay {
             queueFreshPublication()
@@ -912,7 +940,10 @@ enum TopShelfSnapshotWriter {
                                         source: picked.source, candidates: picked.items) : []
         // The first composition of a process does not know whose files the folder holds: an earlier run may have left
         // another profile's there. On a group other apps can read they go now, before anything is published.
+        // Pictures kept while the selection was not current return first, to the same holder only.
+        let holder = currentWideHolder(profiles)
         if wideFolderOwner == nil {
+            returnShelteredWide(to: holder, slots: slots)
             pruneSignerWideFolder(keeping: wideFilesNamed(by: slots))
         }
         let parts = ShelfParts(continueWatching: watching, recommended: titles, slots: slots, labels: shelfLabels(),
@@ -921,6 +952,7 @@ enum TopShelfSnapshotWriter {
         lastComposition = parts
         lastSpotlightDay = currentSpotlightDay
         wideFolderOwner = owner
+        wideHolder = holder
         composeAndPublish(parts, ignoreCooldown: false, feedbackOnly: feedbackOnly)
     }
 
@@ -992,7 +1024,17 @@ enum TopShelfSnapshotWriter {
         guard TopShelfPlan.requiresWidePassRestart(previous: lastWideSlots, current: parts.slots,
                                                    outcomes: lastWideOutcomes, storedFilesPresent: storedFilesPresent,
                                                    passRunning: wideTask != nil, secondsSinceLastPassEnded: waited,
-                                                   ignoreCooldown: ignoreCooldown) else { return }
+                                                   ignoreCooldown: ignoreCooldown || waitingWidePass != nil) else {
+            if wideTask == nil { waitingWidePass = nil }
+            return
+        }
+        guard !holdsWidePass() else {
+            // The wait can last hours, so nothing waits with it: a pass still winding down for another list stops, and
+            // on a group other apps can read a title that left the shelf takes its backdrop with it now.
+            if !sameSlots { cancelWidePass() }
+            pruneSignerWideFolder(keeping: wideFilesNamed(by: parts.slots))
+            return
+        }
         startWidePass(slots: parts.slots, profileID: parts.profileID)
     }
 
@@ -1003,6 +1045,21 @@ enum TopShelfSnapshotWriter {
         ProfileStore.shared.activeID == parts.profileID && currentGate() == parts.gate && !parts.gate.isClosed
             && selectedIntent?.isCurrent() == true && !CoreBridge.shared.hasUnappliedTopShelfProfile
             && parts.catalogAccess?.isCurrent != false && parts.recommendationsCurrent
+    }
+
+    /// Only a current local composition with a real wide still can accept a trailer. Neither a shared
+    /// signing-service group nor a private service row may receive a copy, even if its id is also on Home.
+    @MainActor
+    static func previewItem(for title: PosterTrailer) -> TopShelfSnapshot.Item? {
+        guard publishedSpotlight, isPrivateGroup, requestedLayout == .spotlight, remoteSpotlightOn,
+              let parts = lastComposition, parts.continueWatchingIsLocal, ownsComposition(parts),
+              let container = TopShelfSnapshot.containerURL,
+              let item = (parts.continueWatching + parts.recommended).first(where: {
+                  $0.id == title.id && $0.type == title.type
+              }), let slot = parts.slots.first(where: { $0.id == item.id && $0.type == item.type }),
+              let wide = storedWide(for: slot, in: TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container))
+        else { return nil }
+        return item.replacingWide(wide)
     }
 
     /// The recommended titles of one publication, exactly as `TopShelfPlan.select` returned them. This is the
@@ -1267,8 +1324,9 @@ enum TopShelfSnapshotWriter {
     /// The final wide files every candidate address of `slots` maps to in this group's wide folder: what a pass for
     /// those slots may store, and so what a prune for them keeps.
     @MainActor
-    private static func wideFilesNamed(by slots: [TopShelfPlan.WideSlot]) -> Set<URL> {
-        guard let container = TopShelfSnapshot.containerURL else { return [] }
+    private static func wideFilesNamed(by slots: [TopShelfPlan.WideSlot],
+                                       in container: URL? = TopShelfSnapshot.containerURL) -> Set<URL> {
+        guard let container else { return [] }
         let directory = TopShelfSnapshot.wideArtworkDirectoryURL(inContainer: container)
         return Set(slots.flatMap { (slot: TopShelfPlan.WideSlot) -> [URL] in
             slot.candidates.flatMap { (address: String) -> [URL] in
@@ -1343,6 +1401,101 @@ enum TopShelfSnapshotWriter {
         return isFolder() ? directory : nil
     }
 
+    /// The holder of a publication made now.
+    @MainActor
+    private static func currentWideHolder(_ profiles: ProfileStore) -> TopShelfPlan.WideHolder {
+        let mark = CredentialScopeRegistry.shared.ownerMark()
+        return TopShelfPlan.WideHolder(profileID: profiles.activeID?.uuidString ?? "",
+                                       account: "\(mark.epoch):\(mark.scope.storageNamespace)",
+                                       gate: gateInput(profiles: profiles))
+    }
+
+    /// Removes pictures an earlier run kept for a selection that was not current. Nobody can say whose they are.
+    @MainActor
+    static func removeLeftoverWideArt() { wideShelter.empty() }
+
+    /// Before an empty publication wipes the shared folder: its pictures move to the app's own storage when only
+    /// the selection is not current, and only while profile, account and gate are still those they were published
+    /// for. Any other empty publication empties that storage too.
+    @MainActor
+    private static func shelterWide(onEmpty reason: TopShelfPlan.EmptyReason) {
+        let current = currentWideHolder(.shared)
+        guard TopShelfPlan.sheltersWideArt(onEmpty: reason, group: TopShelfSnapshot.appGroupSource),
+              (wideHolder ?? wideShelter.holder) == current else {
+            wideShelter.empty()
+            return
+        }
+        // Nothing was published since the last move: what is kept waits on.
+        guard wideHolder != nil, let parts = lastComposition, let container = TopShelfSnapshot.containerURL else { return }
+        wideShelter.take(wideFilesNamed(by: parts.slots), from: container, for: current,
+                         record: .init(slots: wideTask == nil ? lastWideSlots : nil, outcomes: lastWideOutcomes,
+                                       ended: lastWidePassEnded, refused: failedWideAddresses))
+        DiagnosticsLog.log("topshelf", "pictures kept for the same holder=\(wideShelter.holder != nil)")
+    }
+
+    /// The kept pictures of the titles in `slots` return to the shared folder, with what the last pass knew about
+    /// them, when `holder` is the one they were kept for. All others are deleted.
+    @MainActor
+    private static func returnShelteredWide(to holder: TopShelfPlan.WideHolder, slots: [TopShelfPlan.WideSlot]) {
+        guard wideShelter.holder != nil, let container = TopShelfSnapshot.containerURL else { return }
+        let record = wideShelter.giveBack(wideFilesNamed(by: slots, in: wideShelter.home), to: holder, into: container)
+        DiagnosticsLog.log("topshelf", "pictures returned=\(record != nil)")
+        guard let record else { return }
+        lastWideSlots = record.slots
+        lastWideOutcomes = record.outcomes
+        lastWidePassEnded = record.ended
+        failedWideAddresses = record.refused
+    }
+
+    /// A page began or stopped showing a moving preview, or left the screen.
+    @MainActor
+    static func previewMoved(_ moving: Bool, on page: UUID) {
+        if moving { movingPreviews.insert(page) } else { movingPreviews.remove(page) }
+        previewsChanged.send()
+    }
+
+    @MainActor
+    private static var widePassWait: TopShelfPlan.WidePassWait? {
+        TopShelfPlan.widePassWait(playerOpen: FullscreenPlaybackGate.shared.playerActive,
+                                  previewMoving: !movingPreviews.isEmpty, inBackground: inBackground,
+                                  mergePending: CoreBridge.shared.hasPendingTopShelfSync)
+    }
+
+    /// Whether the pass has to wait now. The wait is remembered, and what ends it asks for the pass again: players
+    /// and previews through one observer, a merge through its own settlement. Nothing polls, so a merge that never
+    /// ends costs nothing, and every other publication still looks again by itself.
+    @MainActor
+    private static func holdsWidePass() -> Bool {
+        guard let wait = widePassWait else { return false }
+        if waitingWidePass != wait { DiagnosticsLog.log("topshelf", "picture pass waits for=\(wait.rawValue)") }
+        waitingWidePass = wait
+        if wideWaitObserver == nil {
+            wideWaitObserver = FullscreenPlaybackGate.shared.$activePlayers.dropFirst().map { _ in () }.merge(with: previewsChanged)
+                .debounce(for: .seconds(wideWaitSettleDelay), scheduler: DispatchQueue.main)
+                .sink { _ in resumeWidePass() }
+        }
+        if wait == .merge, let profile = ProfileStore.shared.activeID,
+           // One waiter is held at a time, so this also serves a publication that waited for the same merge.
+           !CoreBridge.shared.deferTopShelfRefresh(profileID: profile, matching: nil, refresh: { refreshPendingPublication() }) {
+            // The merge ended just before this could wait for it. One that still runs but takes no waiter is not asked
+            // over and over: the profile update that follows it asks for the pass.
+            DispatchQueue.main.async { if widePassWait != .merge { resumeWidePass() } }
+        }
+        return true
+    }
+
+    /// Asks once for the pass that waited. When something else holds it by now, such as a merge that began as the
+    /// player closed, the pass waits for that instead. A pass that is still finishing its last picture asks by itself
+    /// when it ends, and an empty shelf asks with its next composition.
+    @MainActor
+    private static func resumeWidePass() {
+        guard waitingWidePass != nil, wideTask == nil, let parts = lastComposition, !holdsWidePass() else { return }
+        if ownsComposition(parts) { composeAndPublish(parts, ignoreCooldown: true) } else { publishCurrent() }
+    }
+
+    /// Charged memory in MB, 0 when the system gives no answer.
+    private static var chargedMB: Int { Int(VXProbe.chargedMemoryMB() ?? 0) }
+
     /// Starts the wide-art pass for `slots` in place of any earlier one, under a background task, so a pass
     /// started as the app leaves the foreground has the seconds it needs. Without that grant no pass starts and
     /// the slots stay undecided for the next trigger.
@@ -1352,6 +1505,8 @@ enum TopShelfSnapshotWriter {
         let generation = wideGeneration
         lastWideSlots = slots
         lastWideOutcomes = []
+        DiagnosticsLog.log("topshelf", "picture pass start slots=\(slots.count) waited=\(waitingWidePass?.rawValue ?? "no") charged=\(chargedMB)MB")
+        waitingWidePass = nil
         let app = UIApplication.shared
         let lease = WideBackgroundLease(app: app)
         // The system calls the expiration on the main thread and needs the task ended before the handler returns,
@@ -1379,6 +1534,7 @@ enum TopShelfSnapshotWriter {
         wideGeneration &+= 1
         guard let running = wideTask else { return }
         running.cancel()
+        DiagnosticsLog.log("topshelf", "picture pass cancelled")
         wideTask = nil
         // A cancelled pass never reports, so nothing is known about the slots it was fetching.
         lastWideSlots = nil
@@ -1400,6 +1556,8 @@ enum TopShelfSnapshotWriter {
         lastWideOutcomes = []
         lastWidePassEnded = nil
         failedWideAddresses = [:]
+        wideHolder = nil
+        waitingWidePass = nil
         wideFolderOwner = nil
         TopShelfSnapshot.clearWideArtworkCache()
     }
@@ -1430,6 +1588,8 @@ enum TopShelfSnapshotWriter {
         case unavailable
         /// Another task of this process is fetching the address now.
         case busy
+        /// A player, a preview or an account merge needs the memory first: the pass stops here.
+        case held
         /// Fetch into this temporary file.
         case fetch(URL)
     }
@@ -1478,6 +1638,7 @@ enum TopShelfSnapshotWriter {
             return .stored
         }
         if isFailedWide(address) { return .failed }
+        if slots != nil, holdsWidePass() { return .held }
         if wideFetchesInFlight.contains(address) { return .busy }
         guard let prepared = preparedWideDirectory(inContainer: container),
               let temporary = TopShelfSnapshot.temporaryWideArtworkURL(for: address, in: prepared) else {
@@ -1564,6 +1725,8 @@ enum TopShelfSnapshotWriter {
         case .failed: return .skipped
         case .busy: return slots == nil || Task.isCancelled ? .lost : .ended(.budgetEnded)
         case .unavailable: return .ended(.transportError)
+        // Ends the pass as one whose time is used up: what it stored stays, and the rest is undecided.
+        case .held: return .ended(.budgetEnded)
         case let .fetch(url): temporary = url
         }
         let remaining = seconds - (ProcessInfo.processInfo.systemUptime - started)
@@ -1598,8 +1761,16 @@ enum TopShelfSnapshotWriter {
     private static func fetchAndCommit(_ address: String, into temporary: URL, slots: [TopShelfPlan.WideSlot]?,
                                        profileID: UUID?, generation: UInt64, seconds: TimeInterval,
                                        pixelWidth: Int, titleJob: (source: URL, title: String)?) async -> WideStep {
+        let before = chargedMB
+        let started = ProcessInfo.processInfo.systemUptime
+        let sourceWidth = OSAllocatedUnfairLock(initialState: 0)
         var end = await fetchWithinBudget(address, to: temporary, seconds: seconds, pixelWidth: pixelWidth,
-                                          titleJob: titleJob)
+                                          titleJob: titleJob) { (width: Int) -> Void in
+            sourceWidth.withLock { $0 = width }
+        }
+        let kind = titleJob != nil ? "title" : TopShelfSnapshot.backdrop(forLogoVariant: address) != nil ? "logo" : "plain"
+        let spent = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+        DiagnosticsLog.log("topshelf", "picture kind=\(kind) width=\(sourceWidth.withLock { $0 }) ms=\(spent) before=\(before)MB after=\(chargedMB)MB end=\(end)")
         var owned = true
         if end == .accepted {
             let committed: WideCommit = await MainActor.run { () -> WideCommit in
@@ -1719,8 +1890,8 @@ enum TopShelfSnapshotWriter {
     /// `budgetEnded` when the time ran out first and `cancelled` when the task itself was cancelled; otherwise as
     /// the fetch ended.
     private static func fetchWithinBudget(_ address: String, to temporary: URL, seconds: TimeInterval,
-                                          pixelWidth: Int, titleJob: (source: URL, title: String)?)
-        async -> TopShelfPlan.WideFetchEnd {
+                                          pixelWidth: Int, titleJob: (source: URL, title: String)?,
+                                          measured: @escaping @Sendable (Int) -> Void) async -> TopShelfPlan.WideFetchEnd {
         let limit = UInt64(min(max(seconds, 0), widePassBudget) * 1_000_000_000)
         let first = await withTaskGroup(of: TopShelfPlan.WideFetchEnd?.self,
                                         returning: TopShelfPlan.WideFetchEnd?.self) {
@@ -1728,9 +1899,10 @@ enum TopShelfSnapshotWriter {
             group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
                 if let titleJob {
                     return await TopShelfWideArtFetcher.renderTitle(titleJob.title, over: titleJob.source, to: temporary,
-                                                                     maxPixelWidth: pixelWidth)
+                                                                     maxPixelWidth: pixelWidth, measured: measured)
                 }
-                return await TopShelfWideArtFetcher.fetch(address, to: temporary, maxPixelWidth: pixelWidth)
+                return await TopShelfWideArtFetcher.fetch(address, to: temporary, maxPixelWidth: pixelWidth,
+                                                          measured: measured)
             }
             group.addTask { () async -> TopShelfPlan.WideFetchEnd? in
                 try? await Task.sleep(nanoseconds: limit)
@@ -1754,11 +1926,17 @@ enum TopShelfSnapshotWriter {
         wideTask = nil
         lastWideOutcomes = outcomes
         lastWidePassEnded = Date()
+        let stored = outcomes.filter { (outcome: TopShelfPlan.WideOutcome) -> Bool in outcome == .stored }.count
+        DiagnosticsLog.log("topshelf", "picture pass end stored=\(stored) of=\(slots.count) waits=\(waitingWidePass?.rawValue ?? "no") charged=\(chargedMB)MB")
         guard commit, ownsWide(generation: generation, profileID: profileID, slots: slots),
               let container = TopShelfSnapshot.containerURL else { return }
         TopShelfSnapshot.pruneWideArtwork(keeping: wideFilesNamed(by: slots).union(wideFilesInUse()),
                                           inContainer: container)
-        guard let parts = lastComposition, parts.slots == slots, ownsComposition(parts) else { return }
+        guard let parts = lastComposition, parts.slots == slots, ownsComposition(parts) else {
+            // What held the pass may have ended while its last picture was finishing.
+            resumeWidePass()
+            return
+        }
         composeAndPublish(parts, ignoreCooldown: false)
     }
 
@@ -1938,7 +2116,7 @@ enum TopShelfSnapshotWriter {
 
     /// The one empty publication. Every reason clears the private poster folder and stops both passes. The wide
     /// folder is removed or kept as `TopShelfPlan.wipesWideFolder` says, so on a group other apps can read no
-    /// file that names a title outlives the titles it was stored for.
+    /// file that names a title outlives the titles it was stored for. See `shelterWide` for where its files go.
     /// Sync revokes reads until the acknowledged state settles. Retain only
     /// the exact local composition this process just wrote for the same owner.
     /// No new history, art or provider data is read during the barrier.
@@ -2011,6 +2189,7 @@ enum TopShelfSnapshotWriter {
         lastEmptyIntent = reason == .nothingToShow ? selectedIntent : nil
         selectedIntent = nil
         verifiedLocalSettings = nil
+        shelterWide(onEmpty: reason)
         cancelWarm(clearArtwork: true)
         cancelWide(clear: TopShelfPlan.wipesWideFolder(onEmpty: reason, group: TopShelfSnapshot.appGroupSource))
         lastComposition = nil
@@ -2044,9 +2223,11 @@ enum TopShelfSnapshotWriter {
     /// an overflow can make smaller than `content`, or nil when the write failed and the file is as it was.
     @MainActor @discardableResult
     private static func publish(_ content: TopShelfSnapshot.Content, reason: String) -> TopShelfSnapshot.Content? {
+        let content = TopShelfPreviews.attaching(to: content)
         let outcome = TopShelfSnapshot.writeOutcome(content)
         let result = outcome.result
         recordTrailerLedger(outcome.content?.recommended ?? content.recommended, after: result)
+        publishedSpotlight = outcome.content?.layout == .spotlight
         lastPublicationID = outcome.publicationID
         lastAttemptResult = result
         if result != .written, reportedWriteResults.insert(result).inserted {

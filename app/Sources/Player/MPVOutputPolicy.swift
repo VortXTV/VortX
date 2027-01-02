@@ -105,6 +105,21 @@ enum MPVOutputPolicy {
         return String(value.lowercased().prefix(40).filter { allowed.contains($0) })
     }
 
+    // MARK: Deinterlacing
+
+    /// The `deinterlace` default, or nil to leave mpv's own (off). "auto" adds the filter only once a
+    /// decoded frame is marked interlaced, so progressive video never passes through it. A viewer's own
+    /// `deinterlace` is applied later and wins. mpv runs this filter ahead of their own `vf` chain, where a
+    /// deinterlacer would then work on finished pictures, so a chain of their own keeps the default away.
+    static func deinterlaceMode(customOptionKeys: [String]) -> String? {
+        let hasOwnFilterChain = customOptionKeys.contains {
+            let key = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .replacingOccurrences(of: "_", with: "-")
+            return key == "vf" || key.hasPrefix("vf-")
+        }
+        return hasOwnFilterChain ? nil : "auto"
+    }
+
     // MARK: Video scaling
 
     /// Chroma scaler for High Quality on a UHD source on macOS. ewa_lanczossharp is a polar (2D)

@@ -15,7 +15,7 @@ internal data class LiveStationTuning(
 ) {
     init {
         require(audio == null || audio.language != null && stationLanguage(audio.language) == audio.language)
-        require(delayMs == null || delayMs in -10_000..10_000 && delayMs % 100 == 0)
+        require(delayMs == null || delayMs in -60_000..60_000 && delayMs % 100 == 0)
     }
 
     /** Resolve only against today's exact inventory. Never presume the first track has the right role. */
@@ -55,7 +55,7 @@ internal class LiveHudEdits {
         if (!permitted() || !seconds.isFinite()) return
         choseDelay = true
         // A wider manual offset can still be played for this session. Do not persist an extreme value.
-        val ms = (seconds * 10).roundToInt().takeIf { it in -100..100 }?.times(100)
+        val ms = (seconds * 10).roundToInt().takeIf { it in -600..600 }?.times(100)
         changed(selected.copy(delayMs = ms))
     }
 

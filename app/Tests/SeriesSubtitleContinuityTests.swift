@@ -18,6 +18,7 @@ struct TrackPreferences {
     let rejectTerms: [String]
     var hearing: TrackHearingPreference = .auto
     var originalAudio = false
+    var viewerAudioLanguages: [String]? = nil
 
     static let subtitlesOnlyPreferred = false
     static let current = TrackPreferences(
@@ -114,6 +115,11 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                       subtitles: signs, preferences: foreign, episodeAudioLanguage: "en") == nil &&
                   SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
                       subtitles: signsOnly, preferences: prefs(policy), episodeAudioLanguage: "tr") == ["en"])
+            var listed = prefs(policy, audio: ["tr", "en"])
+            listed.viewerAudioLanguages = ["en"]
+            check("preferences that name the viewer's own languages decide about dialogue themselves",
+                  SeriesSubtitleContinuity.installedDialogueLanguages(.policy, audio: englishAudio,
+                      subtitles: signsOnly, preferences: listed, episodeAudioLanguage: "tr") == (policy == .always ? ["en"] : nil))
         }
 
         let offers = [sub(1, "zh-Hans", "First"), sub(2, "zh-Hant", "Part.Forced"),
@@ -659,7 +665,9 @@ private func prefs(_ policy: TrackPreferences.ForcedPolicy, subtitles: [String] 
                   capture.contains("return .external(url: file.identity.absoluteString, title: primary.title, lang: file.language)") &&
                   (capture.contains("let primary = primarySubtitleTrack") || capture.contains("track.id == $0 } ?? track.selected")))
             check("\(name) requires exact forced-file evidence before replacing a series' embedded primary",
-                  source.contains("series == nil || !AutomaticCaptionChoice.isForced($0.releaseName, explicit: $0.forced)"))
+                  source.contains("series == nil || !AutomaticCaptionChoice.isForced(sub.releaseName, explicit: sub.forced)") &&
+                  source.contains("CaptionOffers.mountedChoice(player: player, track: sel, addons: subtitleMenuFiles, pooled: pooledSubs)") &&
+                  !source.contains("addedSubURLs.contains($0.url) && $0.lang.lowercased() == selLang"))
             let memoryUses = lines.filter { $0.contains("SeriesSubtitleMemory.") }
             check("\(name) never reaches the subtitle memory through the unfenced series key",
                   !memoryUses.isEmpty && memoryUses.allSatisfy { line in

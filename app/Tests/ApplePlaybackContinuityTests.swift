@@ -36,6 +36,58 @@ private enum ApplePlaybackContinuityTests {
     }
 
     static func main() {
+        do {
+            let video = Fixture()
+            video.mount()
+            video.input.host = nil
+            video.input.backgroundAudio = false
+            video.input.restoreAfterPark = false
+            var grant: (@MainActor (Bool) -> Bool)?
+            video.input.restoreVideo = { [weak video] current in
+                grant = current
+                video?.events.append("restore")
+            }
+            video.policy.foreground()
+            video.check("activation without background never restores", [])
+            video.policy.background(now: 0)
+            video.policy.foreground()
+            video.policy.foreground()
+            _ = video.policy.resumeWhenReady(publication: nil)
+            video.check("one restore before the admitted Play", ["pause", "stop", "restore", "play"])
+            precondition(grant?(true) == true)
+            video.input.viewerPaused = true
+            video.input.playing = false
+            precondition(grant?(true) == false)
+            video.events = []
+            video.policy.background(now: 1)
+            video.policy.foreground()
+            _ = video.policy.resumeWhenReady(publication: nil)
+            video.check("viewer-paused picture restored without Play", ["stop", "restore"])
+            precondition(grant?(false) == true)
+            video.input.authorized = false
+            precondition(grant?(false) == false)
+            video.input.authorized = true
+            video.mount(UUID())
+            precondition(grant?(false) == false)
+        }
+        for reason in ["owner", "authorization", "pip", "starting", "listener", "unmounted"] {
+            let video = Fixture()
+            video.mount()
+            video.input.playing = false
+            if reason != "listener" { video.input.host = nil }
+            video.input.restoreVideo = { [weak video] _ in video?.events.append("restore") }
+            video.policy.background(now: 0)
+            switch reason {
+            case "owner": video.input.owner = 2
+            case "authorization": video.input.authorized = false
+            case "pip": video.input.pictureInPicture = true
+            case "starting": video.input.startingPictureInPicture = true
+            case "unmounted": video.policy.unmount(screen)
+            default: break
+            }
+            video.policy.foreground()
+            video.check("no stale picture restore after \(reason)", ["stop"])
+        }
         let brief = Fixture()
         brief.mount()
         brief.policy.background(now: 0)

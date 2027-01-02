@@ -18,6 +18,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
     @ObservedObject var coordinator: Coordinator
     private var startsPaused = false
     private var startOriginSeconds: Double?
+    private var holdsDisplayMode = false
 
     init(coordinator: Coordinator) {
         self.coordinator = coordinator
@@ -38,6 +39,7 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         mpv.previewAudio = coordinator.previewAudio
         mpv.previewSoundProfile = context.environment.playerPreviewSound
         mpv.startPaused = startsPaused
+        mpv.keepsDisplayMode = holdsDisplayMode
         mpv.playStartOrigin = startOriginSeconds
         mpv.loopPlayback = coordinator.loops
         mpv.probeChannel = coordinator.probeChannel
@@ -96,6 +98,14 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         return copy
     }
 
+    /// A trailer in the full player: play it in whatever mode the TV already shows. A short clip never
+    /// renegotiates HDMI, which blanks the picture and cuts the sound.
+    func keepsDisplayMode(_ keeps: Bool) -> Self {
+        var copy = self
+        copy.holdsDisplayMode = keeps
+        return copy
+    }
+
     /// Hero-preview only (#44): mount this libmpv instance muted and looping for an ambient background
     /// trailer clip. The main player never calls this, so its audio + auto-next behaviour is unchanged.
     func muted(_ muted: Bool, loop: Bool = false, previewAudio: Bool = false) -> Self {
@@ -143,13 +153,22 @@ struct MPVMetalPlayerView: PlatformViewControllerRepresentable {
         /// Resolve the captured launch owner once per mount. Apply before native autoplay,
         /// including a fallback that creates a different player during the same session.
         var openingSound: (() -> PlayerSoundOpening)?
+        let audioDelay = PlayerAudioDelaySession()
+        var audioDelayAtOpen: (() -> Double?)?
         private(set) var mountedSoundCeiling = 100
         weak var player: (any PlayerEngine)? {
             didSet {
                 guard let player, !muted, let opening = openingSound?() else { return }
                 mountedSoundCeiling = opening.preferences.ceiling
+                let delay: (() -> Double?)? = audioDelayAtOpen.map { _ in
+                    { [weak self] in self?.audioDelayAtOpen?() }
+                }
+                #if VORTX_AETHER_ENGINE
+                (player as? AetherEngineController)?.audioDelayAtOpen = delay
+                #endif
                 if let mpv = player as? MPVMetalViewController {
                     mpv.openingSound = opening
+                    mpv.audioDelayAtOpen = delay
                 } else {
                     player.setVolume(opening.level)
                     if opening.muted { player.setMuted(true) }

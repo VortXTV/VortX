@@ -52,6 +52,7 @@ import com.vortx.android.downloads.DownloadedContinueWatchingResult
 import com.vortx.android.model.Episode
 import com.vortx.android.VortXApplication
 import com.vortx.android.player.atSourceSwitchPosition
+import com.vortx.android.player.episodeRetryStart
 import com.vortx.android.player.queue.PlaybackQueueState
 import com.vortx.android.player.queue.PlaybackQueueToken
 import com.vortx.android.player.queue.PlaybackQueueAcceptedTarget
@@ -90,6 +91,7 @@ import com.vortx.android.profile.profilePickerEntry
 import com.vortx.android.ui.profilepicker.PickerProfilesUnavailable
 import com.vortx.android.ui.profilepicker.isPickerRosterCurrent
 import com.vortx.android.ui.components.LocalCardTrailerPlayer
+import com.vortx.android.ui.components.rememberFailedTrailer
 import com.vortx.android.ui.components.LocalSavedPosters
 import com.vortx.android.ui.components.rememberSavedPosters
 import com.vortx.android.ui.profilepicker.rememberAdmittedPickerRoster
@@ -118,6 +120,7 @@ import com.vortx.android.ui.randompick.RandomTitlePlayRequest
 import com.vortx.android.ui.viewmodel.DetailViewModel
 import com.vortx.android.ui.viewmodel.Playback
 import com.vortx.android.ui.viewmodel.StremioXViewModelFactory
+import com.vortx.android.ui.viewmodel.rememberDetailSourceRevision
 import com.vortx.android.ui.viewmodel.rememberReplacingViewModelStoreOwner
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.collect
@@ -254,6 +257,12 @@ fun TvApp(
             return@VortXTheme
         }
 
+        // Only after the picker, PIN and account recovery surfaces have yielded to content.
+        if (nativePickerHost && pickerRoster != null && pickerRoster.profiles.size == 1) LaunchedEffect(pickerRoster) {
+            if (app?.isPickerRosterCurrent(syncManager, pickerRoster) == true)
+                profileStore?.profileContentPresented(pickerRoster)
+        }
+
         val queueApplicationContext = LocalContext.current.applicationContext
         val playbackQueue = remember(queueApplicationContext) {
             (queueApplicationContext as? VortXApplication)?.playbackQueue
@@ -349,8 +358,8 @@ fun TvApp(
                 return
             }
             detailGeneration += 1
-            detail = item
             if (tryLocalResume) pendingLocalResume = ContinueWatchingRequest.capture(queueApplicationContext, item, detailGeneration)
+            detail = pendingLocalResume?.item ?: item
         }
         fun openLiveItem(vm: LiveViewModel, item: MetaItem, stationKey: String?) {
             if (fileRecoveryPausedNow()) return
@@ -466,8 +475,16 @@ fun TvApp(
         val debridOwnerEpoch = syncManager?.sessionOwnerPresentation?.collectAsStateWithLifecycle()
             ?.value?.presentationKey ?: "unknown"
         val debridCredentialRevision by DebridKeys.credentialRevision.collectAsStateWithLifecycle()
-        val sourceSettingsRevision by SourceSettingsRevision.observe(appContext).collectAsStateWithLifecycle()
-        val detailSourceEpoch = "$debridOwnerEpoch:$debridCredentialRevision:$sourceSettingsRevision"
+        val latestSourceRevision by SourceSettingsRevision.observe(appContext).collectAsStateWithLifecycle()
+        val detailViewer = profileStore?.preparedPlaybackChanges?.collectAsStateWithLifecycle()?.value
+        val sourceSettingsRevision = rememberDetailSourceRevision(
+            latestSourceRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
+        )
+        // Keep the mounted player. Each new delivery still validates its own live credentials.
+        val detailDeliveryRevision = rememberDetailSourceRevision(
+            debridCredentialRevision, playing?.isTrailer == false, detailGeneration, detailViewer,
+        )
+        val detailSourceEpoch = "$debridOwnerEpoch:$detailDeliveryRevision:$sourceSettingsRevision"
         val partyRoom = com.vortx.android.party.rememberWatchPartyRoom(
             syncManager, repo, television = true, detail, playing != null, playingMeta, detailSourceEpoch,
         ) { item -> openDetail(item) }
@@ -475,6 +492,7 @@ fun TvApp(
             detail?.let {
                 "$detailGeneration:${it.type}:${it.id}:${detailEpisodeRouteKey(it.preferredEpisode)}:$detailSourceEpoch:${it.continueWatchingAdmission?.let(System::identityHashCode)}"
             } ?: "no-detail:$detailSourceEpoch",
+            viewer = detailViewer,
         )
         // A scope tied to the whole shell (not the player layer), so the end-of-playback engine write (final
         // progress tick + Player unload) still completes after the player leaves composition -- the same
@@ -491,6 +509,10 @@ fun TvApp(
         // returns to the detail page underneath. The begin/report/end-playback-session calls mirror
         // VortXApp exactly, so Continue Watching + resume track on TV the same way they do on the phone.
         val playable = playing
+        val failedTrailer = rememberFailedTrailer(detailGeneration, tv = true) {
+            nativePickerHost && playing == null && activeProfile?.isKids == false &&
+                profileStore?.needsPicker == false && !fileRecoveryPausedNow()
+        }
         val onImportedItem: (MetaItem) -> Unit = { item ->
             retireLibraryPlayRoute()
             if (item.continueWatchingAdmission?.isCurrent() != false) {
@@ -740,6 +762,10 @@ fun TvApp(
             val currentPlayerPrincipal = activeProfile?.id to playerDebridOwner
             val launchedPlayerPrincipal = remember(playable) { currentPlayerPrincipal }
             val launchedPlayerViewModel = remember(playable) { playerVm }
+            DisposableEffect(launchedPlayerViewModel) {
+                val release = launchedPlayerViewModel?.captureContinueWatchingExit()
+                onDispose { release?.invoke() }
+            }
             val preloadPolicy = remember(historyIdentity, playerOwnerKey) { NextEpisodePreloadPolicy() }
             val preloadScope = rememberCoroutineScope()
             val preloadTaskOwner = remember(historyIdentity, playerOwnerKey) {
@@ -751,7 +777,7 @@ fun TvApp(
             }
             LaunchedEffect(preloadTaskOwner, app) {
                 app?.networkUse?.state?.collect { use ->
-                    if (use.saving) {
+                    if (!use.online) {
                         preloadTaskOwner.pauseSpeculation(preloadPolicy)
                         launchedPlayerViewModel?.pauseNextVideoRead()
                     }
@@ -764,6 +790,7 @@ fun TvApp(
                 }
             }
             var retryingSource by remember(playable) { mutableStateOf(false) }
+            var recoveringNearEnd by remember(playable) { mutableStateOf(false) }
             var manualSourcePick by remember(playable) { mutableStateOf(false) }
             fun ownsReplacement(): Boolean = playing === playable && playerVm === launchedPlayerViewModel &&
                 launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken &&
@@ -777,6 +804,8 @@ fun TvApp(
             var episodeResolveSequence by remember(playable) { mutableStateOf(0L) }
             var episodeHandoffRequest by remember(playable) { mutableStateOf<PlayerEpisodeHandoffRequest?>(null) }
             var retryResumePositionMs by remember(playable) { mutableStateOf(playable.startPositionMs) }
+            var retryOpening by remember(historyIdentity) { mutableStateOf(false) }
+            var openingMount by remember { mutableStateOf<Any?>(null) }
             val retryPlayback = if (playerVm != null) {
                 playerVm.playback.collectAsStateWithLifecycle().value
             } else {
@@ -809,6 +838,7 @@ fun TvApp(
                     is Playback.Ready -> {
                         if (playerVm.playback.value !== state) return@LaunchedEffect
                         if (!ownsReplacement() || !state.isAdmitted()) {
+                            if (ownsReplacement() && playerVm.retryExpiredReady(state)) return@LaunchedEffect
                             playerVm.clearPlayback()
                             retryingSource = false
                             manualSourcePick = false
@@ -818,21 +848,27 @@ fun TvApp(
                         playerVm.acceptPlayerMount(state.playable)
                         playerVm.clearPlayback()
                         retryingSource = false
-                        playing = if (manualSourcePick) {
+                        val replacement = if (manualSourcePick) {
                             state.playable.atSourceSwitchPosition(retryResumePositionMs, historyIdentity.playable).copy(userForcedSource = true)
                         } else state.playable
+                        val start = replacement.episodeRetryStart(historyIdentity.playable, retryResumePositionMs, retryOpening)
+                        openingMount = replacement.mountIdentity.takeIf { start != null && start > 0L }
+                        playing = if (start != null) replacement.copy(startPositionMs = start) else replacement
                         manualSourcePick = false
                     }
                     is Playback.Failed -> {
                         playerVm.clearPlayback()
                         if (!ownsReplacement()) {
                             exitPlayer()
+                        } else if (recoveringNearEnd) {
+                            retryingSource = false
                         } else if (!manualSourcePick && !playerVm.retryNextSource(retryResumePositionMs)) {
                             manualSourcePick = true
                         }
                     }
                     Playback.Idle -> if (!manualSourcePick && playerVm.playback.value === Playback.Idle) {
-                        if (ownsReplacement()) manualSourcePick = true else exitPlayer()
+                        if (!ownsReplacement()) exitPlayer()
+                        else if (recoveringNearEnd) retryingSource = false else manualSourcePick = true
                     }
                     else -> Unit
                 }
@@ -975,7 +1011,7 @@ fun TvApp(
                     }
                 },
                 onSwitchEpisode = playerVm?.takeIf { it === launchedPlayerViewModel && !retryingSource }?.let { vm ->
-                    { episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent ->
+                    { episodeId, playAdmission, automatic, advance, confirmedEnglish, resumeRequested, requestCurrent ->
                         check(!retryingSource) { "Source retry in progress" }
                         check(launchedPlayerPrincipal == currentPlayerPrincipal) { "Playback owner changed" }
                         upNext = null
@@ -984,7 +1020,7 @@ fun TvApp(
                         val target = NextEpisodePreloadPolicy.Target(episodeId, identity.acceptedRevision)
                         advancingEpisode = true
                         try {
-                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish) { remaining, publication, current ->
+                            vm.resolveEpisodeSwitch(episodeId, playAdmission, automatic, advance, confirmedEnglish, requestCurrent, resumeRequested) { remaining, publication, current ->
                                 preloadTaskOwner.handoff(preloadPolicy, target, publication, remaining) {
                                     requestCurrent() && ownsReplacement() && historyIdentity === identity &&
                                         sequence == episodeResolveSequence && !retryingSource && !manualSourcePick && current()
@@ -1017,12 +1053,16 @@ fun TvApp(
                         acceptedRevision = acceptedRevision,
                     )
                 },
-                onSourcePresented = { video, progressOwner ->
-                    if (ownsReplacement()) playerVm?.confirmPresentedSource(video, progressOwner)
+                onSourcePresented = { video, progressOwner, heardLanguage, hasShown, repairLanguage ->
+                    if (ownsReplacement()) {
+                        playerVm?.confirmPresentedSource(video, progressOwner, heardLanguage, hasShown, repairLanguage)
+                        episodeEnd.preload?.wake()
+                    }
                 },
                 onBingeDimensions = { video, width, height ->
                     if (playing === playable && launchedPlayerViewModel === playerVm && launchedPlayerPrincipal == currentPlayerPrincipal && repo.continueWatchingOwner() == historyOwnerToken) {
                         playerVm?.recordBingeDimensions(video, width, height)
+                        episodeEnd.preload?.wake()
                     }
                 },
                 onWarmNext = onWarmNext@{ positionMs, durationMs, playingVideo ->
@@ -1030,12 +1070,14 @@ fun TvApp(
                     if (launchedPlayerViewModel !== playerVm) return@onWarmNext null
                     if (launchedPlayerPrincipal != currentPlayerPrincipal) return@onWarmNext null
                     val vm = playerVm ?: return@onWarmNext null
+                    if (playingVideo == null || !NextEpisodePreloadPolicy.isCommitted(positionMs, durationMs)) return@onWarmNext null
                     val next = vm.nextEpisode() ?: return@onWarmNext null
-                    if (playingVideo != null && visibleQueueState?.entries.isNullOrEmpty()) {
+                    if (visibleQueueState?.entries.isNullOrEmpty()) {
                         vm.preloadNextVideo(playingVideo, next.id, positionMs, durationMs)
                     }
                     val target = NextEpisodePreloadPolicy.Target(next.id, historyIdentity.acceptedRevision)
-                    if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (preloadPolicy.isReady(target) && !vm.hasPreparedNextEpisode(next.id)) preloadPolicy.warmFailed(target, now)
                     // The warm the ready value got when it became ready: the only one it may get again.
                     val retained = vm.preparedNextRetained(next.id)
                     // The next episode's prefetch arm: the prepared value, read without claiming it, once it stays
@@ -1046,9 +1088,10 @@ fun TvApp(
                             preloadPolicy.isTransportSettled(target, retained) }
                         ?.let { vm.preparedNextForPrefetch(next.id, it) }
                     val attempt = preloadPolicy.evaluate(
-                        target, positionMs, durationMs, android.os.SystemClock.elapsedRealtime(),
+                        target, positionMs, durationMs, now,
                         attemptTimeoutMs = vm.nextEpisodePreparationTimeoutMs(),
                         retained = retained,
+                        readyForLookup = { vm.canPrepareNextEpisode(playingVideo, next.id) },
                     ) ?: return@onWarmNext prefetch
                     preloadTaskOwner.launch(
                         target = target,
@@ -1061,7 +1104,8 @@ fun TvApp(
                             }
                         },
                         onComplete = { ready ->
-                            preloadPolicy.complete(attempt, ready, android.os.SystemClock.elapsedRealtime())
+                            val result = preloadPolicy.complete(attempt, ready, android.os.SystemClock.elapsedRealtime())
+                            if (result == NextEpisodePreloadPolicy.Completion.READY) episodeEnd.preload?.wake()
                         },
                         timeoutMs = (attempt.deadlineMs - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L),
                     )
@@ -1069,6 +1113,7 @@ fun TvApp(
                     null
                 },
                 onBack = ::exitPlayer,
+                onTrailerRefused = { offer -> if (playing === playable) failedTrailer.value = offer },
                 onError = ::exitPlayer,
                 onEnded = {
                     if (!advancingEpisode && episodeHandoffRequest == null && playing === playable) {
@@ -1076,17 +1121,22 @@ fun TvApp(
                         if (next != null) upNext = next else exitPlayer()
                     }
                 },
+                episodeRecoveryPending = retryingSource && recoveringNearEnd,
+                resumePendingEpisode = openingMount != null && openingMount === playable.mountIdentity,
                 onSourceFailed = if (playerVm != null && playerVm === launchedPlayerViewModel && !advancingEpisode && BadSourceAutoRetrySetting.isEnabled(appContext)) {
-                    { positionMs ->
+                    { positionMs, failed, nearEnd, resumePending ->
                         if (!ownsReplacement()) {
                             exitPlayer()
                         } else if (!retryingSource) {
                             cancelPreload()
                             advancingEpisode = false
                             retryResumePositionMs = positionMs
+                            retryOpening = resumePending
+                            recoveringNearEnd = nearEnd
                             retryingSource = true
-                            if (!playerVm.retrySameSource(positionMs) && !playerVm.retryNextSource(positionMs)) {
-                                manualSourcePick = true
+                            if ((failed == null || !playerVm.retryDirectSource(failed, positionMs)) &&
+                                !playerVm.retrySameSource(positionMs) && (nearEnd || !playerVm.retryNextSource(positionMs))) {
+                                if (nearEnd) retryingSource = false else manualSourcePick = true
                             }
                         }
                     }
@@ -1245,6 +1295,9 @@ fun TvApp(
                                 current.name,
                                 current.preferredEpisode,
                                 current.continueWatchingAdmission,
+                                continueWatchingCard = resume?.takeIf {
+                                    it.localChecked && it.matches(current, detailGeneration) && it.isCurrent()
+                                }?.item,
                                 liveStation = liveVisit?.selectionFor(detailGeneration, current),
                                 seriesMix = mixLaunch,
                                 queueAdmission = queuePlayRequest?.let {

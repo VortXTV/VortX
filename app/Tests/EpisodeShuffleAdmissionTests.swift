@@ -27,6 +27,8 @@ struct PlaybackMutationTarget {
     var playerActive = false
     var bound = true
     func nativePlaybackTargetIsCurrent(_ value: PlaybackMutationTarget) -> Bool { bound }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func nativeViewerTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { nativePlaybackTargetIsCurrent(target) }
     func effectiveWatchedVideoIDs(for details: Details) -> Set<String> { Set(details.watchedVideoIds ?? []) }
 }
 

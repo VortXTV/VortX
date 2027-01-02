@@ -411,8 +411,10 @@ test('normal and historical native selection wiring rejects scoped workflow muta
 
 test('only the Apple build job receives the extended CI wall-clock budget', () => {
   const build = workflow.split('  build-tvos:\n')[1].split('  attach-release:\n')[0];
-  assert.match(build, /^    timeout-minutes: 300$/m);
-  assert.equal((workflow.match(/^    timeout-minutes: 300$/gm) ?? []).length, 1);
+  assert.match(build, /^    timeout-minutes: 360$/m);
+  assert.equal((workflow.match(/^    timeout-minutes: 360$/gm) ?? []).length, 1);
+  const smoke = build.split('      - name: Smoke-test tvOS launch in a simulator (fail closed)\n')[1];
+  assert.match(smoke.split('        run: |')[0], /^        timeout-minutes: 75$/m);
   assert.match(workflow.split('  attach-release:\n')[1], /^    timeout-minutes: 35$/m);
 });
 

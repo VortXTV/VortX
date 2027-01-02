@@ -60,7 +60,16 @@ const handleGuard=declaration(controller.slice(loadStart),'        guard mpv != 
 const configure=between(controller,'        configureLiveMode(live)','        let readAhead:',loadStart);
 const cache=between(controller,'        // Apply before load admission','        // `loadfile replace`',loadStart);
 const command=between(controller,'        var commandNode = mpv_node()','        let entryID:',loadStart);
-const settlement=between(controller,'        if commandResult >= 0 {\n            if !preservingSeekEOFRecovery','\n        return issuedToken',loadStart);
+// The accepted-load branch can retire a TV display hold before resetting seek
+// recovery. Extract the whole branch, including that platform-specific prelude.
+const acceptance='        if commandResult >= 0 {';
+const resetStart=controller.indexOf('            if !preservingSeekEOFRecovery {',loadStart);
+const acceptedStart=controller.lastIndexOf(acceptance,resetStart);
+if (acceptedStart <= controller.indexOf('        let entryID:',loadStart) ||
+    !declaration(controller.slice(acceptedStart),acceptance).includes('seekEOFRecovery.reset()')) {
+  throw new Error('Missing accepted replacement and seek recovery reset');
+}
+const settlement=between(controller,acceptance,'\n        return issuedToken',acceptedStart);
 // Compile the complete lease and child-publication checks. The fixture uses an
 // ordinary media URL and never starts a server.
 const transfersLease=settlement.includes('UsenetNodeClient.OperationLease.nativeAdmission');
@@ -258,6 +267,8 @@ ${lifecycle.disappear}
     var loadErrorMsg=""
     var directFallbackAttempt:String?="attempt-A"
     var adopted:[PlayerLoadToken]=[]
+    var demotedEngineLoadToken:PlayerLoadToken?
+    var moved:[PlayerLoadToken]=[]
     var terminalFailures=0
     var mountWaiter:CheckedContinuation<(controller:MPVMetalViewController,token:PlayerLoadToken)?,Never>?
     func suspendMount() async -> (controller:MPVMetalViewController,token:PlayerLoadToken)? {
@@ -270,6 +281,7 @@ ${lifecycle.disappear}
         guard coordinator.player?.activeLoadToken==loadToken else { return }
         adopted.append(loadToken)
     }
+    func moveOpeningEpisode(from:PlayerLoadToken?,to:PlayerLoadToken) { moved.append(to) }
     func presentTerminalLoadFailure() { terminalFailures += 1 }
 }
 ${handoffHarness(player,'IOSHandoff')}

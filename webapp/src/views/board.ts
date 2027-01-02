@@ -7,6 +7,7 @@ import { escapeHtml, httpUrl, cssImageURL } from "../lib/dom";
 import { hashFor } from "../lib/router";
 import { isSchedule } from "../lib/series";
 import { trailerTitle } from "../lib/trailer";
+import { trailerYouTubeID } from "../lib/trailerPlayback";
 import { icon } from "../lib/icons";
 import { type CWEntry, hiddenRailCount, isRailHidden, libraryText, retirePosterSaves, savedPosterItems } from "../lib/store";
 import { catalogLayout } from "./catalogLayout";
@@ -375,12 +376,15 @@ function posterTitle(item: MetaItem) {
   const original = item.name ?? "";
   const title = displayText(original);
   const raw = original === title ? "" : ` data-poster-name="${escapeHtml(JSON.stringify(original))}"`;
-  return { label: catalogueCaption(item, title), attributes: `title="${escapeHtml(title)}"${raw}` };
+  const allowed = trailerTitle(item);
+  const id = allowed && (item.trailerStreams?.length || item.links?.length) ? trailerYouTubeID(item) : undefined;
+  const trailer = id ? ' data-trailer-title="' + id + '"' : allowed ? " data-trailer-title" : "";
+  return { label: catalogueCaption(item, title), trailer, attributes: `title="${escapeHtml(title)}"${raw}` };
 }
 
 /** One featured item's billboard markup (art layer + scrim + bottom-left content block). */
 function featuredHero(item: MetaItem, bg = httpUrl(item.background) || httpUrl(item.poster)): string {
-  const { label, attributes } = posterTitle(item);
+  const { label, attributes, trailer } = posterTitle(item);
   const name = escapeHtml(label);
   const logo = httpUrl(item.logo);
   const href = hashFor({ name: "detail", type: item.type, id: item.id });
@@ -397,7 +401,7 @@ function featuredHero(item: MetaItem, bg = httpUrl(item.background) || httpUrl(i
       ${title}
       ${featuredMeta(item)}
       <div class="featured-actions">
-        <a class="btn-primary" href="${escapeHtml(href)}" ${attributes}${trailerTitle(item) ? " data-trailer-title" : ""}>${icon("play")}<span>Play</span></a>
+        <a class="btn-primary" href="${escapeHtml(href)}" ${attributes}${trailer}>${icon("play")}<span>Play</span></a>
       </div>
       ${synopsis}
     </div>`;
@@ -462,6 +466,7 @@ export function mountFeatured(pool: MetaItem[], current: () => boolean = () => t
   let finger: Touch | undefined;
   let retired = false;
   const holdingPreview = () => host.classList.contains("preview-playing") || host.classList.contains("preview-pending") ||
+    host.classList.contains("preview-on-poster") || host.classList.contains("preview-settled-on-poster") ||
     host.classList.contains("preview-expanded");
   const available = (explicit = false) => !retired && !document.hidden && !host.hidden && !host.classList.contains("preview-expanded") &&
     document.getElementById("featured") === host && (explicit || !host.contains?.(document.activeElement)) &&
@@ -656,7 +661,7 @@ export function initSavedPosters(): void {
  *  `progress` fraction (0..1) is given, a thin watched-progress track is drawn under the art (used by
  *  the Continue Watching rail); omitted everywhere else, so other grids are unchanged. */
 export function posterCard(item: MetaItem, progress?: number, current = false, watched = false, resume = false, deferArt = false, card?: ContinueCard): string {
-  const { label, attributes } = posterTitle(item);
+  const { label, attributes, trailer } = posterTitle(item);
   const name = escapeHtml(label);
   const art = card?.art === false ? "" : browseArtwork(item.poster);
   // Keep sizing local to this render. The Library may next open on a much larger screen.
@@ -673,7 +678,7 @@ export function posterCard(item: MetaItem, progress?: number, current = false, w
       ? `<span class="cw-progress" aria-hidden="true"><span style="width:${Math.min(100, Math.round(progress * 100))}%"></span></span>`
       : "";
   return `
-    <a class="poster" ${card ? `aria-label="${card.spoken}"` : resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailerTitle(item) ? " data-trailer-title" : ""}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" ${attributes}>
+    <a class="poster" ${card ? `aria-label="${card.spoken}"` : resume ? `aria-label="Resume ${name}"` : 'role="listitem"'}${movie}${trailer}${current ? ' aria-current="true"' : ""} href="${escapeHtml(href)}" ${attributes}>
       ${inner}${bar}
       <span class="poster-saved" role="img" aria-label="Saved in Library"${savedHrefs.has(href) ? "" : " hidden"}>${icon("bookmarkFill")}</span>
       ${caption}${card?.badge ?? ""}

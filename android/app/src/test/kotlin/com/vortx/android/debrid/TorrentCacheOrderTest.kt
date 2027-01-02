@@ -167,6 +167,12 @@ class TorrentCacheOrderTest {
         }
         val vm = source("ui/viewmodel/DetailViewModel")
         assertTrue(vm.contains("withTorrentPreference(source, owner)"))
+        val held = vm.substringAfter("private suspend fun resolveHeldFile(").substringBefore("private suspend fun resolveForOwner(")
+        assertTrue(held.contains("saved ?: plan.service(hash, source)"))
+        assertTrue(held.contains("canDispatch() && plan.isCurrent()"))
+        assertTrue(held.contains("ExistingTorrentRequest(source, route).resolve"))
+        val preference = vm.substringAfter("private suspend fun <T> withTorrentPreference(").substringBefore("val preferred = plan.preferred(")
+        assertTrue(preference.contains("[com.vortx.android.debrid.ExistingTorrentRequest] != null) return action()"))
         assertTrue(vm.contains("repo.resolveExplicitPick(source, episode)"))
         assertTrue(vm.contains("repo.resolve(source, episode)"))
         val resolver = source("debrid/DebridResolver")

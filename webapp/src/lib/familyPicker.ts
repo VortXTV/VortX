@@ -59,13 +59,15 @@ const sensitiveLabel = (value: string) => restrictedText(value) || restrictedTex
 
 // Apply one policy to provider fields, hints and typed links. Neither a favourable field nor
 // a cosmetic variation in another key can hide a conflicting restriction.
-type Evidence = { ages: unknown[]; years: number[]; days: string[]; announced: boolean };
+// A calendar can retain a valid future date for a later rollover. It still
+// rejects titles explicitly flagged as upcoming or unreleased.
+type Evidence = { ages: unknown[]; years: number[]; days: string[]; announced: boolean | "calendar" };
 const releaseFields = new Set(["year", "releaseyear", "releaseinfo", "released", "releasedate", "firstairdate", "premiered"]);
 function admitsField(key: string, value: unknown, facts: Evidence, link: boolean): boolean {
   const flag = key.replace(/^is/, "");
   const text = link && typeof value === "string" && value.length <= 16 ? value.trim().toLowerCase() : "";
   // A confirmed future premiere can appear in Discover's Announced filter only.
-  if (facts.announced && (flag === "upcoming" || flag === "unreleased") && value === true) return true;
+  if (facts.announced === true && (flag === "upcoming" || flag === "unreleased") && value === true) return true;
   if (denied.has(flag)) return value === false || value === 0 || /^(no|false|0)$/.test(text);
   if (positive.has(flag)) return value === true || /^(yes|true|1)$/.test(text);
   if (unresolved.test(flag) || market.test(flag)) return false;
@@ -160,7 +162,7 @@ function agreed(values: (number | null)[]): number | null {
 
 type Facts = { age: number | null; rating: string | null; year: number | null; day: string | null };
 
-export function recommendationFacts(row: unknown, announced = false): Facts | null {
+export function recommendationFacts(row: unknown, announced: Evidence["announced"] = false): Facts | null {
   const facts: Evidence = { ages: [], years: [], days: [], announced };
   if (!record(row) || isSchedule(row) || !familyVisible(row, facts) ||
       (typeof row.name === "string" && (sensitive.test(row.name) || sensitive.test(plainDisplayText(row.name))))) return null;

@@ -32,6 +32,8 @@ enum AutoSkipCountdownPolicyTests {
         cancellationIsPerSegmentAndPermanentForTheMedia()
         seekOutsideInvalidatesPendingDecision()
         targetEndIsClampedToDuration()
+        onlyFiredCreditsCanAdvanceAtEOF()
+        onlyClosingCreditsMayBypassTheLastSeek()
         sourceRebindRetainsMediaMemoryButNewMediaResetsIt()
         staleButtonOwnershipCannotAffectAnIdenticalSegment()
         settingsMigrationPreservesExplicitOffAndDefaultsNewInstallsOn()
@@ -290,6 +292,45 @@ enum AutoSkipCountdownPolicyTests {
             check(target == 100, "automatic target is clamped to the media duration")
         } else {
             check(false, "automatic target is clamped to the media duration")
+        }
+    }
+
+    private static func onlyClosingCreditsMayBypassTheLastSeek() {
+        let credits = SkipSegment(kind: .credits, start: 3400, end: 3437)
+        check(credits.endsEpisode(duration: 3438.464), "Bedroom skip targets the next episode")
+        check(credits.endsEpisode(duration: 3447), "ten seconds of tail is inclusive")
+        check(!credits.endsEpisode(duration: 3447.001), "do not skip a longer post-credit scene")
+        check(!credits.endsEpisode(duration: .nan), "do not advance on unknown duration")
+        check(!SkipSegment(kind: .credits, start: 3400,
+            end: 3437, manualOnly: true).endsEpisode(duration: 3438), "manual-only cues remain seeks")
+        for kind in [SkipSegment.Kind.intro, .recap, .preview] {
+            check(!SkipSegment(kind: kind, start: 3400,
+                end: 3437).endsEpisode(duration: 3438), "non-credit cue remains a seek")
+        }
+    }
+
+    private static func onlyFiredCreditsCanAdvanceAtEOF() {
+        for kind in [SkipSegment.Kind.intro, .credits, .preview, .recap] {
+            let segment = SkipSegment(kind: kind, start: 90, end: 110)
+            var state = AutoSkipCountdownState()
+            _ = AutoSkipCountdownPolicy.advance(
+                state: &state, mediaID: "episode", segment: segment, position: 90,
+                duration: 100, playbackActive: true, delaySeconds: 1
+            )
+            check(state.completionReason(for: "automatic-skip") == "automatic-skip", "a prompt alone cannot end the episode")
+            let decision = AutoSkipCountdownPolicy.advance(
+                state: &state, mediaID: "episode", segment: segment, position: 91,
+                duration: 100, playbackActive: true, delaySeconds: 1
+            )
+            guard case .skip(_, let target, _) = decision, target == 100 else {
+                check(false, "the prompt fires and clamps to the end")
+                continue
+            }
+            let reason = kind == .credits || kind == .preview ? "automatic-credits" : "automatic-skip"
+            check(state.completionReason(for: "automatic-skip") == reason, "only a fired credits or preview skip can advance")
+            check(state.completionReason(for: "resume") == "resume", "a resume cannot borrow a credits decision")
+            AutoSkipCountdownPolicy.invalidatePending(state: &state, position: 91)
+            check(state.completionReason(for: "automatic-skip") == "automatic-skip", "an old credit cue cannot authorize a later seek")
         }
     }
 

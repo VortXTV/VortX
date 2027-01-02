@@ -32,16 +32,21 @@ internal class StartupCoverWindow(private val startedAtMs: Long) {
     companion object { const val TIMEOUT_MS = 12_000L }
 }
 
-/** Keep the original maximum of sixty reads at five per second. Waiting for the network
- * or the viewer does not consume reads, and a seek never replenishes them. */
+/** At most sixty reads at five per second per foreground attempt. A seek never replenishes them. */
 internal class StartupSampleBudget {
     private var previousAtMs: Long? = null
     private var remaining = 60
     var intervalMs: Long = 0L
         private set
 
-    fun take(nowMs: Long, playing: Boolean = true): Boolean {
-        if (!playing || remaining == 0) return false
+    fun resumeForeground() {
+        previousAtMs = null
+        intervalMs = 0L
+        remaining = 60
+    }
+
+    fun take(nowMs: Long, playing: Boolean = true, background: Boolean = false): Boolean {
+        if (background || !playing || remaining == 0) return false
         val previous = previousAtMs
         if (previous != null && nowMs - previous < 200L) return false
         intervalMs = if (previous == null) 0L else nowMs - previous

@@ -54,7 +54,8 @@ class MpvKeptOpenPositionTest {
         val gate = player.substringAfter("fun withPlaybackClock(").substringBefore("\n    }\n")
         assertTrue(gate.contains("synchronized(subtitleGenerationGate)"))
         assertTrue(gate.contains("metadataLoadIdentity.acceptsClock("))
-        val load = player.substringAfter("override fun load(playable: Playable) {")
+        val load = player.substringAfter("override fun load(playable: Playable) = load(playable, null)", "")
+            .substringAfter("private fun load(playable: Playable, check: MpvEndCheck?) {", "")
         assertTrue("the fallback cannot cross a same-URL load",
             load.indexOf("durationMs = 0L") in 0 until load.indexOf("val metadataEntryID"))
         assertTrue("prepare the resume before the first restart can arrive",
@@ -231,12 +232,27 @@ class MpvKeptOpenPositionTest {
         assertTrue(filter.contains("keptOpenPosition.delivers("))
     }
 
+    @Test fun `a missing seek releases pending only under the same playback clock and never proves input end`() {
+        val issue = player.substringAfter("private fun issueSeek(").substringBefore("private fun settleSeek(")
+        assertTrue(issue.indexOf("val revision = seekReceipt.begin()") in 0 until issue.indexOf("delay(4_000L)"))
+        val timeout = issue.substringAfter("delay(4_000L)")
+        assertTrue(timeout.indexOf("withPlaybackClock") in 0 until timeout.indexOf("seekReceipt.expireMpvSeek("))
+        assertTrue("keptOpenPosition.reset()" in timeout)
+        assertFalse("settledSeek(" in timeout)
+        val seek = player.substringAfter("MPVLib.Event.SEEK ->").substringBefore("MPVLib.Event.PLAYBACK_RESTART ->")
+        assertTrue("pendingSeekCheck?.cancel()" in seek)
+        val load = player.substringAfter("override fun load(playable: Playable)")
+        assertTrue(load.indexOf("pendingSeekCheck?.cancel()") in 0 until load.indexOf("seekReceipt.reset()"))
+    }
+
     @Test fun `app seeks and native events share the guard for one load`() {
         assertTrue(player.contains("MPVLib.Event.SEEK ->"))
         assertTrue(player.contains("keptOpenPosition.observeSeek()"))
         val restart = player.substringAfter("MPVLib.Event.PLAYBACK_RESTART -> {").substringBefore("MPVLib.Event.FILE_LOADED ->")
         assertTrue(restart.contains("keptOpenPosition.observeRestart("))
-        val load = player.substringAfter("override fun load(playable: Playable) {").substringBefore("val metadataEntryID")
+        val load = player.substringAfter("override fun load(playable: Playable) = load(playable, null)", "")
+            .substringAfter("private fun load(playable: Playable, check: MpvEndCheck?) {", "")
+            .substringBefore("val metadataEntryID")
         assertTrue(load.contains("keptOpenPosition.reset()"))
         for (method in listOf("consumePendingResumeSeek()", "seekTo(positionMs: Long)", "seekBy(deltaMs: Long)")) {
             val body = player.substringAfter("fun $method {").substringBefore("\n    }\n")

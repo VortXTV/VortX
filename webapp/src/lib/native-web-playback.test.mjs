@@ -23,7 +23,7 @@ const mocks = {
     export const cwPosition=()=>f.resume; export const completedMovieIds=()=>null; export const completedEpisodeIds=()=>new Set(); export const cwProgressForEpisodes=ids=>ids.map(()=>0);export const cwResumeId=()=>null;
     export const inLibrary=()=>false;export const toggleLibrary=()=>{};export const hasNativeAccountProjection=()=>false;
     export const canEditAccountWatchlist=()=>false;export const inAccountWatchlist=()=>false;export const setAccountWatchlist=()=>false;`,
-  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,onlineSkipSuggestions:f.skipAllowed===true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0});
+  "../lib/settings": `export const getSettings=()=>({useAddonOrder:true,onlineSkipSuggestions:f.skipAllowed===true,hideWords:"",requireWords:"",safetyFilter:"off",audioLang:"en",preferredQuality:0,...f.episodeSettings});
     export const updateSettings=()=>{};`,
   "../lib/trailer": `export const resolveBackendTrailer=async()=>null;export const userTrailerLang=()=>"en";`,
   "../lib/skip": `export const fetchSkipSegments=async()=>[];`,
@@ -93,7 +93,7 @@ async function open(hash="#/watch/series/tt9?s=1&e=1") {
 async function setup(hash, legacy = false) {
   const f=fixture;
   Object.assign(f,{player:element(),detail:element(),profile:{id:"A",nativeBinding:"a"},account:1,token:0,
-    metadata:null,providers:[],backup:null,movieEnds:0,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
+    metadata:null,providers:[],backup:null,episodeSettings:null,movieEnds:0,creates:[],commands:[],urls:[],starts:[],addresses:[],requests:[],web:[],recorded:[],resume:75,rows:async()=>rows(),
     progress:null,status:"playing",readStatus:null,delayed:null,failed:false,stopped:false,pause:null,manifest:null});
   f.player.id = "player";
   f.player.classList.add("hidden");
@@ -598,6 +598,128 @@ test("native Next refreshes an empty listing once and still requires a viewer pi
   await press();
   assert.equal(f.web.length, 1);
 });
+
+for (const mode of ["crosses end", "new sample", "reversed", "failed seek", "stopped", "other session", "expired"]) {
+  test("desktop forward step across EOF before the next progress sample (" + mode + ")", async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const progress = positionMs => f.progress({ payload: { sessionId: "1", positionMs, durationMs: 185000 } });
+    const skip = action => f.player.onclick({ target: f.player.querySelector('[data-native-action="' + action + '"]') });
+    progress(175000); // 94.6%. A ten-second step lands at the end, before the next five-second mpv report.
+    if (mode === "failed seek") {
+      const invoke = globalThis.__TAURI__.core.invoke;
+      globalThis.__TAURI__.core.invoke = async (command, args) => {
+        if (command === "mpv_seek_relative") throw new Error("fixture");
+        return invoke(command, args);
+      };
+    }
+    skip("fwd10");
+    await flush();
+    if (mode === "reversed") { skip("back10"); await flush(); }
+    if (mode === "new sample") progress(155000);
+    if (mode === "expired") now += 61000;
+    const written = [...f.recorded];
+    f.readStatus = () => mode === "stopped" ? { ...eof(), reason: "stopped" } : eof(mode === "other session" ? "2" : "1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, mode === "crosses end" ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written, "a jump alone never credits completion");
+  });
+}
+
+for (const [mode, advances] of [
+  ["three quick steps", true], ["two settled steps", true], ["plays the last three seconds", true],
+  ["step back and forward", true], ["reversed during burst", false], ["failed middle step", false],
+  ["premature end", false], ["lost status", false], ["paused time", false], ["resumed through end", true],
+]) {
+  test("desktop episode EOF between progress samples, " + mode, async t => {
+    const f = await setup();
+    await press();
+    let now = performance.now();
+    t.mock.method(performance, "now", () => now);
+    const skip = (action = "fwd10") => f.player.onclick({ target: f.player.querySelector('[data-native-action="' + action + '"]') });
+    const sample = seconds => f.progress({ payload: { sessionId: "1", positionMs: seconds * 1000, durationMs: 185000 } });
+    if (mode === "failed middle step") {
+      const invoke = globalThis.__TAURI__.core.invoke;
+      let step = 0;
+      globalThis.__TAURI__.core.invoke = async (command, args) => {
+        if (command === "mpv_seek_relative" && ++step === 2) throw new Error("fixture");
+        return invoke(command, args);
+      };
+    }
+    switch (mode) {
+      case "three quick steps":
+      case "failed middle step":
+        sample(160); skip(); skip(); skip();
+        break;
+      case "two settled steps":
+        sample(170); skip(); await flush(); now += 400; skip();
+        break;
+      case "plays the last three seconds":
+        sample(172); skip(); await flush(); now += 3000;
+        break;
+      case "step back and forward":
+        sample(175); skip("back10"); await flush(); skip(); skip();
+        break;
+      case "reversed during burst":
+        sample(170); skip(); skip(); skip("back10");
+        break;
+      case "premature end":
+        sample(140); skip(); await flush(); now += 10000;
+        break;
+      case "lost status":
+        sample(175); skip(); await flush();
+        f.readStatus = () => { throw new Error("fixture"); };
+        await pollStatus();
+        break;
+      case "paused time":
+      case "resumed through end":
+        sample(172); skip(); await flush(); skip("pause"); await flush();
+        now += mode === "paused time" ? 3000 : 20000;
+        skip("pause"); await flush();
+        if (mode === "resumed through end") now += 3000;
+        break;
+    }
+    await flush();
+    const written = [...f.recorded];
+    f.readStatus = () => eof("1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, advances ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written);
+  });
+}
+
+for (const [position, elapsed, advances] of [
+  [178, 3000, true], [178, 6000, true], [178, 12000, true], [172, 9000, true],
+  [175, 60000, true], [175, 60001, false], [165, 30000, true], [164, 16000, false], [165, 3000, false],
+]) {
+  test(`desktop jump from ${position}s then EOF after ${elapsed}ms without another position`, async t => {
+    const f = await setup();
+    await press();
+    // A fractional clock origin used to put the 30th poll a few ulps past 60s.
+    let now = 2000.001;
+    t.mock.method(performance, "now", () => now);
+    f.progress({ payload: { sessionId: "1", positionMs: position * 1000, durationMs: 185000 } });
+    f.player.onclick({ target: f.player.querySelector('[data-native-action="fwd10"]') });
+    await flush();
+    const written = [...f.recorded];
+    // The status channel stays responsive even when mpv is still seeking.
+    for (let ms = 2000; ms < elapsed; ms += 2000) {
+      now += 2000;
+      await pollStatus();
+      await flush();
+    }
+    now += elapsed % 2000 || 2000;
+    f.readStatus = () => eof("1");
+    await pollStatus();
+    await flush();
+    assert.deepEqual(f.requests, advances ? ["tt9:1:1", "tt9:1:2"] : ["tt9:1:1"]);
+    assert.deepEqual(f.recorded, written, "a loaded jump never earns a watched mark");
+  });
+}
 
 test("a pre-seek end response cannot close the new playback position", async () => {
   const f = await setup();
@@ -2924,6 +3046,9 @@ async function desktopRewind(t, { tracks = true, position = true } = {}) {
   const enable = async () => {
     await open();
     assert.ok(toggle() && !toggle().closest("[hidden]"), "embedded subtitle controls and exact position are available");
+    assert.equal(toggle().getAttribute("aria-checked"), "true", "enabled on a new profile");
+    toggle().click();
+    await flush();
     assert.equal(toggle().getAttribute("aria-checked"), "false");
     toggle().click();
     await flush();
@@ -3027,9 +3152,16 @@ test("desktop rewind captions recover even when the shell applies a pick without
 test("desktop rewind captions borrow after the actual move, keep the last track and release at media time", async t => {
   const ui = await desktopRewind(t);
   const { state } = ui;
+  await ui.open();
+  assert.equal(ui.toggle().getAttribute("aria-checked"), "true");
+  ui.toggle().click();
+  await flush();
   await ui.seek();
-  assert.deepEqual(state.picks, []);
-  await ui.enable();
+  assert.deepEqual(state.picks, [], "an explicit opt-out survives a rewind");
+  await ui.open();
+  assert.equal(ui.toggle().getAttribute("aria-checked"), "false");
+  ui.toggle().click();
+  await flush();
   await ui.select(6); await ui.select(0);
   state.landed = false;
   await ui.seek();
@@ -3575,3 +3707,324 @@ test("desktop Intro menu lets a new opening act before the old position check re
   await flush();
   assert.deepEqual(ui.seeks, [23]);
 });
+
+for (const mode of ["EOF","manual","checked path","unlabelled","direct"]) {
+  test("a peer audio fallback cannot change the series language (" + mode + ")", async t => {
+    const f = await setup("#/detail/series/tt9");
+    const member = (n,lang,hash) => ({name:("4K " + lang).trim(),infoHash:hash.repeat(40),fileIdx:0,
+      behaviorHints:{bingeGroup:"watched",filename:"Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv"}});
+    const first = member(1,"Japanese","a"), second = member(2,["unlabelled","checked path"].includes(mode) ? "" : "French","b");
+    const other = member(3,"French","c"), right = member(3,"Japanese","d");
+    if (mode === "direct") for (const entry of [other,right]) {
+      entry.url = "https://media.invalid/" + entry.infoHash[0] + "/" + entry.behaviorHints.filename;
+      delete entry.infoHash;
+      delete entry.fileIdx;
+    }
+    f.rows = async id => id.endsWith(":1") ? rows(first) : id.endsWith(":2") ? rows(second) :
+      [{...rows(right)[0],streams:[other,right]}];
+    globalThis.fetch = async url => {
+      f.creates.push(url);
+      const entry = [first,second,other,right].find(row => row.infoHash && url.endsWith("/" + row.infoHash + "/create"));
+      let name = entry.behaviorHints.filename;
+      if (mode === "checked path" && entry === second) name = name.replace("x264","French.x264");
+      const response = Response.json({infoHash:entry.infoHash,files:[{name,length:2345678901}]});
+      Object.defineProperty(response,"url",{value:url});
+      return response;
+    };
+    await open();
+    await press();
+    for (const sessionId of ["1","2"]) {
+      for (const positionMs of [85000,90000,99000]) f.progress({payload:{sessionId,positionMs,durationMs:100000}});
+      await flush();
+      assert.equal(f.creates.length,Number(sessionId));
+      if (mode === "manual") {
+        if (sessionId === "2") {
+          const later = Date.now()+1000;
+          t.mock.method(Date,"now",() => later);
+        }
+        f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+      }
+      else { f.readStatus = () => eof(sessionId); await pollStatus(); }
+      await flush(); await flush();
+    }
+    if (mode === "direct") assert.equal(f.web[0]?.url,right.url);
+    else assert.equal(f.urls[2],"http://127.0.0.1:49152/" + right.infoHash + "/0");
+  });
+}
+for (const mode of ["FA labelled", "FB no language", "My audio", "manual Next", "drawer jump", "same pack",
+  "rotating hash", "rotating hash wrong team", "rotating hash wrong grade", "rotating hash wrong id",
+  "FC cache", "FD direct", "FE direct unlabelled", "direct drawer", "direct My audio", "direct preferred",
+  "direct unavailable", "direct wrong episode", "direct foreign", "direct lower", "direct private", "direct other group",
+  "checked then direct", "checked then direct My audio", "checked then lower",
+  "server CAM", "server WEBRip", "server hidden", "server AV1", "server French My audio",
+  "earlier exact file", "wrong episode", "other group", "other provider", "no movement", "instant", "direct only",
+  "new trackers", "foreign", "foreign My audio", "quality drop", "server episode", "server quality", "server language", "server series",
+  "ambiguous file", "lost viewer", "retired session"]) {
+  test("only a witnessed peer episode can open the next verified peer file (" + mode + ")", async () => {
+    const f = await setup("#/detail/series/tt9");
+    const target = mode === "drawer jump" || mode === "direct drawer" ? 3 : 2;
+    const fileName = n => "Title.S01E0" + n + ".2160p.WEB-DL." +
+      (["FA labelled", "FC cache", "FD direct"].includes(mode) ? "English." : "") + "x264-Crew.mkv";
+    const peer = n => ({ name:"4K", infoHash:(n === 1 ? "c" : "d").repeat(40), fileIdx:0,
+      behaviorHints:{ filename:fileName(n), bingeGroup:"watched" } });
+    const first = peer(1), next = peer(target);
+    if (mode.endsWith("My audio")) f.episodeSettings = { preferredAudioOnly:true };
+    if (mode === "server hidden") f.episodeSettings = { hideWords:"unwanted" };
+    if (mode === "server AV1") f.episodeSettings = { hideAV1:true };
+    if (mode === "server French My audio") next.name += " English";
+    if (mode === "same pack") { next.infoHash = first.infoHash; next.fileIdx = 1; }
+    if (mode.startsWith("rotating hash")) {
+      for (const item of [first,next]) item.behaviorHints.bingeGroup = "torrentio|" + item.infoHash;
+      if (mode.endsWith("id")) next.behaviorHints.bingeGroup = "torrentio|" + "e".repeat(40);
+      if (mode.endsWith("team")) next.behaviorHints.filename = fileName(target).replace("Crew","Other");
+      if (mode.endsWith("grade")) next.behaviorHints.filename = fileName(target).replace("WEB-DL","BD.Remux");
+    }
+    if (mode === "earlier exact file") next.infoHash = first.infoHash;
+    if (mode === "other group") next.behaviorHints.bingeGroup = "unrelated";
+    if (mode === "new trackers") next.sources = ["tracker:https://new.invalid/announce"];
+    if (mode.startsWith("foreign")) next.name += " Japanese";
+    if (mode === "quality drop") next.behaviorHints.filename = fileName(target).replace("2160p", "720p");
+    if (mode === "wrong episode") next.behaviorHints.filename = fileName(3);
+    if (mode === "instant") next.url = "https://media.invalid/" + fileName(target);
+    const direct = { name:"[RD+] 4K", url:"https://media.invalid/" + fileName(target),
+      behaviorHints:{ filename:fileName(target), bingeGroup:"watched" } };
+    if (mode === "FC cache") Object.assign(direct, { infoHash:next.infoHash, fileIdx:0 });
+    if (mode === "direct unavailable") direct.name = "[RD download] 4K";
+    if (mode === "direct wrong episode") direct.url = "https://media.invalid/" + fileName(3);
+    if (mode === "direct foreign") direct.name += " French";
+    if (mode === "direct lower") direct.name = "[RD+] 720p";
+    if (mode === "direct private") direct.url = "http://127.0.0.1/" + fileName(target);
+    if (mode === "direct other group") direct.behaviorHints.bingeGroup = "other";
+    if (mode.startsWith("checked then")) {
+      direct.name = mode === "checked then lower" ? "[RD+] 720p English" : "[RD+] 4K English";
+      direct.url = direct.url.replace("-Crew","-Others");
+      direct.behaviorHints.filename = direct.behaviorHints.filename.replace("-Crew","-Others");
+    }
+    const upgrade = ["FC cache","FD direct","FE direct unlabelled","direct drawer","direct My audio","direct preferred",
+      "direct foreign","checked then direct","checked then direct My audio"].includes(mode);
+    const offers = mode === "direct preferred" || mode.startsWith("checked then") ? [next, direct] :
+      upgrade || (mode.startsWith("direct ") && mode !== "direct only") ? [direct] : [next];
+    f.rows = async id => id.endsWith(":1") ? rows(first) :
+      [{ ...rows(next)[0], streams:offers, transportUrl:mode === "other provider" ? "b" : "a" }];
+    globalThis.fetch = async (url, init) => {
+      const initial = !f.creates.length;
+      f.creates.push(url);
+      const hash = initial ? first.infoHash : next.infoHash;
+      assert.equal(url, "http://127.0.0.1:49152/" + hash + "/create");
+      assert.equal(init.redirect, "error");
+      const title = n => {
+        let name = fileName(n);
+        if (n === target) {
+          if (mode === "server episode") name = fileName(3);
+          if (mode === "server quality") name = name.replace("2160p", "720p");
+          if (mode === "server language" || mode.startsWith("checked then")) name = name.replace("x264", "French.x264");
+          if (mode === "server French My audio") name = name.replace("x264","French.x264");
+          if (mode === "server CAM") name = name.replace("WEB-DL","CAM.French");
+          if (mode === "server WEBRip") name = name.replace("WEB-DL","WEBRip.French");
+          if (mode === "server hidden") name = name.replace("x264","unwanted.x264");
+          if (mode === "server AV1") name = name.replace("x264","AV1");
+          if (mode === "server series") name = name.replace("Title", "Another");
+          if (mode === "ambiguous file") name = "unidentified.mkv";
+        }
+        return { name, length:2345678901 };
+      };
+      const files = mode === "same pack" ? [title(1), title(target)] : [title(initial ? 1 : target)];
+      if (!initial && mode === "lost viewer") f.account++;
+      if (!initial && mode === "retired session") await native.closeNative();
+      const response = new Response(JSON.stringify({ infoHash:hash, files }));
+      Object.defineProperty(response, "url", { value:url });
+      return response;
+    };
+    await open();
+    await press();
+    assert.deepEqual(f.urls, ["http://127.0.0.1:49152/" + first.infoHash + "/0"]);
+    if (mode === "direct only") f.episodeSettings = { directLinksOnly:true };
+    if (mode !== "no movement") {
+      for (const positionMs of [85000, 90000, 99000]) f.progress({payload:{sessionId:"1", positionMs, durationMs:100000}});
+    }
+    await flush();
+    assert.equal(f.creates.length, 1, "a clock tick never starts a peer job");
+    if (mode === "drawer jump" || mode === "direct drawer") {
+      f.player.querySelector("#pl-browse").click();
+      const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E3/.test(row.textContent));
+      episode.onclick(); // Reveal a spoiler-safe card first.
+      episode.onclick();
+    } else if (mode === "manual Next" || mode === "no movement" || mode === "retired session") {
+      f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+    } else {
+      f.readStatus = () => eof("1");
+      await pollStatus();
+    }
+    await flush(); await flush();
+    const allowed = ["FA labelled","FB no language","My audio","manual Next","drawer jump","same pack","rotating hash","foreign",
+      "server language","checked then lower"].includes(mode);
+    const checked = allowed || mode.startsWith("server ") || mode.startsWith("checked then") ||
+      ["ambiguous file", "lost viewer", "retired session"].includes(mode);
+    assert.equal(f.web.length, Number(upgrade));
+    if (upgrade) {
+      assert.equal(f.web[0].url, direct.url);
+      assert.deepEqual(f.web[0].options.fallbacks, [direct.url]);
+      assert.equal(f.web[0].options.continuity.minimumFloor, 2160);
+      assert.equal(f.web[0].options.continuity.episodeSiblings, true);
+      assert.equal(f.web[0].options.episodeStart, mode === "direct drawer" ? "drawer" : "next");
+      assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
+    }
+    assert.equal(f.creates.length, checked ? 2 : 1, f.requests.join(", "));
+    assert.equal(f.urls.length, allowed ? 2 : 1);
+    if (allowed) {
+      assert.equal(f.urls[1], "http://127.0.0.1:49152/" + next.infoHash + "/" + next.fileIdx);
+      assert.equal(f.starts[1], mode === "drawer jump" ? 75 : null, "only the chosen episode sends a start to mpv");
+      assert.equal(f.requests.filter(id => id === "tt9:1:" + target).length, 1);
+    }
+  });
+}
+
+for (const action of ["EOF","Next","drawer"]) for (const mode of ["direct","playback","missing next","strict","wrong team","peer only"]) {
+  test("desktop named successor uses the ready HTTP file without a peer job (" + action + ", " + mode + ")",async () => {
+    const f = await setup("#/detail/series/tt9");
+    // The real autoplay preference is scoped to the guest selected in this fixture's storage.
+    f.profile = (await import("./profiles.ts")).activeProfile();
+    f.metadata = {id:"tt9",type:"series",name:"Title",videos:[1,2,3].map(episode =>
+      ({id:"tt9:1:"+episode,season:1,episode,title:"Part "+episode}))};
+    const target = action === "drawer" ? 3 : 2;
+    const ready = (n,playback) => {
+      const filename = "Title.S01E0"+n+".1080p.WEB-DL.x264-" + (mode === "wrong team" && n !== 1 ? "Other" : "Crew") + ".mp4";
+      const base = "https://cdn"+n+".invalid/" + (playback ? "api/v1/debrid/playback/config/-/FHBlQSm/" : "files/");
+      return {name:"[RD+] 1080p",url:base+filename,behaviorHints:{filename}};
+    };
+    const first = ready(1,mode !== "playback"), next = ready(target,mode === "playback");
+    if (mode === "missing next") first.behaviorHints.bingeGroup = "edition";
+    else next.behaviorHints.bingeGroup = "edition";
+    if (mode === "strict") { f.episodeSettings = {preferredAudioOnly:true}; next.name += " French"; }
+    const peer = {...torrent,behaviorHints:{...next.behaviorHints}};
+    f.rows = async id => id.endsWith(":1") ? rows(first) :
+      [{...rows()[0],streams:mode === "peer only" ? [peer] : [peer,next]}];
+    await open(); await press();
+    const {url,options} = f.web[0];
+    if (action === "EOF") assert.equal(options.upNext.automatic(),true);
+    options.onSourceOutcome(url,{kind:"played",width:1920,height:1080},{language:"en",current:()=>true});
+    if (action === "drawer") options.browse.play(options.browse.episodes()[2]);
+    else options.onNextEpisode(action === "EOF" ? "eof" : undefined);
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[]);
+    assert.deepEqual(f.creates,[]);
+    assert.equal(f.web[1]?.url,["direct","playback","missing next"].includes(mode) ? next.url : undefined);
+    if (f.web[1]) assert.equal(f.web[1].options.episodeStart, action === "drawer" ? "drawer" : "next");
+  });
+}
+
+for (const action of ["Next","EOF","viewer change"]) {
+  test("revisit a checked Desktop episode after a return through Browse (" + action + ")", async () => {
+    const f = await setup("#/detail/series/tt9");
+    const fileName = n => "Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv";
+    const peer = n => ({ name:"4K", infoHash:(n === 1 ? "c" : "d").repeat(40), fileIdx:0,
+      behaviorHints:{ filename:fileName(n), bingeGroup:"watched" } });
+    f.rows = async id => rows(peer(+id.at(-1)));
+    globalThis.fetch = async url => {
+      const n = url.includes(peer(1).infoHash) ? 1 : 2;
+      assert.equal(url,"http://127.0.0.1:49152/" + peer(n).infoHash + "/create");
+      const response = new Response(JSON.stringify({infoHash:peer(n).infoHash,files:[{name:fileName(n),length:2345678901}]}));
+      Object.defineProperty(response,"url",{value:url});
+      return response;
+    };
+    const advance = async id => {
+      for (const positionMs of [81000,84000,88000]) f.progress({payload:{sessionId:String(id),positionMs,durationMs:100000}});
+      await flush();
+    };
+    const next = () => f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+    await open();
+    await press();
+    await advance(1);
+    next();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[75,null]);
+    await advance(2);
+    f.player.querySelector("#pl-browse").click();
+    const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E1/.test(row.textContent));
+    episode.onclick();
+    if (episode.isConnected) episode.onclick();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[75,null,75]);
+    await advance(3);
+    f.resume = 42;
+    if (action === "viewer change") f.account++;
+    if (action === "EOF") {
+      f.progress({payload:{sessionId:"3",positionMs:99000,durationMs:100000}});
+      f.readStatus = () => eof("3");
+      await pollStatus();
+    } else next();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,action === "viewer change" ? [75,null,75] : [75,null,75,42]);
+  });
+}
+
+for (const action of ["double Next","drawer","Previous","Back","changed account","delayed repeat"]) {
+  test("Desktop retains the mounted episode during a pending choice (" + action + ")", async t => {
+    const f = await setup("#/detail/series/tt9");
+    let now = Date.now();
+    t.mock.method(Date,"now",() => now);
+    const file = n => "Title.S01E0" + n + ".2160p.WEB-DL.x264-Crew.mkv";
+    const peer = n => ({name:"4K",infoHash:String(n).repeat(40),fileIdx:0,
+      behaviorHints:{filename:file(n),bingeGroup:"watched"}});
+    f.rows = async id => rows(peer(+id.at(-1)));
+    globalThis.fetch = async url => {
+      const n = [1,2,3].find(i => url.includes(peer(i).infoHash));
+      assert.equal(url,"http://127.0.0.1:49152/" + peer(n).infoHash + "/create");
+      const response = new Response(JSON.stringify({infoHash:peer(n).infoHash,files:[{name:file(n),length:2345678901}]}));
+      Object.defineProperty(response,"url",{value:url});
+      return response;
+    };
+    const advance = async id => {
+      for (const positionMs of [81000,84000,88000]) f.progress({payload:{sessionId:String(id),positionMs,durationMs:100000}});
+      await flush();
+    };
+    const next = () => f.player.onclick({target:f.player.querySelector('[data-native-action="next"]')});
+    await open();
+    await press();
+    await advance(1);
+    next();
+    await flush(); await flush();
+    assert.deepEqual(f.starts,[75,null]);
+    await advance(2);
+    if (action === "double Next") {
+      now += 400;
+      next();
+      await flush(); await flush();
+      assert.deepEqual(f.starts,[75,null]);
+      now += 1000;
+      next();
+      await flush(); await flush();
+      assert.deepEqual(f.starts,[75,null,null]);
+      return;
+    }
+    now += 1600;
+    const pending = [];
+    f.rows = id => new Promise(resolve => pending.push({id,finish:() => resolve(rows(peer(+id.at(-1))))}));
+    next();
+    await flush();
+    assert.equal(pending[0].id,"tt9:1:3");
+    now += 1600;
+    if (action === "Back") await native.closeNative();
+    else if (action === "changed account") f.account++;
+    else if (action === "delayed repeat") next();
+    else if (action === "Previous") assert.equal(native.nativeGamepadTarget()({action:"previous"}),true);
+    else {
+      f.player.querySelector("#pl-browse").click();
+      const episode = [...f.player.querySelectorAll(".pb-episode")].find(row => /S1 E1/.test(row.textContent));
+      assert.ok(episode);
+      episode.onclick();
+      if (episode.isConnected) episode.onclick();
+    }
+    await flush();
+    const back = action === "Previous" || action === "drawer";
+    assert.deepEqual(pending.map(x => x.id),back ? ["tt9:1:3","tt9:1:1"] : ["tt9:1:3"]);
+    pending[0].finish();
+    await flush(); await flush();
+    if (back) {
+      assert.deepEqual(f.starts,[75,null]);
+      pending[1].finish();
+      await flush(); await flush();
+    }
+    assert.deepEqual(f.starts,back ? [75,null,75] : action === "delayed repeat" ? [75,null,null] : [75,null]);
+  });
+}

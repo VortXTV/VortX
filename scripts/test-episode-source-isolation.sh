@@ -6,6 +6,8 @@ episode_test_dir=$(mktemp -d app/build/episode-source-isolation.XXXXXX)
 # Exercise the production group merge, stream hints and exact-origin check against the fixture's streams.
 {
   echo 'import Foundation'
+  sed -n '/^enum DebridService: /,/^    var id: /p' app/SourcesShared/DebridKeys.swift
+  echo '}'
   sed -n '/^struct CoreStreamBehaviorHints:/,/^}$/p
           /^struct CoreProxyHeaders:/,/^}$/p
           /^struct CoreStreamSourceGroup:/,/^}$/p

@@ -1,6 +1,6 @@
-import { displayText } from "./displayText";
+import { displayText, isolateDisplayText } from "./displayText";
 import { displayPick } from "./hiddenRecommendations";
-import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines,
+import { browseCatalog, browseIndex, episodePreview, rating, relatedTitles, sourceLines, sourceText,
   type BrowseSource, type PlayerBrowse, type SeasonExtras } from "./playerBrowse";
 import { EPISODES_PER_PAGE, episodePage, guardEpisodeScroll, mountEpisodeTools, type EpisodeNavigation } from "./episodeNavigation";
 import { mountEpisodeShuffle } from "./episodeShuffle";
@@ -30,6 +30,7 @@ function image(box: HTMLElement, url?: string, focused = false) {
   if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return;
   const img = element("img", "pb-image");
   img.alt = "";
+  img.decoding = "async";
   img.loading = focused ? "eager" : "lazy";
   img.referrerPolicy = "no-referrer";
   img.src = url;
@@ -38,7 +39,7 @@ function image(box: HTMLElement, url?: string, focused = false) {
 }
 
 function motion() {
-  return document.documentElement.dataset.perf !== "reduced" &&
+  return document.documentElement.dataset.perf !== "reduced" && document.documentElement.dataset.lightweight !== "true" &&
     !(typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches);
 }
 
@@ -46,8 +47,8 @@ function slide(node: HTMLElement, offset: string, out = false) {
   if (!motion() || !node.animate) return;
   const edge = { transform: offset, opacity: 0 };
   const rest = { transform: "none", opacity: 1 };
-  return node.animate(out ? [edge] : [edge, rest], {
-    duration: out ? 175 : 270,
+  return node.animate(out ? [rest, edge] : [edge, rest], {
+    duration: out ? 230 : 270,
     easing: out ? "cubic-bezier(.4,0,.8,.5)" : "cubic-bezier(.16,1,.3,1)",
   });
 }
@@ -81,11 +82,12 @@ function sourceButton(row: BrowseSource, summary: ReturnType<typeof sourceLabels
     badges.innerHTML = summary(facts);
     labels.append(badges);
   }
-  const [name, ...lines] = sourceLines([stream.name, stream.title, stream.description], stream.behaviorHints?.filename);
-  node.append(element("strong", "", name || "Source"), labels);
+  const { label, description, file } = sourceText(stream, true);
+  node.append(element("strong", "", isolateDisplayText(label) || "Source"), labels);
   const reason = row.explain?.();
   if (reason) node.append(element("span", "source-guidance", reason));
-  for (const line of lines) node.append(element("span", "pb-line", line));
+  if (description) node.append(element("span", "pb-line", isolateDisplayText(description)));
+  if (file) node.append(element("span", "pb-line", file));
   return node;
 }
 
@@ -100,6 +102,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   const sources = host.querySelector<HTMLButtonElement>("#pl-sources");
   let pane: HTMLElement | null = null;
   let closing: HTMLElement | undefined;
+  let entrance: Animation | undefined;
   let context: { root: HTMLElement; close: (restore: boolean) => void } | undefined;
   const focus = (card?: HTMLElement, initial = false) => {
     if (!card) return;
@@ -126,8 +129,20 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
     const shell = pane;
     pane = null;
     returnToMenu = undefined;
-    const effect = restore && shell.classList.contains("pb-titles") && permitted() &&
-      slide(shell.querySelector<HTMLElement>(".pb-panel")!, "translateY(2.5rem)", true);
+    const opening = entrance;
+    entrance = undefined;
+    let effect: Animation | undefined;
+    if (restore && shell.classList.contains("pb-titles") && permitted() && motion()) {
+      // Reverse the same timeline on a quick Back so the panel never jumps to full opacity.
+      if (opening?.playState === "running") {
+        if (opening.currentTime) {
+          opening.reverse();
+          effect = opening;
+        }
+      } else {
+        effect = slide(shell.querySelector<HTMLElement>(".pb-panel")!, "translateY(12%)", true);
+      }
+    }
     if (effect) {
       closing = shell;
       shell.inert = true;
@@ -261,7 +276,7 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           const end = Math.min(index + 32, list.length);
           for (; index < end; index++) {
             const entry = list[index];
-            const label = sourceLines([entry.addon])[0] || "Add-on";
+            const label = sourceText({ name: entry.addon }).label || "Add-on";
             if (label !== addon) cards.append(element("h3", "", addon = label));
             const card = sourceButton(entry, summary);
             card.onclick = () => {
@@ -296,17 +311,23 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
 
     const landscape = playerPosterSetting()?.landscape === true;
     shell.classList.toggle("pb-landscape", landscape);
-    slide(surface, "translateY(3rem)");
+    entrance = slide(surface, "translateY(12%)");
     // Use a real wide image when one exists. Keep a mismatched fallback intact, including its lettering.
-    function artwork(box: HTMLElement, item: Pick<MetaItem, "poster" | "posterShape" | "background">) {
+    function artwork(box: HTMLElement, item: Pick<MetaItem, "poster" | "posterShape" | "background">,
+        stills?: (string | undefined)[], focused = false) {
+      const wide = landscape || !!stills;
       const widePoster = item.posterShape === "landscape";
-      const poster = { url: item.poster, fit: widePoster !== landscape || item.posterShape === "square" };
-      const backdrop = { url: item.background, fit: !landscape };
-      const choices = landscape && !widePoster ? [backdrop, poster] : [poster, backdrop];
+      const poster = { url: item.poster, fit: widePoster !== wide || item.posterShape === "square" };
+      const backdrop = { url: item.background, fit: !wide };
+      const choices = wide && !widePoster ? [backdrop, poster] : [poster, backdrop];
+      if (stills) choices.unshift(...stills.map(url => ({ url, fit: false })));
+      const attempted = new Set<string>();
       const next = () => {
         const choice = choices.shift();
         if (!choice) return;
-        const img = image(box, choice.url);
+        if (!choice.url || attempted.has(choice.url)) return next();
+        attempted.add(choice.url);
+        const img = image(box, choice.url, focused);
         if (!img) return next();
         img.classList.toggle("pb-fit", choice.fit);
         img.addEventListener("error", () => {
@@ -392,7 +413,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
           box.replaceChildren();
           box.classList.toggle("pb-concealed", !show);
           if (show) {
-            image(box, ep.thumbnail || extra?.images.get(ep.episode!), card === target);
+            // Only revealed episodes may request stills. A broken still must not leave the card blank.
+            artwork(box, model.item, [ep.thumbnail, extra?.images.get(ep.episode!)], card === target);
             const score = rating(ep.rating) || extra?.ratings.get(ep.episode!);
             if (score) box.append(element("span", "pb-score", "★ " + score));
           }
@@ -576,6 +598,13 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
         const background = landscape && active && catalog.guide && /^tt\d{5,12}$/.test(item.id)
           ? "https://images.metahub.space/background/big/" + item.id + "/img" : item.background;
         artwork(box, { ...item, background });
+        if (!active) {
+          const link = Array.isArray(item.links) && item.links.find(link =>
+            typeof link?.category === "string" && link.category.toLowerCase() === "imdb");
+          const raw = item as MetaItem & { rating?: unknown; vote_average?: unknown };
+          const score = rating(item.imdbRating) || rating(link && link.name) || rating(raw.rating) || rating(raw.vote_average);
+          if (score) box.append(element("span", "pb-score", "★ " + score));
+        }
         const seen = active && catalog.guide?.completed?.has(item.id);
         card.append(box, element("strong", "", (seen ? "✓ " : "") + displayText(item.name)));
         if (active === item.id) card.setAttribute("aria-current", "true");
@@ -900,8 +929,12 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
   opener?.addEventListener("click", onTitles);
   sources?.addEventListener("click", onSources);
   document.addEventListener("visibilitychange", retire);
-  window.addEventListener("vortx:addons-changed", retire);
-  window.addEventListener("vortx:profile-changed", retire);
+  // A background refresh can rename this profile or update its library while
+  // the user is choosing an episode. A deliberate switch always ends this panel.
+  const onProfile = (event: Event) =>
+    event instanceof CustomEvent && event.detail?.fromSync === true ? checkOwner() : retire();
+  window.addEventListener("vortx:addons-changed", checkOwner);
+  window.addEventListener("vortx:profile-changed", onProfile);
   return {
     open, key, dismiss, back, gamepad, panel: () => pane,
     dispose() {
@@ -911,8 +944,8 @@ export function mountPlayerBrowser(host: HTMLElement, model: PlayerBrowse, contr
       sources?.removeEventListener("click", onSources);
       opener?.removeEventListener("click", onTitles);
       document.removeEventListener("visibilitychange", retire);
-      window.removeEventListener("vortx:addons-changed", retire);
-      window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:addons-changed", checkOwner);
+      window.removeEventListener("vortx:profile-changed", onProfile);
     },
   };
 }

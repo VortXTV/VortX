@@ -8,6 +8,12 @@ private struct ProcessInfo {
     var systemUptime: Double { clock }
 }
 private struct Date { var timeIntervalSinceReferenceDate: Double { clock } }
+private enum VXProbe { static func log(_ group: String, _ event: String) {} }
+private struct ProfileStore { static let shared = ProfileStore(); let activeID = UUID() }
+private enum LastStreamStore {
+    static func notePlayback(libraryId: String, videoId: String, url: URL, profileID: UUID, current: () -> Bool) {}
+}
+private extension Int { func stillOwnsCurrentContext(core: Core) -> Bool { true } }
 private struct Meta {
     var libraryId = "fixture-title"
     var videoId = "fixture-episode"
@@ -37,6 +43,7 @@ private class State {
     var curMeta: Meta? = Meta()
     var assetSanityAttempt = Sanity()
     var markedWatched = false
+    var completionEvidence = PlaybackCompletionEvidence<PlayerLoadToken>()
     var skipTimingPending = false
     var skipTimeline = SkipTimeline(segments: [], protectedUntil: 0)
     var watchedZoneSince: Double?
@@ -50,6 +57,9 @@ private class State {
     var isEpisodePlaybackContext = false
     var effectivelyLive = false
     var isCurrentLiveStream = false
+    var privatePlayback: String?, curURL: URL?
+    let url = URL(string: "https://example.test/film")!
+    var playbackExited = false, leftPlayback = false
     var scrubbing = false
     var isPaused = false
     var buffering = false
@@ -175,6 +185,19 @@ private final class TV: State {
             expect(single.movieCompletions == 0, "\(name) no movie completion from progress")
             let rewind = make(); flowing(rewind); rewind.currentTime = 100
             if rewind is IOS { rewind.exit(); expect(rewind.core.finishes == 0 && rewind.terminalRewindGate.permitsExitProgressFlush, "\(name) watched film rewind retains new resume progress") }
+            let jumped = make(), jumpOwner = jumped.coordinator.player!.activeLoadToken!
+            jumped.duration = 1400
+            jumped.currentTime = 1400
+            jumped.completionEvidence.begin(owner: jumpOwner, mountGeneration: 1)
+            jumped.completionEvidence.recordDuration(1400, owner: jumpOwner)
+            jumped.completionEvidence.recordPosition(20, owner: jumpOwner)
+            jumped.completionEvidence.noteSeek(to: 1400, reason: "chapter", owner: jumpOwner, at: 3)
+            expect(jumped.completionEvidence.consumeEOF(owner: jumpOwner, isLive: false, isTrailer: false,
+                                                        at: 4) == .allowCompletion, "\(name) a chapter jump can end a film")
+            jumped.eof()
+            if jumped is IOS { jumped.exit() }
+            expect(jumped.core.marks == 0 && jumped.core.finishes == 0 && jumped.movieCompletions == 0,
+                   "\(name) no end position or watched mark without a confirmed landing")
             let eof = make(); eof.duration = 2; eof.currentTime = 2; eof.eof()
             if eof is IOS { eof.exit(); expect(eof.core.finishes == 1, "\(name) true EOF film exit removes CW") }
             expect(eof.core.marks == 1, "\(name) true EOF still completes short film")

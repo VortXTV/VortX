@@ -111,7 +111,10 @@ import Foundation
         }
         let detail = try String(contentsOfFile: "app/SourcesiOS/iOSDetailView.swift", encoding: .utf8)
         precondition(detail.contains("playWithAddon:") && detail.contains("downloadWithAddon:"))
-        precondition(detail.components(separatedBy: "sourceAddon: sourceOrigin?.addon").count >= 3 && detail.contains("initialSourceAddon: launch.sourceAddon"))
+        precondition(detail.components(separatedBy: "sourceAddon: launchOrigin?.addon").count >= 4
+                     && detail.components(separatedBy: "sourceInstallation: launchOrigin.flatMap").count >= 4
+                     && detail.contains("launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)")
+                     && detail.contains("initialSourceAddon: launch.sourceAddon"))
         let playPath = detail.components(separatedBy: "struct iOSEpisodeStreams:").last!
             .components(separatedBy: "private func play(").last!
             .components(separatedBy: "private func downloadStream").first!
@@ -151,21 +154,43 @@ import Foundation
                                  to: "invalidate")
             precondition(anchor.contains("let stream = currentStream")
                          && anchor.contains("seriesKey: key, watchedClass: observed, explicit: currentPickWasExplicit,")
-                         && anchor.contains("decodedResolution: decoded, labelResolution: label, addon: origin?.addon")
+                         && anchor.contains("decodedResolution: capped(decoded), labelResolution: capped(label), addon: origin?.addon")
+                         && anchor.contains("let first = currentPickWasExplicit || curSourceStream == watchedFile?.row ? nil : watchedFile\n")
                          && anchor.contains("bingeGroup: stream?.behaviorHints?.bingeGroup")
                          && anchor.contains("installation: origin?.installation")
-                         && anchor.contains("displayedHeight: summary?.height"),
+                         && anchor.contains("displayedHeight: (summary?.height).map { min($0, lines ?? $0) }"),
                          "\(name) anchors the series to its actual installation, release and measured picture")
             precondition(anchor.contains("seriesItemAnchored = origin != nil")
                          && player.contains("WatchedRelease.mountedOrigin("),
                          "\(name) records only a proven scoped mount after its first frame")
-            let untried = section(player, from: "private func nextUntriedStream() -> CoreStream? {", to: "let remaining =")
+            let untried = section(player, from: "private func nextUntriedStream()", to: "let remaining =")
             precondition(untried.contains("guard let key = seriesStickyKey")
                          && untried.contains("seriesItemAnchored || decodedQualityGateApplies")
                          && untried.contains("origin.installation == choice.installation")
-                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil, matchesTarget: { s in")
+                         && untried.contains("let target = pendingAdvance?.meta ?? curMeta")
+                         && untried.contains("let audioCheck = target.map")
+                         && untried.contains("let repairing = pendingAdvance == nil && (seriesItemAnchored || recoveringWatchedRelease)")
+                         && untried.contains("watching: repairing ? currentStream : nil")
+                         && untried.contains("proof.groups(currentSourceGroups, directOnly: true, advancing: pendingAdvance != nil,")
+                         && untried.contains("audioCheck: audioCheck, audioFileHost: SourceIndexContract.isPublicPooledHost,")
+                         && untried.contains("matchesTarget: { s in")
+                         && untried.contains("!languageRejectedStreams.contains(s.id)")
                          && !failover.contains("StreamRanking.best("),
                          "\(name) requires a current scoped mount even before first frame and never uses an unscoped fallback")
+            // A file that only has another language goes on in a copy of its own. The remembered language stays.
+            let played = section(player, from: "private var playedOtherLanguage: String? {", to: "\n    }\n")
+            let hop = section(player, from: "private func hopToNextSource(", to: "\n    }\n")
+            precondition(played.contains("pendingAdvance == nil, !SourcePreferences.reading.preferredAudioOnly")
+                         && played.contains("seriesItemAnchored ? BingeAudioContinuityPolicy.canonical(captureSelectedAudioChoice()?.language)")
+                         && played.contains("recoveringWatchedRelease ? copyLanguage : nil")
+                         && untried.components(separatedBy: "return nextUntriedStream(heard: nil)").first?
+                            .contains("if let heard = playedOtherLanguage, let stream = nextUntriedStream(heard: heard) { return (stream, heard) }") == true
+                         && !played.contains("recordAudio(")
+                         && hop.contains("let (stream, otherLanguage) =")
+                         && hop.contains("copyAudio = otherLanguage.map")
+                         && player.contains("heard: copyLanguage) else {")
+                         && player.contains("if explicit { copyAudio = nil }"),
+                         "\(name) opens a copy in the language that was playing without storing it")
             precondition(player.contains("nativeUsenetLease?.isClosed == true")
                          && player.contains("waitGeneration ==") && player.contains("waitEpisode =="),
                          "\(name) retires closed local leases and stale lookup waits")

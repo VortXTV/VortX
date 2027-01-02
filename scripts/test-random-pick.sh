@@ -20,6 +20,9 @@ source_paths=(
   "$checkout/app/SourcesShared/RandomPickPreview.swift"
   "$checkout/app/SourcesShared/RandomPickUIAccess.swift"
   "$checkout/app/SourcesShared/CoreModels.swift"
+  "$checkout/app/SourcesShared/AppleCWSeasonRolloverPolicy.swift"
+  "$checkout/app/SourcesShared/AppleCWStart.swift"
+  "$checkout/app/SourcesShared/EpisodePreparationSelection.swift"
   "$checkout/app/SourcesShared/Profiles.swift"
   "$checkout/app/SourcesShared/CoreBridge.swift"
   "$checkout/app/SourcesShared/StremioAccount.swift"
@@ -91,6 +94,7 @@ printf 'target=%s\nsdk=%s\n' "$random_target" "$random_sdk" > "$out/toolchain-se
   -swift-version 6 -strict-concurrency=complete -warnings-as-errors \
   -j 1 -num-threads 1 -whole-module-optimization -parse-as-library \
   -module-cache-path "$out/module-cache" -module-name RandomPickPolicyHarness \
+  "$checkout/app/SourcesShared/AppleCWSeasonRolloverPolicy.swift" \
   "$out/ExtractedModels.swift" "$checkout/app/SourcesShared/RandomPickPolicy.swift" \
   "$out/ExtractedNavigation.swift" "$checkout/app/Tests/RandomPickNavigationOwnerTests.swift" \
   "$checkout/app/SourcesShared/RandomPickPlayPolicy.swift" \

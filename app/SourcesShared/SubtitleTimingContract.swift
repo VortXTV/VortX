@@ -164,7 +164,8 @@ enum SubtitleTimingContract {
 
     // Timing page status lines, drawn as status rows, never as headers.
     static let ST_ORIGINAL = Copy("ST_ORIGINAL", .status, "Original timing")
-    static let ST_ORIGINAL_NOREF = Copy("ST_ORIGINAL_NOREF", .status, "Original timing: cannot check this video")
+    static let ST_ORIGINAL_NOREF = Copy("ST_ORIGINAL_NOREF", .status, "No timing reference found")
+    static let ST_ORIGINAL_INELIGIBLE = Copy("ST_ORIGINAL_INELIGIBLE", .status, "Auto sync unavailable for this track")
     static let ST_ORIGINAL_UNCHECKED = Copy("ST_ORIGINAL_UNCHECKED", .status, "Original timing: could not check")
     static let ST_ORIGINAL_PLAYER = Copy("ST_ORIGINAL_PLAYER", .status, "Original timing: this player can't check")
     static let ST_ORIGINAL_NOMATCH = Copy("ST_ORIGINAL_NOMATCH", .status, "Original timing: no correction found")
@@ -187,7 +188,7 @@ enum SubtitleTimingContract {
     static let R_REMOVE_HAND = Copy("R_REMOVE_HAND", .row, "Remove my timing")
     static let R_USE_ORIGINAL = Copy("R_USE_ORIGINAL", .row, "Use original timing")
     static let R_LINE = Copy("R_LINE", .row, "Match a line I heard", detail: "Pause on a line, pick it")
-    static let R_TAP = Copy("R_TAP", .row, "Time it by ear", detail: "Mark the sound and the subtitle")
+    static let R_TAP = Copy("R_TAP", .row, "Sync a spoken line", detail: "Match dialogue to its subtitle")
     static let R_RATIO = Copy("R_RATIO", .row, "Frame rate fix", detail: "For subtitles that drift")
     static let R_RATIO_OFF = Copy("R_RATIO_OFF", .row, "Off")
     static let R_ADD_FILE = Copy("R_ADD_FILE", .row, "Add subtitle file")
@@ -209,14 +210,20 @@ enum SubtitleTimingContract {
     static let T_LINE_SEARCH = Copy("T_LINE_SEARCH", .tool, "Search lines")
     static let T_LINE_SEARCH_CLEAR = Copy("T_LINE_SEARCH_CLEAR", .tool, "Clear search")
     static let T_LINE_NO_MATCH = Copy("T_LINE_NO_MATCH", .tool, "No lines match your search")
-    static let T_EAR_HEAR = Copy("T_EAR_HEAR", .tool, "I hear it")
-    static let T_EAR_SEE = Copy("T_EAR_SEE", .tool, "I see it")
-    static let T_EAR_PROMPT_TOUCH = Copy("T_EAR_PROMPT_TOUCH", .tool, "Press each once on the same line")
-    static let T_EAR_MARK = Copy("T_EAR_MARK", .tool, "Mark")
-    static let T_EAR_PROMPT_REMOTE = Copy("T_EAR_PROMPT_REMOTE", .tool, "Press at the sound and at the subtitle")
+    static let T_EAR_HEAR = Copy("T_EAR_HEAR", .tool, "I hear the line")
+    static let T_EAR_SEE = Copy("T_EAR_SEE", .tool, "I see the words")
+    static let T_EAR_PROMPT_TOUCH = Copy("T_EAR_PROMPT_TOUCH", .tool, "Tap each button once for the same line.")
+    static let T_EAR_PLAY = Copy("T_EAR_PLAY", .tool, "Play")
+    static let T_EAR_PROMPT_PAUSED = Copy("T_EAR_PROMPT_PAUSED", .tool, "Play the video to sync a spoken line.")
+    static let T_EAR_PROMPT_HEAR = Copy("T_EAR_PROMPT_HEAR", .tool, "Tap when you hear the same line.")
+    static let T_EAR_PROMPT_SEE = Copy("T_EAR_PROMPT_SEE", .tool, "Tap when you see its words.")
+    static let T_EAR_MARK = Copy("T_EAR_MARK", .tool, "First press")
+    static let T_EAR_MARK_AGAIN = Copy("T_EAR_MARK_AGAIN", .tool, "Second press")
+    static let T_EAR_PROMPT_REMOTE = Copy("T_EAR_PROMPT_REMOTE", .tool, "Press when you hear a line or see its words.")
+    static let T_EAR_PROMPT_AGAIN = Copy("T_EAR_PROMPT_AGAIN", .tool, "Press again when the other happens.")
     static let T_EAR_QUESTION = Copy("T_EAR_QUESTION", .tool, "Which came first?")
-    static let T_EAR_SOUND = Copy("T_EAR_SOUND", .tool, "The sound")
-    static let T_EAR_SUBTITLE = Copy("T_EAR_SUBTITLE", .tool, "The subtitle")
+    static let T_EAR_SOUND = Copy("T_EAR_SOUND", .tool, "Dialogue")
+    static let T_EAR_SUBTITLE = Copy("T_EAR_SUBTITLE", .tool, "Subtitle")
 
     // Setting.
     static let S_NAME = Copy("S_NAME", .setting, "Automatic subtitle timing")
@@ -229,15 +236,17 @@ enum SubtitleTimingContract {
     static let allCopy: [Copy] = [
         N_CORRECTED, N_CORRECTED_RATE, N_COMMUNITY, N_HAND, N_RATIO, N_TOO_FAR, N_TAPS_APART, N_NO_AUTO,
         N_RESTORE_FAILED, N_SUB_LIMIT, N_FILE_ADDED, N_FILE_UNREADABLE, N_FILE_TOO_BIG,
-        ST_ORIGINAL, ST_ORIGINAL_NOREF, ST_ORIGINAL_UNCHECKED, ST_ORIGINAL_PLAYER, ST_ORIGINAL_NOMATCH,
+        ST_ORIGINAL, ST_ORIGINAL_NOREF, ST_ORIGINAL_INELIGIBLE, ST_ORIGINAL_UNCHECKED,
+        ST_ORIGINAL_PLAYER, ST_ORIGINAL_NOMATCH,
         ST_ORIGINAL_OFF, ST_RESTORE_FAILED, ST_CHECKING, ST_IN_TIME, ST_CORRECTED, ST_CORRECTED_RATE,
         ST_COMMUNITY, ST_HAND, ST_HAND_ORIGINAL, ST_HAND_RATIO, ST_HAND_ON_AUTO, ST_FIXED, ST_FIXED_HINT,
         R_BACK_AUTO, R_REMOVE_HAND, R_USE_ORIGINAL, R_LINE, R_TAP, R_RATIO, R_RATIO_OFF, R_ADD_FILE,
         R_STEP_EARLIER_COARSE, R_STEP_LATER_COARSE, R_STEP_EARLIER_FINE, R_STEP_LATER_FINE,
         I_OWN_FILES_TV, B_FITS, H_TIMING,
         T_LINE_TITLE, T_LINE_PROMPT, T_LINE_PAUSE, T_LINE_SEARCH, T_LINE_SEARCH_CLEAR, T_LINE_NO_MATCH,
-        T_EAR_HEAR, T_EAR_SEE, T_EAR_PROMPT_TOUCH, T_EAR_MARK,
-        T_EAR_PROMPT_REMOTE, T_EAR_QUESTION, T_EAR_SOUND, T_EAR_SUBTITLE,
+        T_EAR_HEAR, T_EAR_SEE, T_EAR_PROMPT_TOUCH, T_EAR_PLAY, T_EAR_PROMPT_PAUSED,
+        T_EAR_PROMPT_HEAR, T_EAR_PROMPT_SEE, T_EAR_MARK, T_EAR_MARK_AGAIN,
+        T_EAR_PROMPT_REMOTE, T_EAR_PROMPT_AGAIN, T_EAR_QUESTION, T_EAR_SOUND, T_EAR_SUBTITLE,
         S_NAME, S_DESCRIPTION, S_WEB_EXTRA,
     ]
 }

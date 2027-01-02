@@ -47,7 +47,11 @@ class LiveHudWiringTest {
     @Test fun manualStationChoicesReachRealRenderersWithoutChangingTheGlobalFit() {
         val player = source("player/PlayerScreen")
         assertTrue("rememberLiveHud(" in player && "liveEdits?.audio(track)" in player)
-        assertTrue("liveEdits?.delay(audioDelaySeconds)" in player)
+        val adjustment = player.substringAfter("onAdjustAudioDelay = adjust@{ delta ->", "")
+            .substringBefore("onSelectAudioOutputMode =")
+        assertTrue("val seconds = outputDelay.adjust(delta)" in adjustment)
+        assertTrue("engine.setAudioDelay(seconds)" in adjustment && "liveEdits?.delay(seconds)" in adjustment)
+        assertTrue("engine.setAudioDelay(outputDelay.setStation(seconds))" in player)
         assertTrue("liveEdits?.fit(mode)" in player && "else com.vortx.android.player.extras.AspectRatioSetting.setCurrent" in player)
         assertTrue("engine.setAudioDelay(" in player && "engine.selectAudioTrack(" in player)
         assertTrue("canObserveLocalBuffering(partySession?.state?.value?.phase" in player)

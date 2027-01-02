@@ -13,7 +13,7 @@ class MpvLoadTimingContractTest {
         val begin = load.indexOf("loadTimingLedger.begin(loadGeneration, playable.url, playable.startPositionMs, openedUrl = target, mount = playable.mountIdentity)")
         val mark = load.indexOf("BingeHandoffTrace.recorder.mark(BingeHandoffMark.LOADFILE, playable.url, playable.mountIdentity)")
         // The command opens the load's target: the add-on link, or the prepared final URL the engine adopted for it.
-        val command = load.indexOf("mpv.loadFileWithEntryID(target)")
+        val command = load.indexOf("mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())")
         val issued = load.indexOf("loadTimingLedger.issued(metadataEntryID, clockFallback)")
         assertTrue("stamped before the command", begin in 0 until command && mark in 0 until command)
         assertTrue("logged after the command returns", issued > command)
@@ -53,7 +53,7 @@ class MpvLoadTimingContractTest {
     @Test fun `a silent startup is sampled before the first synchronous native read and retired with the file`() {
         val events = source.substringAfter("override fun event(id: Int) {").substringBefore("init {")
         val loaded = events.substringAfter("MPVLib.Event.FILE_LOADED -> {").substringBefore("MPVLib.Event.VIDEO_RECONFIG")
-        val issued = source.substringAfter("val metadataEntryID = mpv.loadFileWithEntryID(target)")
+        val issued = source.substringAfter("val metadataEntryID = mpv.loadFileWithEntryID(target, playable.episodeOpeningLanguage())")
             .substringBefore("loadTimingLedger.issued(")
         for ((body, witness) in listOf(loaded to "metadataLoadIdentity.loaded()", issued to "metadataLoadIdentity.commandReturned(")) {
             val armed = body.indexOf("probeLoadedVideoLocked()")

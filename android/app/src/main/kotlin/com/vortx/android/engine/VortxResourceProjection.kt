@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import com.vortx.android.iptv.LivePublicationAccess
 import com.vortx.android.model.MetaDetail
+import com.vortx.android.model.SearchTitleFacts
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.sources.CanonicalContentIdentity
 import org.json.JSONArray
@@ -24,6 +25,7 @@ internal object VortxResourceProjection {
             JSONObject().put("type", "Ready").put("content", JSONArray(items)).also {
                 if (!LivePublicationAccess.permits(envelope, request.type == "movie" || request.type == "series"))
                     it.put("displayDenied", true)
+                if (!SearchTitleFacts.visible(envelope)) it.put("searchDenied", true)
             }
         } else if (group.status == "ready") {
             val items = group.items(request.resource)

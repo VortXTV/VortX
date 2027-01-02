@@ -157,6 +157,11 @@ struct SettingsBackupSecretsTests {
             check("T9.0 actual legacy conversion record fixture encodes", false)
             return
         }
+        check("local metadata and service caches must not wake account sync",
+              ["vortx.remoteConfig.etag", "vortx.remoteConfig.lastFetchEpoch", "vortx.remoteConfig.unhealthyStarts",
+               "stremiox.watchSignalSent", "stremiox.trickplay.tmdb2tt"].allSatisfy { !SettingsBackup.isSyncable($0) })
+        check("nearby settings still travel",
+              ["vortx.remoteConfiguration", "stremiox.watchSignalSentLater", "stremiox.trickplay.tmdb2ttOther"].allSatisfy(SettingsBackup.isSyncable))
         check("T9.1 every account-suffixed conversion cursor is device-local",
               cursorKeys.allSatisfy { !SettingsBackup.isSyncable($0) })
         check("T9.2 the exact prefix preserves genuine and unknown neighboring preferences",

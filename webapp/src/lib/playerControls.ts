@@ -82,7 +82,7 @@ import { TIME_LABEL_COPY, clockLabel, clockStyleFor, deviceLocalTime, holdPill, 
 //   - volume (mute + slider), remembered across sessions
 //   - a settings menu: Quality (from hls.js levels), Speed, Audio track (from hls.js audio tracks)
 //   - an in-player Subtitles menu (the loaded <track>s, styled by the app's subtitle settings), with the
-//     subtitle Timing group, its frame rate list and line picker, and the "Time it by ear" bar (playerTiming.ts),
+//     subtitle Timing group, its frame rate list and line picker, and the "Sync a spoken line" bar (playerTiming.ts),
 //     and "Add subtitle file" (a hidden file picker, plus a file dropped on the player)
 //   - Picture in Picture, Cast (Remote Playback API), Fullscreen
 //   - a buffering spinner, click-to-toggle, double-click fullscreen, and auto-hide on inactivity (any key shows it)
@@ -152,6 +152,7 @@ interface OfferedSubtitle {
 }
 
 export interface PlayerControlsCtx {
+  sameViewer?: () => boolean;
   display?: PlayerDisplay;
   dismissAdvisory?: () => boolean;
   replay?: ReplaySource;
@@ -166,7 +167,13 @@ export interface PlayerControlsCtx {
   canSeek?: () => boolean;
   shortcutsAllowed?: () => boolean;
   onShowSources?: () => boolean;
+  onRetryEpisode?: () => boolean;
   onResumeFailedSource?: () => boolean;
+  onPauseFailedSource?: () => void;
+  reconnectPaused?: () => boolean | undefined;
+  onReconnectSkip?: (delta: number) => boolean;
+  onViewerSeek?: (position: number) => void;
+  onAutomaticSeek?: (position: number) => void;
   speedMemory?: SpeedMemory;
   nightMemory?: NightMemory;
   live?: boolean;
@@ -196,8 +203,17 @@ export interface PlayerControlsCtx {
   onNextEpisode?: () => void;
   /** The main browser player still owns a confirmed manual Next target. */
   systemNextAllowed?: (confirm: boolean) => boolean;
+  /** The same direct episode was playing before this file interruption. */
+  systemNextDuringWait?: () => boolean;
   /** A single episode's automatic advance. A retired source has no authority. */
-  autoAdvance?: { status(): "ready" | "stay" | "requested" | null; staying?(): boolean; stay(keepWarm?: boolean): void };
+  autoAdvance?: {
+    status(): "ready" | "stay" | "requested" | null;
+    interrupted?(): { position: number; duration: number } | undefined;
+    readyAfterFailure?(): boolean;
+    afterFailure?(): void;
+    staying?(): boolean;
+    stay(keepWarm?: boolean): void;
+  };
   upNext?: UpNext;
   /** Manually advance to the next fallback source (present only when a fallback exists). */
   onTryNextSource?: () => void;
@@ -237,6 +253,7 @@ export interface PlayerController {
   isPrompting(): boolean;
   retirePicture(): void;
   problemFailed(): void;
+  refreshRecovery?(): void;
   reviewFailure(leave: () => void): boolean;
   holdKey(event: KeyboardEvent): boolean;
   stepSpeed(direction: 1 | -1): boolean;
@@ -267,6 +284,7 @@ export interface PlayerController {
   manualSkip?(): boolean;
   /** The episode ended and `next` would start the following one: roll on, or ask "Still watching?" first. */
   atEpisodeEnd(next: () => void): void;
+  atEpisodeFailure?(retryFailed?: boolean): boolean;
   atFeatureEnd(): void;
   /** Remove listeners + timers. */
   dispose(): void;
@@ -453,22 +471,15 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const tip = $("pl-tip")!;
   const tipLabel = $("pl-tip-label")!;
   const frameOwner = !ctx.privatePlayback && (ctx.canPreviewFrame || ctx.canSaveFrame) ? viewerLocal("saved-moments") : null;
-  const previewAllowed = (start: number, end: number, hosted: boolean) => {
-    if (ctx.canPreviewRange?.(start, end) === false || (ctx.scene && !scenes?.mayPreview(start, end)) ||
-        skipSegments.some(s => (s.kind === "credits" || s.kind === "preview") && s.start < end && start < s.end)) return false;
-    if (!hosted || !getSettings("episode-preview").spoilerSafe) return true;
-    // A hosted tile can depict any frame in its interval. In spoiler-safe mode
-    // only the mounted video's own played ranges can establish that it was seen.
-    for (let i = 0; i < (video.played?.length ?? 0); i++) {
-      if (video.played.start(i) <= start && video.played.end(i) >= end) return true;
-    }
-    return false;
-  };
+  // Deliberate seeking may preview unseen time. Chapter and personal scene protections still cover the entire tile.
+  const previewAllowed = (start: number, end: number) => ctx.canPreviewRange?.(start, end) !== false &&
+    (!ctx.scene || !!scenes?.mayPreview(start, end)) &&
+    !skipSegments.some(s => (s.kind === "credits" || s.kind === "preview") && s.start < end && start < s.end);
   const frames = preferences && frameOwner && ctx.momentSource && ctx.canPreviewFrame && !ctx.live
     ? scrubFrames(video, $<HTMLCanvasElement>("pl-frame")!, {
       ...ctx.momentSource, current: () => frameOwner.current() && preferences.current() &&
         !!ctx.momentSource?.current() && !!ctx.canPreviewFrame?.(),
-    }, !choices?.has("frames"), { ...preferences.previews, allow: previewAllowed,
+    }, !choices?.has("frames"), { ...preferences.previews, viewer: frameOwner, allow: previewAllowed,
       delay: document.documentElement.classList.contains("tv") && preferences.previews.delay > 500 ? 500 : preferences.previews.delay })
     : undefined;
   const seekStatus = $("pl-seek-status")!;
@@ -505,36 +516,70 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const togglePlay = () => {
     if (!ownsVideo()) return;
-    if (video.paused || video.ended) resume();
+    const waiting = ctx.reconnectPaused?.();
+    if (waiting !== undefined) {
+      if (waiting) ctx.onResumeFailedSource?.();
+      else ctx.onPauseFailedSource?.();
+      if (mounted()) renderPlay();
+    } else if (video.paused || video.ended) resume();
     else video.pause();
   };
+  // A failed element is already paused by the browser. During recovery the
+  // transport reflects the viewer's intent, including explicit media keys.
+  const recoveryKeys = new Map<"play" | "pause", MediaSession>();
+  const releaseRecoveryKeys = () => {
+    for (const [action, session] of recoveryKeys) {
+      try { session.setActionHandler(action, null); } catch { /* Unsupported action. */ }
+    }
+    recoveryKeys.clear();
+  };
+  const canUseRecoveryKeys = () => ownsVideo() && !ctx.privatePlayback && !ctx.protectedPlayback &&
+    !ctx.live && !video.mediaKeys && !video.srcObject && !remoteSound(video) && ctx.shortcutsAllowed?.() !== false;
   const renderPlay = () => {
-    const m = video.paused ? PLAY : PAUSE;
-    const label = video.paused ? "Play" : "Pause";
+    const waiting = ctx.reconnectPaused?.();
+    if (waiting === undefined) releaseRecoveryKeys();
+    else if (!recoveryKeys.size && canUseRecoveryKeys()) {
+      for (const action of ["play", "pause"] as const) {
+        try {
+          const session = globalThis.navigator?.mediaSession;
+          if (!session?.setActionHandler) break;
+          session.setActionHandler(action, () => {
+            if (canUseRecoveryKeys() && ctx.reconnectPaused?.() === (action === "play")) togglePlay();
+          });
+          recoveryKeys.set(action, session);
+        } catch { /* Some browsers reject individual transport actions. */ }
+      }
+    }
+    const paused = waiting ?? video.paused;
+    const m = paused ? PLAY : PAUSE;
+    const label = paused ? "Play" : "Pause";
     const playButton = $("pl-play")!;
     const bigPlayButton = $("pl-bigplay")!;
     playButton.innerHTML = m;
-    bigPlayButton.innerHTML = video.paused ? PLAY : PAUSE;
+    bigPlayButton.innerHTML = m;
     const hint = playButton.getAttribute("data-shortcut-hint") ?? " (Space/K)";
     playButton.setAttribute("aria-label", label + hint);
     bigPlayButton.setAttribute("aria-label", label + hint);
-    stage.classList.toggle("is-paused", video.paused);
+    stage.classList.toggle("is-paused", paused);
   };
   $("pl-play")!.addEventListener("click", togglePlay);
   $("pl-bigplay")!.addEventListener("click", togglePlay);
   const manualSeek = (time: number) => {
     if (replay) replay.manualSeek(time);
     else video.currentTime = time;
+    ctx.onViewerSeek?.(time);
   };
-  const skipTo = (time: number) => {
+  const skipTo = (time: number, automatic = false) => {
     replay?.stopManual();
     video.currentTime = time;
+    if (automatic) ctx.onAutomaticSeek?.(time);
+    else ctx.onViewerSeek?.(time);
   };
   $("pl-rew")!.addEventListener("click", () => {
-    if (ownsVideo()) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
+    if (ownsVideo() && !ctx.onReconnectSkip?.(-ctx.skipStep)) manualSeek(Math.max(0, video.currentTime - ctx.skipStep));
   });
   $("pl-ff")!.addEventListener("click", () => {
-    if (ownsVideo()) manualSeek(Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep));
+    if (ownsVideo() && !ctx.onReconnectSkip?.(ctx.skipStep)) manualSeek(Math.min(video.duration || Infinity, video.currentTime + ctx.skipStep));
   });
 
   // ---- seek (preview locally, commit only on release) ----
@@ -804,21 +849,58 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   nextButton?.addEventListener("click", requestNextEpisode);
   const skipCorner = host.querySelector<HTMLElement>(".pl-corner");
   let upcoming: ReturnType<typeof mountUpNext> | undefined;
+  let failureSeconds = 0, failureTimer: number | undefined;
+  const cancelFailureTimer = () => {
+    if (failureTimer === undefined) return;
+    window.clearInterval(failureTimer);
+    failureTimer = undefined;
+    failureSeconds = 0;
+    document.removeEventListener("visibilitychange", cancelFailureTimer);
+    window.removeEventListener("pagehide", cancelFailureTimer);
+    renderStay();
+  };
+  const canAdvanceAfterFailure = () => !disposed && !mini?.active() && !panelOpen() && actions.panel.hidden &&
+    !stillWatching.isPrompting() && !document.pictureInPictureElement && !document.hidden &&
+    !!upcoming?.visible() && upcoming.root.isConnected && !upcoming.root.hasAttribute("inert") &&
+    !!ctx.autoAdvance?.readyAfterFailure?.();
+  const startFailureTimer = () => {
+    if (!canAdvanceAfterFailure()) return;
+    failureSeconds = 10;
+    failureTimer = window.setInterval(() => {
+      if (failureTimer === undefined) return;
+      if (!canAdvanceAfterFailure()) return cancelFailureTimer();
+      if (--failureSeconds > 0) return renderStay();
+      cancelFailureTimer();
+      ctx.autoAdvance?.afterFailure?.();
+    }, 1000);
+    document.addEventListener("visibilitychange", cancelFailureTimer);
+    window.addEventListener("pagehide", cancelFailureTimer);
+    renderStay();
+  };
   if (skipCorner && ctx.upNext && ctx.autoAdvance) {
     upcoming = mountUpNext(skipCorner, ctx.upNext, {
       clock(confirm) {
         if (confirm) skipSegments = ctx.refreshSkipTiming?.(true) ?? skipSegments;
         const state = ctx.autoAdvance?.status();
         if ((state !== "ready" && !(state === "stay" && upcoming?.held())) ||
-            !ownsVideo() || !onDemand() || video.seeking || video.error || previewTime !== null ||
-            stillWatching.isPrompting() || document.hidden || video.readyState < 2) return null;
+            !ownsVideo() || previewTime !== null || stillWatching.isPrompting() || document.hidden) return null;
+        const interrupted = ctx.autoAdvance?.interrupted?.();
+        if (interrupted) return { ...interrupted, paused: true, interrupted: true, failureSeconds };
+        if (!onDemand() || video.seeking || video.error || video.readyState < 2) return null;
         const position = video.currentTime;
         return { position, duration: video.duration, rate: video.playbackRate, ended: video.ended,
           paused: video.paused || video.readyState < 3,
           credits: skipSegments.some(s => s.kind === "credits" && position >= s.start && position < s.end) };
       },
+      cancelFailureTimer,
       hold: keepWarm => { ctx.autoAdvance?.stay(keepWarm); renderSkip(); },
       restore: () => { if (mounted()) stage.focus({ preventScroll: true }); },
+      sourcesOnly: !ctx.onRetryEpisode,
+      retry: ctx.onRetryEpisode || ctx.onShowSources ? () => {
+        if (ctx.onRetryEpisode?.() || ctx.onShowSources?.()) return true;
+        flash("Sources unavailable.");
+        return false;
+      } : undefined,
       advance: choose => { if (choose) ctx.upNext?.choose(); else requestNextEpisode(); },
     });
   }
@@ -841,6 +923,8 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const dismissUpcoming = (action: "back" | "stay"): boolean => {
     if (upcoming?.visible()) {
+      // Back leaves an ended file. Hiding its only recovery actions would strand the viewer.
+      if (action === "back" && (video.ended || ctx.autoAdvance?.interrupted?.())) return false;
       if (action === "back" && activeSeg?.kind !== "credits" && cancelCountdown()) return true;
       return upcoming.dismiss();
     }
@@ -961,7 +1045,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     keepAutoSkip(step.state);
     if (step.decision.kind === "skip") {
-      skipTo(step.decision.targetSeconds);
+      skipTo(step.decision.targetSeconds, true);
       activeSeg = null;
     }
     lastDecision = step.decision;
@@ -1096,7 +1180,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       host.querySelector<HTMLElement>(".pl-back")?.click();
     },
   });
-  const noteStillHere = () => stillWatching.noteInteraction();
+  const noteStillHere = () => { cancelFailureTimer(); stillWatching.noteInteraction(); };
   host.addEventListener("pointerdown", noteStillHere);
   document.addEventListener("keydown", noteStillHere);
   // One chained timeout, the same timer idiom as the rest of the controls; dispose stops the chain.
@@ -1621,6 +1705,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     video,
     menu: subsMenu,
     earBar,
+    resume,
     snapshot: timingSnapshot,
     act: (action, measured) => ctx.onTimingAction?.(action, measured) ?? false,
     notice: (text) => showTimingNotice(text),
@@ -1788,7 +1873,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   const browser = ctx.browse && !ctx.live ? mountPlayerBrowser(stage, ctx.browse, {
     address: ctx.address, seconds: () => video.currentTime, show: () => show(), fromMenu,
     allowed: () => !disposed && !stillWatching.isPrompting() && !timing.earOpen() &&
-      !openMenu && previewTime === null && !pinch && (ctx.canSeek?.() ?? true),
+      !openMenu && previewTime === null && !pinch && ((ctx.canSeek?.() ?? true) || !!ctx.browse?.changingEpisode?.()),
   }) : undefined;
   const problem = "privatePlayback" in ctx && ctx.privatePlayback ? undefined :
     mountPlaybackProblem(stage, { video, live: ctx.live, failed: () => !!host.querySelector(".player-error") }, {
@@ -1852,6 +1937,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   // listener; stopPropagation() alone does not prevent another listener on the same target from closing the
   // whole player too.
   const onDocKeydown = (e: KeyboardEvent) => {
+    cancelFailureTimer();
     if (e.defaultPrevented) return;
     if (mini?.active()) {
       if (e.key === "Escape" && !editingKey(e) && !e.altKey && !e.ctrlKey && !e.metaKey &&
@@ -1876,6 +1962,22 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         (e.target === stage || e.target.matches(".pl-bar button")))) {
       e.preventDefault();
       e.stopImmediatePropagation();
+      return;
+    }
+    // A TV remote starts on the picture. Reach the bar before Down opens the titles,
+    // and consume a held Down so it cannot change volume or step through two surfaces.
+    if (browser && e.key === "ArrowDown" && document.documentElement.classList.contains("tv") &&
+        !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.target instanceof HTMLElement &&
+        !panelOpen() && !info && !stillWatching.isPrompting() && actions.panel.hidden &&
+        previewTime === null && !pinch && !holdFrom &&
+        (e.target === stage || (e.repeat || stage.classList.contains("pl-hidden")) &&
+          stage.contains(e.target) && e.target.matches(".pl-bar button, #pl-browse"))) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (!e.repeat) {
+        show();
+        $("pl-play")?.focus({ preventScroll: true });
+      }
       return;
     }
     if (postPlay?.key(e) || problem?.key(e) || (!stillWatching.isPrompting() && actions.key(e)) || info?.key(e) || (!info && browser?.key(e))) {
@@ -2050,6 +2152,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       const kind = action === "player-moment-add" ? "add" : action === "player-moment-remove" ? "remove" : "seek";
       const success = shownMoments.act(kind, Number(value));
       if (success && kind === "seek") {
+        ctx.onViewerSeek?.(Number(value) / 1000);
         replay?.stopManual();
         closeMenus();
         $("pl-settings-btn")?.focus();
@@ -2277,7 +2380,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   let lastTap = 0;
   let tapTimer = 0;
   const seekBy = (delta: number) => {
-    if (!onDemand() || !canGesture() || !Number.isFinite(delta)) return;
+    if (!canGesture() || !Number.isFinite(delta) || ctx.onReconnectSkip?.(delta) || !onDemand()) return;
     manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + delta)));
     flash(delta < 0 ? `« ${Math.abs(delta)}s` : `${delta}s »`);
   };
@@ -2529,6 +2632,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       seek(target) {
         if (!video.paused || video.seeking || !seekable(target)) return false;
         video.currentTime = target / 1000;
+        ctx.onViewerSeek?.(target / 1000);
         if (!video.seeking) return true;
         // A browser can accept the write before the final frame is known.
         return new Promise<boolean>(resolve => {
@@ -2815,6 +2919,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     e.preventDefault();
     const { total, step } = wheelStep(seekWheel, e.deltaY * scale);
     seekWheel = total;
+    if (step !== 0 && canSeek() && ctx.onReconnectSkip?.(step * ctx.skipStep)) return;
     if (step !== 0 && Number.isFinite(video.duration)) {
       cancelSeek();
       manualSeek(Math.min(video.duration, Math.max(0, video.currentTime + step * ctx.skipStep)));
@@ -2961,6 +3066,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const offMoments = moments ? onProfilesChange(refreshMoments) : undefined;
   const refreshSpeed = () => {
+    if (ctx.autoAdvance?.interrupted?.()) renderStay();
     replay?.refresh();
     if (!speedCurrent()) resetZoom();
     renderChannels();
@@ -2987,6 +3093,10 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     }
     refreshSpeed();
   };
+  // A sync repaint can rename another profile. Retire controls only if
+  // the original mounted viewer was lost, or a viewer explicitly switched.
+  const retained = (event: Event) => (event as CustomEvent).detail?.fromSync === true && ctx.sameViewer?.() === true;
+  const profileChanged = (event: Event) => retained(event) ? refreshSpeed() : retireViewer();
   const refreshViewer = (event: StorageEvent) => {
     if (ctx.replay?.rewind) replay?.refresh("storage");
     if (event.key === choiceViewer?.key) frames?.clear();
@@ -3029,7 +3139,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   onMedia("loadedmetadata", refreshSpeed);
   // A source can reset the initial rate before the first frame. Never fight later device changes on resume.
   onMedia("playing", () => syncSpeed(true), { once: true });
-  window.addEventListener?.("vortx:profile-changed", retireViewer);
+  window.addEventListener?.("vortx:profile-changed", profileChanged);
   window.addEventListener?.("vortx:addons-changed", refreshSpeed);
   const offSpeed = onSessionAuthority(() => {
     retireViewer();
@@ -3093,12 +3203,30 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   };
   const gamepadButtons = (root: HTMLElement) => Array.from(root.querySelectorAll<HTMLButtonElement | HTMLInputElement>("button, input[data-scene], input[data-together], input[data-picture]")).filter(btn =>
     !btn.disabled && !btn.hasAttribute("disabled") && !btn.closest("[hidden]") &&
-    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,[data-action="player-subtitle-file"]') &&
+    !btn.matches('#pl-snap,#pl-pip,#pl-cast,#pl-fs,.trailer-alternative,[data-action="player-subtitle-file"]') &&
     (onDemand() || !btn.matches("#pl-ff,#pl-rew,#pl-next")) && btn.getBoundingClientRect().width > 0);
 
+  const previousEpisode = () => {
+    const browse = ctx.browse;
+    if (!browse?.current() || ctx.privatePlayback || ctx.protectedPlayback) return false;
+    const previous = browse.previous?.();
+    if (!previous || !browse.current() || (!ownsVideo() && !browse.changingEpisode?.())) return false;
+    browse.play(previous);
+    return true;
+  };
   const gamepad = ({ action, multiplier, repeat }: Pick<ControllerInputEvent, "action" | "multiplier" | "repeat">): boolean => {
     const root = gamepadTarget();
-    if (!root || !(ctx.canSeek?.() ?? true)) return false;
+    if (!root) return false;
+    if (!(ctx.canSeek?.() ?? true)) {
+      if (!ctx.browse?.changingEpisode?.()) return false;
+      if (browser?.panel()) return browser.gamepad({action, repeat});
+      if (root !== stage || repeat) return false;
+      try { if (Array.from(video.textTracks).some(track => track.kind === "chapters")) return false; }
+      catch { return false; }
+      if (action === "previous") return previousEpisode();
+      if (action === "next" && ctx.onNextEpisode) { requestNextEpisode(); return true; }
+      return action === "moveDown" && !!browser?.open("titles", true);
+    }
     if (seasonDialog) return seasonDialog.gamepad({ action, repeat });
     if (postPlay) return postPlay.gamepad({ action, repeat });
     if (problem?.gamepad(action, repeat)) return true;
@@ -3144,6 +3272,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       gamepadButtons(subs ? subsMenu : settingsMenu)[0]?.focus();
       return true;
     }
+    if (seek && canSeek() && ctx.onReconnectSkip?.((action === "seekForward" ? 1 : -1) * ctx.skipStep * multiplier)) return true;
+    // A file that failed or is still opening has no length yet.
+    if (!ctx.live && canSeek() && (video.error || !(video.duration > 0))) {
+      if (action === "previous") return previousEpisode();
+      if (action === "next" && ctx.hasNextEpisode && ctx.onNextEpisode) { requestNextEpisode(); return true; }
+    }
     if (!onDemand() || !canSeek() || !Number.isFinite(video.currentTime)) return false;
     if (seek) {
       const delta = ctx.skipStep * multiplier;
@@ -3173,10 +3307,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     if (declared && !chapters.length) return false;
     const target = resolveShoulder({
       direction: action, position: video.currentTime, chapters, live: false,
-      hasPreviousEpisode: false, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
+      hasPreviousEpisode: !!ctx.browse?.previous, hasNextEpisode: !!ctx.hasNextEpisode && !!ctx.onNextEpisode,
     });
     if (target.kind === "none") return false;
     if (target.kind === "chapter") skipTo(target.seconds);
+    else if (action === "previous") return ownsVideo() && previousEpisode();
     else requestNextEpisode();
     return true;
   };
@@ -3221,9 +3356,12 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
   if (nextButton && ctx.onNextEpisode && ctx.systemNextAllowed && !ctx.privatePlayback && !ctx.protectedPlayback && !ctx.live &&
       sessionOwner().session && selectedStorageProfile()?.kids === false) {
     const viewerCurrent = capturePosterViewer();
-    let loading = false;
-    const nextAction = mountSystemNext(confirm => !loading && ownsVideo() && !host.hidden && !host.classList.contains("hidden") &&
-      !mini?.active() && onDemand() && video.readyState >= 2 && video.videoWidth > 0 && !video.error && !video.seeking &&
+    let loading = false, buffering = false, emptied = false;
+    const ready = () => buffering || video.error
+      ? !emptied && (!loading || !!video.error) && (onDemand() || Number.isNaN(video.duration)) && ctx.systemNextDuringWait?.() === true
+      : !loading && !video.seeking && onDemand() && video.readyState >= 2 && video.videoWidth > 0;
+    const nextAction = mountSystemNext(confirm => ownsVideo() && !host.hidden && !host.classList.contains("hidden") &&
+      !mini?.active() && ready() &&
       !video.srcObject && !video.mediaKeys && zoomOutput.local() && !remoteSound(video) &&
       !document.pictureInPictureElement && !("webkitPresentationMode" in video && video.webkitPresentationMode === "picture-in-picture") &&
       !nextButton.disabled && (!nextButton.hidden || (!!upcoming?.visible() && !upcoming.held())) &&
@@ -3240,8 +3378,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       attributeFilter: ["hidden", "open", "aria-modal", "aria-hidden", "disabled"],
     });
     const retire = () => { nextAction.dispose(); observer?.disconnect(); };
-    for (const event of ["loadstart", "emptied", "waiting"]) onMedia(event, () => { loading = true; nextAction.refresh(); });
-    for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = false; nextAction.refresh(); });
+    const profileChange = (event: Event) => retained(event) ? nextAction.refresh() : retire();
+    onMedia("emptied", () => { loading = emptied = true; nextAction.refresh(); });
+    onMedia("loadstart", () => { loading = true; nextAction.refresh(); });
+    onMedia("waiting", () => { buffering = true; nextAction.refresh(); });
+    for (const event of ["loadeddata", "canplay", "playing"]) onMedia(event, () => { loading = buffering = emptied = false; nextAction.refresh(); });
     for (const event of ["timeupdate", "durationchange", "play", "pause", "ended", "error", "seeking", "seeked",
       "enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged", "webkitcurrentplaybacktargetiswirelesschanged"]) {
       onMedia(event, nextAction.refresh);
@@ -3252,7 +3393,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     const offNextProfile = onProfilesChange(nextAction.refresh);
     document.addEventListener("visibilitychange", nextAction.refresh);
     window.addEventListener("storage", storageChanged);
-    window.addEventListener("vortx:profile-changed", retire);
+    window.addEventListener("vortx:profile-changed", profileChange);
     window.addEventListener("vortx:addons-changed", nextAction.refresh);
     window.addEventListener("pagehide", retire);
     stopSystemNext = () => {
@@ -3261,7 +3402,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offNextProfile();
       document.removeEventListener("visibilitychange", nextAction.refresh);
       window.removeEventListener("storage", storageChanged);
-      window.removeEventListener("vortx:profile-changed", retire);
+      window.removeEventListener("vortx:profile-changed", profileChange);
       window.removeEventListener("vortx:addons-changed", nextAction.refresh);
       window.removeEventListener("pagehide", retire);
     };
@@ -3286,7 +3427,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     isPrompting: stillWatching.isPrompting,
     holdKey,
     stepSpeed,
-    seekKey: keys.press,
+    seekKey: (event, delta) => (canSeek() && ctx.onReconnectSkip?.(delta)) || keys.press(event, delta),
     manualSkip,
     retirePicture() {
       frameSave?.hide();
@@ -3296,6 +3437,7 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       if (stations) renderChannels();
     },
     problemFailed() { problem?.mediaFailed(); },
+    refreshRecovery: () => { renderPlay(); systemNext?.refresh(); },
     reviewFailure(leave) { return problem?.reviewFailure(leave) ?? false; },
     setHls(next: Hls | null) {
       if (next !== hls) {
@@ -3372,9 +3514,19 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
         if (restore && ownsVideo()) { stage.focus({ preventScroll: true }); show(); }
       });
     },
-    atEpisodeEnd(next: () => void) {
+    atEpisodeFailure(retryFailed) {
+      if (!ownsVideo() || !upcoming || !ctx.onRetryEpisode) return false;
+      if (retryFailed) {
+        cancelFailureTimer();
+        upcoming.retryFailed();
+      }
       renderStay();
+      if (!retryFailed) startFailureTimer();
+      return document.hidden || upcoming.visible();
+    },
+    atEpisodeEnd(next: () => void) {
       stillWatching.atEpisodeEnd(next);
+      renderStay();
       systemNext?.refresh();
     },
     setSkipSegments(segments: SkipSegment[]) {
@@ -3387,9 +3539,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
     dispose() {
       disposed = true;
       stopSystemNext?.();
+      releaseRecoveryKeys();
       dropPreview();
       document.removeEventListener("visibilitychange", hidePreview);
       mini?.dispose();
+      cancelFailureTimer();
       upcoming?.dispose();
       document.removeEventListener("visibilitychange", renderStay);
       sound.dispose();
@@ -3430,6 +3584,9 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       endHold();
       resetZoom();
       titleSkips?.dispose();
+      // The scene editor clears mounted previews on teardown. Hand the
+      // verified local sheet back before that final invalidation.
+      frames?.dispose();
       scenes?.dispose();
       replay?.dispose();
       together?.dispose();
@@ -3445,12 +3602,11 @@ export function mountControls(host: HTMLElement, video: HTMLVideoElement, ctx: P
       offSpeed();
       offMoments?.();
       window.removeEventListener?.("storage", refreshViewer);
-      window.removeEventListener?.("vortx:profile-changed", retireViewer);
+      window.removeEventListener?.("vortx:profile-changed", profileChanged);
       window.removeEventListener?.("vortx:addons-changed", refreshSpeed);
       offSettings();
       offReceiver();
       receiver.dispose();
-      frames?.dispose();
       frameSave?.dispose();
       stopOffline?.();
       renderer.dispose();

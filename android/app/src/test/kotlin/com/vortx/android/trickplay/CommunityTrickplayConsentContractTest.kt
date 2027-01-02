@@ -15,13 +15,19 @@ class CommunityTrickplayConsentContractTest {
 
         assertTrue(phoneSettings.contains("R.string.picture_preview_density"))
         assertTrue(phoneSettings.contains("previewSharing.setPreviews("))
-        assertFalse(phoneSettings.contains("CommunityTrickplay.setEnabled("))
-        assertFalse(session.contains("CommunityTrickplay.fetch("))
-        assertFalse(session.contains("expected.sheet"))
+        assertTrue(phoneSettings.contains("CommunityTrickplay.setEnabled(appContext, it)"))
+        assertTrue(session.contains("CommunityTrickplay.fetch(expected.key, expected.request, control)"))
+        assertTrue(session.contains("val sheet = expected.sheet ?: return@withLock null"))
+        assertTrue(session.contains("if (!shield.permitsCommunity || !readAllowed()) return null"))
+        assertTrue(session.contains("if (!permissions.canRead()) return false"))
+        assertTrue(session.contains("if (!permissions.canRead()) publication.discardSheet()"))
+        assertTrue(preference.contains("!MoatConsent.contributeAndConsume(context)"))
+        assertTrue(preference.contains("connection.instanceFollowRedirects = false"))
+        assertTrue(preference.contains("VortXEdgeAuth.sign(connection)"))
         val setup = session.substringAfter("fun configure(").substringBefore("private suspend fun")
         assertFalse(setup.contains("resolveTt("))
         assertFalse(setup.contains("scope.launch"))
-        assertTrue(session.contains("read = { false }"))
+        assertTrue(session.contains("read = { CommunityTrickplay.isEnabled(context) }"))
 
         assertTrue(session.contains("fun configure(mediaRef: MediaRef?, durationSeconds: Double) {\n        if (!permissions.local()) return"))
         assertTrue(session.contains("fun recordFrame(jpeg: ByteArray, timeSeconds: Double, videoHeight: Int) {\n        if (!permissions.local()) return"))
@@ -55,13 +61,71 @@ class CommunityTrickplayConsentContractTest {
         assertFalse(phoneSettings.contains("CommunityTrickplay.setEnabled(appContext, !it)"))
     }
 
+    @Test fun savingDataDoesNotDisableCachedOrConsentedSeekPreviews() {
+        val session = projectFile("src/main/kotlin/com/vortx/android/trickplay/TrickplaySession.kt")
+        val host = projectFile("src/main/kotlin/com/vortx/android/player/PlaybackPicture.kt")
+        val readable = session.substringAfter("private fun readAllowed()").substringBefore("internal fun beginCommunityPreview")
+        assertTrue(readable.contains("permissions.canRead()") && readable.contains("network.online"))
+        assertFalse(readable.contains(".saving") || readable.contains("UNMETERED") || readable.contains("sourcePrefs"))
+        assertTrue(host.contains("spoilerSafe = false"))
+        assertFalse(host.contains("DisposableEffect(session, shield, network)"))
+        val preview = session.substringAfter("internal suspend fun loadPreviewAt(").substringBefore("fun recordFrame(")
+        assertTrue(preview.contains("permissions.canRead()"))
+        assertFalse(preview.contains("readAllowed()"))
+    }
+
+    @Test fun reusePrecedesCaptureEvenForContributorsAndNeverEnqueuesSavedBytes() {
+        val session = projectFile("src/main/kotlin/com/vortx/android/trickplay/TrickplaySession.kt")
+        val host = projectFile("src/main/kotlin/com/vortx/android/player/PlaybackPicture.kt")
+        val reuse = session.substringAfter("internal suspend fun hasSavedCapture(").substringBefore("internal suspend fun loadPreviewAt(")
+        assertTrue(reuse.contains("permissions.local()") && reuse.contains("publication.isCurrent(expected)"))
+        assertFalse(reuse.contains("permissions.canUpload()") || reuse.contains("recordFrame("))
+        val saved = host.indexOf("session.hasSavedCapture(")
+        assertTrue(saved >= 0 && host.indexOf("engine.captureFrameJpeg(") > saved)
+    }
+
+    @Test fun sharedRequestsAndContributionsRequireAnAdmittedVideoAndRetainTheirOwnLifetimes() {
+        val session = projectFile("src/main/kotlin/com/vortx/android/trickplay/TrickplaySession.kt")
+        val host = projectFile("src/main/kotlin/com/vortx/android/player/PlaybackPicture.kt")
+        val setup = session.substringAfter("fun attach(").substringBefore("private fun configure(")
+        val verify = setup.indexOf("verifiedPreviewVideo(playable, profileId)")
+        assertTrue(verify >= 0 && setup.indexOf("configure(ref.takeIf { video != null }, seconds)") > verify)
+        assertFalse(setup.contains("configure(ref, seconds)"))
+        val enqueue = session.substringAfter("fun recordFrame(").substringBefore("private suspend fun keepFrame")
+        val deny = enqueue.indexOf("if (source.identity.imdb == null && source.identity.tmdb == null) return@enqueue")
+        assertTrue(deny >= 0 && deny < enqueue.indexOf("prepareContribution(request)"))
+        // A session owns the settled keys. Even a temporarily unavailable duration
+        // must not reset the native load's cap or retire picture tuning on opt-out.
+        assertTrue(host.contains("remember(anchor, mounted) {"))
+        assertFalse(host.contains("remember(reset, previews)"))
+        assertTrue(host.contains("remember(anchor, reset) {"))
+        assertTrue(host.contains("it.attach(playable, anchor.durationMs)"))
+        val starts = host.indexOf("remember(engine, state.seekLoad) { CommunityPreviewBudget.Load() }")
+        assertTrue(starts >= 0 && starts < host.indexOf("if (privateSession"))
+        assertTrue(host.contains("remember(starts, session) { CommunityPreviewBudget(starts) }"))
+        assertTrue(host.contains("session.beginCommunityPreview(shield, downloads)"))
+        assertTrue(host.contains("anchor.ownsClock(it.seekLoad, it.durationMs)"))
+        assertFalse(host.contains("it.durationMs == duration"))
+        assertTrue(host.contains("PreviewShield(anchor.durationMs, timeline, scenes, waiting, spoilerSafe = false)"))
+        assertTrue(host.contains("DisposableEffect(session, shield, network?.online)"))
+        assertTrue(session.contains("!budget.admit(expected.key)"))
+        assertTrue(session.contains("closerThan = memory?.timeMs"))
+        assertTrue(session.contains("localFrame(closer) ?: localFrame(memory)"))
+        assertTrue(host.contains("permitsFrame(captured, target, currentShield(), played, settings.density)"))
+        val finish = session.substringAfter("fun finishAndFlush()").substringBefore("private fun uploadDecision")
+        assertFalse(finish.contains("readObserver.close()"))
+        assertTrue(finish.contains("observerDrain.seal(teardown)"))
+        assertTrue(session.contains("observerDrain.trackUpload(scope.launch { pushUpload(push) })"))
+    }
+
     @Test
     fun phoneExplainsTheSharingOfScrubPreviews() {
         val phoneSettings = projectFile("src/main/kotlin/com/vortx/android/ui/screens/PlaybackSettingsScreen.kt")
         val strings = projectFile("src/main/res/values/strings_community_previews.xml")
         assertTrue(phoneSettings.contains("detail = stringResource(R.string.community_scrub_preview_sharing)"))
         assertTrue(strings.contains("current video"))
-        assertFalse(strings.contains("Download community"))
+        assertTrue(strings.contains("Download community previews"))
+        assertTrue(strings.contains("Editions may vary"))
         assertTrue(phoneSettings.contains("footer = MoatConsent.DISCLOSURE + \" \" + stringResource(R.string.community_sharing_settings)"))
         assertTrue(strings.contains("Turn off contributions to stop sharing preview thumbnails."))
         assertTrue(phoneSettings.contains("label = stringResource(R.string.picture_preview_contribute)"))

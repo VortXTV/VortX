@@ -84,12 +84,15 @@ class PlayerTvExitContractTest {
     }
 
     @Test
-    fun `trickplay capture stops retrying after its first null or ordinary failure`() = runBlocking {
+    fun `trickplay capture tolerates transient missing surfaces and stops on repeated or hard failure`() = runBlocking {
         val nullCircuit = TrickplayCaptureCircuitBreaker()
         var nullCalls = 0
         assertEquals(null, nullCircuit.attempt { nullCalls++; null })
-        assertEquals(null, nullCircuit.attempt { nullCalls++; byteArrayOf(1) })
-        assertEquals(1, nullCalls)
+        val recovered = byteArrayOf(1)
+        assertEquals(recovered, nullCircuit.attempt { nullCalls++; recovered })
+        repeat(3) { assertEquals(null, nullCircuit.attempt { nullCalls++; null }) }
+        assertEquals(null, nullCircuit.attempt { nullCalls++; recovered })
+        assertEquals(5, nullCalls)
         assertTrue(nullCircuit.isDisabled())
 
         val failureCircuit = TrickplayCaptureCircuitBreaker()

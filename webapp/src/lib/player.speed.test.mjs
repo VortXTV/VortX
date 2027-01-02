@@ -856,18 +856,19 @@ async function frameFixture(t) {
     return el;
   };
   let current = true, clear = true;
-  const play = async ({ live = false, url = "https://media.invalid/movie.mp4", owned = true } = {}) => {
+  const play = async ({ live = false, url = "https://media.invalid/movie.mp4", owned = true, preview, duration = 3600,
+    item = { id: "movie", type: "movie", name: "Movie" } } = {}) => {
     current = clear = true;
     await ui.player.play(url, "Movie", {
-      item: { id: "movie", type: "movie", name: "Movie" }, live,
-      momentSource: () => owned ? { identity: "item", current: () => current } : null,
+      item, live,
+      momentSource: () => owned ? { identity: "item", current: () => current, preview } : null,
       receiverEligible: () => owned && current && clear,
       continuity: { current: () => true, automatic: () => true, minimumHeight: null, minimumFloor: 0,
         choose() {}, measured() {}, audioChanged() {} },
     });
     const video = ui.video();
     Object.assign(video, { currentSrc: video.src, srcObject: null, mediaKeys: null,
-      duration: live ? Infinity : 3600, currentTime: 70.9 });
+      duration: live ? Infinity : duration, currentTime: 70.9 });
     video.dispatchEvent(new FakeEvent("loadedmetadata"));
     video.dispatchEvent(new FakeEvent("playing"));
     return video;
@@ -891,7 +892,8 @@ test("Save frame exports only the clicked picture once, leaves playback alone an
   ui.pending.shift()(new Blob());
   assert.deepEqual(ui.saved, [["blob:frame", "vortx-frame-70s.png"]]);
   assert.match(ui.find(".pl-flash").textContent, /Frame download started/);
-  for (const job of ui.timers.values()) if (job.ms === 1000) job.fn();
+  // A clock tick schedules the next second. Run only timers pending at this instant.
+  for (const job of [...ui.timers.values()]) if (job.ms === 1000) job.fn();
   assert.deepEqual(ui.revoked, ["blob:frame"]);
   await ui.play({ live: true });
   ui.save();
@@ -902,6 +904,50 @@ test("Save frame exports only the clicked picture once, leaves playback alone an
   ui.pending.shift()(new Blob());
   assert.equal(ui.saved.length, 2, "the local live picture is still usable");
 });
+
+test("closing the real player preserves an exact local preview through personal scene teardown and a renewed link", async t => {
+  const ui = await frameFixture(t);
+  const preview = { path: "/movie/tt1111111", edition: "video:1234567890abcdef:4200", current: () => true };
+  const first = await ui.play({ preview });
+  first.dispatchEvent(new FakeEvent("timeupdate"));
+  assert.deepEqual(ui.drawn, [first]);
+  ui.player.close();
+  const next = await ui.play({ preview, duration: 3602, url: "https://media.invalid/movie.mp4?sig=renewed" });
+  next.pause();
+  const seek = ui.find("#pl-seek"), frame = ui.find("#pl-frame");
+  const copied = [];
+  frame.getContext = () => ({ drawImage: image => copied.push(image) });
+  seek.getBoundingClientRect = () => ({ left: 0, width: next.duration });
+  next.seeking = true;
+  seek.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, clientX: 65 }));
+  assert.equal(frame.hidden, false, "the saved picture is visible before another frame is captured");
+  assert.equal(copied.length, 1);
+  assert.equal(copied[0].localName, "canvas");
+  assert.deepEqual(ui.drawn, [first]);
+});
+
+for (const type of ["movie", "series"]) for (const direction of [-1, 1]) {
+  test(`a mounted file keeps its atlas across duration corrections without a new capture or drift · ${type} ${direction}`, async t => {
+    const ui = await frameFixture(t);
+    const item = type === "series" ? { type, id: "tt1111111", name: "Show", resumeId: "tt1111111:1:2" }
+      : { type, id: "tt1111111", name: "Movie" };
+    const video = await ui.play({ item });
+    video.dispatchEvent(new FakeEvent("timeupdate"));
+    video.pause();
+    const seek = ui.find("#pl-seek"), frame = ui.find("#pl-frame");
+    frame.getContext = () => ({ drawImage() {} });
+    seek.getBoundingClientRect = () => ({ left: 0, width: video.duration });
+    // The window stays anchored to the original duration, even on successive corrections.
+    const limit = type === "movie" ? 300 : 150;
+    for (const delta of [0, 1.5, 2.4, 2.5, limit - 1, limit, limit + 0.01]) {
+      video.duration = 3600 + direction * delta;
+      video.dispatchEvent(new FakeEvent("durationchange"));
+      seek.dispatchEvent(new FakeEvent("pointermove", { bubbles: true, clientX: 72 }));
+      assert.equal(frame.hidden, delta > limit, "duration " + video.duration);
+    }
+    assert.deepEqual(ui.drawn, [video]);
+  });
+}
 
 test("losing the row's clear transport withdraws a cached thumbnail even when the bookmark is still current", async t => {
   const ui = await frameFixture(t);

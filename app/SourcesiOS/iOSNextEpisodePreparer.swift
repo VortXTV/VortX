@@ -149,7 +149,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: retained.meta.videoId,
                 generation: request.preparedRemuxGeneration, sourceSignature: signature)
             guard let handle = await AVPlayerEngineController.prepareRemuxTransport(input: url,
-                headers: stream.requestHeaders, mode: remuxMode, startAtSeconds: retained.resume,
+                headers: stream.requestHeaders, mode: remuxMode, startAtSeconds: request.resumeOnNext ? retained.resume : 0,
                 ownerIdentity: owner,
                 initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(retained.meta, episodeAudio: choice.audioLanguage)
             ) else { return unconfirmed }
@@ -163,7 +163,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             resume: retained.resume, debridRef: nil, engineAddonBase: retained.engineAddonBase,
             preparationRequest: request, torrentPreparationLease: nil, preparedRemux: attachment,
             supplyingAddon: retained.supplyingAddon, preparedAlternatives: retained.preparedAlternatives,
-            transport: transport))
+            preparedAnswer: retained.preparedAnswer, transport: transport))
     }
 
     /// The bounded head every next-episode warm reads.
@@ -193,6 +193,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
         guard !Task.isCancelled, attemptOwner.isCurrent(attemptID), context.isCurrent(),
               request.deadline > ProcessInfo.processInfo.systemUptime,
               let video = context.videos().first(where: { $0.id == request.episodeID }) else { return nil }
+        let targetTitle = video.episodeSourceTitle(for: context.seriesID)
         let choice = SeriesSourceSticky.snapshot(for: context.seriesID)
         let sticky = choice.source
         let sourceOwner = EpisodeSourceOwner(legacySources: context.sources,
@@ -209,7 +210,10 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let groups = await warmFetchEpisodeSourceGroups(providers: providers, request: request, wantedAddon: sticky.addon)
         guard admitted() else { return nil }
         let displayGroups = sourceOwner.automaticGroups(iOSDisplayGroups(groups), choice: choice,
-                                                         season: video.season, episode: video.episode)
+                                                         season: video.season, episode: video.episode, episodeTitle: targetTitle,
+                                                         watching: EpisodeSourceCollection.preparingFrom?.stream,
+                                                         preparingFrom: EpisodeSourceCollection.preparingFrom?.meta,
+                                                         checkingAudioFor: context.seriesName)
         if let rows = BingePickDiagnostics.chosenAddonRows(displayGroups, chosenAddon: sticky.addon,
                                                            desiredAudio: choice.audioLanguage,
                                                            debridCachedHashes: context.cachedHashes) {
@@ -218,9 +222,12 @@ final class iOSNextEpisodePreparer: ObservableObject {
         let candidates = StreamRanking.rankedCandidates(displayGroups, continuity: context.continuity,
             binge: context.binge, pin: context.pin, sticky: sticky, stickyAuthoritative: false,
             preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage, qualityFloor: choice.resolution,
-            keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
+            keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: targetTitle,
             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) }, debridCachedHashes: context.cachedHashes)
-            .filter { !StreamRanking.continuityLanguageMismatch($0, desired: choice.audioLanguage) }
+        if candidates.isEmpty, admitted(), let ticket = EpisodeSourceCollection.preparingAlternate {
+            await ticket.considerAlternate(video, from: EpisodeSourceCollection.preparingFrom?.meta,
+                groups: groups, providers: providers, choice: choice, deadline: request.deadline)
+        }
         // Decide on the first eligible ranked source. Do not skip a denied
         // candidate and silently prepare a lower-ranked release.
         guard let best = candidates.first, admitted(), let selection = EpisodePreparationSelection(best) else { return nil }
@@ -264,7 +271,7 @@ final class iOSNextEpisodePreparer: ObservableObject {
             let owner = VortXPreparedRemuxOwnerIdentity(mediaID: playbackMeta.videoId,
                 generation: request.preparedRemuxGeneration, sourceSignature: signature)
             if let handle = await AVPlayerEngineController.prepareRemuxTransport(input: url, headers: best.requestHeaders,
-                mode: remuxMode, startAtSeconds: resume, ownerIdentity: owner,
+                mode: remuxMode, startAtSeconds: request.resumeOnNext ? resume : 0, ownerIdentity: owner,
                 initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(playbackMeta, episodeAudio: choice.audioLanguage)
             ) {
                 attachment = VortXPreparedRemuxAttachment(handle: handle, ownerIdentity: owner)
@@ -278,12 +285,15 @@ final class iOSNextEpisodePreparer: ObservableObject {
             }
         }
         guard admitted() else { attachment?.abandon(reason: "iOS preparation cancelled after transport readiness"); return nil }
+        let engineAddonBase = iOSEngineAddonBase(for: best, in: displayGroups)
+        let answer = groups.first { $0.id == engineAddonBase }
         return PlayerEpisodeStream(stream: best, url: url, meta: playbackMeta,
             title: "\(context.seriesName)  ·  S\(video.season ?? context.defaultSeason)E\(video.episodeNumber)",
-            resume: resume, debridRef: nil, engineAddonBase: iOSEngineAddonBase(for: best, in: displayGroups),
+            resume: resume, debridRef: nil, engineAddonBase: engineAddonBase,
             preparationRequest: request, torrentPreparationLease: nil, preparedRemux: attachment,
             supplyingAddon: BingePickDiagnostics.supplyingAddon(of: best, in: displayGroups, chosenAddon: sticky.addon),
             preparedAlternatives: StreamRanking.episodeAlternatives(displayGroups,
-                ranked: candidates.filter { EpisodePreparationSelection($0) != nil }, selected: best), transport: transport)
+                ranked: candidates.filter { EpisodePreparationSelection($0) != nil }, selected: best),
+            preparedAnswer: answer, transport: transport)
     }
 }

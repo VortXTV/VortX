@@ -440,7 +440,7 @@ enum TopShelfSnapshot {
     /// Ceiling for the complete UTF-8 JSON cache, including metadata and both parts (at most sixteen rows).
     /// A 256 KiB budget allows roughly 16 KiB per row for titles, summaries and URLs without admitting an
     /// unbounded file into the extension. This is a conservative cache policy, not a measured system memory
-    /// allowance. The producer also enforces this limit. An oversized publication gives up its summaries,
+    /// allowance. The producer also enforces this limit. An oversized publication gives up previews and summaries,
     /// then its recommended titles, then becomes a compact display-only projection, never a reason to retain
     /// the previous owner's visible cache.
     static let maxSnapshotBytes = 256 * 1024
@@ -489,9 +489,11 @@ enum TopShelfSnapshot {
         let context: String?
         let summary: String?
         let genre: String?
+        /// Only a short-lived reference to a completed file. No media address crosses the process boundary.
+        private(set) var preview: Preview?
 
         private enum CodingKeys: String, CodingKey {
-            case id, type, title, poster, progress, wide, context, summary, genre
+            case id, type, title, poster, progress, wide, context, summary, genre, preview
         }
 
         /// Called on the extension's validated rows. tvOS can evict a cached poster
@@ -506,7 +508,7 @@ enum TopShelfSnapshot {
             return .landscape(url)
         }
 
-        /// The four fields added at version 1 default to nil, so a call that names only the original five
+        /// Optional fields default to nil, so a call that names only the original five
         /// builds the row an earlier build would have built.
         init(id: String, type: String, title: String, poster: String?, progress: Double, wide: String? = nil,
              context: String? = nil, summary: String? = nil, genre: String? = nil) {
@@ -536,6 +538,7 @@ enum TopShelfSnapshot {
             context = try? container.decode(String.self, forKey: .context)
             summary = try? container.decode(String.self, forKey: .summary)
             genre = try? container.decode(String.self, forKey: .genre)
+            preview = try? container.decode(Preview.self, forKey: .preview)
         }
 
         /// Home distinguishes a movie and series with the same provider id. The system shelf
@@ -548,32 +551,38 @@ enum TopShelfSnapshot {
 
         func replacingPoster(_ poster: String?) -> Item {
             Item(id: id, type: type, title: title, poster: poster, progress: progress,
-                 wide: wide, context: context, summary: summary, genre: genre)
+                 wide: wide, context: context, summary: summary, genre: genre).replacingPreview(preview)
         }
 
         func replacingProgress(_ progress: Double) -> Item {
             Item(id: id, type: type, title: title, poster: poster, progress: progress,
-                 wide: wide, context: context, summary: summary, genre: genre)
+                 wide: wide, context: context, summary: summary, genre: genre).replacingPreview(preview)
         }
 
         func replacingWide(_ wide: String?) -> Item {
             Item(id: id, type: type, title: title, poster: poster, progress: progress,
-                 wide: wide, context: context, summary: summary, genre: genre)
+                 wide: wide, context: context, summary: summary, genre: genre).replacingPreview(preview)
         }
 
         func replacingSummary(_ summary: String?) -> Item {
             Item(id: id, type: type, title: title, poster: poster, progress: progress,
-                 wide: wide, context: context, summary: summary, genre: genre)
+                 wide: wide, context: context, summary: summary, genre: genre).replacingPreview(preview)
         }
 
         func replacingContext(_ context: String?) -> Item {
             Item(id: id, type: type, title: title, poster: poster, progress: progress,
-                 wide: wide, context: context, summary: summary, genre: genre)
+                 wide: wide, context: context, summary: summary, genre: genre).replacingPreview(preview)
         }
 
         func replacingGenre(_ genre: String?) -> Item {
             Item(id: id, type: type, title: title, poster: poster, progress: progress,
-                 wide: wide, context: context, summary: summary, genre: genre)
+                 wide: wide, context: context, summary: summary, genre: genre).replacingPreview(preview)
+        }
+
+        func replacingPreview(_ value: Preview?) -> Item {
+            var copy = self
+            copy.preview = wide == nil ? nil : value
+            return copy
         }
 
         /// The overflow projection of a row: its action identity and progress unchanged, its title cut to
@@ -915,6 +924,42 @@ enum TopShelfSnapshot {
         try? FileManager.default.removeItem(at: artworkDirectoryURL(inContainer: container))
     }
 
+    // MARK: Managed spotlight trailers
+
+    /// The host inspects the complete movie before committing it. The extension only checks the receipt and file
+    /// attributes. The title and random generation determine the filename, so neither a URL nor a path from a
+    /// snapshot can name an outside file or reuse another item's movie.
+    struct Preview: Codable, Equatable, Sendable {
+        let generation: UUID
+        let bytes: Int
+        let expires: Int
+        static let maximumBytes = 32 * 1024 * 1024
+        static let lifetime = 6 * 60 * 60
+
+        static func directory(in container: URL) -> URL {
+            storageDirectoryURL(inContainer: container).appendingPathComponent("top-shelf-previews", isDirectory: true)
+        }
+
+        func file(for item: Item, in container: URL) -> URL {
+            let name = artworkKey(item.shelfIdentifier) + "-" + generation.uuidString + ".mp4"
+            return Self.directory(in: container).appendingPathComponent(name, isDirectory: false)
+        }
+    }
+
+    static func previewVideoURL(for item: Item, group: AppGroupSource = appGroupSource,
+                                inContainer container: URL? = containerURL, now: Date = Date()) -> URL? {
+        guard group == .canonical || group == .dedicated, let container, item.wide != nil,
+              let preview = item.preview, (1...Preview.maximumBytes).contains(preview.bytes),
+              Double(preview.expires) > now.timeIntervalSince1970,
+              Double(preview.expires) <= now.timeIntervalSince1970 + Double(Preview.lifetime),
+              isRealDirectory(Preview.directory(in: container)) else { return nil }
+        let url = preview.file(for: item, in: container)
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              attributes[.referenceCount] as? Int == 1, attributes[.size] as? Int == preview.bytes else { return nil }
+        return url
+    }
+
     // MARK: Managed wide artwork
 
     /// Exact App Group subfolder for the 16:9 images a spotlight shows, beside the poster folder. The app is
@@ -1028,6 +1073,24 @@ enum TopShelfSnapshot {
         for name in names where !kept.contains(name) {
             try? FileManager.default.removeItem(atPath: directory.appendingPathComponent(name, isDirectory: false).path)
         }
+    }
+
+    /// Move the wide folder of one container into another with only the files named in `urls`, and say whether it
+    /// arrived. What the destination held is removed first. The move is one rename, so no picture is read or
+    /// decoded. The two containers can be on different volumes, where a rename fails: then, as after any other
+    /// failure, the folder is deleted. Whatever the answer, the source folder is gone.
+    static func moveWideArtwork(keeping urls: Set<URL>, from source: URL, to destination: URL) -> Bool {
+        clearWideArtworkCache(inContainer: destination)
+        pruneWideArtwork(keeping: urls, inContainer: source)
+        let old = wideArtworkDirectoryURL(inContainer: source)
+        let new = wideArtworkDirectoryURL(inContainer: destination)
+        let parent = storageDirectoryURL(inContainer: destination)
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        guard isRealDirectory(old), isRealDirectory(parent), rename(old.path, new.path) == 0 else {
+            clearWideArtworkCache(inContainer: source)
+            return false
+        }
+        return true
     }
 
     /// The wide files `content` names: the `wide` value of every row of both parts that is a file address. A folder
@@ -1603,7 +1666,7 @@ enum TopShelfSnapshot {
     ///
     /// This file is only the system's display cache, never saved history, so on overflow it gives up the least
     /// important parts first instead of writing bytes the extension must reject:
-    /// 1. every summary, in both parts;
+    /// 1. preview receipts, then every summary in both parts;
     /// 2. then the whole recommended part, because the Continue Watching rows are the older promise;
     /// 3. then the Continue Watching rows are compacted one by one (`Item.compacted`): art, genre and long
     ///    titles go, raw action identities and progress are never changed, and a row that still does not fit
@@ -1615,8 +1678,16 @@ enum TopShelfSnapshot {
         func encoded(_ candidate: Content) -> Data? {
             try? encoder.encode(Payload(content: candidate, writtenAt: writtenAt, publicationID: publicationID))
         }
-        let withoutSummaries = Content(items: content.items.map { $0.replacingSummary(nil) },
-                                       recommended: content.recommended.map { $0.replacingSummary(nil) },
+        var stills = content
+        if (content.items + content.recommended).contains(where: { $0.preview != nil }) {
+            stills = Content(items: content.items.map { $0.replacingPreview(nil) },
+                             recommended: content.recommended.map { $0.replacingPreview(nil) },
+                             layout: content.layout, labels: content.labels)
+            guard let bytes = encoded(stills) else { return nil }
+            if bytes.count <= maxSnapshotBytes { return (stills, bytes) }
+        }
+        let withoutSummaries = Content(items: stills.items.map { $0.replacingSummary(nil) },
+                                       recommended: stills.recommended.map { $0.replacingSummary(nil) },
                                        layout: content.layout, labels: content.labels)
         guard let first = encoded(withoutSummaries) else { return nil }
         if first.count <= maxSnapshotBytes { return (withoutSummaries, first) }

@@ -32,7 +32,8 @@ struct LiveStationSettings: Codable, Equatable {
         case .language(let tag): language = Self.audioLanguage(tag)
         case .delay(let seconds):
             guard seconds.isFinite, (-60...60).contains(seconds) else { delay = nil; return }
-            delay = seconds == 0 ? nil : Int((seconds * 10).rounded())
+            // A neutral station overrides a saved delay for the current speaker.
+            delay = Int((seconds * 10).rounded())
         case .size(let mode): size = mode
         case .forget: self = .init()
         }

@@ -61,7 +61,7 @@ struct EpisodeEndSettings: View {
     private let profile: UUID
 
     init?(core: CoreBridge) {
-        let viewer = core.captureNativePlaybackTarget()
+        let viewer = core.captureNativeViewerTarget()
         guard let profile = PlayerAutomaticCaptionChoice.preferenceProfile(viewer, core: core) else { return nil }
         self.core = core
         self.viewer = viewer
@@ -160,6 +160,7 @@ struct EpisodeEndDetails: View {
                     Text(verbatim: overview).font(.subheadline).lineLimit(preview.compact ? 1 : 2)
                 }
                 Text(verbatim: preview.message).font(.subheadline.weight(.semibold))
+                    .contentTransition(.identity)
                     .monospacedDigit().fixedSize(horizontal: false, vertical: true).layoutPriority(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

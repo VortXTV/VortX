@@ -49,13 +49,27 @@ struct TrailerTiming: Hashable, Sendable {
     }
 
     /// Home on TV runs its own live-focus debounce. All other surfaces wait in the resolver task.
-    func beforeRequest(homeTV: Bool) -> Duration { .seconds(seconds ?? (homeTV ? 3 : 0)) }
+    func beforeRequest(homeTV: Bool) -> Duration { .seconds(seconds ?? (homeTV ? 1 : 0)) }
 
-    /// Auto preserves the existing post-decode reveal. A custom wait is paid only once.
-    func revealDelay(tv: Bool) -> TimeInterval { seconds == nil ? (tv ? 2.5 : 0.4) : 0 }
+    /// Auto lets a clip settle for a moment before it is shown. A custom wait is paid only once.
+    func revealDelay(tv: Bool) -> TimeInterval { seconds == nil ? (tv ? 0.8 : 0.4) : 0 }
 }
 
-/// The seeded backdrop is not a focus grant. An old cell's departure cannot clear the new cell.
+/// Short waits for remote focus. A suspended task needs a shared task thread to resume, even on the main actor,
+/// and for the first minute after a launch those can all be busy, which made a 3 second wait take up to 8.
+/// A main queue callback needs none, so keep the work in the action and do not await it.
+@MainActor enum MainQueueTimer {
+    /// Cancelling the item keeps the action from running.
+    typealias Start = @MainActor (Duration, @escaping @MainActor () -> Void) -> DispatchWorkItem
+
+    static func start(after delay: Duration, _ action: @escaping @MainActor () -> Void) -> DispatchWorkItem {
+        let work = DispatchWorkItem { MainActor.assumeIsolated(action) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay / .seconds(1), execute: work)
+        return work
+    }
+}
+
+/// Which Home card holds the remote. An old cell's departure cannot clear the new cell.
 /// A full-window preview temporarily owns focus while its original remote seat is underneath.
 @MainActor final class TrailerFocus {
     struct Title: Equatable {
@@ -63,31 +77,59 @@ struct TrailerTiming: Hashable, Sendable {
         let type: String
     }
 
-    var onChange: ((Title?) -> Void)?
-    private var ticket: UUID?
-    private var held = false
-    private(set) var current: Title? {
-        didSet { if current != oldValue { onChange?(current) } }
+    enum Seat: Equatable {
+        /// The tab bar, a Home action or nothing yet. Only a title Home picked itself may preview.
+        case resting
+        case poster(Title)
+        /// A private, tracker, live, server or title-only card. Nothing may preview.
+        case withheld
     }
 
-    func enter(_ title: Title) -> UUID {
+    var onChange: ((Seat) -> Void)?
+    private var ticket: UUID?
+    private var rowWithholds = false
+    private(set) var held = false
+    private(set) var seat = Seat.resting {
+        didSet { if seat != oldValue { onChange?(seat) } }
+    }
+
+    var current: Title? {
+        if case .poster(let title) = seat { title } else { nil }
+    }
+
+    /// A card that must not preview enters without a title.
+    func enter(_ title: Title?) -> UUID {
         let next = UUID()
         ticket = next
-        current = title
+        seat = title.map(Seat.poster) ?? .withheld
         return next
+    }
+
+    /// Some rows draw their own cards, so the row reports the remote for them. A poster outranks its row.
+    func withhold(_ active: Bool) {
+        rowWithholds = active
+        vacate()
+    }
+
+    func owns(_ token: UUID, title: Title) -> Bool {
+        ticket == token && current == title
     }
 
     func leave(_ token: UUID?) {
         guard let token, ticket == token else { return }
         ticket = nil
-        if !held { current = nil }
+        vacate()
     }
 
     func hold() { held = true }
 
     func release() {
         held = false
-        if ticket == nil { current = nil }
+        vacate()
+    }
+
+    private func vacate() {
+        if ticket == nil, !held { seat = rowWithholds ? .withheld : .resting }
     }
 }
 

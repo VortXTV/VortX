@@ -22,6 +22,10 @@ final class AetherPlaybackTrace {
 
     private let mount = UUID().uuidString
     private var startup: UInt64?
+    private var pictureProbe: PlaybackPictureProbe?
+    private var lastSample: UInt64?
+    private var waitingSince: UInt64?
+
     private var seek: Seek?
     private let now: () -> UInt64
     private static let window: UInt64 = 20_000_000_000
@@ -39,11 +43,72 @@ final class AetherPlaybackTrace {
         VXProbe.log("aether", "mount=\(mount) seek=\(seek?.id ?? 0) stage=\(stage) \(fields)")
     }
 
+    private static func safeRoute(_ route: String) -> String {
+        ["software", "remoteBypass", "loopback", "audio"].contains(route) ? route : "unknown"
+    }
+
     func firstFrame(route: String) {
         guard let start = startup else { return }
         startup = nil
-        let safe = ["software", "remoteBypass", "loopback", "audio"].contains(route) ? route : "unknown"
-        report("first-frame", "route=\(safe) mount_ms=\(Self.milliseconds(now(), start))")
+        let stamp = now()
+        pictureProbe = PlaybackPictureProbe()
+        report("first-frame", "route=\(Self.safeRoute(route)) mount_ms=\(Self.milliseconds(stamp, start))")
+    }
+
+    /// HDMI can settle after first frame. Reuse clock callbacks for at most five readings
+    /// (at startup, then roughly 2, 6, 15 and 60 seconds). Do not log identical samples.
+    func samplePicture(_ player: any VortXAetherBridging) {
+        guard let probe = pictureProbe, probe.take(at: now(), ready: !player.isSeeking) else { return }
+        guard VXProbe.enabled else { pictureProbe = nil; return }
+        if probe.finished { pictureProbe = nil }
+
+        func range(_ value: String) -> String {
+            ["sdr", "hdr10", "hdr10Plus", "hlg", "dolbyVision"].contains(value) ? value : "unknown"
+        }
+        let sample = player.playbackReadings ?? [:]
+        let source = PlaybackInfo.resolution(player.videoWidth, player.videoHeight) ?? "unknown"
+        let presented = PlaybackInfo.resolution(sample["presentationWidth"] as? Int ?? 0,
+                                                sample["presentationHeight"] as? Int ?? 0) ?? "unknown"
+        let route = Self.safeRoute(player.videoRoute)
+        let master = route == "loopback" ? sample["servesMaster"] as? Bool : nil
+        let profile = player.sourceDolbyVisionProfile?.intValue ?? 0
+        let confidence = (sample["rangeConfirmed"] as? Bool).map { $0 ? "confirmed" : "sent" }
+        let fields = "route=\(route) playlist=\(master.map { $0 ? "master" : "media" } ?? "unknown")"
+            + " source=\(source) presentation=\(presented) input=\(range(player.sourceVideoFormat))"
+            + " dv_profile=\((1...10).contains(profile) ? String(profile) : "unknown")"
+            + " renderer=\(range(player.videoFormat)) confidence=\(confidence ?? "unknown")"
+            + " " + PlaybackPictureProbe.display(metadata: sample["perFrameHDR"] as? Bool, view: player.view)
+        if probe.changed(fields) { report("picture", fields) }
+    }
+
+    /// Bound the SDK snapshot to the first frame, a change in buffering, or one minute.
+    /// This is independent of seeking. A clock tick is not evidence of a full buffer.
+    func sampleCache(_ player: any VortXAetherBridging, waiting: Bool? = nil) {
+        guard startup == nil else { return }
+        let stamp = now()
+        var why = lastSample == nil ? "first" : "minute"
+        if let waiting {
+            if waiting {
+                guard waitingSince == nil else { return }
+                waitingSince = stamp
+                why = "wait"
+            } else {
+                guard let start = waitingSince else { return }
+                waitingSince = nil
+                why = "resumed waited_ms=\(Self.milliseconds(stamp, start))"
+            }
+        } else if let lastSample, Self.milliseconds(stamp, lastSample) < 60_000 { return }
+        lastSample = stamp
+        let sample = player.playbackReadings ?? [:]
+        var fields = "route=\(Self.safeRoute(player.videoRoute)) reason=\(why)"
+        let pos = player.currentTime
+        if pos.isFinite && pos >= 0 { fields += String(format: " pos=%.2f", pos) }
+        if let ahead = sample["contiguousBuffer"] as? Double, ahead.isFinite && ahead >= 0 {
+            fields += String(format: " ahead=%.2f", ahead)
+        }
+        if let bytes = sample["cachedBytes"] as? Int64, bytes >= 0 { fields += " bytes=\(bytes)" }
+        if let dropped = sample["dropped"] as? Int, dropped >= 0 { fields += " dropped=\(dropped)" }
+        report("buffer", fields)
     }
 
     func retire(_ stage: String) {

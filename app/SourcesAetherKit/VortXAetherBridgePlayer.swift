@@ -20,6 +20,7 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     private let player: VortXAetherPlayer
     private var loadTask: Task<Void, Never>?
     private var scrubTask: Task<Void, Never>?
+    private var scrubRevision: UInt64 = 0
     private var subtitleTask: Task<Void, Never>?
     private var subtitleGeneration: UInt64 = 0
     private var loadGeneration = 0
@@ -48,15 +49,31 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
 
     public func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
                                   completion: @escaping (VortXAetherBridgeImage) -> Void) {
-        scrubTask?.cancel()
+        requestStill(at: seconds, periodic: false, current: current, completion: completion)
+    }
+
+    public func requestPlaybackStill(at seconds: Double, current: @escaping () -> Bool,
+                                     completion: @escaping (VortXAetherBridgeImage) -> Void) {
+        guard scrubTask == nil else { return }
+        requestStill(at: seconds, periodic: true, current: current, completion: completion)
+    }
+
+    private func requestStill(at seconds: Double, periodic: Bool, current: @escaping () -> Bool,
+                              completion: @escaping (VortXAetherBridgeImage) -> Void) {
+        let previous = scrubTask
+        previous?.cancel()
         guard player.scrubEnabled, acceptsCallbacks, current() else { return }
+        scrubRevision &+= 1
+        let revision = scrubRevision
         let generation = loadGeneration
         scrubTask = Task { @MainActor [weak self] in
-            // Coalesce rapid scrubbing and let the existing thumbnail cache answer first.
+            // Finish the previous decoder release before letting the next scrub open one.
+            await previous?.value
+            defer { if self?.scrubRevision == revision { self?.scrubTask = nil } }
             do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
-            guard let self, generation == loadGeneration, acceptsCallbacks, current(),
-                  let image = await player.scrubImage(at: seconds), !Task.isCancelled,
-                  generation == loadGeneration, acceptsCallbacks, current() else { return }
+            guard let self, !Task.isCancelled, generation == loadGeneration, acceptsCallbacks, current() else { return }
+            let still = periodic ? await player.playbackStill(at: seconds) : await player.scrubImage(at: seconds)
+            guard let image = still, !Task.isCancelled, generation == loadGeneration, acceptsCallbacks, current() else { return }
             #if os(macOS)
             completion(NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
             #else
@@ -153,6 +170,26 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
 
     private var nextLoadAdmission: (() -> Bool)?
     private var nextAudioDelay: (() -> Double)?
+    private var nextAudioLanguages: [String] = []
+    private var nextCache: VortXAetherCacheHint?
+
+    public func prepareVODForNextLoad(_ bytes: NSNumber?, seconds: NSNumber?, disc: Bool, dolbyVision: Bool, dualDisk: Bool) {
+        nextCache = VortXAetherCacheHint(bytes: bytes?.int64Value, seconds: seconds?.doubleValue,
+                                        disc: disc, dolbyVision: dolbyVision, dualDisk: dualDisk)
+    }
+
+    public func installEngineLog(_ receive: @escaping @Sendable (String) -> Void) {
+        player.installEngineLog(receive)
+    }
+
+    private var foregroundTask: Task<Void, Never>?
+    private var playAfterRestore = false
+
+    public var ownsAudioSessionActivation: Bool { true }
+
+    public func prepareAudioLanguagesForNextLoad(_ languages: [String]) {
+        nextAudioLanguages = languages
+    }
 
     public func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double) {
         nextAudioDelay = read
@@ -166,6 +203,8 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
                      completion: @escaping (NSError?) -> Void) {
         let admission = nextLoadAdmission
         let delay = nextAudioDelay
+        let languages = nextAudioLanguages
+        let cache = nextCache
         cancelLoad()
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -183,7 +222,8 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
             }
             do {
                 try await player.load(url: url, headers: headers, live: live, startPosition: start, autoplay: autoplay,
-                                      audioDelaySeconds: delay?() ?? 0)
+                                      audioDelaySeconds: delay?() ?? 0, preferredAudioLanguages: languages, cache: cache,
+                                      admission: admission)
                 completion(Task.isCancelled || generation != loadGeneration || admission?() == false ? Self.error(.cancelled) : nil)
             } catch is CancellationError {
                 completion(Self.error(.cancelled))
@@ -197,10 +237,16 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
     /// Retires the physical session synchronously, including one whose load already
     /// completed. No callback may cross the gap before a replacement load enters.
     public func cancelLoad() {
+        scrubRevision &+= 1
         scrubTask?.cancel()
         scrubTask = nil
         nextLoadAdmission = nil
         nextAudioDelay = nil
+        nextAudioLanguages = []
+        nextCache = nil
+        foregroundTask?.cancel()
+        foregroundTask = nil
+        playAfterRestore = false
         cancelSubtitlePreparation()
         loadGeneration &+= 1
         player.onSeekEvent = nil
@@ -216,8 +262,35 @@ public final class VortXAetherBridgePlayer: NSObject, VortXAetherBridging {
         if hadEnteredSession { player.stop() }
     }
 
-    public func play() { if isLoadAdmitted() { player.play() } }
-    public func pause() { player.pause() }
+    public func restoreForegroundVideo(current: @escaping (Bool) -> Bool) {
+        guard foregroundTask == nil, acceptsCallbacks, player.needsForegroundVideoRestore else { return }
+        let generation = loadGeneration
+        playAfterRestore = false
+        foregroundTask = Task { @MainActor [weak self] in
+            guard let self, generation == loadGeneration else { return }
+            defer { if generation == loadGeneration { foregroundTask = nil } }
+            guard !Task.isCancelled, acceptsCallbacks, current(false) else { return }
+            do {
+                try await player.restoreForegroundVideo()
+                guard !Task.isCancelled, generation == loadGeneration, acceptsCallbacks,
+                      playAfterRestore, current(true) else { return }
+                player.play()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, generation == loadGeneration, acceptsCallbacks, current(false) else { return }
+                onState?(.failed, error.localizedDescription)
+            }
+        }
+    }
+
+    public func play() {
+        guard isLoadAdmitted() else { return }
+        if foregroundTask != nil { playAfterRestore = true } else { player.play() }
+    }
+    public func pause() {
+        if foregroundTask != nil { playAfterRestore = false } else { player.pause() }
+    }
     public func stop() { cancelLoad() }
     public func seek(to seconds: Double, exact: Bool, completion: (() -> Void)?) {
         issueSeek(seconds, exact: exact, outcome: nil, completion: completion)

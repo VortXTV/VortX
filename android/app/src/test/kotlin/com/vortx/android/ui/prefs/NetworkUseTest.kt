@@ -1,5 +1,6 @@
 package com.vortx.android.ui.prefs
 
+import java.io.File
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -22,5 +23,31 @@ class NetworkUseTest {
             route.map { it.name })
         assertEquals(listOf(true, false, true, true, true, true, false),
             route.map { NetworkUse(NetworkUse.Mode.METERED, it).saving })
+    }
+
+    @Test fun aDeviceWithoutAnOptInAllowsAutomaticTrailersOnEveryValidatedPath() {
+        for (cost in NetworkUse.Cost.entries) {
+            val online = cost in listOf(NetworkUse.Cost.LIMITED, NetworkUse.Cost.METERED, NetworkUse.Cost.UNMETERED)
+            for (raw in listOf(null, "", "invalid", "USUAL", "METERED", "ALWAYS")) {
+                val policy = NetworkUse(NetworkUse.Mode.from(raw), cost)
+                assertEquals(online, policy.online)
+                val paused = raw == "ALWAYS" || (raw == "METERED" && cost != NetworkUse.Cost.UNMETERED)
+                assertEquals(online && !paused, policy.allowsAutomaticTrailers)
+            }
+        }
+    }
+
+    @Test fun deviceSavingOnlyGatesAutoTrailersAndDoesNotChangeMovieFocusOrManualPlayback() {
+        val root = File("src/main/kotlin/com/vortx/android/ui")
+        val focus = root.resolve("components/MovieFocus.kt").readText()
+        assertFalse(focus.contains("networkUse"))
+        assertFalse(focus.contains("preferences.maxFileSizeGB"))
+        assertTrue(focus.contains("setting.enabled") && focus.contains("NET_CAPABILITY_VALIDATED"))
+        val hero = root.resolve("tv/TvAmbientHero.kt").readText()
+        assertTrue("gate before dwell and during resolution", hero.split("allowsAutomaticTrailers").size >= 3)
+        assertFalse(root.resolve("components/CardTrailerMenu.kt").readText().contains("networkUse"))
+        val strings = File("src/main/res/values/network_use.xml").readText()
+        assertTrue(strings.contains("automatic trailers", ignoreCase = true))
+        assertFalse(strings.contains("preload", ignoreCase = true))
     }
 }

@@ -287,6 +287,29 @@ class LocalApps(unittest.TestCase):
         other = subprocess.run([*cmd[:3], "/bin/cat", SCRIPT], cwd=work, capture_output=True)
         self.assertNotEqual(other.returncode, 0)
 
+    def test_film_orders_is_one_regular_resource_without_redirects(self):
+        path = self.work / tool.FILM_ORDERS
+        path.parent.mkdir(parents=True)
+        nearby = path.with_name("nearby.json")
+        nearby.write_text("[]")
+        with patch.object(tool, "ROOT", self.work):
+            with self.assertRaises(ValueError):
+                tool.film_orders_file()
+            path.symlink_to(nearby)
+            with self.assertRaises(ValueError):
+                tool.film_orders_file()
+            path.unlink()
+            path.mkdir()
+            with self.assertRaises(ValueError):
+                tool.film_orders_file()
+            path.rmdir()
+            path.write_text("[]")
+            self.assertEqual(tool.film_orders_file(), path)
+            directory = path.parent.rename(path.parent.with_name("other"))
+            path.parent.symlink_to(directory, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                tool.film_orders_file()
+
     @unittest.skipUnless(Path("/usr/bin/ruby").is_file(), "system Ruby required")
     def test_current_app_spec_in_isolation(self):
         # Only read the retained YAML as data. All generated plists go to this test's own folder.
@@ -305,6 +328,8 @@ class LocalApps(unittest.TestCase):
         packages = config["packages"]
         for bad in (
             {**packages, "Other": {"path": "other"}},
+            {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": packages["AetherEngine"]["traits"][:-1]}},
+            {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": packages["AetherEngine"]["traits"] + ["TrueHDObjectAudio"]}},
             {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": ["DualLayerDolbyVision"]}},
             {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": ["TrueHDObjectAudio"]}},
             {**packages, "AetherEngine": {**packages["AetherEngine"], "traits": []}},
@@ -314,6 +339,14 @@ class LocalApps(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "local build refused"):
                 make(bad)
+        target = config["targets"]["VortXiOSNative"]
+        orders = {"path": "../" + tool.FILM_ORDERS, "buildPhase": "resources"}
+        index = target["sources"].index(orders)
+        for bad in ("../webapp/src/lib/nearby.json", "../webapp/src/lib/../lib/filmOrders.json", "../CHANGELOG.md"):
+            candidate = json.loads(json.dumps(config))
+            candidate["targets"]["VortXiOSNative"]["sources"][index]["path"] = bad
+            with self.assertRaisesRegex(ValueError, "local build refused"):
+                tool.make_spec(candidate, self.work, kit, self.work / "MPVKit-DVFEL", "f" * 40, pins)
         result = make(packages)
         self.assertEqual(set(result["packages"]), {"MPVKit", "AetherEngine", "GoogleCast"})
         self.assertEqual(set(result["targets"]), set(tool.TARGETS) | set(tool.EXTRAS))
@@ -321,7 +354,7 @@ class LocalApps(unittest.TestCase):
         for name, dependency in result["packages"].items():
             if name == "AetherEngine":
                 self.assertEqual(set(dependency), {"path", "traits"})
-                self.assertEqual(dependency["traits"], ["DolbyVisionFelCurves", "DolbyVisionStillReshaping", "DTSXObjectAudio"])
+                self.assertEqual(dependency["traits"], ["DolbyVisionFelCurves", "DolbyVisionStillReshaping", "DTSXObjectAudio", "DualLayerDolbyVision"])
             else:
                 self.assertEqual(set(dependency), {"path"})
         ids = set()
@@ -332,6 +365,8 @@ class LocalApps(unittest.TestCase):
             ids.add(settings["PRODUCT_BUNDLE_IDENTIFIER"])
             if name not in tool.TARGETS:
                 continue
+            resources = [self.work / source["path"] for source in target["sources"] if source.get("buildPhase") == "resources"]
+            self.assertEqual([path.resolve() for path in resources].count(tool.film_orders_file()), 1)
             uses = [entry["framework"] for entry in target["dependencies"] if "framework" in entry]
             self.assertEqual(uses, ["kit/VortxEngine.xcframework"])
             info = plistlib.loads((self.work / settings["INFOPLIST_FILE"]).read_bytes())

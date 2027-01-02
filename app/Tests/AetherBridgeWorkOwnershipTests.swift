@@ -11,7 +11,20 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     static var latest: VortXAetherPlayer!
     static var builtFeatures: [String] { ["DolbyVisionStillReshaping"] }
     var scrubEnabled = false
-    func scrubImage(at seconds: Double) async -> CGImage? { nil }
+    var stills = [Double]()
+    var periodicDecoder: CheckedContinuation<Void, Never>?
+    func scrubImage(at seconds: Double) async -> CGImage? {
+        precondition(periodicDecoder == nil)
+        stills.append(seconds)
+        return nil
+    }
+    func playbackStill(at seconds: Double) async -> CGImage? {
+        stills.append(seconds)
+        await withCheckedContinuation { periodicDecoder = $0 }
+        precondition(Task.isCancelled)
+        periodicDecoder = nil
+        return nil
+    }
     init() throws { Self.latest = self }
     let view = NSView()
     var onState: ((VortXAetherState) -> Void)?
@@ -26,10 +39,16 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
     var loads: [URL] = [], seeks: [Double] = [], exactSeeks: [Bool] = []
     var suspendsLoads = false
     var onLoadStarted: (() -> Void)?
+    var beforeEngineEntry: (() -> Void)?
     var continuations: [URL: CheckedContinuation<Void, Never>] = [:]
     var requestedAudioDelaySeconds = 0.0
+    var needsForegroundVideoRestore = false
+    func restoreForegroundVideo() async throws {}
+    func installEngineLog(_ receive: @escaping @Sendable (String) -> Void) {}
     func load(url: URL, headers: [String: String]?, live: Bool, startPosition: Double?, autoplay: Bool,
-              audioDelaySeconds: Double) async throws {
+              audioDelaySeconds: Double, preferredAudioLanguages: [String], cache: VortXAetherCacheHint? = nil, admission: (() -> Bool)? = nil) async throws {
+        beforeEngineEntry?()
+        guard admission?() != false else { throw CancellationError() }
         requestedAudioDelaySeconds = audioDelaySeconds
         loads.append(url)
         if suspendsLoads {
@@ -117,6 +136,21 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
         do {
             let bridge = try VortXAetherBridgePlayer.makePlayer()
             let fake = VortXAetherPlayer.latest!
+            fake.scrubEnabled = true
+            _ = await issue(bridge, sourceA).value()
+            bridge.requestPlaybackStill?(at: 30, current: { true }) { _ in preconditionFailure() }
+            for _ in 0..<150 where fake.periodicDecoder == nil { try await Task.sleep(for: .milliseconds(10)) }
+            check(fake.stills == [30], "one background decoder owns the playhead")
+            bridge.requestScrubImage?(at: 88, current: { true }) { _ in preconditionFailure() }
+            bridge.requestPlaybackStill?(at: 60, current: { true }) { _ in preconditionFailure() }
+            fake.periodicDecoder?.resume()
+            for _ in 0..<150 where fake.stills.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+            check(fake.stills == [30, 88], "a drag preempts the decoder, waits for release and cannot be replaced by a timer")
+            bridge.cancelLoad()
+        }
+        do {
+            let bridge = try VortXAetherBridgePlayer.makePlayer()
+            let fake = VortXAetherPlayer.latest!
             let flag = Flag()
             bridge.prepareAudioDelayForNextLoad? { flag.allowed ? 0.4 : 0 }
             let retry = issue(bridge, sourceA)
@@ -148,6 +182,13 @@ enum VortXAetherState { case idle, loading, playing, paused, seeking, ended, fai
             flag.allowed = false
             check(await refused.value() == VortXAetherBridgeErrorCode.cancelled.rawValue && fake.loads.isEmpty,
                   "a queued load loses its original admission before reaching the engine")
+            flag.allowed = true
+            fake.beforeEngineEntry = { flag.allowed = false }
+            bridge.authoriseNextLoad? { flag.allowed }
+            let expired = issue(bridge, sourceA)
+            check(await expired.value() == VortXAetherBridgeErrorCode.cancelled.rawValue && fake.loads.isEmpty,
+                  "an engine must get the original admission to recheck after route discovery")
+            fake.beforeEngineEntry = nil
             bridge.authoriseNextLoad? { true }
             let current = issue(bridge, sourceB)
             check(await current.value() == 0 && fake.loads == [sourceB], "replacement uses its own admission")

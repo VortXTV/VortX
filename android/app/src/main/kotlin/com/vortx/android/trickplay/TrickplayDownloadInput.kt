@@ -2,6 +2,22 @@ package com.vortx.android.trickplay
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.net.URI
+import java.net.URL
+
+/** Worker-generated asset URLs may carry signed queries, never another authority or path scope. */
+internal fun previewAsset(raw: String, sprite: Boolean): URL? {
+    if (raw.length !in 1..4096) return null
+    val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+    if (uri.scheme != "https" || uri.host != "trickplay.vortx.tv" || uri.rawUserInfo != null ||
+        uri.port !in listOf(-1, 443) || uri.rawFragment != null) return null
+    val path = uri.rawPath ?: return null
+    val prefix = if (sprite) "/r2/sprites/" else "/r2/vtt/"
+    val suffix = if (sprite) ".jpg" else ".vtt"
+    if (!path.startsWith(prefix) || !path.endsWith(suffix) || path != uri.normalize().rawPath ||
+        '%' in path || path.length <= prefix.length + suffix.length) return null
+    return runCatching { uri.toURL() }.getOrNull()
+}
 
 /** Reads at most [maxBytes] plus one overflow witness; a length header never grants extra capacity. */
 internal object TrickplayDownloadInput {

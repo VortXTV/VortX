@@ -140,45 +140,33 @@ enum ProfilePickerLayoutTests {
             .components(separatedBy: "private struct ProfileAvatarTile")[0]
         precondition(artwork.contains("AddonClient.cinemeta"))
         precondition(!artwork.contains("CoreBridge") && !artwork.contains("ProfileStore"))
-        let loadArtwork = artwork.components(separatedBy: "func load() async {")[1]
-            .components(separatedBy: "func startRotation(reduceMotion:")[0]
-        precondition(loadArtwork.range(of: "if movie != nil { return }")!.lowerBound <
-                     loadArtwork.range(of: "await catalogRequest.value")!.lowerBound,
-                     "warm public artwork must not wait for a fresh catalog")
-        let initialArtwork = artwork.components(separatedBy: "private func showInitialCandidate() async {")[1]
-            .components(separatedBy: "private func prewarmNext(after")[0]
-        precondition(initialArtwork.contains("for index in decoded + cold"),
-                     "decoded public art must precede a shuffled network candidate")
-        precondition(artwork.contains("candidates = Self.readPublicSeed()"))
+        precondition(artwork.contains("seed = Self.readPublicSeed()"))
         precondition(artwork.contains(".cachesDirectory, in: .userDomainMask"))
         precondition(artwork.contains("size <= publicSeedByteLimit"))
         precondition(artwork.contains("seed.movies.count <= candidateLimit"))
-        precondition(artwork.contains("url.user == nil, url.password == nil"))
-        precondition(artwork.contains("url.query == nil, url.fragment == nil"))
         precondition(artwork.contains("age >= -60, age <= publicSeedLifetime"))
-        let publicMovie = picker.components(separatedBy: "private struct ProfilePickerMovie:")[1]
-            .components(separatedBy: "private struct ProfilePickerBackdrop: View")[0]
-        precondition(publicMovie.contains("var firstPaintArtworkURLs: [String]"))
-        precondition(publicMovie.contains("ArtworkFallbackPolicy.candidates([poster, background])"),
-                     "the first public image must not sit behind a slow large backdrop")
-        let backdropSource = picker.components(separatedBy: "private struct ProfilePickerBackdrop: View")[1]
+        precondition(picker.contains("@StateObject private var artwork = ProfilePickerArtwork()"),
+                     "Each picker presentation must consume the next public start title")
+        let background = picker.components(separatedBy: "private func backgroundArtwork(size:")[1]
+            .components(separatedBy: "private func profileGrid(")[0]
+        precondition(background.contains("enabled = backdropStyle != .off"))
+        precondition(background.contains("visible = enabled && artworkIsVisible"))
+        precondition(background.contains("still = reduceMotion || backdropStyle != .animated || rendering.lightweight"))
+        precondition(background.contains("rendering.heroPixels(ProfilePickerArtwork.pixelBudget("))
+        precondition(background.contains("if visible { await artwork.refresh() }") &&
+                     background.contains("if visible { await artwork.display(maxPixel: maxPixel, still: still) }"),
+                     "Independent visible tasks let the seed paint while the public catalog is pending")
+        precondition(background.contains(".transition(.opacity)") &&
+                     background.contains(".animation(still ? nil : .easeInOut(duration: 0.8)"))
+        let presentation = picker.components(separatedBy: "private struct ProfilePickerMovie:")[1]
             .components(separatedBy: "private final class ProfilePickerArtwork")[0]
-        precondition(backdropSource.contains("if let cached = synchronousCache"))
-        precondition(backdropSource.contains("movie.firstPaintArtworkURLs"))
-        precondition(artwork.contains("guard movie == nil, !Task.isCancelled else { return }"))
-        precondition(artwork.contains("prewarmNext(after: index)"))
-        precondition(artwork.contains("PosterImageLoader.cached(url, maxPixel: Self.artworkMaxPixel)"))
-        precondition(artwork.contains("readyIDs.remove(candidate.id)"))
-        precondition(artwork.contains("#if os(tvOS)\n        return CGFloat(HeroArtworkQualityPolicy.fullHDLongEdge)"),
-                     "TV picker has a bounded full-HD decode, not the mobile cap")
-        precondition(artwork.contains("return CGFloat(HeroArtworkQualityPolicy.mobileLongEdge)"))
-        precondition(artwork.contains("rotationIntervalNanoseconds: UInt64 = 5_000_000_000"))
-        let backdrop = picker.components(separatedBy: "private struct ProfilePickerBackdrop: View")[1]
-            .components(separatedBy: "private final class ProfilePickerArtwork")[0]
-        precondition(backdrop.contains(".transition(.opacity)"))
-        precondition(backdrop.contains(".easeInOut(duration: 0.8)"))
-        precondition(artwork.components(separatedBy: "guard rotationToken == token, !Task.isCancelled else { return }").count - 1 >= 2,
-                     "rotation rechecks generation after prewarm and each candidate load")
+        precondition(presentation.contains("resizable().scaledToFill()") && presentation.contains(".clipped()"))
+        precondition(presentation.contains("logo.id == movie.id") && presentation.contains("Text(movie.name)"))
+        precondition(!presentation.contains("ResolvedTitleLogo") && !presentation.contains("LocalizedMetadataStore"),
+                     "The public logo must not consult a profile's configured artwork providers")
+        precondition(!artwork.contains("title.poster") && !artwork.contains("ProfilePickerArtwork.shared"))
+        precondition(artwork.contains("HeroArtworkQualityPolicy.maxPixel(for: .tvOS"))
+        precondition(artwork.contains("guard !still else { return }") && artwork.contains("token == generation"))
         print("PASS profile picker: phone/tablet/Mac/TV grid bounds, large text, scope-bound PIN, PIN-preserving Edit, public-only artwork and transient preparation status")
     }
 

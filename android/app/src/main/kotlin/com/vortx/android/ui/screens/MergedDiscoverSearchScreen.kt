@@ -16,15 +16,14 @@ import com.vortx.android.model.MetaItem
 import com.vortx.android.ui.components.LocalCardTrailerAdmission
 import com.vortx.android.ui.UiState
 import com.vortx.android.ui.components.SignedOutState
+import com.vortx.android.ui.search.isSearchQueryEligible
 import com.vortx.android.ui.viewmodel.DiscoverViewModel
 import com.vortx.android.ui.viewmodel.SearchViewModel
 
 /// The combined Discover + Search surface (SD-2, `HomeDiscoverPreferences.mergeDiscoverSearch`), the
 /// Android port of Apple's merged mode (iOSRootView.swift:2629-2666): one search field pinned above the
-/// browse, so the tab bar can drop the standalone Search tab. Below the field, the query length is the
-/// switch -- fewer than two characters shows the normal [DiscoverScreen] browse (type/catalog/genre chips
-/// + catalog grid); two or more characters REPLACE the browse with the same grouped Movies/Series/Collections/Other
-/// result rails the Search tab renders, with the long-press catalog menu and watched badges. Submitting
+/// browse, so the tab bar can drop the standalone Search tab. A matching first letter shows local
+/// cards. At two characters the same grouped Search rails also show add-on results. Submitting
 /// runs the search immediately (the field's own IME action skips the debounce). Fully reversible: turning
 /// the pref off restores the Search tab and returns Discover to a plain browse.
 @Composable
@@ -43,9 +42,8 @@ fun MergedDiscoverSearchScreen(
     val controls = searchViewModel.controls(searchState)
     val suggestions by searchViewModel.suggestions.collectAsStateWithLifecycle()
     val query = searchState.query
-    // The engine's own two-character gate (Apple `hasSearchQuery`): below it, browse; at it, grouped
-    // results. So a one-character query keeps the Discover browse on screen, never a misleading "No matches".
-    val hasQuery = query.trim().length >= 2
+    // One character can already match a visible Home card without contacting a search add-on.
+    val hasQuery = searchState.items.isNotEmpty() || isSearchQueryEligible(query)
 
     if (!signedIn) {
         Column(modifier = modifier.fillMaxSize()) {
@@ -67,7 +65,7 @@ fun MergedDiscoverSearchScreen(
                 SearchResultRails(
                     controls = controls,
                     query = query,
-                    items = (searchState.content as? UiState.Success)?.data.orEmpty(),
+                    items = searchState.items,
                     isLoading = searchState.isLoading,
                     pageActions = searchState.pageActions,
                     onPage = searchViewModel::loadSearchPage,

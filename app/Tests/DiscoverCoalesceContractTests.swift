@@ -42,6 +42,8 @@ private final class DiscoverCoalesceContractTests {
     private var discover: CoreDiscover? { didSet { publishes += 1 } }
     private var searchLoaded = false
     private var ranges = 0
+    private var localRefreshes = 0
+    private func refreshLocalMatches() { localRefreshes += 1 }
     private var addonNamesCache: String?
     private func loadSearchRange() { ranges += 1 }
     private func replayOwnedMetadataAfterIdentityChange() {}
@@ -158,13 +160,13 @@ private final class DiscoverCoalesceContractTests {
         expect(host.discover?.items.map(\.id) == ["tt2"], "a distinct current result can follow an intervening publication")
 
         _ = host.capture(base, fields: ["ctx"])
-        expect(host.ranges == 0, "an idle search does not replan")
+        expect(host.ranges == 0 && host.localRefreshes == 1, "a current context refreshes local matches without a remote search")
         host.searchLoaded = true
         _ = host.capture(base, fields: ["board"])
         _ = host.capture(base, fields: ["ctx"], current: false)
-        expect(host.ranges == 0, "unrelated or retired contexts cannot restart an active search")
+        expect(host.ranges == 0 && host.localRefreshes == 1, "unrelated or retired contexts cannot restart an active search")
         _ = host.capture(base, fields: ["ctx"])
-        expect(host.ranges == 1, "a current context replans the active search exactly once")
+        expect(host.ranges == 1 && host.localRefreshes == 2, "a current context replans the active search exactly once")
 
         let bridge = try String(contentsOfFile: "app/SourcesShared/CoreBridge.swift", encoding: .utf8)
         let admission = member(bridge, "private func admitNativeLegacyChange(")
@@ -194,11 +196,23 @@ private final class DiscoverCoalesceContractTests {
         expect(bridge.contains("private var searchLoaded = false"), "search starts inactive")
         expect(containsInOrder(range, [#""action": "LoadRange""#, #""start": 0"#,
             #""end": Self.searchLoadRangeEnd"#, #"field: "search""#]), "the shared range covers the planned search indexes")
+        let unload = member(bridge, "private func unloadSearchIfNeeded() {")
         expect(containsInOrder(search, [
-            "guard trimmed.count >= 2 else {", "searchLoaded = false", #""action": "Unload""#, "return",
+            "guard trimmed.count >= 2 else {", "searchLoaded = false", "unloadSearchIfNeeded()", "return",
+            "guard let reader = SearchReader(self)", "startTitleSearch(trimmed, token: token, reader: reader)"
+        ]) && containsInOrder(unload, [
+            "guard !searchUnloadIssued,", #"dispatch(action: ["action": "Unload"], field: "search") else { return }"#,
+            "searchUnloadIssued = true"
+        ]), "clearing unloads the query once and submitting requires a viewer")
+        let start = member(bridge, "private func startTitleSearch(")
+        let retry = member(bridge, "private func markInterruptedSearch(")
+        expect(containsInOrder(start, [
+            "searchPublication.accepts(token)", "reader.isCurrent(in: self)",
             #"searchLoaded = dispatch(action: ["action": "Load","#, #"field: "search")"#,
-            "if searchLoaded { loadSearchRange() }", "else { setSearchLoading(false, token: token) }"
-        ]), "cleared and rejected searches settle and only accepted loads request a range")
+            "if searchLoaded {", "searchUnloadIssued = false", "loadSearchRange()", "else { markInterruptedSearch(token) }"
+        ]) && range.contains("markInterruptedSearch(token)") && containsInOrder(retry, [
+            "searchPublication.accepts(token)", "searchLoaded = false", "titleSearchRetry = searchPublication.activeQuery != nil", "searchIsLoading = false"
+        ]), "a rejected load or range settles with retry and only accepted loads request a range")
         if failures > 0 { print("\(failures) FAILURE(S)"); exit(1) }
         print("ALL PASS")
     }

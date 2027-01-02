@@ -11,6 +11,7 @@ for platform in touch tv; do
   {
     printf '%s\n' 'import Foundation' 'extension SkipTransitionPlayer {'
     sed -n '/^    private func updateCurrentSkip(at /,/^    }/p; /^    private func skipImmediately(/,/^    }/p;
+            /^    private func advancePastClosingCredits(/,/^    }/p;
             /^    private var manualTitleSkip:/,/^    }/p;
             /^    private func updateSkipPrompt(/,/^    }/p; /^    private func skipTo(/,/^    }/p;
             /^    private func autoSkipRemaining(/,/^    }/p; /^    private func cancelAutomaticSkip(/,/^    }/p;

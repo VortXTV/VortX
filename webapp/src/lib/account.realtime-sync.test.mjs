@@ -83,6 +83,7 @@ Object.defineProperty(crypto, "randomUUID", { configurable: true, value: undefin
 let vault = await import("./vault.ts");
 let account = await import("./account.ts");
 let store = await import("./store.ts");
+let { addonOrder, captureMetadataScope } = await import("./addonOrder.ts");
 let settings = await import("./settings.ts");
 let profiles = await import("./profiles.ts");
 let player = await import("./player.ts");
@@ -109,6 +110,7 @@ async function reloadAccountGraph(bootSession) {
   vault = await import("./vault.ts" + query);
   account = await import("./account.ts" + query);
   store = await import("./store.ts" + query);
+  ({ addonOrder, captureMetadataScope } = await import("./addonOrder.ts" + query));
   settings = await import("./settings.ts" + query);
   profiles = await import("./profiles.ts" + query);
   player = await import("./player.ts" + query);
@@ -226,6 +228,865 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     if (nativeRandomUUID) Object.defineProperty(crypto, "randomUUID", nativeRandomUUID);
     else delete crypto.randomUUID;
   });
+
+  for (const kind of ["legacy", "PIN", "roster PIN", "web only", "native", "native implicit", "native second", "native dismiss", "native switch", "native back", "Kids"]) {
+    await t.test("playing before sign-in and the first document keeps only this viewer: " + kind, async () => {
+      await clean();
+      local.clear(); session.clear();
+      await reloadAccountGraph();
+      const s = makeSession();
+      const doc = kind.startsWith("native") ? structuredClone(nativeFixture.cases[0].document) :
+        kind === "web only" ? { addons: [] } : legacyDoc();
+      if (doc.nativeSync) {
+        doc.nativeSync.scope = doc.nativeHostPreferences.scope = "account." + s.account.id;
+      } else if (doc.vortx) {
+        const row = doc.vortx.profiles[0];
+        row.locked = kind.includes("PIN");
+        row.pinHash = row.locked ? "fixture-only" : "";
+        row.settings.isKids = kind === "Kids";
+        if (kind === "Kids") doc.vortx.roster = [{ id: row.id, isKids: true }];
+        if (kind === "roster PIN") doc.vortx.roster = [{ id: row.id, name: row.name, pin: row.pinHash }];
+      }
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const switched = kind === "native switch" || kind === "native back";
+      const id = kind === "native second" || switched ? Object.keys(doc.nativeSync.profiles).find(key => key !== doc.nativeSync.ownerProfileId)
+        : profiles.activeProfileId();
+      const dismissed = { id:"tt4985", type:"series", name:"Dismissed", resumeId:"tt4985:1:1" };
+      if (kind !== "native implicit") profiles.setActiveProfile(id);
+      else assert.equal(local.has("vortx.web.activeProfile.v1.account." + s.account.id), false);
+      if (kind === "native dismiss") {
+        store.recordProgress(dismissed, 14, 200, store.captureProgressAdmission(undefined, true));
+        assert.equal(store.cwPosition(dismissed.resumeId), 14);
+        now++;
+      }
+      assert.equal(profiles.activeProfileId(), id);
+      await reloadAccountGraph(s);
+      const server = await serverFor(s, doc);
+      let started = false, releaseValidation;
+      const validation = new Promise(resolve => { releaseValidation = resolve; });
+      globalThis.fetch = async (input, init) => {
+        if (!String(input).endsWith("/v1/auth/me")) return server.fetch(input, init);
+        started = true;
+        await validation;
+        return json({ account: s.account });
+      };
+      const checking = account.ensureValidSession();
+      await until(() => started, "sign-in check held");
+      const play = store.captureProgressAdmission(undefined, true);
+      if (kind === "native dismiss") {
+        store.recordProgress(dismissed, 30, 200, play);
+        assert.equal(store.cwPosition(dismissed.resumeId), 30);
+        store.clearProgress(dismissed.id, dismissed.type);
+        assert.equal(store.cwPosition(dismissed.resumeId), 0);
+      }
+      const edit = store.captureProgressAdmission();
+      const revision = vault.sessionOwner().revision;
+      assert.equal(play(), true, "local viewer can start before either response");
+      if (kind === "native second" || kind === "native implicit") {
+        const original = [...local.entries()], playing = { id:"tt4981", name:"In flight", type:"series", resumeId:"tt4981:1:3" };
+        store.recordProgress(playing, 12, 260, play, "a".repeat(64));
+        assert.equal(store.cwPosition(playing.resumeId), 12, "the pending secondary can see their play");
+        assert.deepEqual(store.webProgressEntries(), [], "no progress for the owner's unscoped key");
+        assert.deepEqual([...local.entries()], original, "no unbound journal or owner update");
+      }
+      releaseValidation();
+      await checking;
+      assert.ok(vault.sessionOwner().revision > revision, "the real sign-in check refreshed the account");
+      assert.equal(play(), true, "same viewer during account refresh");
+      assert.equal(play.refreshed?.(), true, "the running episode can renew while the document is still pending");
+      assert.equal(play.confirmed?.(), false, "login validation does not stand in for the document");
+      assert.equal(edit.refreshed, undefined);
+      const release = server.holdGet();
+      const pending = account.hydrateFromAccount(account.currentSession());
+      await until(() => server.requests.length === 1, "document held");
+      if (switched) {
+        const original = profiles.activeProfileId();
+        const picked = profiles.addProfile("Other", "🍿");
+        assert.equal(profiles.activeProfileId(), picked.id);
+        if (kind === "native back") profiles.setActiveProfile(original);
+        assert.equal(play(), false, "switch retires the old player");
+        const localPlay = store.captureProgressAdmission(undefined, true);
+        assert.equal(localPlay(), true, "a local viewer can start a separate play");
+        const title = { id:"tt4984", type:"movie", name:"Local film" };
+        store.recordProgress(title, 17, 200, localPlay, "a".repeat(64));
+        assert.equal(store.cwPosition(title.id), 17);
+        assert.deepEqual(store.webProgressEntries(), []);
+        release();
+        await pending;
+        assert.equal(profiles.activeProfileId(), id, "preserve the saved native selection");
+        assert.equal(localPlay(), false, "local playback cannot inherit the saved native viewer");
+        assert.equal(store.cwPosition(title.id), 0);
+        assert.deepEqual(store.webProgressEntries(), []);
+        await account.signOut();
+        return;
+      }
+      const later = store.captureProgressAdmission(undefined, true);
+      assert.equal(later(), true, "can also start between replies");
+      const episode = { id:"tt4981", name:"In flight", type:"series", resumeId:"tt4981:1:3" };
+      if (kind === "Kids") {
+        store.recordProgress(episode, 116, 260, later);
+        assert.deepEqual(store.webProgressEntries(), []);
+        assert.equal([...local.keys()].some(key => key.startsWith("vortx.web.waiting-progress.")), false);
+      }
+      let repaints = 0;
+      const changed = () => { repaints++; };
+      window.addEventListener("vortx:profile-changed", changed);
+      release();
+      await pending;
+      window.removeEventListener("vortx:profile-changed", changed);
+      assert.equal(profiles.activeProfileId(), id);
+      if (kind === "native dismiss") {
+        assert.equal(store.cwPosition(dismissed.resumeId), 0, "an earlier saved spot must not undo a dismissal");
+        now++;
+        store.recordProgress(dismissed, 40, 200, play);
+        assert.equal(store.cwPosition(dismissed.resumeId), 40, "a new watch may reappear");
+      }
+      if (kind === "native implicit") {
+        assert.equal(store.cwPosition("tt4981:1:3"), 12, "the implicit main keeps its provisional position");
+        assert.deepEqual(store.webProgressEntries().map(row => row.id), ["tt-saved"], "only the server's existing entry is journalled");
+        const earlier = now;
+        try {
+          // The main fixture contains activity later than the default browser clock.
+          now = store.webProgressEntries()[0].lastWatched + 1000;
+          assert.equal(store.hasWatchClockWarning(), false);
+          store.recordProgress({ id:"tt4981", name:"In flight", type:"series", resumeId:"tt4981:1:3" },
+            260, 260, play, "a".repeat(64), () => "tt4981:1:4");
+          assert.equal(store.continueWatching().find(row => row.resumeId === "tt4981:1:4")?.upNextAfter, "tt4981:1:3");
+        } finally { now = earlier; }
+      }
+      if (kind === "native second") {
+        assert.equal(store.cwPosition("tt4981:1:3"), 12, "pre-confirmation play stays with the verified secondary");
+        assert.deepEqual(store.webProgressEntries(), [], "confirmation doesn't upload an earlier provisional sample");
+        assert.equal(store.continueWatching().find(row => row.resumeId === "tt4981:1:3")?.position, 12);
+        assert.equal(store.cwSource("series","tt4981","tt4981:1:3"), "a".repeat(64));
+        const other = { id:"tt4982", type:"movie", name:"Other" };
+        now++;
+        store.recordProgress(other, 22, 150, play, "b".repeat(64));
+        assert.equal(store.continueWatching()[0].resumeId, other.id, "order provisional and saved positions together");
+        const finish = { id:"tt4983", name:"Another series", type:"series", resumeId:"tt4983:1:1" };
+        store.recordProgress(finish, 95, 100, play, "d".repeat(64), () => "tt4983:1:2");
+        assert.equal(store.continueWatching().find(row => row.resumeId === "tt4983:1:2")?.upNextAfter, finish.resumeId,
+          "a provisional row from another show must not suppress a verified finish");
+        assert.equal(store.cwPosition("tt4981:1:3"), 12);
+        assert.equal(store.cwSource("movie",other.id,other.id), "b".repeat(64), "the held play cannot hide unrelated sources");
+        const same = { id:"tt4981", name:"In flight", type:"series", resumeId:"tt4981:1:3" };
+        store.recordProgress(same, 19, 260, play, "c".repeat(64));
+        assert.equal(store.cwPosition(same.resumeId), 19);
+        assert.equal(store.cwSource(same.type,same.id,same.resumeId), "c".repeat(64));
+      }
+      if (kind === "Kids") {
+        assert.equal(later.childPlayback?.(), true);
+        assert.equal(repaints, 1, "request a new stream list after confirming the same child");
+        assert.equal(store.cwPosition(episode.resumeId), 116, "the same child keeps the held play");
+        now++;
+        store.recordProgress(episode, 121, 260, later);
+        assert.equal(store.cwPosition(episode.resumeId), 121, "a confirmed tick belongs to the child");
+        assert.deepEqual(store.webProgressEntries(), []);
+        assert.deepEqual(store.continueWatching(), []);
+        await account.hydrateFromAccount(account.currentSession());
+        assert.equal(later.childPlayback?.(), true);
+      }
+      for (const grant of [play, later]) {
+        assert.equal(grant(), true, "same selected viewer after first document");
+        assert.equal(grant.confirmed?.(), true, "can renew the episode list");
+        assert.equal(grant.refreshed?.(), false, "provisional renewal ends at confirmation");
+        if (kind.includes("PIN")) assert.equal(grant.retainedPlayback?.(), true);
+      }
+      if (kind !== "web only") assert.equal(edit(), false, "do not transfer edit authority");
+      if (kind === "native second") {
+        profiles.setActiveProfile(doc.nativeSync.ownerProfileId);
+        assert.equal(play(), false);
+        assert.equal(store.cwPosition("tt4981:1:3"), 0, "neither the provisional nor the bound position belongs to the owner");
+        assert.equal(store.cwPosition("tt4982"), 0);
+        assert.equal(store.continueWatching().some(row => row.resumeId === "tt4983:1:2"), false);
+      }
+      if (kind === "Kids") {
+        await reloadAccountGraph(s);
+        await serverFor(s, doc);
+        await account.hydrateFromAccount(account.currentSession());
+        assert.equal(store.cwPosition(episode.resumeId), 121, "the child can resume after reloading");
+        assert.deepEqual(store.webProgressEntries(), []);
+        assert.deepEqual(store.continueWatching(), []);
+      }
+      await account.signOut();
+      assert.equal(play(), false, "sign-out retires the grant");
+    });
+  }
+
+  for (const route of ["select B", "return A", "native in another tab", "account settings", "same-ID main replaced", "native replaces legacy main"]) {
+    await t.test("pending playback follows only the selected viewer: " + route, async () => {
+      await clean(); local.clear(); session.clear();
+      await reloadAccountGraph();
+      const s = makeSession(), native = route === "native in another tab";
+      const doc = native ? structuredClone(nativeFixture.cases[0].document) : legacyDoc();
+      if (native) {
+        doc.nativeSync.scope = doc.nativeHostPreferences.scope = "account." + s.account.id;
+      } else {
+        const primary = doc.vortx.profiles[0];
+        Object.assign(primary, { locked: false, pinHash: "" });
+        primary.settings.isKids = false;
+        if (route === "same-ID main replaced" || route === "native replaces legacy main") primary.id = profiles.activeProfileId();
+        doc.vortx.profiles.push({ ...primary, id: "another", main: false, name: "Second" });
+      }
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const a = profiles.activeProfileId();
+      profiles.setActiveProfile(a);
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      const start = () => store.captureProgressAdmission(undefined, true);
+      const first = start();
+      assert.equal(first(), true);
+      if (native) {
+        local.set("vortx.web.activeProfile.v1.account." + s.account.id, "other-viewer");
+        assert.equal(first(), false);
+        return;
+      }
+      if (route === "account settings") {
+        globalThis.fetch = async () => json({ ok: true });
+        const result = await vault.activate2fa(account.currentSession(), "111111");
+        assert.equal(result.status, "persisted");
+        assert.equal(first(), false, "a settings write is not /me");
+        return;
+      }
+      if (route === "native replaces legacy main") {
+        const replaced = structuredClone(nativeFixture.cases[0].document);
+        replaced.nativeSync.scope = replaced.nativeHostPreferences.scope = "account." + s.account.id;
+        await serverFor(s, replaced);
+        await account.hydrateFromAccount(account.currentSession());
+        assert.equal(first(), false, "a new native main cannot inherit another main's play");
+        return;
+      }
+      if (route === "same-ID main replaced") doc.vortx.profiles[0].id = "new-owner";
+      else {
+        profiles.setActiveProfile("another");
+        assert.equal(profiles.activeProfileId(), "another");
+        assert.equal(first(), false);
+        if (route === "return A") profiles.setActiveProfile(a);
+        assert.equal(first(), false, "returning to A never revives the old play");
+      }
+      const latest = start();
+      await serverFor(s, doc);
+      await account.hydrateFromAccount(account.currentSession());
+      assert.equal(first(), false);
+      assert.equal(latest.confirmed?.(), route !== "same-ID main replaced");
+    });
+  }
+
+  for (const offline of [false, true]) {
+    await t.test("protected playback keeps every saved episode across picks and reloads, offline " + offline, async () => {
+      await clean();
+      local.clear(); session.clear();
+      await reloadAccountGraph();
+      const s = makeSession(), doc = legacyDoc(), row = doc.vortx.profiles[0];
+      Object.assign(row, { locked: true, pinHash: "fixture-only" });
+      row.settings.isKids = false;
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      profiles.setActiveProfile(profiles.activeProfileId());
+      const episode = number => ({ id: "tt4478", type: "series", name: "Show", resumeId: "tt4478:1:" + number });
+      const grant = () => store.captureProgressAdmission(undefined, true);
+      store.recordProgress(episode(3), 106, 260, grant());
+      store.recordProgress(episode(5), 66, 260, grant());
+      store.recordProgress(episode(3), 0, 260, grant());
+      const check = () => {
+        assert.equal(store.cwPosition(episode(3).resumeId), 106, "episode three");
+        assert.equal(store.cwPosition(episode(5).resumeId), 66, "episode five");
+        assert.equal(store.continueWatching().length, 1, "one series card");
+        assert.deepEqual(store.homeProfile(s.account.id).history(), [], "no recommendation history");
+      };
+      check();
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      if (!offline) {
+        await serverFor(s, doc);
+        await account.hydrateFromAccount(account.currentSession());
+      }
+      assert.equal(grant().retainedPlayback?.(), true);
+      check();
+      const before = [...local.entries()];
+      store.recordProgress(episode(3), 255, 260, grant(), undefined, () => episode(4).resumeId);
+      assert.equal(store.cwPosition(episode(3).resumeId), 0);
+      assert.equal(store.cwPosition(episode(5).resumeId), 66);
+      if (offline) assert.deepEqual([...local.entries()], before, "unconfirmed plays do not write");
+    });
+  }
+
+  for (const kind of ["PIN", "Kids"]) {
+    await t.test("a replacement main cannot inherit the running " + kind + " viewer's episode", async () => {
+      await clean();
+      local.clear(); session.clear();
+      const s = makeSession(), doc = legacyDoc(), row = doc.vortx.profiles[0];
+      row.locked = kind === "PIN";
+      row.pinHash = row.locked ? "not-a-real-pin" : "";
+      row.settings.isKids = !row.locked;
+      doc.vortx.roster = [{ id: row.id, isKids: !row.locked, pin: row.pinHash }];
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const id = profiles.activeProfileId();
+      profiles.setActiveProfile(id);
+      const priorEpisode = { id:"tt4981", name:"Title", type:"series", resumeId:"tt4981:1:3" };
+      store.recordProgress(priorEpisode, 106, 260, store.captureProgressAdmission(undefined, true));
+      assert.equal(store.cwPosition(priorEpisode.resumeId), 106);
+      assert.ok(!JSON.stringify([...local.entries()]).includes("not-a-real-pin"));
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      const play = store.captureProgressAdmission(undefined, true);
+      assert.equal(play(), true);
+      row.id = doc.vortx.roster[0].id = "another-main";
+      await serverFor(s, doc);
+      await account.hydrateFromAccount(account.currentSession());
+      assert.equal(profiles.activeProfileId(), id, "main still has the same local ID");
+      assert.equal(play(), false, "remote main changed");
+      assert.equal(play.confirmed?.(), false);
+      assert.equal(store.cwPosition(priorEpisode.resumeId), 0, "the replacement main has its own progress");
+    });
+  }
+
+  for (const overlay of [false, true]) {   // Kids title, including a fresh page with a saved selection.
+    await t.test("Kids can resume just the opened title after restart, overlay=" + overlay, async () => {
+      await clean();
+      local.clear(); session.clear();
+      await reloadAccountGraph();
+      const s = makeSession(), doc = legacyDoc();
+      const main = doc.vortx.profiles[0];
+      Object.assign(main, { locked: false, pinHash: "" });
+      main.settings.isKids = !overlay;
+      const child = overlay ? { id: "child-1", name: "Kid", locked: false, pinHash: "", settings: { isKids: true } } : main;
+      if (overlay) doc.vortx.profiles.push(child);
+      const sibling = { id: "child-2", name: "Sibling", locked: false, pinHash: "", settings: { isKids: true } };
+      doc.vortx.profiles.push(sibling);
+      doc.vortx.roster = doc.vortx.profiles.map(row => ({ id: row.id, name: row.name, isKids: row.settings.isKids }));
+      const film = { id: "tt6655", type: "movie", name: "Movie", resumeId: "tt6655" };
+      const e3 = { id: "tt6656", type: "series", name: "Show", resumeId: "tt6656:1:3" };
+      const saved = [film, e3].map(row => ({ ...row, v: row.resumeId, t: 100, d: 500, lastWatched: now - 1000 }));
+      doc.vortx.continueWatching = overlay ? saved.map(row => ({ ...row, t: 286 })) : saved;
+      doc.webProgress = { byProfile: { [sibling.id]: saved.map(row => ({ ...row, t: 239 })) } };
+      if (overlay) doc.webProgress.byProfile[child.id] = saved;
+      const server = await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const owner = profiles.activeProfileId();
+      if (overlay) profiles.setActiveProfile(child.id);
+      const active = profiles.activeProfileId();
+      profiles.setActiveProfile(active);
+      const old = "vortx.web.cw.v1";
+      const shared = old + (overlay ? "." + child.id : "");
+      const stale = JSON.stringify([{ ...film, id: "tt6657", resumeId: "tt6657", position: 311, duration: 500, updatedAt: now }]);
+      local.set(shared, stale);
+      const prior = !overlay && canonicalJSONHashSync([s.account.id, profiles.profiles()[0].playbackMain], "playback-progress-v1");
+      if (!overlay) local.set(old + ".held." + prior, stale);
+      const spot = (filmAt, episodeAt) => {
+        assert.equal(store.cwPosition("tt6657"), 0, "no ownership proof in a shared or former PIN slot");
+        assert.equal(local.get(shared), stale);
+        if (!overlay) assert.equal(local.get(old + ".held." + prior), stale);
+        assert.equal(store.cwPosition(film.id), filmAt);
+        assert.equal(store.cwResumeId(e3.id), e3.resumeId);
+        assert.equal(store.cwPosition(e3.resumeId), episodeAt);
+        assert.deepEqual(store.cwProgressForEpisodes([e3.id + ":1:2", e3.resumeId, "imdb:" + e3.resumeId]),
+          [0, episodeAt / 500, 0]);
+        assert.deepEqual(store.continueWatching(), []);
+        assert.equal(store.homeProfile(s.account.id), null);
+        assert.deepEqual(store.webProgressEntries(), []);
+        assert.deepEqual(store.webProgressTombstones(), []);
+        assert.equal(store.cwSource(e3.type, e3.id, e3.resumeId), undefined);
+      };
+      spot(100, 100);
+      const play = store.captureProgressAdmission(e3, true);
+      assert.equal(play.childPlayback?.(), true);
+      store.recordProgress(e3, 11, 500, () => false);
+      spot(100, 100);
+      now += 1000;
+      store.recordProgress(e3, 141, 500, play, "a".repeat(64));
+      store.recordProgress(film, 165, 500, store.captureProgressAdmission(film, true));
+      spot(165, 141);
+      store.clearProgress(e3.id, "series");
+      spot(165, 141);
+      await advance(6000);
+      assert.deepEqual(journalsFor(s), []);
+      assert.deepEqual(server.puts, []);
+      profiles.setActiveProfile(sibling.id);
+      assert.equal(store.cwPosition(e3.resumeId), 239);
+      assert.equal(play(), false);
+      store.recordProgress(e3, 12, 500, play);
+      assert.equal(store.cwPosition(e3.resumeId), 239);
+      profiles.setActiveProfile(active);
+      await reloadAccountGraph(s);
+      spot(165, 141);
+      await account.hydrateFromAccount(account.currentSession());
+      spot(165, 141);
+      if (overlay) {
+        profiles.setActiveProfile(owner);
+        assert.equal(store.cwPosition(e3.resumeId), 286, "the adult still owns the adult position");
+        profiles.setActiveProfile(active);
+        spot(165, 141);
+      }
+      store.recordProgress(e3, 500, 500, store.captureProgressAdmission(e3, true), undefined, () => e3.id + ":1:4");
+      assert.equal(store.cwResumeId(e3.id), e3.id + ":1:4");
+      assert.deepEqual(store.webProgressTombstones(), []);
+      await reloadAccountGraph(s);
+      await account.hydrateFromAccount(account.currentSession());
+      assert.equal(store.cwPosition(e3.resumeId), 0, "a stale account copy cannot revive a finished episode");
+      assert.equal(store.cwPosition(film.id), 165);
+      const running = store.captureProgressAdmission(e3, true);
+      child.locked = true; child.pinHash = "changed-fixture";
+      assert.equal(account.applySyncDoc(doc), true);
+      assert.equal(running(), false);
+      store.recordProgress(e3, 9, 500, running);
+      assert.equal(store.cwPosition(e3.resumeId), 0);
+      assert.equal(store.cwResumeId(e3.id), null);
+      assert.equal(store.cwPosition(film.id), 0);
+      assert.equal(local.get(shared), stale, "a denied child cannot hydrate the shared key either");
+      const other = makeSession();
+      await reloadAccountGraph(other);
+      assert.equal(store.cwPosition(film.id), 0, "same local IDs under another account");
+      child.locked = false; child.pinHash = "";
+      delete doc.webProgress; delete doc.vortx.continueWatching;
+      await serverFor(other, doc);
+      await account.hydrateFromAccount(account.currentSession());
+      profiles.setActiveProfile(active);
+      assert.equal(store.captureProgressAdmission(film, true).childPlayback?.(), true);
+      assert.equal(store.cwPosition(film.id), 0, "no account-to-account carryover");
+      const beforeAdult = store.captureProgressAdmission(film, true);
+      store.recordProgress(film, 74, 500, beforeAdult);
+      child.settings.isKids = doc.vortx.roster.find(row => row.id === child.id).isKids = false;
+      assert.equal(account.applySyncDoc(doc), true);
+      assert.equal(beforeAdult(), false);
+      assert.equal(store.cwPosition(film.id), 0, "the new adult cannot inherit the Kids play");
+    });
+  }
+
+  for (const change of ["removed then reinstalled", "unchanged", "pin", "age limit", "conflict", "restricted", "deleted", "malformed", "other profile"]) {
+    await t.test("a selected legacy Kids viewer can open only the requested title: " + change, async () => {
+      await clean();
+      local.clear(); session.clear();
+      const s = makeSession(), doc = legacyDoc(), row = doc.vortx.profiles[0];
+      Object.assign(row, { locked: false, pinHash: "" });
+      row.settings.isKids = true;
+      doc.vortx.roster = [{ id: row.id, isKids: true }];
+      const url = "https://titles.invalid/manifest.json";
+      doc.vortx.addons = [{ transportUrl: url, name: "Titles" }];
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const input = [{ transportUrl: url }];
+      const open = () => addonOrder(input, "stream", "title");
+      const current = open();
+      assert.equal(current.current(), true);
+      assert.deepEqual(current.addons, input);
+      assert.equal(current.editable, false);
+      assert.equal(addonOrder(input, "search").current(), false);
+      assert.equal(addonOrder(input, "stream").current(), false, "no speculative access");
+      const id = profiles.activeProfileId();
+      const before = [...local.entries()];
+      const play = store.captureProgressAdmission(undefined, true);
+      assert.equal(play.childPlayback?.(), true);
+      assert.equal(store.captureProgressAdmission().childPlayback, undefined, "no grant for speculative listings");
+      const episode = { id: "tt6789", name: "Kids", type: "series", resumeId: "tt6789:1:2" };
+      store.recordProgress(episode, 52, 100, play);
+      assert.equal(store.cwPosition(episode.resumeId), 52, "resume within this sitting");
+      assert.deepEqual(store.webProgressEntries(), []);
+      const keys = [...local.keys()].filter(key => key.startsWith("vortx.web.kids-progress.v1."));
+      assert.equal(keys.length, 1, "only one private slot");
+      assert.deepEqual([...local.entries()].filter(([key]) => key !== keys[0]), before, "no adult or account progress");
+      assert.deepEqual(JSON.parse(local.get(keys[0])), [{ id: episode.id, type: episode.type, resumeId: episode.resumeId,
+        name: episode.id, position: 52, duration: 100, updatedAt: now }]);
+      const second = doc.vortx.roster[0];
+      if (change === "removed then reinstalled") {
+        const empty = structuredClone(doc);
+        empty.vortx.addons = [];
+        empty.webAddonRemovals = [url];
+        assert.ok(account.applySyncDoc(empty));
+        assert.ok(!store.installedUrls().includes(url), "withdrawal took effect");
+        await store.addAddon(url);
+        assert.ok(store.installedUrls().includes(url));
+        assert.equal(current.current(), false, "the old source cannot regain its grant");
+        assert.equal(open().current(), true, "a new press can use the installed source");
+        return;
+      }
+      if (change === "pin") Object.assign(row, {locked: true, pinHash: "changed-fixture"});
+      if (change === "age limit") second.parental = { maturityCeiling: 12 };
+      if (change === "conflict") second.isKids = false;
+      if (change === "malformed") second.isKids = "true";
+      if (change === "restricted") second.restricted = true;
+      if (change === "deleted") second.deleted = true;
+      if (change === "other profile") local.set("vortx.web.activeProfile.v1", id + "-missing");
+      else assert.equal(account.applySyncDoc(doc), true);
+      assert.equal(open().current(), change === "unchanged");
+      assert.equal(current.current(), change === "unchanged", "the original explicit episode grant");
+      assert.equal(play.childPlayback?.(), change === "unchanged");
+      if (change === "unchanged") {
+        assert.equal(store.cwPosition(episode.resumeId), 52);
+        for (const libraryOnly of [true, false]) {
+          window.dispatchEvent(new CustomEvent("vortx:addons-changed", { detail: { libraryOnly } }));
+          assert.equal(current.current(), true, "household progress does not retire a child's active episode");
+        }
+        assert.equal(addonOrder(input, "stream").current(), false);
+        assert.equal(addonOrder(input, "search").current(), false);
+        store.recordProgress(episode, 100, 100, play, undefined, () => "tt6789:1:3");
+        assert.equal(store.cwPosition(episode.resumeId), 0);
+        assert.equal(store.cwResumeId(episode.id), "tt6789:1:3", "retain Next for this title");
+        assert.deepEqual(store.continueWatching(), []);
+        assert.deepEqual(store.webProgressTombstones(), []);
+        assert.deepEqual(store.webProgressEntries(), []);
+      } else {
+        assert.equal(store.cwPosition(episode.resumeId), 0);
+      }
+    });
+  }
+
+  for (const secondary of [false, true]) {
+    await t.test("a returning PIN viewer keeps the exact file while sync is pending, secondary=" + secondary, async () => {
+      await clean();
+      local.clear(); session.clear();
+      await reloadAccountGraph();
+      const s = makeSession(), doc = legacyDoc(), main = doc.vortx.profiles[0];
+      Object.assign(main, { locked: false, pinHash: "" });
+      main.settings.isKids = false;
+      const row = secondary ? { id: "secondary", name: "Second", settings: { isKids: false } } : main;
+      if (secondary) doc.vortx.profiles.push(row);
+      Object.assign(row, { locked: true, pinHash: "fixture-only" });
+      if (secondary) doc.vortx.roster = [{ id: main.id }, { id: row.id, pin: row.pinHash }];
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const id = secondary ? row.id : profiles.activeProfileId();
+      profiles.setActiveProfile(id);
+      const item = { id: "tt4479", name: "Test", type: "series", resumeId: "tt4479:1:2" };
+      const watched = "a".repeat(64) + ":" + "b".repeat(64) + ":h1080";
+      const release = () => store.cwSource(item.type, item.id, item.resumeId);
+      store.recordProgress(item, 140, 1300, store.captureProgressAdmission(item, true), watched);
+      assert.equal(release(), watched);
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      const before = [...local.entries()];
+      assert.equal(store.cwPosition(item.resumeId), 140);
+      assert.equal(release(), watched, "do not silently change team on an early Watch");
+      assert.equal(store.cwSource(item.type, item.id, "tt4479:1:3"), undefined);
+      assert.equal(profiles.ownProgressSlot(id), null);
+      assert.deepEqual(store.homeProfile(s.account.id).history(), []);
+      const confirmed = store.webProgressEntries();
+      assert.deepEqual(confirmed.map(row => [row.v, row.t]), [[item.resumeId, 140]]);
+      assert.ok(!JSON.stringify(confirmed).includes(watched));
+      const play = store.captureProgressAdmission(item, true);
+      assert.equal(play.confirmed?.(), false);
+      store.recordProgress(item, 146, 1300, play, "c".repeat(64));
+      assert.deepEqual([...local.entries()], before, "reading a file cannot authorise a write");
+      assert.deepEqual(store.webProgressEntries(), confirmed, "the provisional file and tick stay local");
+      await account.hydrateFromAccount(account.currentSession());
+      assert.equal(play.confirmed?.(), true);
+      assert.equal(release(), "c".repeat(64), "a newly played file stays with this sitting");
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      assert.equal(release(), watched, "a provisional sample never overwrites the saved choice");
+      local.set("vortx.web.activeProfile.v1", "absent");
+      assert.equal(release(), undefined, "stale selection cannot resolve a file");
+      local.set("vortx.web.activeProfile.v1", id);
+      const roster = JSON.parse(local.get("vortx.web.profiles.v1"));
+      delete roster.find(entry => entry.id === id).playbackOnly;
+      local.set("vortx.web.profiles.v1", JSON.stringify(roster));
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      assert.equal(store.captureProgressAdmission(item, true)(), false);
+      assert.equal(release(), undefined, "an unmarked old row cannot claim a stored file");
+    });
+  }
+
+  await t.test("an unchanged protected viewer can resume the same release after a page reload", async () => {
+    await clean();
+    local.clear(); session.clear();
+    const s = makeSession(), doc = legacyDoc(), row = doc.vortx.profiles[0];
+    Object.assign(row, { locked: true, pinHash: "fixture-only" });
+    row.settings.isKids = false;
+    doc.vortx.roster = [{ id: row.id, name: row.name, pin: row.pinHash }];
+    await serverFor(s, doc);
+    await admit(vault, s, account);
+    await account.hydrateFromAccount(s);
+    profiles.setActiveProfile(profiles.activeProfileId());
+    const item = { id: "tt445", name: "Test", type: "series", resumeId: "tt445:1:2" };
+    const file = "a".repeat(64);
+    const release = () => store.cwSource("series", item.id, item.resumeId);
+    store.recordProgress(item, 140, 1300, store.captureProgressAdmission(undefined, true), file);
+    assert.equal(release(), file);
+    assert.equal(JSON.stringify(store.webProgressEntries()).includes(file), false);
+    await reloadAccountGraph(s);
+    await account.hydrateFromAccount(account.currentSession());
+    assert.equal(store.cwPosition(item.resumeId), 140);
+    assert.equal(release(), file, "keep the release on the exact local position");
+    assert.deepEqual(store.homeProfile(s.account.id).history(), []);
+    assert.equal(profiles.ownProgressSlot(profiles.activeProfileId()), null);
+    row.pinHash = doc.vortx.roster[0].pin = "changed-fixture";
+    assert.equal(account.applySyncDoc(doc), true);
+    assert.equal(release(), undefined, "revocation hides the release immediately");
+    assert.equal(store.cwPosition(item.resumeId), 0);
+  });
+
+  for (const offline of [false, true]) await t.test("same protected viewer can resume and see Up next " +
+      (offline ? "locally before sync" : "after confirmation"), async () => {
+    await clean();
+    local.clear(); session.clear();
+    const s = makeSession(), doc = legacyDoc(), row = doc.vortx.profiles[0];
+    Object.assign(row, { locked: true, pinHash: "fixture-only" });
+    row.settings.isKids = false;
+    doc.vortx.roster = [{id:row.id, name:row.name, pin:row.pinHash}];
+    await serverFor(s, doc);
+    await admit(vault, s, account);
+    await account.hydrateFromAccount(s);
+    profiles.setActiveProfile(profiles.activeProfileId());
+    if (offline) await reloadAccountGraph(s);
+    const start = store.captureProgressAdmission(undefined, true);
+    assert.equal(start.retainedPlayback?.(), true);
+    const before = [...local.entries()];
+    const item = { id: "tt4478", name: "Test", type: "series", resumeId: "tt4478:1:1" };
+    const file = "a".repeat(64);
+    store.recordProgress(item, 57, 100, start, file);
+    assert.equal(store.cwPosition(item.resumeId), 57);
+    assert.equal(store.cwSource("series", item.id, item.resumeId), file);
+    assert.equal(store.homeProfile(s.account.id).playbackHistory()[0].position, 57);
+    assert.deepEqual(store.homeProfile(s.account.id).history(), [], "no recommendation history from a playback-only grant");
+    assert.equal(store.continueWatching()[0].resumeId, item.resumeId);
+    if (offline) {
+      assert.deepEqual(store.webProgressEntries(), []);
+      assert.deepEqual([...local.entries()], before);
+    } else {
+      assert.equal(store.webProgressEntries()[0].t, 57, "a confirmed viewer keeps normal progress sync");
+      row.name = "Updated";
+      assert.equal(account.applySyncDoc(doc), true);
+    }
+    assert.equal(store.cwPosition(item.resumeId), 57);
+    store.recordProgress(item, 95, 100, start, file, () => "tt4478:1:2");
+    assert.equal(store.cwPosition(item.resumeId), 0);
+    assert.equal(store.cwSource("series", item.id, item.resumeId), undefined);
+    assert.equal(store.continueWatching()[0].upNextAfter, item.resumeId);
+    const next = "tt4478:1:2";
+    assert.equal(store.continueWatching()[0].resumeId, next);
+    assert.equal(store.cwSource("series", item.id, next), undefined, "a new episode has no exact-link retry");
+    assert.equal(store.cwSource("series", item.id, next, previous => previous === next), undefined);
+    assert.equal(store.cwSource("series", item.id, next, previous => previous === item.resumeId), file);
+    assert.equal(JSON.stringify(store.webProgressEntries()).includes(file), false, "the release stays local");
+    assert.equal(store.webProgressTombstones().length > 0, !offline);
+    store.clearProgress(item.id);
+    assert.deepEqual(store.continueWatching(), []);
+    if (offline) {
+      assert.deepEqual([...local.entries()], before);
+      return;
+    }
+    store.recordProgress(item, 35, 100, start, file);
+    const stored = store.webProgressEntries();
+    row.pinHash = doc.vortx.roster[0].pin = "different-fixture";
+    assert.equal(account.applySyncDoc(doc), true);
+    assert.equal(start(), false);
+    assert.equal(store.cwPosition(item.resumeId), 0);
+    assert.deepEqual(store.continueWatching(), []);
+    assert.deepEqual(store.webProgressEntries(), stored, "rejecting a viewer does not edit the shared store");
+    await reloadAccountGraph(s);
+    assert.equal(account.currentSession()?.account.id, s.account.id);
+    assert.equal(store.captureProgressAdmission(undefined, true)(), false, "a previously revoked copy cannot self-admit after reload");
+  });
+
+  for (const kind of ["own PIN", "paired PIN", "kids", "changed account", "switched viewer", "unknown limit", "last known restriction"]) {
+    await t.test("open the last local viewer before the first roster arrives: " + kind, async () => {
+      await clean();
+      local.clear(); session.clear();
+      const s = makeSession(), doc = legacyDoc();
+      const row = doc.vortx.profiles[0], kids = kind === "kids";
+      row.locked = !kids;
+      row.pinHash = kids ? "" : "fixture-only-locked";
+      row.settings.isKids = kids;
+      if (kind === "paired PIN") doc.vortx.roster = [{id:row.id, pin:row.pinHash}];
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const id = profiles.activeProfileId();
+      profiles.setActiveProfile(id);
+      assert.equal(profiles.movieCountSlot(id), null);
+      const key = "vortx.web.profiles.v1";
+      const rows = JSON.parse(local.get(key));
+      assert.equal(rows[0].recommendationSlot, "retired");
+      if (kind === "unknown limit") {
+        rows[0].parental = { maturityCeiling: 12 };
+        local.set(key, JSON.stringify(rows));
+      }
+      if (kind === "last known restriction") {
+        row.maturityCeiling = 12;
+        assert.equal(account.applySyncDoc(doc), true);
+        assert.equal(store.captureProgressAdmission(undefined, true)(), false);
+      }
+      const same = kind !== "changed account" && kind !== "unknown limit" && kind !== "last known restriction";
+      const boot = kind === "changed account" ? makeSession() : s;
+      await reloadAccountGraph(boot);
+      assert.equal(account.currentSession()?.account.id, boot.account.id);
+      const receipt = store.captureProgressAdmission(undefined, true);
+      assert.equal(receipt(), same, "the selected local viewer can play immediately");
+      assert.equal(profiles.movieCountSlot(id), null);
+      assert.equal(!!receipt.retainedPlayback?.(), same && !kids);
+      if (same) {
+        const before = [...local.entries()];
+        store.recordProgress({ id: "tt4478", name: "Test", type: "series", resumeId: "tt4478:1:1" }, 57, 100, receipt);
+        assert.deepEqual([...local.entries()], before, "a local playback check cannot grant account writes");
+        if (kids) assert.ok(addonOrder([], "stream", "title").current());
+      }
+      if (!same) return;
+      if (kind === "switched viewer") local.set("vortx.web.activeProfile.v1", "missing");
+      else await account.signOut();
+      assert.equal(receipt(), false, "a change revokes the local play");
+    });
+  }
+
+  for (const kind of ["legacy", "sparse", "native", "locked", "kids", "other main", "other selected", "sign out"]) {
+    await t.test("first account reply during a mounted play: " + kind, async () => {
+      await clean();
+      local.clear(); session.clear();
+      const s = makeSession();
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      const owner = profiles.profiles()[0];
+      profiles.setActiveProfile(owner.id);
+      const native = kind === "native" || kind === "other selected";
+      const doc = native ? structuredClone(nativeFixture.cases[0].document) : legacyDoc();
+      if (native) {
+        const scope = doc.nativeSync.scope = doc.nativeHostPreferences.scope = `account.${s.account.id}`;
+        if (kind === "other selected") {
+          const other = Object.keys(doc.nativeSync.profiles).find(id => id !== doc.nativeSync.ownerProfileId);
+          assert.ok(other);
+          local.set("vortx.web.activeProfile.v1." + scope, other);
+        }
+      } else if (kind !== "sparse") {
+        const row = doc.vortx.profiles[0];
+        row.locked = kind === "locked";
+        row.pinHash = row.locked ? "fixture-only" : "";
+        row.settings.isKids = kind === "kids";
+        if (kind === "other main") {
+          const prior = { ...owner, recommendationSlot: canonicalJSONHashSync(JSON.stringify("prior-owner"), "home-main-v1") };
+          local.set("vortx.web.profiles.v1", JSON.stringify([prior]));
+          await reloadAccountGraph(s);
+          assert.equal(account.currentSession()?.account.id, s.account.id);
+        }
+      }
+      const server = await serverFor(s, doc), release = server.holdGet();
+      const sync = account.hydrateFromAccount(s);
+      await until(() => server.requests.length === 1, "first roster held");
+      const play = store.captureProgressAdmission(undefined, true);
+      const pending = store.captureProgressAdmission();
+      assert.equal(play(), true);
+      assert.equal(pending(), true);
+      if (kind === "sign out") await account.signOut();
+      release(); await sync;
+      const same = ["legacy", "sparse", "native"].includes(kind);
+      assert.equal(play(), same);
+      assert.equal(pending(), false, "an outstanding edit keeps its original authority");
+      if (!same) return;
+      assert.equal(play.confirmed?.(), true);
+      assert.equal(account.applySyncDoc(doc), true);
+      assert.equal(play(), true, "repeat confirmation");
+      const changed = structuredClone(doc);
+      if (native) changed.nativeSync.profiles[changed.nativeSync.ownerProfileId].profile.pin = "fixture-only";
+      else changed.vortx.profiles[0].id = "replacement-owner";
+      assert.equal(account.applySyncDoc(changed), !native, "native PIN protection yields a partial projection");
+      assert.equal(account.applySyncDoc(doc), true);
+      assert.equal(play(), false, "returning to the same ID must not restore a retired play");
+    });
+  }
+
+  for (const change of ["rename", "switch marker", "mismatch", "restricted", "unrecognized"]) {
+    await t.test("the app roster may repeat the same protected viewer for playback only: " + change, async () => {
+      await clean();
+      const s = makeSession(), doc = legacyDoc();
+      const row = doc.vortx.profiles[0];
+      Object.assign(row, { locked: true, pinHash: "fixture-only" });
+      row.settings.isKids = false;
+      const profile = { id: row.id, name: row.name, pin: row.pinHash };
+      doc.vortx.roster = [profile];
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const live = store.captureProgressAdmission(undefined, true);
+      assert.equal(live(), true);
+      assert.equal(live.retainedPlayback?.(), true);
+      assert.equal(profiles.movieCountSlot(profiles.activeProfileId()), null);
+      if (change === "rename") profile.name = "Renamed";
+      if (change === "switch marker") profile.pin = row.pinHash = "another-fixture";
+      if (change === "mismatch") profile.pin = "other-fixture";
+      if (change === "restricted") profile.isKids = true;
+      if (change === "unrecognized") profile.pin = { unknown: true };
+      assert.equal(account.applySyncDoc(doc), true);
+      assert.equal(live(), change === "rename");
+      assert.equal(!!live.retainedPlayback?.(), change === "rename");
+      assert.equal(profiles.movieCountSlot(profiles.activeProfileId()), null);
+    });
+  }
+
+  for (const [index, change] of ["rename", "add", "pin", "remove", "kids", "another owner",
+    "sparse rename", "sparse replacement", "sparse return"].entries()) {
+    await t.test("a retired legacy viewer keeps playback only through an unrelated roster change: " + change, async () => {
+      await clean();
+      const s = makeSession(), doc = legacyDoc();
+      const row = doc.vortx.profiles[0];
+      if (!change.startsWith("sparse")) {
+        row.locked = true;
+        row.pinHash = "fixture-only-locked-a";
+        row.settings.isKids = false;
+        doc.vortx.profiles.push({ id: "secondary", name: "Another", locked: false, settings: { isKids: false } });
+      }
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const scope = captureMetadataScope();
+      const progress = store.captureProgressAdmission();
+      const mounted = store.captureProgressAdmission(undefined, true);
+      const id = profiles.activeProfileId();
+      const version = profiles.retainedPlaybackRevision(id);
+      const paints = [];
+      const stop = settings.onSettingsChange(() => {
+        paints.push(profiles.retainedPlaybackRevision(id));
+        captureMetadataScope();
+      });
+      assert.equal(!!mounted.retainedPlayback?.(), !change.startsWith("sparse"));
+      assert.equal(progress.retainedPlayback, undefined);
+      assert.equal(scope(), true);
+      assert.equal(progress(), true);
+      assert.equal(profiles.movieCountSlot(id), null);
+      if (change === "rename") doc.vortx.profiles[1].name = "Renamed";
+      if (change === "add") doc.vortx.profiles.push({ id: "new", name: "New" });
+      if (change === "pin") row.pinHash = "fixture-only-locked-b";
+      if (change === "remove") { row.pinHash = ""; row.locked = false; }
+      if (change === "kids") row.settings.isKids = true;
+      if (change === "sparse rename") row.name = "Renamed";
+      if (["another owner", "sparse replacement", "sparse return"].includes(change)) row.id = "another-main";
+      assert.equal(account.applySyncDoc(doc), true);
+      if (change === "sparse return") {
+        row.id = "remote-owner";
+        assert.equal(account.applySyncDoc(doc), true);
+      }
+      stop();
+      const sameViewer = ["rename", "add", "sparse rename"].includes(change);
+      assert.equal(!!mounted.retainedPlayback?.(), sameViewer && !change.startsWith("sparse"));
+      if (sameViewer && version !== undefined) {
+        assert.ok(paints.length > 0);
+        assert.ok(paints.every(v => v === version));
+      }
+      if (!change.startsWith("sparse")) assert.equal(scope(), sameViewer);
+      assert.equal(store.captureProgressAdmission()(), sameViewer || change === "remove",
+        "a fresh player requires the original legacy viewer or positive confirmation");
+      const title = "tt33333" + index;
+      const episode = { id: title, type: "series", name: "Series", resumeId: title + ":1:2" };
+      const before = store.webProgressTombstones();
+      store.recordProgress(episode, 50, 100, progress);
+      assert.equal(store.webProgressEntries().some(entry => entry.v === episode.resumeId), sameViewer);
+      store.recordProgress(episode, 100, 100, progress);
+      assert.equal(store.webProgressEntries().some(entry => entry.v === episode.resumeId), false);
+      if (sameViewer) assert.notDeepEqual(store.webProgressTombstones(), before);
+      else assert.deepEqual(store.webProgressTombstones(), before);
+      assert.equal(progress(), sameViewer);
+      if (change !== "remove") assert.equal(profiles.movieCountSlot(id), null);
+      assert.equal([...local.values()].some(value => value.includes("fixture-only-locked")), false);
+    });
+  }
 
   await t.test("socket bursts coalesce delayed pulls, polling is conditional and foreground/online catches up", async () => {
     await clean(); const s = makeSession(); const server = await serverFor(s);
@@ -612,9 +1473,107 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     assert.equal(settings.getSettings().accentID, "royal"); assert.equal(local.get(key), undefined);
   });
 
+  function episodeGrant() {
+    const order = addonOrder(store.installedUrls().map(transportUrl => ({ transportUrl })), "stream");
+    const scope = captureMetadataScope();
+    assert.ok(scope?.() && order.current());
+    return () => scope() && order.current();
+  }
+  await t.test("a clock-only account merge keeps the current episode grants but provider changes retire them", async () => {
+    await clean();
+    const s = makeSession();
+    const native = structuredClone(nativeFixture.cases[0].document);
+    native.nativeSync.scope = native.nativeHostPreferences.scope = `account.${s.account.id}`;
+    const server = await serverFor(s, native);
+    await admit(vault, s, account);
+    stop = account.startAccountSync();
+    await until(() => account.accountSyncStatus().appliedVersion === 20, "native episode grant");
+    const current = episodeGrant();
+    const row = native.nativeSync.watches[native.nativeSync.ownerProfileId].log["tt-saved:1:2"];
+    row.resume_at += 30;
+    row.resume_ms = 240000;
+    await server.remote(native);
+    FakeSocket.instances.at(-1).update(server.version);
+    await until(() => store.cwPosition("tt-saved:1:2") === 240, "owner clock advanced");
+    assert.ok(current());
+    window.dispatchEvent(new Event("vortx:addons-changed"));
+    assert.equal(current(), false);
+  });
+
+  for (const kind of ["main", "secondary", "protected"]) {
+    await t.test("a settings paint never withdraws a mounted episode during an unrelated update: " + kind, async () => {
+      await clean();
+      const s = makeSession(), doc = legacyDoc();
+      const main = doc.vortx.profiles[0];
+      main.settings.isKids = false;
+      main.locked = kind === "protected";
+      main.pinHash = main.locked ? "fixture-only" : "";
+      doc.vortx.profiles.push({ id: "other-viewer", name: "Other", locked: false, settings: { isKids: false } });
+      await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      if (kind === "secondary") profiles.setActiveProfile("other-viewer");
+      const grant = store.captureProgressAdmission(undefined, true);
+      const query = reloadGeneration ? "?auth-fixture=realtime-reload-" + reloadGeneration : "";
+      const { upNextSettings } = await import("./upNext.ts" + query);
+      const card = upNextSettings(profiles.activeProfileId());
+      assert.ok(grant());
+      if (kind !== "protected") assert.ok(card?.read());
+      const paints = [];
+      const stop = settings.onSettingsChange(() => paints.push(grant() && (!card || !!card.read())));
+      try {
+        doc.vortx.library = [{ id: "tt6800", type: "movie", name: "Test", t: 90, d: 3600, lastWatched: Date.now() }];
+        assert.ok(account.applySyncDoc(doc));
+        doc.vortx.addons = [{ transportUrl: "https://other.invalid/manifest.json" }];
+        assert.ok(account.applySyncDoc(doc));
+      } finally { stop(); }
+      assert.ok(paints.length >= 2 && paints.every(Boolean), JSON.stringify(paints));
+    });
+  }
+  for (const edit of ["library", "rename", "other progress", "added provider", "kids", "lost permission"]) {
+    await t.test("a recovered account read checks the local episode grant after applying " + edit, async () => {
+      await clean();
+      const s = makeSession(), doc = legacyDoc();
+      const main = doc.vortx.profiles[0];
+      main.locked = false;
+      main.pinHash = "";
+      main.settings.isKids = false;
+      if (edit === "other progress") doc.vortx.profiles.push({ ...main, id: "other", name: "Other", main: false });
+      const server = await serverFor(s, doc);
+      await admit(vault, s, account);
+      stop = account.startAccountSync();
+      await until(() => account.accountSyncStatus().appliedVersion === 20, "initial profile confirmation");
+      const current = episodeGrant();
+      server.failGet();
+      await account.retryAccountSync();
+      assert.equal(account.accountSyncStatus().unavailable, true);
+      assert.ok(current(), "a transient read does not revoke the local episode");
+      if (edit === "rename") main.name = "Renamed";
+      if (edit === "kids") main.settings.isKids = true;
+      if (edit === "lost permission") main.locked = true;
+      if (edit === "library") doc.vortx.library = [{ id: "remote-library-change", type: "movie", name: "Synthetic" }];
+      if (edit === "other progress") doc.webProgress = { byProfile: { other: [
+        { id: "tt0200011", type: "series", name: "Synthetic", v: "tt0200011:1:2", t: 45, d: 100, lastWatched: Date.now() },
+      ] } };
+      const transportUrl = "https://extra.example/manifest.json";
+      if (edit === "added provider") doc.vortx.addons = [{ transportUrl }];
+      let changed = false;
+      window.addEventListener("vortx:addons-changed", () => { changed = true; }, { once: true });
+      await server.remote(doc);
+      await account.retryAccountSync();
+      assert.equal(account.accountSyncStatus().appliedVersion, server.version);
+      assert.equal(account.accountSyncStatus().unavailable, undefined);
+      assert.equal(!!current(), edit !== "kids" && edit !== "lost permission");
+      if (edit === "added provider") assert.ok(store.installedUrls().includes(transportUrl));
+      if (edit === "other progress" || edit === "library") assert.ok(changed);
+      assert.equal(server.puts.length, 0);
+    });
+  }
+
   await t.test("an owner-library-only receive signals a live UI refresh without echoing an upload", async () => {
     await clean(); const s = makeSession(); const server = await serverFor(s);
     await admit(vault, s, account); stop = account.startAccountSync(); await settle();
+    const current = episodeGrant();
     let changes = 0; const changed = () => changes++;
     window.addEventListener("vortx:addons-changed", changed);
     const doc = legacyDoc(); doc.vortx.library = [{ id: "remote-library-only", type: "movie", name: "Synced title" }];
@@ -622,6 +1581,7 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
     await until(() => changes === 1, "owner library UI refresh event");
     window.removeEventListener("vortx:addons-changed", changed);
     assert.ok(store.libraryItems().some((item) => item.id === "remote-library-only"));
+    assert.ok(current(), "a library refresh leaves episode metadata and stream ownership intact");
     assert.equal(server.puts.length, 0);
   });
 
@@ -1705,5 +2665,254 @@ test("automatic encrypted account sync uses sockets, clocks, network and durable
    assert.equal(profiles.activeProfile().name,"main-b");
    const records=store.openWatchHistory(profiles.activeProfileId())?.openStats()?.read().entries;
    assert.equal(records?.length,0,"a new grant cannot certify the prior grant's accepted row");
+  });
+
+  // Earlier versions retired recommendation slots even for a purely web account.
+  // A title and its progress belong to the selected viewer, not that optional store.
+  for (const layout of ["single", "owner", "second"]) for (const document of [
+    {}, { addons: [], vortx: { deletedAddons: [], deletedAddonsTs: {} } }
+  ]) {
+    await t.test("browser-only upgrade retains local playback and progress " + layout + " " + Object.keys(document).length, async () => {
+      await clean();
+      local.clear(); session.clear();
+      const s = makeSession();
+      await reloadAccountGraph(s);
+      const main = profiles.profiles()[0];
+      if (layout !== "single") profiles.addProfile("Second", "A");
+      if (layout !== "second") profiles.setActiveProfile(main.id);
+      const id = profiles.activeProfileId();
+      const key = "vortx.web.profiles.v1";
+      local.set(key, JSON.stringify(profiles.profiles().map(p => ({ ...p, recommendationSlot: "retired" }))));
+      await reloadAccountGraph(s);
+      const server = await serverFor(s, document);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      await account.hydrateFromAccount(s);
+      const viewing = store.captureProgressAdmission(), playing = store.captureProgressAdmission(undefined, true);
+      assert.equal(profiles.activeProfileId(), id);
+      assert.equal(viewing(), true, "open the title");
+      assert.equal(playing(), true, "play the title");
+      assert.equal(profiles.localRecommendationSlot(id), null);
+      assert.equal(profiles.movieCountSlot(id), null);
+      assert.equal(server.puts.length, 0);
+      const item = { id:"tt9100021", type:"series", name:"Local", resumeId:"tt9100021:1:2" };
+      store.recordProgress(item, 30, 100, playing);
+      assert.equal(store.cwPosition(item.resumeId), 30);
+      await advance(1_000);
+      const saved = (await server.read()).webProgress;
+      assert.equal((layout === "second" ? saved.byProfile[id] : saved.owner)[0].t, 30);
+      assert.equal(playing(), true, "own write does not stop playback");
+      assert.equal(saved.owner?.length ?? 0, layout === "second" ? 0 : 1);
+      account.applySyncDoc({ vortx: { profiles: [], deletedProfiles: [id] } });
+      assert.equal(playing(), false);
+      account.applySyncDoc(document);
+      assert.equal(store.captureProgressAdmission()(), false, "a sparse reply cannot undo removal");
+    });
+  }
+
+  for (const initial of ["empty", "addons"]) {
+    await t.test("browser-only Up Next retains an explicit off without granting other slots: " + initial, async () => {
+      await clean();
+      const s = makeSession();
+      local.clear(); session.clear();
+      await reloadAccountGraph(s);
+      const { upNextSettings } = await import("./upNext.ts?auth-fixture=realtime-reload-" + reloadGeneration);
+      const id = profiles.activeProfileId();
+      const read = () => upNextSettings(id);
+      assert.equal(read(), null, "no first receipt yet");
+      let published = 0;
+      window.addEventListener("vortx:profile-changed", event => {
+        if (event.detail?.fromSync && read()?.values.autoplay === true) published++;
+      });
+      const doc = { addons: [], vortx: { deletedAddons: [], deletedAddonsTs: {} } };
+      const server = await serverFor(s, doc);
+      if (initial === "empty") globalThis.fetch = async () => json({}, 404);
+      stop = account.startAccountSync();
+      await until(() => account.accountSyncStatus().empty || account.accountSyncStatus().appliedVersion === 20, "first read");
+      globalThis.fetch = server.fetch;
+      assert.equal(read()?.values.autoplay, true);
+      assert.ok(published, "an open Settings view can refresh on the first confirmed read");
+      assert.equal(profiles.movieCountSlot(id), null);
+      assert.equal(profiles.localRecommendationSlot(id), null);
+      assert.equal(read().toggle("autoplay"), true);
+      const playing = read(), progress = store.captureProgressAdmission(), metadata = captureMetadataScope();
+      await server.remote({ ...doc, addons: ["https://example.test/b/manifest.json"] });
+      await account.retryAccountSync();
+      assert.equal(progress(), true);
+      assert.equal(metadata(), true);
+      assert.equal(playing.read()?.autoplay, false);
+      assert.equal(read()?.values.autoplay, false);
+      assert.equal(profiles.movieCountSlot(id), null);
+      stop(); stop = undefined;
+      await reloadAccountGraph(s);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      await account.hydrateFromAccount(s);
+      const reloaded = await import("./upNext.ts?auth-fixture=realtime-reload-" + reloadGeneration);
+      const old = reloaded.upNextSettings(id);
+      assert.equal(old?.values.autoplay, false);
+      const another = profiles.addProfile("Other", "A");
+      profiles.setActiveProfile(id);
+      profiles.deleteProfile(another.id);
+      assert.equal(old.read(), null);
+      assert.equal(old.toggle("autoplay"), false);
+      assert.equal(reloaded.upNextSettings(id)?.values.autoplay, false);
+    });
+  }
+
+  for (const [name, claim] of [
+    ["deletion", { vortx: { profiles: [], deletedProfiles: ["previous"] } }],
+    ["locked", { vortx: { profiles: [{ id: "remote", main: true, locked: true, pinHash: "fixture-only" }] } }],
+    ["kids", { vortx: { profiles: [{ id: "remote", main: true, settings: { isKids: true } }] } }],
+    ["replacement", legacyDoc()],
+    ["edit", { profileEdits: { roster: [] } }],
+  ]) {
+    await t.test("browser-only Up Next cannot revive a claimed owner after " + name, async () => {
+      await clean();
+      const s = makeSession();
+      local.clear(); session.clear();
+      await reloadAccountGraph(s);
+      const server = await serverFor(s, { addons: [] });
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      await account.hydrateFromAccount(s);
+      const id = profiles.activeProfileId();
+      const { upNextSettings } = await import("./upNext.ts?auth-fixture=realtime-reload-" + reloadGeneration);
+      const previous = upNextSettings(id);
+      assert.equal(previous?.values.autoplay, true);
+      account.applySyncDoc(claim);
+      assert.equal(previous.read(), null);
+      assert.equal(previous.toggle("autoplay"), false);
+      account.applySyncDoc({ addons: [] });
+      assert.equal(upNextSettings(id), null);
+      await reloadAccountGraph(s);
+      globalThis.fetch = server.fetch;
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      await account.hydrateFromAccount(s);
+      const reloaded = await import("./upNext.ts?auth-fixture=realtime-reload-" + reloadGeneration);
+      assert.equal(reloaded.upNextSettings(id), null);
+    });
+  }
+
+  for (const limit of ["locked", "maturity", "pin", "kids"]) {
+    await t.test("a fresh player cannot reopen after a confirmed restriction: " + limit, async () => {
+      await clean();
+      const s = makeSession(), doc = legacyDoc();
+      const main = doc.vortx.profiles[0];
+      Object.assign(main, { locked:false, pinHash:"" });
+      main.settings.isKids = false;
+      const server = await serverFor(s, doc);
+      await admit(vault, s, account);
+      await account.hydrateFromAccount(s);
+      const playing = store.captureProgressAdmission();
+      assert.equal(playing(), true);
+      if (limit === "maturity") main.maturityCeiling = 12;
+      else if (limit === "kids") main.settings.isKids = true;
+      else if (limit === "pin") main.pinHash = "fixture-only-new";
+      else main.locked = true;
+      const item = { id:"tt9100021", type:"series", name:"Local", resumeId:"tt9100021:1:2" };
+      for (let pass = 0; pass < 2; pass++) {
+        assert.equal(account.applySyncDoc(doc), true);
+        const fresh = store.captureProgressAdmission();
+        const journals = journalsFor(s), before = store.webProgressTombstones();
+        store.recordProgress(item, 30, 100, fresh);
+        assert.deepEqual([fresh(), store.cwPosition(item.resumeId)], [false, 0]);
+        store.recordProgress(item, 100, 100, fresh);
+        assert.deepEqual(store.webProgressTombstones(), before);
+        assert.deepEqual(journalsFor(s), journals);
+        assert.equal(server.puts.length, 0);
+        assert.ok(profiles.selectedStorageProfile(), "read-only viewer selection stays available");
+      }
+      delete main.maturityCeiling;
+      Object.assign(main, { locked:false, pinHash:"" });
+      main.settings.isKids = false;
+      assert.equal(account.applySyncDoc(doc), true);
+      assert.equal(store.captureProgressAdmission()(), true, "a fresh positive confirmation can play");
+      assert.equal(playing(), false, "the first request cannot revive across permission loss and restoration");
+    });
+  }
+
+  await t.test("a new page cannot approve a cached legacy profile with an unfamiliar limit", async () => {
+    await clean();
+    const key = "vortx.web.profiles.v1", s = makeSession();
+    local.clear(); session.clear();
+    await reloadAccountGraph(s);
+    assert.equal(account.currentSession()?.account.id, s.account.id);
+    const owner = profiles.profiles()[0];
+    local.set(key, JSON.stringify([{ ...owner, futureLimit:true }]));
+    await reloadAccountGraph(s);
+    assert.equal(account.currentSession()?.account.id, s.account.id);
+    assert.equal(profiles.profiles()[0].id, owner.id);
+    assert.ok(profiles.selectedStorageProfile());
+    assert.equal(store.captureProgressAdmission()(), false);
+  });
+
+  for (const doc of [legacyDoc(), structuredClone(nativeFixture.cases[0].document), { addons: [] }]) {
+    await t.test("a second tab without this tab's session key leaves the active profile intact " + Object.keys(doc)[0], async () => {
+      await clean();
+      local.clear(); session.clear();
+      const s = makeSession(), key = "vortx.web.profiles.v1";
+      await reloadAccountGraph(s);
+      await serverFor(s, doc);
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+      await account.hydrateFromAccount(s);
+      const saved = local.get(key), pair = [...session];
+      assert.ok(JSON.parse(saved)[0].badgeAccount);
+      session.clear();
+      await reloadAccountGraph();
+      assert.equal(account.currentSession(), null);
+      assert.equal(vault.sessionOwner().mode, "blocked");
+      assert.equal(local.get(key), saved, "opening another tab cannot clear the active owner's badge binding");
+      assert.equal(store.captureProgressAdmission()(), false, "the second tab has no rights to the first tab's history");
+      for (const [k, v] of pair) session.set(k, v);
+      await reloadAccountGraph();
+      assert.equal(account.currentSession()?.account.id, s.account.id);
+    });
+  }
+
+  await t.test("ordinary playback observes a legacy viewer retirement in another tab before sync", async () => {
+    await clean();
+    const s = makeSession(), key = "vortx.web.profiles.v1";
+    local.clear(); session.clear();
+    await reloadAccountGraph(s);
+    const doc = legacyDoc();
+    Object.assign(doc.vortx.profiles[0], { locked:false, pinHash:"" });
+    doc.vortx.profiles[0].settings.isKids = false;
+    await serverFor(s, doc);
+    assert.equal(account.currentSession()?.account.id, s.account.id);
+    await account.hydrateFromAccount(s);
+    const owner = profiles.profiles()[0], admitted = store.captureProgressAdmission();
+    const [live] = JSON.parse(local.get(key));
+    assert.equal(owner.id, live.id);
+    assert.notEqual(live.recommendationSlot, "retired");
+    assert.equal(admitted(), true);
+    local.set(key, JSON.stringify([{ ...live, name:"Renamed" }]));
+    assert.equal(admitted(), true);
+    for (const flags of [{ recommendationSlot:"retired" }, { recommendationSlot:"a".repeat(64) }, { locked:true }, { maturityCeiling:12 }]) {
+      local.set(key, JSON.stringify([{ ...live, ...flags }]));
+      window.dispatchEvent(Object.assign(new Event("storage"), { key }));
+      assert.equal(admitted(), false, "a cached local ID cannot carry a replacement viewer");
+    }
+  });
+
+  await t.test("browser-only Up Next rejects an unverified local owner or a replacement in another tab", async () => {
+    await clean();
+    const s = makeSession(), key = "vortx.web.profiles.v1";
+    local.clear(); session.clear();
+    await reloadAccountGraph(s);
+    await serverFor(s, { addons: [] });
+    assert.equal(account.currentSession()?.account.id, s.account.id);
+    await account.hydrateFromAccount(s);
+    const id = profiles.activeProfileId(), [owner] = JSON.parse(local.get(key));
+    const { upNextSettings } = await import("./upNext.ts?auth-fixture=realtime-reload-" + reloadGeneration);
+    for (const flags of [{ kids: true }, { restricted: true }, { locked: true }, { pending: true }, { id: "replacement" }]) {
+      const previous = upNextSettings(id);
+      assert.equal(previous?.values.autoplay, true);
+      local.set(key, JSON.stringify([{ ...owner, ...flags }]));
+      assert.equal(previous.read(), null);
+      assert.equal(previous.toggle("autoplay"), false);
+      assert.equal(upNextSettings(id), null);
+      local.set(key, JSON.stringify([owner]));
+    }
+    const previous = upNextSettings(id);
+    await account.signOut();
+    assert.equal(previous.toggle("autoplay"), false);
   });
 });

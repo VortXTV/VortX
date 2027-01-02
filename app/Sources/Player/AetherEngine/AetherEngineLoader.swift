@@ -57,8 +57,19 @@ enum AetherEngineLoader {
         return playerClass
     }
 
+    // A stripped sideload can retain the framework but lose its SwiftPM resources.
+    // Refuse the engine before its decoder primer reaches a fatal Bundle.module lookup.
+    private static let hasDecoderPrimer: Bool = {
+        guard let root = Bundle.main.resourceURL,
+              let resources = Bundle(url: root.appendingPathComponent("AetherEngine_AetherEngine.bundle")),
+              let primer = resources.url(forResource: "silent-atmos", withExtension: "mp4"),
+              let values = try? primer.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
+        return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+    }()
+
     private static var frameworkURL: URL? {
-        guard let url = Bundle.main.privateFrameworksURL?.appendingPathComponent("VortXAetherKit.framework"),
+        guard hasDecoderPrimer,
+              let url = Bundle.main.privateFrameworksURL?.appendingPathComponent("VortXAetherKit.framework"),
               FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
     }

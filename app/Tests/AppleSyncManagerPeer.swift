@@ -110,6 +110,10 @@ enum Keychain {
         session != nil && capture.generation == generation && profileID == ProfileStore.shared.activeID
     }
     func settleResidentNativeSession(capture: CredentialScopeRegistry.Capture) async {}
+    // MERGE PROBE START
+    var completedMerges = 0
+    var afterFirstMerge: (() -> Void)?
+    // MERGE PROBE END
     struct FixtureHostAccountReceipt { let presentation: VortxJSON; let rawHost: Data }
     func mergeNativeAccountDocumentReceipt(_ remote: VortxJSON?, hostRemote: VortxJSON?, capture: CredentialScopeRegistry.Capture,
         legacyMaterial: Data?, hostEdits: [VortxNativeHostPreferences.Edit] = [], websiteEvents: [Int], websiteAddonEvents: [Int],
@@ -136,6 +140,11 @@ enum Keychain {
         let host = publication.presentation
         snapshots["native_state"] = try JSONEncoder().encode(state)
         snapshots["native_host_preferences"] = try JSONEncoder().encode(host)
+        // MERGE PROBE START
+        if !hostEdits.isEmpty { ManagerHarness.shared.nativeMutationDidCommit(credentialCapture: capture) }
+        completedMerges += 1
+        if completedMerges == 1 { afterFirstMerge?() }
+        // MERGE PROBE END
         return .init(presentation: .object(["nativeSync": state["nativeSync"]!, "nativeHostPreferences": host,
                         "profileEditResults": .object([:])]), rawHost: publication.rawDocument)
     }
@@ -274,7 +283,10 @@ enum Keychain {
     }
     static func nativeWebsiteEvents(_ doc: [String: Any]) throws -> [Int] { [] }
     static func nativeWebsiteAddonEvents(_ doc: [String: Any]) throws -> [Int] { [] }
-    func nativeLegacyWatchlists(_ doc: [String: Any]) throws -> [UUID: [VortxNativeWatchlist.Entry]] { [:] }
+    func nativeLegacyWatchlists(_ doc: [String: Any], validating: () throws -> Void) async throws -> [UUID: [VortxNativeWatchlist.Entry]] {
+        try validating()
+        return [:]
+    }
     func publishNativeWebsiteOutcome(_ value: VortxJSON, capture: CredentialScopeRegistry.Capture) throws {}
     func persistMergedNativeProviders(_ value: VortxNativeProviderCredentials, capture: CredentialScopeRegistry.Capture) throws -> VortxNativeProviderCredentials {
         guard isCurrent(capture), value.local.document.fields.isEmpty else { throw VortxNativeError.unavailable }
@@ -596,6 +608,28 @@ enum Keychain {
     func run() async throws -> [String: VortxJSON] {
         if let scenario = command.globalScenario {
             try UserDefaults.standard.open(command.directory)
+            // MERGE PROBE START
+            // The first native receipt is already frozen. Change exactly one input
+            // before the manager decides whether it needs another native merge.
+            if scenario == "merge-generation-only" {
+                // A real host edit emits its own commit. Leave the settings empty
+                // here to prove an unrelated generation alone forces a fresh read.
+                CoreBridge.shared.afterFirstMerge = { [unowned self] in nativePushQueue.request() }
+            } else if scenario.hasPrefix("merge-") {
+                let key = "stremiox.autoSkip"
+                UserDefaults.standard.set(false, forKey: key)
+                dirtySettings[key] = 11
+                CoreBridge.shared.afterFirstMerge = { [unowned self] in
+                    switch scenario {
+                    case "merge-unchanged": break
+                    case "merge-value": UserDefaults.standard.set(true, forKey: key)
+                    case "merge-stamp": dirtySettings[key] = 12
+                    case "merge-generation": nativePushQueue.request()
+                    default: preconditionFailure("unknown merge fixture")
+                    }
+                }
+            }
+            // MERGE PROBE END
             if scenario == "malformed" {
                 let seeds: [(String, Any, Double)] = [
                     ("stremiox.autoSkip", "malformed-bool", 11),
@@ -796,6 +830,31 @@ enum Keychain {
                 }
                 await cancelDebouncedSyncForProcessExit()
                 result["accepted"] = .bool(await syncUp())
+            case "retained-flush", "retained-plus-global", "retained-plus-roster", "retained-bad-value", "retained-unattributed":
+                let retained = "stremiox.autoAddedLibrary.native.account.synthetic.profile"
+                dirtySettings[retained] = 7
+                if preferenceCommand == "retained-plus-global" {
+                    UserDefaults.standard.set(true, forKey: "stremiox.autoSkip")
+                    dirtySettings["stremiox.autoSkip"] = 8
+                } else if preferenceCommand == "retained-plus-roster" {
+                    dirtySettings["stremiox.profiles.modified"] = 8
+                    dirtySettings["stremiox.profiles"] = 9
+                } else if preferenceCommand == "retained-bad-value" {
+                    UserDefaults.standard.set("malformed-bool", forKey: "stremiox.autoSkip")
+                    dirtySettings["stremiox.autoSkip"] = 8
+                } else if preferenceCommand == "retained-unattributed" {
+                    let keys = ["stremiox.theme.accent", "vortx.home.showCollectionsHub", "vortx.discover.showCollectionsHub"]
+                    for key in keys { dirtySettings[key] = 8 }
+                    UserDefaults.standard.set(Dictionary(uniqueKeysWithValues: keys.map { ($0, 8.0) }),
+                                              forKey: "vortx.sync.unattributedPreferenceStamps." + (account?.id ?? ""))
+                }
+                let edits = try nativeGlobalEdits()
+                result["retainedUnsent"] = .bool(nativeUnsupportedSettings.contains(retained)
+                    && nativeDirtySettingsForExport(edits, snapshot: dirtySettings)[retained] == nil)
+                flushDirtySettingsIfNeeded()
+                result["retainedDirty"] = .bool(dirtySettings[retained] == 7)
+                result["startupFlushQueuedPush"] = .bool(hasPendingPush)
+                await cancelDebouncedSyncForProcessExit()
             case "startup-flush":
                 result["startupHadDirtySettings"] = .bool(!dirtySettings.isEmpty)
                 result["startupHadQueuedPush"] = .bool(hasPendingPush)
@@ -977,7 +1036,9 @@ enum Keychain {
         // RECEIPT FIXTURE GRAPH END
         case "edit": try await edit(command.actions ?? [], edits: command.edits ?? [])
         case "push": result["accepted"] = .bool(await syncUp())
-        case "auto":
+        case "auto", "foreground-auto":
+            // Only a foreground worker drains the commit queued by its first request.
+            realtimeActive = command.mode == "foreground-auto"
             requestSyncSoon()
             await pendingSync?.value
             result["accepted"] = .bool(stamped > 0)
@@ -1000,6 +1061,9 @@ enum Keychain {
         result["lastVersion"] = .integer(Int64(lastSyncedVersion))
         result["stamped"] = .integer(Int64(stamped))
         result["ensureCalls"] = .integer(Int64(ensureCalls))
+        // MERGE PROBE START
+        result["completedMerges"] = .integer(Int64(CoreBridge.shared.completedMerges))
+        // MERGE PROBE END
         result["preferenceSaves"] = .integer(Int64(ProfileStore.shared.saves))
         result["preferenceIntentStatus"] = .string(nativePreferenceIntentStatus)
         result["nativeUnsupportedSettings"] = .array(nativeUnsupportedSettings.map(VortxJSON.string))

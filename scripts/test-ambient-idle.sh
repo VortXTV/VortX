@@ -67,7 +67,7 @@ if r"@Environment(\.ambientShowing)" not in hero or "!ambientShowing && presente
     failed.append("the hero must release the hidden trailer and allow it to rebuild on dismissal")
 if not all(marker in hero for marker in (
         "if let presentation, let hero = model.settledHero(for: presentation)",
-        "await model.fetchTrailer(for: hero, generation: presentation)", ".id(presentation)",
+        "await model.fetchTrailer(for: hero, generation: presentation, selection: selection)", ".id(presentation)",
         "model.updatePresentation(presenter, generation: generation)",
         "presenter?.request == nil && presenter?.requestGeneration == generation",
         "presentationGeneration == generation ? settled : nil")):
@@ -94,6 +94,8 @@ phone = (phone.partition(".modifier(BrowseAmbientHost")[2].partition("private va
 prefs = Path("app/SourcesiOS/iOSSettingsView.swift").read_text()
 phone_hero = Path("app/SourcesiOS/FeaturedHeroView.swift").read_text()
 preview = Path("app/SourcesShared/TrailerAutoplayView.swift").read_text()
+answer, publishes, _ = preview.rpartition("await YouTubeDirectResolver.resolve(")[2].partition("source = (")
+if not publishes or "await " in answer: failed.append("trailer must publish without a wait after its final guards")
 for label, text, required in (
         ("Home", phone, ("(allowed: browseAmbientAllowed,", "tab == .home", "!homeBrowse",
                         "launchReady", "shellVisible", "!controllerMenuOpen", "!playbackGate.playerActive", "quickViewPresenter.presentation == nil",
@@ -111,8 +113,11 @@ for label, text, required in (
         ("hero", phone_hero, ("@Environment(\\.ambientShowing)", "if !ambientShowing { heroClip }",
                               "if heroTrailerBlockReason == nil, let hero", "TrailerAutoplayView(metaID: hero.id")),
         ("preview", preview, ("guard appeared, onScreen, isEnabled, !covered", ".onDisappear { appeared = false }",
-                              ".id(request)", ".task { await resolve() }",
-                              "guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }\n            source ="))):
+                              ".id(request)", ".task(id: attempt) {\n                await resolve()\n")),
+        # What stands between the last wait and the picture: a late answer passes both guards first.
+        ("preview answer", answer,
+         ("guard isCurrent() else { return }",
+          "guard !Task.isCancelled, !FullscreenPlaybackGate.shared.playerActive else { return }"))):
     for marker in required:
         if marker not in text: failed.append(f"{label} idle guard missing {marker}")
 for forbidden in ("isIdleTimerDisabled", "addGlobalMonitor", "URLSession", "LandscapeBackdropCache",

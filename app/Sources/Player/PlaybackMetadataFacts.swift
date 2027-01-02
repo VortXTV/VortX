@@ -70,6 +70,16 @@ struct PlaybackMetadataFacts: Equatable, Sendable {
         default: return nil // Unknown codec is neutral; never infer Atmos from a title/channel count.
         }
     }
+    /// An hvc1 base layer can report PQ or HLG while the mounted playlist
+    /// carries supplemental Dolby Vision. Never infer that from the file name.
+    static func avRange(observed: DynamicRange, mounted: DynamicRange,
+                        supportsDolbyVision: Bool) -> DynamicRange {
+        if mounted == .dolbyVision && supportsDolbyVision && (observed == .pq || observed == .hlg) {
+            return .dolbyVision
+        }
+        return observed
+    }
+
     static func mpvRange(_ gamma: String) -> DynamicRange {
         switch gamma.lowercased() {
         case "pq", "smpte2084": return .pq

@@ -12,6 +12,25 @@ import Foundation
     }
 }
 
+/// An opaque device cache generation survives profile changes. The seek-previews
+/// family is excluded from sync and purged on sign-out or account replacement.
+@MainActor enum DevicePreviewSlot {
+    static let generationKey = "vortx.local.seekPreviews.v1.cacheGeneration"
+
+    static func namespace(for account: UUID, unrestricted: Bool, defaults: UserDefaults) -> String? {
+        let owner = account.uuidString.lowercased()
+        guard unrestricted, defaults.string(forKey: DevicePlaybackMemory.ownerKey) == owner else { return nil }
+        let generation: UUID
+        if let raw = defaults.string(forKey: generationKey), let existing = UUID(uuidString: raw) {
+            generation = existing
+        } else {
+            generation = UUID()
+            defaults.set(generation.uuidString, forKey: generationKey)
+        }
+        return "account." + owner + "/" + generation.uuidString
+    }
+}
+
 /// Caption looks predate the profile-first key layout. Font files are private, replaceable
 /// cache entries. Command-line fixtures have no application container and use a supplied test root.
 enum CaptionLookStorage {
@@ -174,6 +193,7 @@ enum DevicePlaybackMemory {
         // the whole value back through it, so the view must go with the saved value or the next read would still
         // answer from it and the next write would restore what was purged.
         LastStreamStore.invalidateCache()
+        PreparedEpisodePickStore.invalidateCache(where: isOwned)
         SeriesSubtitleMemory.invalidateCache()
         // The Live TV store publishes the active profile's lists to the Live screens and saves a whole list on each
         // change, so it reads them again: the next account's owner profile sees, and extends, only its own.

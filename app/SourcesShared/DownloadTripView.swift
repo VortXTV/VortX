@@ -228,9 +228,9 @@ struct DownloadTripView: View {
     private var reviewNotice: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             Text("Review only. A new download needs a fresh source and your confirmation. Automatic transfers are unavailable.")
-            Text("Open sources on an unmetered connection. Manual downloads use the regular queue and may use mobile data if the connection changes.")
+            Text("Manual downloads use the regular queue and may use mobile data.")
             if !connectivity.permitsSourceFocus {
-                Text("Connect to an unmetered network and check again.")
+                Text("Connect to the internet and check again.")
                     .font(Theme.Typography.cardTitle)
             }
         }

@@ -80,8 +80,9 @@ class BingePrefetchScreenWiringTest {
         val mpv = File("src/full/kotlin/com/vortx/android/player/mpv/MpvPlayer.kt").readText()
         assertTrue(exo.contains("durationMs = current.observedDurationMs(player.duration)"))
         assertTrue(exo.contains("_state.value = freshPlayerStateForLoad()"))
-        assertTrue(mpv.substringAfter("PROP_DURATION ->").substringBefore("PROP_DEMUXER_CACHE_TIME ->")
-            .contains("durationMs = it.observedDurationMs("))
+        val onDuration = mpv.substringAfter("PROP_DURATION ->").substringBefore("PROP_DEMUXER_CACHE_TIME ->")
+        assertTrue(onDuration.contains("durationEvidence.publishDuration(it, sample,"))
+        assertTrue(onDuration.contains("endCheck?.statedMs ?: 0L"))
         assertTrue(mpv.contains("if (newFile) freshPlayerStateForLoad()"))
     }
 
@@ -98,7 +99,9 @@ class BingePrefetchScreenWiringTest {
         val automatic = screen.substringAfter("// When playback reaches its natural end")
             .substringBefore("// Periodic progress writeback while playing")
         assertFalse(automatic.contains("exitPlayer()"))
-        assertTrue(automatic.contains("if (currentPlayable.userForcedSource) retirePlayer()"))
+        assertTrue(automatic.contains("episodeStopAction(recoveryNext() != null, true, currentPlayable.userForcedSource)"))
+        assertTrue(automatic.contains("EpisodeStopAction.RETIRE) retirePlayer()"))
+        assertTrue(automatic.contains("if (!lateCredits && !requestedEnd) progressTimeline.finish("))
         val tick = screen.substringAfter("// Periodic progress writeback while playing").substringBefore("progressTimeline.local(")
         assertTrue("a periodic tick must never overwrite the accepted or rejected end", tick.contains("!s.hasEnded"))
         val handback = screen.substringAfter("val ticket = progressTimeline.localResumeTicket")
@@ -124,8 +127,11 @@ class BingePrefetchScreenWiringTest {
     }
 
     @Test fun `a rejected end cannot send its discarded position to the phone or TV retry ladder`() {
-        val retry = screen.substringAfter("val dispatch = currentOnSourceFailed ?: return@LaunchedEffect")
+        val retry = screen.substringAfter("val dispatch = currentOnSourceFailed?.let", "")
             .substringBefore("// The auto-hide countdown")
+        assertTrue(retry.contains("ownsFailure && !runtimeMismatch && (stallError || latestState.hasError)"))
+        assertTrue(retry.contains("failed(mountedSource.retryPosition(positionMs), renewable, nearEnd,"))
+        assertTrue(retry.contains("mountedSource.episodeResume?.pending == true)"))
         assertTrue("retry still forwards the discarded terminal sample",
             retry.contains("dispatch(progressTimeline.retryPositionMs(latestState, currentPlayable, admission.position.positionMs))"))
         assertFalse(retry.contains("dispatch(latestState.positionMs"))
@@ -141,7 +147,7 @@ class BingePrefetchScreenWiringTest {
         val tick = compact.substringAfter("// Periodic progress writeback while playing").substringBefore("progressTimeline.local(")
         assertTrue("a pending or ended sample must not drive history or the next warm", tick.contains(
             "if (!s.isPaused && !awaitingQuality && !runtimeMismatch && !knownAudioMismatch && !qualityMismatch && " +
-                "!s.hasEnded && canReportPlayerProgress(currentPlayable, s.positionMs, s.durationMs))"))
+                "!s.hasEnded && s.canReportLocalProgress(currentPlayable))"))
         assertTrue("the current timeline must also suppress pending audio or picture scrobbles", compact.contains(
             "PlaybackScrobbleEffect(playbackSessionKey, currentPlayable, playerState, progressTimeline, trackViewer, " +
                 "awaitingQuality || runtimeMismatch || knownAudioMismatch || qualityMismatch)"))

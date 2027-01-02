@@ -7,6 +7,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
+import org.json.JSONArray
+import java.time.LocalDate
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -111,11 +113,64 @@ class ProfilePickerArtworkStartupTest {
         assertTrue(controller.unavailableCandidateIDs().isEmpty())
     }
 
+    @Test fun launchesStartWithThePrewarmedSuccessorAndCycleThroughTheWholeCatalog() = runTest {
+        val titles = (1..4).map { n -> movie.copy(id = "tt1234$n", artworkURLs = listOf("wide$n")) }
+        var stored = titles
+        val launches = mutableListOf<String>()
+        repeat(4) {
+            val controller = ProfilePickerArtworkController(
+                fetchCandidates = { titles },
+                loadArtwork = { true },
+                readCachedCandidates = { stored },
+                loadCachedArtwork = { true },
+                writeCachedCandidates = { stored = it },
+            )
+            controller.run(reducedMotion = true)
+            launches += requireNotNull(controller.movie.value).id
+        }
+        assertEquals(listOf("tt12342", "tt12343", "tt12344", "tt12341"), launches)
+    }
+
+    @Test fun dailyFamilyTopMixIncludesRecentFilmsAndShowsAndRefusesPosterOrPrivateArtwork() {
+        val day = LocalDate.of(2026, 12, 25)
+        fun row(id: String, type: String, year: Int) = JSONObject().put("id", id).put("type", type)
+            .put("name", "Sample $id").put("year", year).put("poster", poster)
+        val movies = JSONArray().put(row("tt12341", "movie", 1999))
+            .put(row("tt12342", "movie", 2026).put("background", "https://image.tmdb.org/t/p/w300/wide.jpg"))
+            .put(row("tt12343", "movie", 2026).put("private", true))
+            .put(row("tt12344", "movie", 2026).put("adult", true))
+            .put(row("tt12345", "movie", 2028))
+            .put(row("tt12346", "series", 2025))
+        val shows = JSONArray().put(row("tt12347", "series", 2011))
+            .put(row("tt12348", "series", 2025).put("background", "https://127.0.0.1/secret"))
+            .put(row("tt12348", "series", 2025))
+        val first = publicPickerCandidates(movies, shows, day, 0)
+        assertEquals(setOf("tt12342", "tt12348"), first.take(2).map { it.id }.toSet())
+        assertEquals(setOf("tt12341", "tt12347"), first.drop(2).map { it.id }.toSet())
+        assertEquals(4, first.size)
+        assertEquals("https://image.tmdb.org/t/p/original/wide.jpg", first.single { it.id == "tt12342" }.artworkURLs.first())
+        assertTrue(first.flatMap { it.artworkURLs }.none { "poster" in it || "127.0.0.1" in it })
+        assertEquals(first, publicPickerCandidates(movies, shows, day, 0))
+        assertNotEquals(first.first(), publicPickerCandidates(movies, shows, day.plusDays(1), 0).first())
+        assertNotEquals(first.first(), publicPickerCandidates(movies, shows, day, 1).first())
+        assertEquals(2, publicPickerCandidates(movies, JSONArray(), day, 0).size)
+        assertTrue(usablePickerBackdrop(1920, 1080))
+        assertTrue(usablePickerBackdrop(1280, 720))
+        assertFalse(usablePickerBackdrop(640, 360))
+        assertFalse(usablePickerBackdrop(1280, 1920))
+    }
+
     @Test fun cacheCodecBoundsAndValidatesPublicPresentationOnly() {
         val now = 1_800_000_000_000L
-        val accepted = movie.copy(artworkURLs = listOf(poster))
+        val accepted = movie
+        assertNull(ProfilePickerPublicArtworkCacheCodec.encode(listOf(movie.copy(artworkURLs = listOf(poster))), now))
         val encoded = requireNotNull(ProfilePickerPublicArtworkCacheCodec.encode(listOf(accepted), now))
         assertEquals(listOf(accepted), ProfilePickerPublicArtworkCacheCodec.decode(encoded, now))
+        val legacy = JSONObject(encoded).apply { getJSONArray("movies").getJSONObject(0)
+            .getJSONArray("urls").put(poster) }
+        assertEquals(listOf(accepted), ProfilePickerPublicArtworkCacheCodec.decode(legacy.toString(), now))
+        legacy.getJSONArray("movies").getJSONObject(0).getJSONArray("urls").put(1, "https://127.0.0.1/secret")
+        assertTrue(ProfilePickerPublicArtworkCacheCodec.decode(legacy.toString(), now).isEmpty())
         assertEquals(emptyList<ProfilePickerArtworkCandidate>(),
             ProfilePickerPublicArtworkCacheCodec.decode(encoded, now + 8L * 24 * 60 * 60 * 1000))
         assertTrue(ProfilePickerPublicArtworkCacheCodec.decode(encoded, now - 1).isEmpty())

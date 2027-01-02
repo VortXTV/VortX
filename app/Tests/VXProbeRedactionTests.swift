@@ -60,6 +60,37 @@ struct VXProbeRedactionTests {
     static func main() {
         armWatchdog()
 
+        let route = "media.tenant.example"
+        for message in ["loaded " + route, "[player] loaded " + route,
+                        "ready " + route, "[player] ready " + route, "last=player: ready " + route,
+                        "loadfile issued token=7 entry=3 kind=addon host=" + route + " start=12.5",
+                        "src=" + route + " engine=mpv last=player: loaded " + route] {
+            let line = VXProbeRedaction.scrub(message)
+            expect(!line.contains(route) && line.contains("<host:") && line == VXProbeRedaction.scrub(line),
+                   "media hosts stay hidden after a second export")
+        }
+        let identifier = "12345678-9999-4378-B987-451236789ABC"
+        let scoped = VXProbeRedaction.scrub("key=vortx.other.scoped.account.\(identifier).order value=3")
+        expect(!scoped.contains(identifier) && scoped.contains(".order value=3") &&
+               scoped == VXProbeRedaction.scrub(scoped), "scoped account identifiers stay private on export")
+        for key in ["list", "scoped.account.\(identifier).syncLogins", "scoped.short-name.removed"] {
+            let raw = "key=vortx.mediaServers.\(key) value={personal-server,account-name}"
+            let line = VXProbeRedaction.durableLine(timestamp: "00:00", category: "settings", message: raw)
+            expect(line == "00:00 [settings] key=vortx.mediaServers\n" &&
+                   VXProbeRedaction.scrub("00:00 [settings] " + raw) == "00:00 [settings] key=vortx.mediaServers",
+                   "fresh and retained server settings reveal neither owner nor value")
+        }
+        let accountKey = "key=vortx.sync.dirtySettings.short-private-owner value=(profile=private-value)"
+        let retained = VXProbeRedaction.scrub("01:00 [settings] " + accountKey)
+        expect(retained == "01:00 [settings] key=vortx.sync.dirtySettings"
+               && VXProbeRedaction.scrub(retained) == retained, "sync setting exports retain only the field name")
+        let written = VXProbeRedaction.durableLine(timestamp: "01:01", category: "settings", message: accountKey)
+        expect(written == "01:01 [settings] key=vortx.sync.dirtySettings\n", "sync setting safe at write time")
+        expect(VXProbeRedaction.scrub("key=vortx.sync.pendingAddonOrder.owner value=private") == "key=vortx.sync",
+               "other per-account settings have no visible suffix or payload")
+        expect(VXProbeRedaction.scrub("key=vortx.appearance value=warm") == "key=vortx.appearance value=warm",
+               "ordinary setting diagnostics retain the change")
+
         let hash = "bbe3eb70b55e5ffc0e4eb30fbf33c2ca92fad49e"
         let passkey = "0123456789abcdef0123456789abcdef01234567"
 

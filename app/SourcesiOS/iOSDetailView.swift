@@ -164,6 +164,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                              account: StremioAccount) async -> PlayerEpisodeStream? {
     guard !Task.isCancelled else { return nil }
     guard let v = videos.first(where: { $0.id == videoId }) else { return nil }
+    let targetTitle = v.episodeSourceTitle(for: seriesId)
     let resolutionBudget = EpisodeResolutionBudget.current
         ?? EpisodeResolutionBudget(episodeID: videoId, origin: .manual, now: ProcessInfo.processInfo.systemUptime)
     guard resolutionBudget.episodeID == videoId else { return nil }
@@ -179,9 +180,22 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
             && (requiredChoice == nil || SeriesSourceSticky.admits(requiredChoice))
     }
-    let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+    let firstDeadline = resolutionBudget.firstDeadline(
+        window: NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
+        asksWatchedAlone: preserveChosenRelease && EpisodeSourceCollection.watchedAlone(
+            in: sourceOwner.providers(seriesID: seriesId, videoID: v.id, preferring: choice), videoID: v.id) != nil)
+    let allowEpisode: (CoreStream) -> Bool = {
+        !SeriesSourceSticky.rejectedStreams.contains($0.id)
+            && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)
+    }
     @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+        if !refind, let ticket = EpisodeSourceCollection.receipt, let held = ticket.preparedAlternate,
+           let ready = await ticket.recoverPreparedNext(held, video: v, from: ticket.previousMeta,
+               choice: choice, deadline: resolutionBudget.candidateDeadline, rank: rank) {
+            return admitted() ? ready : nil
+        }
+        guard admitted() else { return nil }
         if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
         guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: seriesId, videoID: v.id,
             season: v.season, episode: v.episode, title: seriesName, indexSeasonFallback: defaultSeason,
@@ -191,9 +205,16 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
             purpose: preserveChosenRelease ? .advance(EpisodeSourceCollection.receipt) : .all,
             refind: refind, isCurrent: admitted), admitted() else { return nil }
         let groups = preserveChosenRelease
-            ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                          cachedHashes: providers?.hashes ?? [], directOnly: false, cold: EpisodeSourceCollection.receipt)
+            ? sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: targetTitle,
+                                          cachedHashes: EpisodeCacheWitness.eligibleHashes(
+                                              in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
+                                          directOnly: false, cold: EpisodeSourceCollection.receipt,
+                                          checkingAudioFor: seriesName, recordingPeerCache: true, allowing: allowEpisode)
             : settledGroups
+        if !refind, preserveChosenRelease, groups.isEmpty, let ticket = EpisodeSourceCollection.receipt,
+           let continued = await ticket.firstCountedNext(v, choice: choice, rank: rank) {
+            return admitted() ? continued : nil
+        }
         return (groups, rank(groups))
     }
     @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -211,19 +232,25 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                             desiredAudioLanguage: SeriesSourceSticky.resolvingChoice?.audioLanguage,
                                             qualityFloor: choice.resolution,
                                             keepInstantSource: preserveChosenRelease && choice.keepsInstantSource,
-                                            strictEpisode: preserveChosenRelease,
+                                            strictEpisode: preserveChosenRelease, episodeTitle: targetTitle,
                                             providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                             debridCachedHashes: providers?.hashes ?? [])
-            .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+            .filter(allowEpisode)
     }
     guard let (groups, candidates) = await resolutionBudget.collectRanked(
         firstDeadline: firstDeadline,
         refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-        isCurrent: admitted, ifExhausted: {
-            guard preserveChosenRelease else { return nil }
-            return EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
+        isCurrent: admitted, verifiedMemberRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
+        verifiedSelection: EpisodeSourceCollection.receipt?.directNext?.selectedByViewer == true,
+        reusesAnswer: { EpisodeSourceCollection.receipt?.reusesAnswer == true },
+        keptWithoutAsking: { EpisodeSourceCollection.receipt?.keptWithoutAsking == true },
+        returnToPrepared: { EpisodeSourceCollection.receipt?.returnToPrepared() == true },
+        isUnanswered: { EpisodeSourceCollection.receipt?.isUnanswered == true },
+        ifExhausted: {
+            guard preserveChosenRelease, let receipt = EpisodeSourceCollection.receipt else { return nil }
+            return await receipt.recoverNext(v, from: receipt.previousMeta, choice: choice, rank: rank)
         }, collect: rankedSources
-    ) else { return nil }
+    ), admitted() else { return nil }
     DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
     let targetSeason = v.season ?? defaultSeason
     // PRESENCE, not truthiness: `episodeNumber` is the DISPLAY helper (`episode ?? 0`), so using it here
@@ -235,6 +262,8 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
     guard let selected = await iOSResolveRankedEpisodeCandidate(
         candidates, episode: episodeHint, providers: providers,
         requireInstant: preserveChosenRelease && choice.keepsInstantSource,
+        continuePeer: preserveChosenRelease && choice.watchedClass == .peerToPeer,
+        watchedCacheService: preserveChosenRelease ? EpisodeSourceCollection.receipt?.directNext?.currentCachedService : nil,
         deadline: resolutionBudget.candidateDeadline,
         stillCurrent: admitted
     ) else { return nil }
@@ -268,11 +297,12 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
 /// This does not reuse the outgoing episode's URL or alter its saved manual source preference.
 @MainActor func iOSResolveRankedEpisodeCandidate(
     _ candidates: [CoreStream], episode: DebridEpisode?, providers: DebridProviderSnapshot? = nil,
-    requireInstant: Bool = false, waitForLocalUsenetNode: Bool = false,
+    requireInstant: Bool = false, continuePeer: Bool = false, watchedCacheService: DebridService? = nil,
+    waitForLocalUsenetNode: Bool = false,
     allowsRawTorrentFallback: (URL) -> Bool = { _ in true },
     deadline: TimeInterval? = nil, stillCurrent: () -> Bool = { true }
 ) async -> (stream: CoreStream, url: URL, ref: DebridPlaybackRef?, index: Int)? {
-    let permitsNewJob = EpisodeResolutionBudget.current?.origin == .manual
+    let permitsNewJob = !continuePeer && EpisodeResolutionBudget.current?.origin == .manual
     let overallDeadline = deadline ?? EpisodeResolutionBudget.current?.candidateDeadline
         ?? (ProcessInfo.processInfo.systemUptime + 25)
     for (index, stream) in candidates.enumerated() {
@@ -280,6 +310,14 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         let remaining = overallDeadline - ProcessInfo.processInfo.systemUptime
         guard remaining > 0 else { return nil }
         let evidence = providers?.evidence(for: stream)
+        if let watchedCacheService, stream.isTorrent, evidence?.service != watchedCacheService { continue }
+        if continuePeer, evidence == nil {
+            // A direct upgrade and an enabled raw peer need no new provider transfer.
+            let direct = stream.isTorrent ? nil : stream.playableURL(isEpisode: true)
+            guard !requireInstant, let url = direct ?? WatchedRelease.peerMediaURL(stream),
+                  !stream.isTorrent || allowsRawTorrentFallback(url) else { continue }
+            return (stream, url, nil, index)
+        }
         let ref: DebridPlaybackRef?
         if stream.url == nil, episode == nil { ref = nil }
         else {
@@ -291,7 +329,7 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                     for: stream, episode: episode, confirmedCachedHashes: evidence.map { [$0.hash] },
                     waitForLocalUsenetNode: waitForLocalUsenetNode && stream.isUsenet,
                     usenetResolveTimeout: .seconds(max(0, legDeadline - ProcessInfo.processInfo.systemUptime)),
-                    providerEvidence: evidence, permitsProviderCreate: permitsNewJob && index == 0)
+                    providerEvidence: evidence, permitsProviderCreate: permitsNewJob && index == 0 && watchedCacheService == nil)
             } ?? nil
         }
         guard !Task.isCancelled, stillCurrent(), ProcessInfo.processInfo.systemUptime < overallDeadline else {
@@ -741,7 +779,14 @@ struct iOSDetailView: View {
     @State private var detailSeason: DetailSeasonSelection?
     @State private var recommendationNotice: RecommendationNotice?
     /// The title's trailers, featurettes, clips and behind-the-scenes videos (Trailers & Extras).
-    @State private var titleVideos: [TMDBClient.TitleVideo] = []
+    private struct VideoKey: Equatable {
+        let id, type: String
+    }
+    private var videoKey: VideoKey? {
+        guard !LiveTypes.contains(type), !LiveTypes.contains(effectiveType) else { return nil }
+        return VideoKey(id: metaRequestID, type: effectiveType)
+    }
+    @State private var extras: (key: VideoKey, videos: [TMDBClient.TitleVideo])?
     /// Franchise/collection this movie belongs to (TMDB belongs_to_collection -> parts, in release order),
     /// rendered as the "Part of the … Collection" rail. Nil for a standalone film / series / any miss, which
     /// hides the row. `collectionKey` de-dupes the fetch per imdb id.
@@ -775,20 +820,19 @@ struct iOSDetailView: View {
     @State private var financials: (id: String, values: TMDBClient.Financials)?
     @State private var releaseDates: TMDBClient.ReleaseDates?   // theatrical + digital, TMDB-fetched (movies only)
     @AppStorage("vortx.detail.showFinancials") private var showFinancials = true   // budget + box office on movie detail (movies only, needs a TMDB key)
-    /// #37: a trailer id fetched from Cinemeta when the engine's detail meta carries none. Some catalog
-    /// add-ons (e.g. a TMDB catalog) return a meta WITHOUT trailerStreams, so the in-hero trailer never
-    /// mounted on the detail page even though the Home hero (which enriches via Cinemeta) had one. This
-    /// is the detail page's own fallback, used only when `meta.trailerYouTubeID` is nil.
-    @State private var resolvedTrailerID: String?
-    /// The user-language-PREFERRED YouTube trailer id from TMDB /videos, when one resolves. Used for the
-    /// WITH-SOUND "watch trailer" action so a viewer whose preferred language is e.g. Portuguese gets the
-    /// Portuguese trailer instead of the default (usually English) one. Resolved fail-soft and only when a
-    /// TMDB key / edge is reachable; nil keeps today's default trailer, so there is never a regression.
-    /// tvOS does not read this (no web view) but the seam is populated the same way there for a later VPS
-    /// resolve; see `resolvePreferredTrailerIfNeeded`.
-    @State private var resolvedPreferredTrailerID: String?
+    /// A detail page can survive a title or viewer change. Never display a late
+    /// manual-button lookup under the next route, even for one render.
+    private struct TrailerLookup: Equatable {
+        let id: String
+        let type: String
+        let profile: UUID?
+        let account: UInt64
+    }
+    @State private var fallbackTrailer: (lookup: TrailerLookup, id: String)?
+    @State private var preferredTrailer: (lookup: TrailerLookup, id: String)?
     /// A6: transient "trailer is preparing" notice for the rare both-paths-out case (no full YouTube trailer
     /// AND no /clip): a small auto-dismissing capsule over the hero, never the full source-error screen.
+    @State private var manualTrailerTask: Task<Void, Never>?
     @State private var trailerNotice = false
     @State private var trailerNoticeTask: Task<Void, Never>?
     /// Dynamic dominant-color backdrop: the page art's average color (PosterImageLoader.averageColor),
@@ -812,25 +856,17 @@ struct iOSDetailView: View {
     private static let langChipsDebounceMs = 400   // settle window before the off-main name/regex parse, mirrors coalesceMs intent
 
     /// The one thing presented full-screen at a time: a resolved player stream or the trailer. Both play
-    /// IN-APP through the native libmpv player; there is no longer a YouTube web-embed presentation.
+    /// in place, with a host player available for a trailer that cannot play to the end.
     private enum Presentation: Identifiable {
         case player(PlayerLaunch)
         case privatePlayback(PrivatePlaybackSession)
-        /// The trailer, played in the SAME native mpv player as a stream (`isTrailer: true`). The url is a
-        /// direct (non-YouTube) trailer stream, a DEVICE-DIRECT yt stream (yt-direct; `audioSidecar` set
-        /// when it is a video-only adaptive pick whose audio rides mpv's --audio-file sidecar), OR the
-        /// server's `/yt/{id}` route. recordMeta is nil for these so a trailer never lands in Continue Watching.
-        case trailerPlayer(url: URL, title: String, audioSidecar: URL?)
-        /// A YouTube trailer played via the keyless IFrame embed (`TrailerEmbedCover`) - the reliable,
-        /// official-Stremio-style path, and the one that needs no streaming server (works on Lite too).
-        /// iOS/iPad/Mac only (WKWebView); tvOS keeps `/yt` via its own DetailView.
-        case trailerEmbed(youTubeID: String, title: String)
+        case trailer(TrailerLaunch)
+        var requiresVacancy: Bool { if case .trailer = self { true } else { false } }
         var id: String {
             switch self {
             case .privatePlayback(let session): "private-\(session.id)"
             case .player(let l): "player-\(l.id)"
-            case .trailerPlayer(_, let t, _): "trailer-\(t)"
-            case .trailerEmbed(let yt, _): "trailerEmbed-\(yt)"
+            case .trailer(let launch): "trailer-\(launch.id)"
             }
         }
     }
@@ -880,34 +916,90 @@ struct iOSDetailView: View {
         }
     }
 
-    /// A resolved TRAILER row ready to hand to PlayerScreen with `isTrailer: true` (Identifiable so the
-    /// cover can drive it). Carries no PlaybackMeta so a trailer never lands in Continue Watching; the
-    /// `audioSidecar` is set when a video-only adaptive yt pick rides mpv's --audio-file sidecar. Shared by
-    /// the movie source list (via the `Presentation.trailerPlayer` case) and `iOSEpisodeStreams` (#95).
-    struct TrailerLaunch: Identifiable {
-        let id = UUID()
-        let url: URL
-        let title: String
-        var audioSidecar: URL? = nil
+    typealias TrailerLaunch = ManualTrailerLaunch
+
+    /// When the language catalogue is slow, keep the title's own trailer usable.
+    @MainActor static func preferredManualID(id: String, type: String) async -> String? {
+        let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
+        guard !languages.isEmpty else { return nil }
+        return await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                let pick = await TMDBClient.preferredTrailerPick(metaID: id, type: type, preferredLanguages: languages)
+                return pick.matchedPreferred ? TrailerRequest.videoID(pick.key) : nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(4))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
     }
 
-    /// #95: resolve a source-list TRAILER row (an `isYouTubeTrailer` `ytId` stream) into a `TrailerLaunch`
-    /// the SAME reliable way the built-in Trailer button does: the YouTube id device-direct first (InnerTube
-    /// on the user's own IP, adaptive 1080p+ with an audio sidecar), and only on a miss the worker `/yt/{id}`
-    /// URL WITH a `?lang=` hint so the worker returns the user's dub. Shared by the movie source list and
-    /// `iOSEpisodeStreams` so the resolve logic lives in ONE place; each caller assigns the result to its own
-    /// trailer state. Returns nil only when there is no playable trailer URL at all.
-    static func resolveTrailerLaunch(for stream: CoreStream, title: String) async -> TrailerLaunch? {
-        if let yt = stream.youTubeTrailerID,
-           let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-            NSLog("[yt-direct] trailer row: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-            return TrailerLaunch(url: resolved.videoURL, title: title, audioSidecar: resolved.audioURL)
+    /// Only the general Trailer action may substitute another official cut.
+    /// Extras and trailer rows keep the viewer's exact selection.
+    @MainActor static func resolveManualTrailer(
+        title: String, videoID: String?,
+        page: (id: String, type: String, localized: Bool)? = nil,
+        row: CoreStream? = nil, current: @MainActor () -> Bool
+    ) async -> TrailerLaunch? {
+        guard current() else { return nil }
+        let started = Date()
+        let yt = TrailerRequest.videoID(videoID)
+        if let page {
+            let clip = await DirectTrailerSource.shared.clip(id: page.id, type: page.type,
+                                                            languages: TMDBClient.preferredTrailerLanguages,
+                                                            hasLocalized: page.localized)
+            guard current() else { return nil }
+            if let clip {
+                DirectTrailerSource.report(clip, since: started)
+                return TrailerLaunch(title: title, source: .player(clip.picture, audio: clip.sound),
+                                     fallback: yt.map(TrailerLaunch.Source.embed))
+            }
         }
-        // Device-direct missed: the worker URL WITH the language hint (the plain `playableURL` appends none).
-        guard let url = stream.youTubeTrailerWorkerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
-                ?? stream.playableURL else { return nil }
-        NSLog("[yt-direct] trailer row: fallback-worker")
-        return TrailerLaunch(url: url, title: title, audioSidecar: nil)
+        if let yt, let pair = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
+            guard current() else { return nil }
+            let result = await TrailerLaunch.checked(title: title, url: pair.videoURL, audio: pair.audioURL,
+                                                     videoID: yt, sameVideo: true, current: current)
+            guard current(), let result else { return nil }
+            if case .embed = result.source {
+                DirectTrailerSource.report("youtube", height: pair.height, seconds: pair.seconds, opening: "embed", since: started)
+            } else {
+                DirectTrailerSource.report("youtube", height: pair.height, seconds: pair.seconds, opening: "whole", since: started)
+            }
+            return result
+        }
+        guard current() else { return nil }
+        let lang = TMDBClient.trailerLanguageBaseCode
+        if let row {
+            let server = row.youTubeTrailerWorkerURL(languageCode: lang)
+            guard let url = server ?? row.playableURL else {
+                DirectTrailerSource.report("none", since: started)
+                return nil
+            }
+            DirectTrailerSource.report(server == nil ? "addon" : "server", since: started)
+            return TrailerLaunch(title: title, source: .player(url, audio: nil), fallback: yt.map(TrailerLaunch.Source.embed))
+        }
+        guard let yt else {
+            DirectTrailerSource.report("none", since: started)
+            return nil
+        }
+        let request = TrailerRequest(title: title, youTubeID: yt, directURL: nil)
+        if let url = request.nativeFullTrailerURL(languageCode: lang) {
+            DirectTrailerSource.report("server", since: started)
+            return TrailerLaunch(title: title, source: .player(url, audio: nil), fallback: .embed(yt))
+        }
+        DirectTrailerSource.report("youtube", opening: "embed", since: started)
+        return TrailerLaunch(title: title, source: .embed(yt))
+    }
+
+    @MainActor static func resolveTrailerLaunch(for stream: CoreStream, title: String,
+                                                current: @MainActor () -> Bool) async -> TrailerLaunch? {
+        await resolveManualTrailer(title: title, videoID: stream.youTubeTrailerID, row: stream, current: current)
+    }
+
+    private func presentTrailer(_ launch: TrailerLaunch) {
+        presentation = .trailer(launch)
     }
 
     /// The LIVE page's fixed artwork band (the VOD hero scales with the viewport via `heroBandHeight`).
@@ -1099,6 +1191,7 @@ struct iOSDetailView: View {
         // BELOW the hero band. Extracted to helpers (dominantColorBackground / tintArtURL / recomputeTint)
         // so the addition costs this huge body's type-checker almost nothing (the b183 gate finding).
         .background(dominantColorBackground)
+        .observeDetailTrailerCovers()
         // Compute the tint from the SAME art fallback chain the hero backdrop paints, so tint and art
         // always agree; recomputes when meta hydrates (background/poster can arrive after the seed art).
         .task(id: tintArtURL) { await recomputeTint() }
@@ -1109,8 +1202,12 @@ struct iOSDetailView: View {
         // A6: the rare "no trailer available right now" notice (no full YouTube trailer AND no /clip). A small
         // capsule, auto-dismissed by `showTrailerNotice`, so the Trailer button never opens the source-error screen.
         .overlay(alignment: .top) {
-            if trailerNotice {
-                Text("Trailer is preparing, try again shortly")
+            if manualTrailerTask != nil {
+                ProgressView("Loading trailer…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.top, Theme.Space.xl).allowsHitTesting(false)
+            } else if trailerNotice {
+                Text("Trailer unavailable")
                     .font(Theme.Typography.label)
                     .foregroundStyle(Theme.Palette.textPrimary)
                     .padding(.horizontal, Theme.Space.md)
@@ -1235,7 +1332,7 @@ struct iOSDetailView: View {
                 // Catalog IDs need the provider's defaultVideoId before requesting streams.
                 core.loadMeta(type: effectiveType, id: metaRequestID)
             }
-            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
+            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates() }
             // These resolve from the tt id alone, so a hub-seeded title whose Cinemeta meta never
             // arrives still gets its cast, synopsis fallback, and a More-Like-This rail (#7/#29).
             loadCredits()
@@ -1261,10 +1358,8 @@ struct iOSDetailView: View {
         .onValueChange(of: currentRatingsRequest) { _ in loadRatings() }
         .onValueChange(of: meta?.id) { _ in
             if effectiveType != "series" { loadMovieStreamsIfNeeded() }
-            resolvedTrailerID = nil   // new title: drop the previous fallback before re-resolving
-            resolvedPreferredTrailerID = nil   // new title: drop the previous language-preferred pick too
             langChips = []; langChipsKey = nil   // new title: reset the language chips before recomputing
-            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates(); resolveTrailerIfNeeded(m); resolvePreferredTrailerIfNeeded(m) }
+            if let m = meta { loadSimilar(m); loadRatings(); loadWatchProviders(); loadReleaseDates() }
             loadCredits()   // meta may have surfaced the imdb defaultVideoId for a tmdb:/kitsu: catalog id
             loadCollection()   // ditto: the imdb id may only now be known for a tmdb:/kitsu: catalog id
             refreshLanguageChips()
@@ -1374,7 +1469,7 @@ struct iOSDetailView: View {
         } message: {
             Text(moviePlaybackMessage ?? "")
         }
-        .episodePlayerCover(item: $presentation) { item in
+        .episodePlayerCover(item: $presentation, requiresVacancy: \.requiresVacancy) { item in
             switch item {
             case .privatePlayback(let session):
                 PlayerScreen(url: session.url, title: String(localized: "Private playback"), headers: session.headers,
@@ -1431,14 +1526,8 @@ struct iOSDetailView: View {
                 )
                 .ignoresSafeArea()
                 .id(launch.id)
-            case .trailerPlayer(let url, let title, let audioSidecar):
-                PlayerScreen(url: url, title: title, headers: nil, resumeSeconds: 0,
-                             recordMeta: nil, isTrailer: true, audioSidecarURL: audioSidecar,
-                             onClose: { presentation = nil })
-                    .ignoresSafeArea()
-            case .trailerEmbed(let youTubeID, let title):
-                TrailerEmbedCover(youTubeID: youTubeID, title: title, onClose: { presentation = nil })
-                    .ignoresSafeArea()
+            case .trailer(let launch):
+                launch.player { presentation = nil }.ignoresSafeArea()
             }
         }
     }
@@ -1451,53 +1540,40 @@ struct iOSDetailView: View {
         cancelPendingQuickWatch()
         let title = "\(m.name) Trailer"
         let request = TrailerRequest.from(meta: m, explicit: true)
+        let expectedID = metaRequestID
         let stationRevision = LiveStationPrivacy.shared.revision
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
         let generation = quickWatchRouteGeneration
         let owner = PlaybackMutationTarget.capture(core: core)
         func isCurrent() -> Bool {
-            stationRevision == LiveStationPrivacy.shared.revision && !Task.isCancelled
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && stationRevision == LiveStationPrivacy.shared.revision && !Task.isCancelled
                 && generation == quickWatchRouteGeneration && presentation == nil
-                && owner.stillOwnsCurrentContext(core: core) && meta?.hasSamePresentation(as: m) == true
+                && owner.stillOwnsCurrentContext(core: core) && TrailerLaunch.canPresent
+                && expectedID == metaRequestID && meta?.id == m.id && meta?.type == m.type
+                && meta.map(LiveStationPrivacy.permitsTrailer) == true
         }
-        Task { @MainActor in
+        manualTrailerTask = Task { @MainActor in
+            defer { if !Task.isCancelled { manualTrailerTask = nil } }
             guard isCurrent() else { return }
             if let direct = request?.directURL, !alternate {
                 let allowed = await AddonURLGuard.validate(direct, access: .publicNetwork) == nil
                 guard isCurrent() else { return }
                 if allowed {
-                    presentation = .trailerPlayer(url: direct, title: title, audioSidecar: nil)
-                    return
-                }
-                guard request?.youTubeID != nil || TrailerRequest.videoID(resolvedTrailerID) != nil else {
-                    showTrailerNotice()
+                    presentTrailer(.init(title: title, source: .player(direct, audio: nil),
+                                         fallback: request?.youTubeID.map(TrailerLaunch.Source.embed)))
                     return
                 }
             }
             let preferred = await resolvedOrFreshPreferredTrailerID(m)
             guard isCurrent() else { return }
             let defaultYT = request?.youTubeID ?? TrailerRequest.videoID(resolvedTrailerID)
-            let lang = TMDBClient.trailerLanguageBaseCode
-            if let yt = preferred ?? defaultYT,
-               let resolved = await YouTubeDirectResolver.resolve(videoID: yt, maxHeight: 1080) {
-                guard isCurrent() else { return }
-                NSLog("[yt-direct] detail trailer button: %@ h=%d", resolved.isMuxed ? "direct-muxed" : "direct-pair", resolved.height)
-                presentation = .trailerPlayer(url: resolved.videoURL, title: title, audioSidecar: resolved.audioURL)
-                return
-            }
+            let launch = await Self.resolveManualTrailer(
+                title: title, videoID: preferred ?? defaultYT,
+                page: alternate ? nil : (m.id, m.type, preferred != nil), current: isCurrent
+            )
             guard isCurrent() else { return }
-            // 1) NATIVE /yt is the primary full-trailer fallback.
-            if let native = TrailerRequest(title: m.name, youTubeID: preferred ?? defaultYT, directURL: nil)
-                    .nativeFullTrailerURL(languageCode: lang) {
-                NSLog("[yt-direct] detail trailer button: fallback-worker")
-                presentation = .trailerPlayer(url: native, title: title, audioSidecar: nil)
-                return
-            }
-            // 2) iOS/Mac only: no server (Lite) but a YouTube id exists -> the keyless IFrame embed cover.
-            if let yt = preferred ?? defaultYT {
-                presentation = .trailerEmbed(youTubeID: yt, title: title)
-                return
-            }
-            showTrailerNotice()
+            if let launch { presentTrailer(launch) } else { showTrailerNotice() }
         }
     }
 
@@ -1506,18 +1582,13 @@ struct iOSDetailView: View {
     /// only, else nil so the default id plays). Fail-soft throughout: no TMDB key / no localized trailer -> nil.
     private func resolvedOrFreshPreferredTrailerID(_ m: CoreMetaItem) async -> String? {
         if let id = TrailerRequest.videoID(resolvedPreferredTrailerID) { return id }
-        let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
-        guard !languages.isEmpty else { return nil }
-        let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-        guard pick.matchedPreferred, let yt = TrailerRequest.videoID(pick.key) else { return nil }
-        return yt
+        return await Self.preferredManualID(id: m.id, type: m.type)
     }
 
     /// Any trailer source resolves: the engine meta's own trailer OR the Cinemeta/TMDB fallback id
     /// (resolvedTrailerID), so a title whose engine meta carries no trailer still gets one.
     private var hasTrailer: Bool {
-        guard let m = meta, !LiveTypes.contains(type), !LiveTypes.contains(m.type),
-              m.behaviorHints?.hasScheduledVideos != true else { return false }
+        guard let m = meta, !LiveTypes.contains(type), LiveStationPrivacy.permitsTrailer(m) else { return false }
         return TrailerRequest.from(meta: m, explicit: true) != nil || TrailerRequest.videoID(resolvedTrailerID) != nil
     }
 
@@ -1589,7 +1660,7 @@ struct iOSDetailView: View {
         // The capsule is visual-only (allowsHitTesting false, no focus); speak it so a VoiceOver user who
         // tapped Trailer gets the same feedback instead of the tap appearing to do nothing.
         #if canImport(UIKit)
-        UIAccessibility.post(notification: .announcement, argument: "Trailer is preparing, try again shortly")
+        UIAccessibility.post(notification: .announcement, argument: String(localized: "Trailer unavailable"))
         #endif
         trailerNoticeTask?.cancel()
         trailerNoticeTask = Task { @MainActor in
@@ -1739,11 +1810,12 @@ struct iOSDetailView: View {
         let cardWidth = CinemaHeroCardGeometry.innerWidth(viewport: width)
         return AnyView(ZStack(alignment: .bottomLeading) {
             backdrop(height: band)
-                // #44: cross-fade a muted, looping trailer clip over the still backdrop a beat after it
-                // shows. Mounted ONLY for VOD with a resolved YouTube id and when motion is allowed; the
-                // still backdrop underneath is the permanent fallback. Live channels never get a trailer.
+                // The still stays in place until the shared player has moving frames.
+                // A missing add-on trailer can still resolve from the title identity.
                 .overlay { heroTrailerClip(height: band) }
                 .task(id: detailTrailerGateKey) { logDetailTrailerGate() }
+                .task(id: trailerLookupTaskID) { await resolveTrailerIfNeeded() }
+                .task(id: trailerLookupTaskID) { await resolvePreferredTrailerIfNeeded() }
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 titleOrLogo
                 metaRow
@@ -1764,7 +1836,6 @@ struct iOSDetailView: View {
             .padding(.horizontal, Theme.Space.md)
             .padding(.bottom, Theme.Space.lg + heroActionOverlap(width: width, viewport: height))
             .frame(width: cardWidth, alignment: .leading)
-            .trailerChrome()
         }
         // Chrome stays inside the same rounded bounds; the entire card respects the page's safe area.
         .overlay(alignment: .topLeading) { heroChrome }
@@ -2106,9 +2177,9 @@ struct iOSDetailView: View {
         }
     }
 
-    /// Re-logged when the title or its trailer resolution changes, never per render.
+    /// Record changes in eligibility without repeatedly parsing add-on stream URLs during source refreshes.
     private var detailTrailerGateKey: String {
-        "\(id)|\(detailNativeTrailerURL != nil)|\(detailTrailerYouTubeID != nil)|\(detailTrailerClipURL != nil)|\(detailTrailerBlockReason ?? "allowed")"
+        "\(metaRequestID)|\(effectiveType)|\(detailTrailerBlockReason ?? "allowed")"
     }
     /// A player (from this page or anywhere else) or this page's trailer cover hides the page: hold the episode
     /// section still behind it instead of re-rendering every card on each engine bump (`PlaybackCoveredFreeze`).
@@ -2119,118 +2190,113 @@ struct iOSDetailView: View {
         if playbackGate.playerActive || presentation != nil { return "playback_active" }
         if !autoplayTrailers { return "autoplay_off" }
         if reduceMotion { return "reduce_motion" }
-        return LiveTypes.contains(type) ? "live" : nil
+        if LiveTypes.contains(type) || liveChannelPage != nil { return "live" }
+        if preparing || quickWatchTask != nil || manualTrailerTask != nil || moviePlaybackMessage != nil || movieFiles.question != nil
+            || movieFiles.message != nil || downloadPicker != nil || autoPlayEpisode != nil
+            || randomEpisodePreview != nil || randomEpisodeRoute != nil || randomEpisodeUnavailable
+            || supplementalChoice != nil || castMatchRoute != nil || recommendationNotice != nil
+            || episodeWatchReview != nil || selectingEpisodes {
+            return "covered"
+        }
+        if let meta { return LiveStationPrivacy.permitsTrailer(meta) ? nil : "live" }
+        // A terminal IMDb route can still render its seeded VOD card and sources without Cinemeta.
+        guard metaIsTerminalOrStalled, core.metaDetails?.selected?.liveProvider == nil,
+              effectiveType == "movie" || effectiveType == "series",
+              SourceIndexIdentity.imdbTitleID(metaRequestID) == metaRequestID else { return "metadata_pending" }
+        return nil
     }
 
     /// Log trailer eligibility without claiming that a decoder started. No title identity is logged.
     private func logDetailTrailerGate() {
         let reason = detailTrailerBlockReason
-            ?? ((detailNativeTrailerURL == nil && detailTrailerYouTubeID == nil && detailTrailerClipURL == nil) ? "no_trailer" : nil)
         DiagnosticsLog.log("trailer", "hero surface=detail result=" + (reason.map { "skip reason=\($0)" } ?? "eligible"))
     }
 
     @ViewBuilder private func heroTrailerClip(height: CGFloat) -> some View {
-        if detailTrailerBlockReason == nil, let m = meta, m.behaviorHints?.hasScheduledVideos != true {
-            TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: detailNativeTrailerURL ?? detailTrailerClipURL,
-                                defaultYouTubeID: detailAmbientYouTubeID, height: height)
+        if detailTrailerBlockReason == nil, let m = meta {
+            TrailerAutoplayView(metaID: m.id, type: m.type, defaultURL: detailNativeTrailerURL,
+                                defaultYouTubeID: detailAmbientYouTubeID, detailTitle: m.permitsRelease ? m.name : nil,
+                                height: height)
+        } else if detailTrailerBlockReason == nil {
+            TrailerAutoplayView(metaID: metaRequestID, type: effectiveType, height: height)
         }
     }
 
-    /// The NATIVE full-trailer URL for the detail hero (owner FINAL architecture): a direct (non-YouTube)
-    /// trailer stream from the meta, else the embedded/remote server's `/yt/{id}` resolver URL built from the
-    /// language-preferred id (D11) when one resolved, else the meta's own / Cinemeta-TMDB-fallback default id.
-    /// Server-gated: nil on the Lite build (no embedded server) for a YouTube-only trailer, so the IFrame-embed
-    /// fallback (iOS/Mac) or the /clip ambient takes over. `?lang=` carries the resolved base language so the
-    /// resolver's fallback chain matches the client pick.
+    /// The ambient and manual paths share the language choice, but only the
+    /// explicit action can open a link classified as manual by TrailerRequest.
     private var detailNativeTrailerURL: URL? {
         guard let m = meta else { return nil }
-        let req = TrailerRequest.from(meta: m)
-        if let direct = req?.directURL { return direct }
-        let yt = (resolvedPreferredTrailerID?.isEmpty == false ? resolvedPreferredTrailerID : nil)
-            ?? detailTrailerYouTubeID
-        guard let yt, !yt.isEmpty else { return nil }
+        let request = TrailerRequest.from(meta: m)
+        if let direct = request?.directURL { return direct }
+        guard let yt = resolvedPreferredTrailerID ?? request?.youTubeID ?? resolvedTrailerID else { return nil }
         return TrailerRequest(title: m.name, youTubeID: yt, directURL: nil)
             .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode)
     }
 
-    /// The YouTube id the ambient detail-hero clip resolves (yt-direct): the same D11 language-preferred /
-    /// default id `detailNativeTrailerURL` builds its `/yt` URL from, and nil when the meta carries a real
-    /// direct (non-YouTube) trailer stream (that plays as-is, no resolver of any kind).
     private var detailAmbientYouTubeID: String? {
-        guard let m = meta, TrailerRequest.from(meta: m)?.directURL == nil else { return nil }
-        return (resolvedPreferredTrailerID?.isEmpty == false ? resolvedPreferredTrailerID : nil)
-            ?? detailTrailerYouTubeID
-    }
-
-    /// The detail hero's last-resort ambient trailer URL. `playableURL` now yields the meta's own trailer via
-    /// the native `/yt` resolver (or a direct stream), NOT the retired R2 `/clip` snippet (owner directive), so
-    /// this is a raw-meta `/yt` fallback used only when `detailNativeTrailerURL` (which layers the D11
-    /// language-preferred id on top) has not resolved. Fail-soft: nil -> the still backdrop + Ken Burns stay.
-    private var detailTrailerClipURL: URL? {
         guard let m = meta else { return nil }
-        return TrailerRequest.from(meta: m)?.playableURL
+        let request = TrailerRequest.from(meta: m)
+        guard request?.directURL == nil else { return nil }
+        return resolvedPreferredTrailerID ?? request?.youTubeID ?? resolvedTrailerID
     }
 
-    /// The YouTube trailer id (engine meta's, else the Cinemeta/TMDB fallback) for the WKWebView IFrame clip
-    /// fallback (iOS/Mac, no server).
-    private var detailTrailerYouTubeID: String? {
-        if let m = meta, let yt = TrailerRequest.from(meta: m)?.youTubeID, !yt.isEmpty { return yt }
-        if let yt = resolvedTrailerID, !yt.isEmpty { return yt }
-        return nil
+    private var trailerLookup: TrailerLookup? {
+        guard let m = meta else { return nil }
+        return TrailerLookup(id: m.id, type: m.type, profile: profiles.activeID,
+                             account: account.credentialBoundaryGeneration)
     }
 
-    /// #37 fallback: when the engine's detail meta has no trailer (`trailerYouTubeID == nil`), fetch the
-    /// title's meta from Cinemeta and pull the first trailer's YouTube id, so the in-hero trailer mounts
-    /// on the detail page just like the Home hero does. IMDB ids only (Cinemeta is keyed by `tt`); a
-    /// non-`tt` catalog id simply gets no fallback. Applied only if the title is still on screen.
-    private func resolveTrailerIfNeeded(_ m: CoreMetaItem) {
-        guard m.trailerYouTubeID == nil, resolvedTrailerID == nil else { return }
-        Task {
-            // 1) Cinemeta (keyless) for IMDb ids covers most popular titles.
-            if m.id.hasPrefix("tt"), let url = URL(string: "https://v3-cinemeta.strem.io/meta/\(m.type)/\(m.id).json") {
-                var req = URLRequest(url: url); req.timeoutInterval = 6; req.cachePolicy = .returnCacheDataElseLoad
-                if let (data, resp) = try? await URLSession.shared.data(for: req),
-                   (resp as? HTTPURLResponse)?.statusCode == 200,
-                   let decoded = try? JSONDecoder().decode(AddonMetaResponse.self, from: data),
-                   let yt = decoded.meta?.trailerYouTubeID, !yt.isEmpty {
-                    await MainActor.run { if ResidentMeta.fenced(core.metaDetails?.meta, pageID: m.id, id: { $0.id }) != nil { resolvedTrailerID = yt } }
-                    return
-                }
-            }
-            // 2) TMDB /videos (when a TMDB key is set) fills Cinemeta's gaps and covers tmdb: catalog ids
-            //    with no IMDb id (the same source Stremio trailer add-ons use).
-            if let yt = await TMDBClient.trailerYouTubeID(metaID: m.id, type: m.type), !yt.isEmpty {
-                await MainActor.run { if ResidentMeta.fenced(core.metaDetails?.meta, pageID: m.id, id: { $0.id }) != nil { resolvedTrailerID = yt } }
+    private var resolvedTrailerID: String? {
+        fallbackTrailer?.lookup == trailerLookup ? fallbackTrailer?.id : nil
+    }
+
+    private var resolvedPreferredTrailerID: String? {
+        preferredTrailer?.lookup == trailerLookup ? preferredTrailer?.id : nil
+    }
+
+    /// These tasks discover the Trailer button independently of autoplay. The
+    /// shared preview owns the media request and enforces Save Data and visibility.
+    private var trailerLookupTaskID: TrailerLookup? {
+        guard !playbackGate.playerActive, presentation == nil, liveChannelPage == nil,
+              !LiveTypes.contains(type), let m = meta, LiveStationPrivacy.permitsTrailer(m) else { return nil }
+        return trailerLookup
+    }
+
+    private func resolveTrailerIfNeeded() async {
+        guard let lookup = trailerLookupTaskID, let m = meta,
+              PosterTrailer(type: m.type, id: m.id, title: m.name) != nil,
+              TrailerRequest.from(meta: m)?.youTubeID == nil, resolvedTrailerID == nil else { return }
+        if lookup.id.hasPrefix("tt"),
+           let url = URL(string: "https://v3-cinemeta.strem.io/meta/\(lookup.type)/\(lookup.id).json") {
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 6
+            request.cachePolicy = .returnCacheDataElseLoad
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               !Task.isCancelled, lookup == trailerLookupTaskID,
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let result = try? JSONDecoder().decode(AddonMetaResponse.self, from: data).meta,
+               result.id == lookup.id, result.type == lookup.type,
+               let yt = TrailerRequest.videoID(result.trailerYouTubeID) {
+                fallbackTrailer = (lookup, yt)
+                return
             }
         }
+        guard !Task.isCancelled, lookup == trailerLookupTaskID else { return }
+        let fallback = await TMDBClient.trailerYouTubeID(metaID: lookup.id, type: lookup.type)
+        guard !Task.isCancelled, lookup == trailerLookupTaskID, let yt = TrailerRequest.videoID(fallback) else { return }
+        fallbackTrailer = (lookup, yt)
     }
 
-    /// Resolve the user-LANGUAGE-preferred trailer id from TMDB /videos for the WITH-SOUND "watch trailer"
-    /// action, independently of `resolveTrailerIfNeeded` (which only fires when the meta carries NO trailer).
-    /// This runs even when the meta already has a default trailer, because the point is to prefer a trailer in
-    /// the viewer's language over that (usually English) default. TMDB tags videos by `iso_639_1`, so the pick
-    /// is language > original-language > English > first. Fail-soft: no TMDB data / no localized trailer leaves
-    /// `resolvedPreferredTrailerID` nil and `playTrailer` uses today's default, so there is no regression.
-    ///
-    /// tvOS SEAM: this same id is what a future tvOS build would hand to a VPS resolve endpoint (tvOS has no
-    /// web view to play a YouTube id, so it keeps playing the default warmed /clip today). The resolver lives
-    /// in SourcesShared (`TMDBClient`), so tvOS can populate the same seam without new plumbing; the VPS side
-    /// is intentionally NOT built here.
-    private func resolvePreferredTrailerIfNeeded(_ m: CoreMetaItem) {
-        guard resolvedPreferredTrailerID == nil else { return }
-        // Only NON-English preferred languages are worth overriding the default (/clip) trailer for: the
-        // default trailer is already the English one, so an English-preferred viewer keeps today's reliable
-        // /clip path (no regression), while a viewer who prefers e.g. Portuguese gets the Portuguese trailer.
+    private func resolvePreferredTrailerIfNeeded() async {
+        guard let lookup = trailerLookupTaskID, let m = meta,
+              PosterTrailer(type: m.type, id: m.id, title: m.name) != nil,
+              resolvedPreferredTrailerID == nil else { return }
         let languages = TMDBClient.preferredTrailerLanguages.filter { $0 != "en" }
         guard !languages.isEmpty else { return }
-        Task {
-            // Require a GENUINE preferred-language hit (matchedPreferred): a fallback to original/English/first
-            // is what the default path already plays, so overriding for that would needlessly swap the reliable
-            // /clip mp4 for a YouTube embed. Fail-soft: no localized trailer leaves the id nil and the default plays.
-            let pick = await TMDBClient.preferredTrailerPick(metaID: m.id, type: m.type, preferredLanguages: languages)
-            guard pick.matchedPreferred, let yt = pick.key, !yt.isEmpty else { return }
-            await MainActor.run { if ResidentMeta.fenced(core.metaDetails?.meta, pageID: m.id, id: { $0.id }) != nil { resolvedPreferredTrailerID = yt } }
-        }
+        let pick = await TMDBClient.preferredTrailerPick(metaID: lookup.id, type: lookup.type, preferredLanguages: languages)
+        guard !Task.isCancelled, lookup == trailerLookupTaskID, pick.matchedPreferred,
+              let yt = TrailerRequest.videoID(pick.key) else { return }
+        preferredTrailer = (lookup, yt)
     }
 
     private var originalDetailLogo: String? {
@@ -3524,9 +3590,8 @@ struct iOSDetailView: View {
             let torboxBase = AuxiliarySourcePipeline.torBoxMerged(
                 into: core.streamGroups(), target: auxiliaryTarget, torBox: torboxSearch
             )   // pool-EXCLUDED (hoard set)
-            debridCache.refresh(from: AuxiliarySourcePipeline.merged(
-                into: torboxBase, target: auxiliaryTarget,
-                torBox: torboxSearch, sourceIndex: sourceIndex
+            debridCache.refresh(from: AuxiliarySourcePipeline.sourceIndexMerged(
+                into: torboxBase, target: auxiliaryTarget, sourceIndex: sourceIndex
             ))   // pool-INCLUDED (debrid set)
             refreshSourceIndex(torboxMerged: torboxBase,
                                providerByHash: debridCache.cachedProviderByHash) // reuse the base; tag cached facts
@@ -3917,6 +3982,8 @@ struct iOSDetailView: View {
     private func cancelPendingQuickWatch(revokingRandomPlay: Bool = true) {
         guard presentation == nil else { return }
         if revokingRandomPlay { randomPickPlayIntent?.revoke() }
+        manualTrailerTask?.cancel()
+        manualTrailerTask = nil
         downloadLaunchID = nil
         randomPickSourceReceipt = nil
         quickWatchRouteGeneration &+= 1
@@ -4433,18 +4500,29 @@ struct iOSDetailView: View {
                                             playbackQueueToken: playbackQueueToken))
     }
 
-    /// #95: play a source-list TRAILER row (an `isYouTubeTrailer` `ytId` stream) the SAME reliable way the
-    /// built-in Trailer button (`playTrailer`) does. The resolve logic is shared with `iOSEpisodeStreams` via
-    /// `resolveTrailerLaunch`; here it is presented through `.trailerPlayer` (isTrailer:true, meta:nil) so a
-    /// dead trailer shows "Trailer unavailable" and never hops to content.
     private func playTrailerStream(_ stream: CoreStream) async {
-        guard initialTraktNextEpisodeOffer == nil else { return }
+        guard initialTraktNextEpisodeOffer == nil, presentation == nil else { return }
         cancelPendingQuickWatch()
         let name = "\(moviePlaybackMeta.name) Trailer"
         let stationRevision = LiveStationPrivacy.shared.revision
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name),
-              stationRevision == LiveStationPrivacy.shared.revision else { return }
-        presentation = .trailerPlayer(url: launch.url, title: launch.title, audioSidecar: launch.audioSidecar)
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
+        let generation = quickWatchRouteGeneration
+        let owner = PlaybackMutationTarget.capture(core: core)
+        @MainActor func isCurrent() -> Bool {
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+                && generation == quickWatchRouteGeneration && presentation == nil
+                && owner.stillOwnsCurrentContext(core: core) && TrailerLaunch.canPresent
+        }
+        let task = Task { @MainActor in
+            guard isCurrent() else { return }
+            let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
+            guard isCurrent() else { return }
+            if let launch { presentTrailer(launch) } else { showTrailerNotice() }
+        }
+        manualTrailerTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if manualTrailerTask == task { manualTrailerTask = nil }
     }
 
     /// Play an arbitrary chosen movie source (a tapped source-list row). `url` is the source's
@@ -4457,6 +4535,8 @@ struct iOSDetailView: View {
         enginePreference: PlayerEngineRouter.Override? = nil,
         partyLaunch: WatchPartySourceLaunch? = nil
     ) async {
+        // A repeat tap must not retire the launch already waiting on this row.
+        guard !torBoxWaits.isWaiting(for: stream) else { return }
         if partyLaunch == nil {
             WatchPartyLobby.shared.sources.manualPick(videoID: moviePlaybackMeta.videoId)
         }
@@ -4503,6 +4583,11 @@ struct iOSDetailView: View {
             let result = await DebridCoordinator.shared.resolveExplicitUsenetPlayback(
                 for: stream, titleID: id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs, wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=movie_row \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
+            // Other releases keep polling independently. Only the latest tap may open a player or show an error.
+            guard torBoxWait == nil || (movieRoute == quickWatchRouteGeneration && presentation == nil) else {
+                if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
+                return
+            }
             switch result {
             case .ready(let resolved):
                 guard torBoxWaits.permitsPlayback(torBoxWait) else { resolved.nativeUsenetLease?.close(); return }
@@ -4586,6 +4671,7 @@ struct iOSDetailView: View {
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
         // A wait that finished while something else is playing keeps its Play now offer on the row.
         guard torBoxWait == nil || presentation == nil else { return }
+        guard torBoxWait == nil || movieRoute == quickWatchRouteGeneration else { return }
         if let partyLaunch {
             guard partyLaunch.isCurrent, presentation == nil, playbackQueueToken == nil,
                   let chosen = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) else { return }
@@ -4621,8 +4707,8 @@ struct iOSDetailView: View {
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: prime && stream.isTorrent, debridRef: ref,
                                             sourceStream: ServerEditionPlayback.shared.launch(playbackStream, meta: pm),
-                                            sourceAddon: sourceOrigin?.addon,
-                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            sourceAddon: launchOrigin?.addon,
+                                            sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: true,
                                             playbackQueueToken: playbackQueueToken))
@@ -4966,7 +5052,7 @@ struct iOSDetailView: View {
         guard meta?.id == metaRequestID else { return false }
         if core.usesNativeProfileState {
             return core.metaDetails?.watchedVideoIds != nil
-                && core.nativePlaybackTargetIsCurrent(.capture(core: core))
+                && core.nativeViewerTargetIsCurrent(.capture(core: core))
         }
         return true
     }
@@ -6218,14 +6304,15 @@ struct iOSDetailView: View {
     /// Every video TMDB lists for the title, each playing in VortX's own player like the Trailer button.
     private var extrasSection: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            if !titleVideos.isEmpty {
+            if let extras, extras.key == videoKey, !extras.videos.isEmpty {
+                let titleVideos = extras.videos
                 iOSRailHeader(eyebrow: "\(titleVideos.count) video\(titleVideos.count == 1 ? "" : "s")",
                               title: "Trailers & Extras")
                     .padding(.horizontal, Theme.Space.md)
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: Theme.Space.md) {
                         ForEach(titleVideos) { video in
-                            Button { playExtra(video) } label: {
+                            Button { if extras.key == videoKey { playExtra(video) } } label: {
                                 TitleExtraCard(video: video, width: extraCardWidth,
                                                artwork: AnyView(iOSEpisodeThumbImage(url: video.thumbnail?.absoluteString)))
                             }
@@ -6237,13 +6324,12 @@ struct iOSDetailView: View {
                 }
             }
         }
-        .task(id: LiveTypes.contains(type) ? nil : metaRequestID) {
-            titleVideos = []
-            guard !LiveTypes.contains(type) else { return }
-            let id = metaRequestID
-            let videos = await TMDBClient.titleVideos(metaID: id, type: type)
-            guard !Task.isCancelled, metaRequestID == id else { return }
-            titleVideos = videos
+        .task(id: videoKey) {
+            extras = nil
+            guard let key = videoKey else { return }
+            let videos = await TMDBClient.titleVideos(metaID: key.id, type: key.type)
+            guard !Task.isCancelled, key == videoKey else { return }
+            extras = (key, videos)
         }
     }
 
@@ -6255,22 +6341,29 @@ struct iOSDetailView: View {
         #endif
     }
 
-    /// Plays one extra the same way the Trailer button plays a trailer: device-direct first, then the /yt
-    /// worker, then (Lite, no server) the embed.
     private func playExtra(_ video: TMDBClient.TitleVideo) {
+        guard presentation == nil, !LiveTypes.contains(type), !LiveTypes.contains(effectiveType) else { return }
         cancelPendingQuickWatch()
+        // The extras task is keyed to the requested title, independent of add-on metadata.
         let label = "\(meta?.name ?? title) · \(video.name)"
-        Task { @MainActor in
-            if let resolved = await YouTubeDirectResolver.resolve(videoID: video.key, maxHeight: 1080) {
-                presentation = .trailerPlayer(url: resolved.videoURL, title: label, audioSidecar: resolved.audioURL)
-                return
-            }
-            if let native = TrailerRequest(title: label, youTubeID: video.key, directURL: nil)
-                .nativeFullTrailerURL(languageCode: TMDBClient.trailerLanguageBaseCode) {
-                presentation = .trailerPlayer(url: native, title: label, audioSidecar: nil)
-                return
-            }
-            presentation = .trailerEmbed(youTubeID: video.key, title: label)
+        let expectedID = metaRequestID, expectedType = effectiveType
+        let stationRevision = LiveStationPrivacy.shared.revision
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
+        let generation = quickWatchRouteGeneration
+        let owner = PlaybackMutationTarget.capture(core: core)
+        func isCurrent() -> Bool {
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+                && generation == quickWatchRouteGeneration && presentation == nil
+                && owner.stillOwnsCurrentContext(core: core) && TrailerLaunch.canPresent
+                && expectedID == metaRequestID && expectedType == effectiveType
+                && meta.map(LiveStationPrivacy.permitsTrailer) != false
+        }
+        manualTrailerTask = Task { @MainActor in
+            defer { if !Task.isCancelled { manualTrailerTask = nil } }
+            let launch = await Self.resolveManualTrailer(title: label, videoID: video.key, current: isCurrent)
+            guard isCurrent() else { return }
+            if let launch { presentTrailer(launch) } else { showTrailerNotice() }
         }
     }
 
@@ -6595,6 +6688,7 @@ struct iOSEpisodeStreams: View {
         case player(iOSDetailView.PlayerLaunch)
         case privatePlayback(PrivatePlaybackSession)
         case trailer(iOSDetailView.TrailerLaunch)
+        var requiresVacancy: Bool { if case .trailer = self { true } else { false } }
         var id: String {
             switch self {
             case .privatePlayback(let session): "private-\(session.id)"
@@ -6620,6 +6714,7 @@ struct iOSEpisodeStreams: View {
     @State private var preparation = PlaybackPreparationState()
     private var preparing: Bool { preparation.isActive }
     @State private var episodePlaybackMessage: String?
+    @State private var manualTrailerTask: Task<Void, Never>?
     @State private var retryServerSelection: UUID?
     /// The TorBox waits this page began for tapped NZB rows; leaving the page stops them and keeps the jobs.
     @State private var torBoxWaits = TorBoxUsenetWaitPage()
@@ -6739,6 +6834,14 @@ struct iOSEpisodeStreams: View {
         }
         }
         .background(Theme.Palette.canvas.viewerBackground().ignoresSafeArea())
+        .observeDetailTrailerCovers()
+        .overlay(alignment: .top) {
+            if manualTrailerTask != nil {
+                ProgressView("Loading trailer…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.top, Theme.Space.xl).allowsHitTesting(false)
+            }
+        }
         // iOS-only: a macOS navigationTitle on this pushed episode-streams view crashes the shared NSToolbar.
         #if os(iOS)
         .navigationTitle(shownTitle.addonDisplayText)
@@ -6876,7 +6979,8 @@ struct iOSEpisodeStreams: View {
         } message: {
             Text(episodePlaybackMessage ?? "")
         }
-        .episodePlayerCover(item: $presentation, willChooseSources: { handingOffToSources = true }) { item in
+        .episodePlayerCover(item: $presentation, willChooseSources: { handingOffToSources = true },
+                            requiresVacancy: \.requiresVacancy) { item in
             switch item {
             case .privatePlayback(let session):
                 PlayerScreen(url: session.url, title: String(localized: "Private playback"), headers: session.headers,
@@ -6906,7 +7010,7 @@ struct iOSEpisodeStreams: View {
                                          label: "S\($0.season ?? 1)E\($0.episodeNumber) · \($0.episodeTitle)",
                                          season: $0.season,
                                          episode: $0.episode, released: $0.released,
-                                         thumbnail: $0.thumbnail, overview: $0.overview, labelScope: $0.labelScope)
+                                         thumbnail: $0.thumbnail, overview: $0.overview, episodeTitle: $0.title, labelScope: $0.labelScope)
                     } : [],
                     // Detail metadata is a launch/current-season view, not proof of a settled full-title
                     // CoreMetaDetails aggregation. Terminal refresh may upgrade this only from its exact
@@ -6970,12 +7074,7 @@ struct iOSEpisodeStreams: View {
                 .id(launch.id)
                 .onAppear { beginPlaybackReturn(launch) }
             case .trailer(let launch):
-                // #95: a tapped trailer row plays in the SAME native player as a stream but with isTrailer:true
-                // and no recordMeta, so a dead trailer shows "Trailer unavailable" and never hops to content.
-                PlayerScreen(url: launch.url, title: launch.title, headers: nil, resumeSeconds: 0,
-                             recordMeta: nil, isTrailer: true, audioSidecarURL: launch.audioSidecar,
-                             onClose: { presentation = nil })
-                    .ignoresSafeArea()
+                launch.player { presentation = nil }.ignoresSafeArea()
             }
         }
     }
@@ -7083,6 +7182,8 @@ struct iOSEpisodeStreams: View {
     /// owns that launch and the episode page's disappearance must not tear it down.
     private func cancelPendingAutoPick() {
         guard presentation == nil else { return }
+        manualTrailerTask?.cancel()
+        manualTrailerTask = nil
         downloadLaunchID = nil
         randomPickPlayIntent?.revoke()
         randomPickSourceReceipt = nil
@@ -7169,6 +7270,8 @@ struct iOSEpisodeStreams: View {
                     .padding(Theme.Space.md)
             }
             #endif
+            .trailerExpandControl()
+            .trailerIdleScope()
             .frame(width: cardWidth, alignment: .leading)
             .cinemaHeroCard()
             .padding(.horizontal, CinemaHeroCardGeometry.inset)
@@ -7444,6 +7547,8 @@ struct iOSEpisodeStreams: View {
             .padding(.bottom, Theme.Space.lg)
             .frame(width: cardWidth, alignment: .leading)
         }
+        .trailerExpandControl()
+        .trailerIdleScope()
         .frame(width: cardWidth, alignment: .leading)
         .cinemaHeroCard()
         .padding(.horizontal, CinemaHeroCardGeometry.inset)
@@ -7481,6 +7586,12 @@ struct iOSEpisodeStreams: View {
             LinearGradient(colors: [Theme.Palette.canvas.opacity(0.6), .clear],
                            startPoint: .leading, endPoint: .center)
         )
+        .overlay {
+            if presentation == nil, !preparing, autoPickTask == nil, manualTrailerTask == nil, episodePlaybackMessage == nil,
+               episodeTargetIsCurrent(shownVideo, generation: episodeTargetGeneration) {
+                EpisodeDetailTrailer(parent: meta, video: shownVideo, hidden: episodeHidden, height: height)
+            }
+        }
     }
 
     private var metaRow: some View {
@@ -7518,11 +7629,26 @@ struct iOSEpisodeStreams: View {
         if initialTraktNextEpisodeOffer != nil,
            !episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) { return }
         let stationRevision = LiveStationPrivacy.shared.revision
-        guard let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name),
-              stationRevision == LiveStationPrivacy.shared.revision else { return }
-        guard presentation == nil,
-              episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
-        presentation = .trailer(launch)
+        let playerRevision = FullscreenPlaybackGate.shared.presentationRevision
+        let generation = quickWatchRouteGeneration
+        let owner = PlaybackMutationTarget.capture(core: core)
+        @MainActor func isCurrent() -> Bool {
+            playerRevision == FullscreenPlaybackGate.shared.presentationRevision
+                && !Task.isCancelled && stationRevision == LiveStationPrivacy.shared.revision
+                && generation == quickWatchRouteGeneration && presentation == nil
+                && owner.stillOwnsCurrentContext(core: core) && ManualTrailerLaunch.canPresent
+                && episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope)
+        }
+        manualTrailerTask?.cancel()
+        let task = Task { @MainActor in
+            guard isCurrent() else { return }
+            let launch = await iOSDetailView.resolveTrailerLaunch(for: stream, title: name, current: isCurrent)
+            guard isCurrent() else { return }
+            if let launch { presentation = .trailer(launch) } else { episodePlaybackMessage = "Trailer unavailable" }
+        }
+        manualTrailerTask = task
+        await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        if manualTrailerTask == task { manualTrailerTask = nil }
     }
 
     /// Play the tapped source: prime the engine + torrent (same path as the movie list), then present
@@ -7545,6 +7671,8 @@ struct iOSEpisodeStreams: View {
         partyLaunch: WatchPartySourceLaunch? = nil,
         automaticChoice: ServerEditionPlayback.Automatic? = nil
     ) async {
+        // A repeat tap must not retire the launch already waiting on this row.
+        guard !torBoxWaits.isWaiting(for: stream) else { return }
         if partyLaunch == nil, explicit, quickWatchScope == nil {
             WatchPartyLobby.shared.sources.manualPick(videoID: shownVideo.id)
         }
@@ -7553,6 +7681,7 @@ struct iOSEpisodeStreams: View {
         let stationRevision = LiveStationPrivacy.shared.revision
         let target = shownVideo
         let targetGeneration = episodeTargetGeneration
+        let episodeRoute = quickWatchRouteGeneration
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
         guard mediaServers.admits(stream, for: mediaServerTarget, url: url) else {
             episodePlaybackMessage = MediaServerSource.staleSelectionMessage
@@ -7599,7 +7728,8 @@ struct iOSEpisodeStreams: View {
                 for: stream, episode: ep, titleID: meta.id, torBoxCachedUsenetURLs: debridCache.cachedUsenetURLs,
                 wait: torBoxWait?.wait)
             DiagnosticsLog.log("usenet", "explicit play surface=episode \(UsenetPlaybackDiagnostics.outcome(result, stream: stream, startedAt: started))")
-            guard episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
+            guard torBoxWait == nil || (episodeRoute == quickWatchRouteGeneration && presentation == nil),
+                  episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else {
                 if case .ready(let rejected) = result { rejected.nativeUsenetLease?.close() }
                 DiagnosticsLog.log("usenet", "explicit play surface=episode dropped reason=page_changed"); return
             }
@@ -7665,6 +7795,7 @@ struct iOSEpisodeStreams: View {
         let editionIsCurrent = automaticChoice?.isCurrent ?? ServerEditionPlayback.shared.launchAdmission(stream, meta: pm)
         let resumeProposal = await proposedResume(pm, source: stream)
         guard torBoxWaits.permitsPlayback(torBoxWait) else { return }
+        guard torBoxWait == nil || episodeRoute == quickWatchRouteGeneration else { return }
         guard stationRevision == LiveStationPrivacy.shared.revision, partyLaunch?.isCurrent != false, presentation == nil,
               episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
         guard sourceOrigin == nil || SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups) != nil else { return }
@@ -7678,6 +7809,7 @@ struct iOSEpisodeStreams: View {
             episodePlaybackMessage = ServerEditionPlayback.retryMessage
             return
         }
+        let launchOrigin = SourceOrigin.current(for: stream, clicked: sourceOrigin, groups: sourceList.groups)
         let bindingBase = iOSEngineAddonBase(for: stream, in: sourceList.groups, clicked: sourceOrigin,
                                             native: core.usesNativeProfileState)
         let bindingSucceeded = bindingBase.map { base in core.loadEnginePlayer(
@@ -7705,8 +7837,8 @@ struct iOSEpisodeStreams: View {
                                             bingeGroup: stream.behaviorHints?.bingeGroup,
                                             isTorrent: isTorrent, debridRef: ref,
                                             sourceStream: ServerEditionPlayback.shared.launch(stream, meta: pm),
-                                            sourceAddon: sourceOrigin?.addon,
-                                            sourceInstallation: sourceOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
+                                            sourceAddon: launchOrigin?.addon,
+                                            sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                             enginePlayerVideoId: engineVideoID,
                                             enginePreference: enginePreference ?? launchEnginePreference,
                                             wasExplicitPick: explicit,
@@ -7779,6 +7911,7 @@ struct iOSEpisodeStreams: View {
             guard let resumeProposal = await proposedResume(pm) else { return }
             guard !Task.isCancelled, await playbackOwner.isCurrent(), presentation == nil,
                   episodeTargetIsCurrent(target, generation: targetGeneration, quickWatchScope: quickWatchScope) else { return }
+            let launchOrigin = SourceOrigin.current(for: win.stream, clicked: nil, groups: sourceList.groups)
             let bindingBase = iOSEngineAddonBase(for: win.stream, in: sourceList.groups,
                                                 native: core.usesNativeProfileState)
             let bindingSucceeded = bindingBase.map { base in core.loadEnginePlayer(
@@ -7802,6 +7935,8 @@ struct iOSEpisodeStreams: View {
                                                 bingeGroup: win.stream.behaviorHints?.bingeGroup,
                                                 isTorrent: false, debridRef: win.ref,
                                                 sourceStream: win.stream,
+                                                sourceAddon: launchOrigin?.addon,
+                                                sourceInstallation: launchOrigin.flatMap { PlaybackInstallation.token(for: $0.id, profile: ProfileStore.shared.activeID?.uuidString ?? "") },
                                                 enginePlayerVideoId: engineVideoID,
                                                 enginePreference: launchEnginePreference,
                                                 playbackQueueToken: playbackQueueToken,
@@ -8117,9 +8252,8 @@ struct iOSEpisodeStreams: View {
                 into: core.streamGroups(forStreamId: shownVideo.id), target: episodeTarget,
                 torBox: torboxSearch
             )   // pool-EXCLUDED
-            debridCache.refresh(from: AuxiliarySourcePipeline.merged(
-                into: torboxBase, target: episodeTarget,
-                torBox: torboxSearch, sourceIndex: sourceIndex
+            debridCache.refresh(from: AuxiliarySourcePipeline.sourceIndexMerged(
+                into: torboxBase, target: episodeTarget, sourceIndex: sourceIndex
             ))   // pool-INCLUDED (debrid set)
             refreshSourceIndex(torboxMerged: torboxBase,
                                providerByHash: debridCache.cachedProviderByHash) // reuse the base; tag cached facts
@@ -8150,6 +8284,7 @@ struct iOSEpisodeStreams: View {
             guard let launchVideo = seasonEpisodes.first(where: { $0.id == videoId }) else { return nil }
             v = launchVideo
         }
+        let targetTitle = v.episodeSourceTitle(for: meta.id)
         // The source the viewer picked BY HAND for this show (`SeriesSourceSticky`, keyed on `meta.id`, the SAME
         // show id the pin uses and every episode shares). This is the binge auto-next lane (`goToEpisode` calls
         // it through `loadEpisode`), so `StreamRanking.best` applies it only after the complete-set gate closes.
@@ -8161,9 +8296,22 @@ struct iOSEpisodeStreams: View {
         func admitted() -> Bool {
             sourceOwner.isCurrent && SeriesSourceSticky.admits(choice)
         }
-        let firstDeadline = resolutionBudget.startedAt + NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait)
+        let firstDeadline = resolutionBudget.firstDeadline(
+            window: NextEpisodePreparationBudget.sourceWindow(wantedAddon: wantedAddon, ordinary: SourceSettlementPolicy.maximumWait),
+            asksWatchedAlone: EpisodeSourceCollection.watchedAlone(
+                in: sourceOwner.providers(seriesID: meta.id, videoID: v.id, preferring: choice), videoID: v.id) != nil)
+        let allowEpisode: (CoreStream) -> Bool = {
+            !SeriesSourceSticky.rejectedStreams.contains($0.id)
+                && EpisodeRedirectVeto.permits($0.url, excluding: EpisodeRedirectVeto.resolving)
+        }
         @MainActor func rankedSources(deadline: TimeInterval, refind: Bool) async
             -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+            if !refind, let ticket = EpisodeSourceCollection.receipt, let held = ticket.preparedAlternate,
+               let ready = await ticket.recoverPreparedNext(held, video: v, from: ticket.previousMeta,
+                   choice: choice, deadline: resolutionBudget.candidateDeadline, rank: rank) {
+                return admitted() ? ready : nil
+            }
+            guard admitted() else { return nil }
             if refind { DiagnosticsLog.log("binge", "no eligible Next source, re-finding once") }
             guard let settledGroups = await EpisodeSourceCollection.collect(seriesID: meta.id, videoID: v.id,
                 season: v.season, episode: v.episode, title: meta.name, indexSeasonFallback: season,
@@ -8173,8 +8321,15 @@ struct iOSEpisodeStreams: View {
                 isSignedIn: VortXSyncManager.shared.isSignedIn, purpose: .advance(EpisodeSourceCollection.receipt),
                 refind: refind, isCurrent: admitted), admitted() else { return nil }
             // A source selected automatically for a different episode must still match the watched release.
-            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode,
-                                                    cachedHashes: providers.hashes, directOnly: false, cold: EpisodeSourceCollection.receipt)
+            let groups = sourceOwner.automaticGroups(settledGroups, choice: choice, season: v.season, episode: v.episode, episodeTitle: targetTitle,
+                                                    cachedHashes: EpisodeCacheWitness.eligibleHashes(
+                                                        in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
+                                                    directOnly: false, cold: EpisodeSourceCollection.receipt,
+                                                    checkingAudioFor: meta.name, recordingPeerCache: true, allowing: allowEpisode)
+            if !refind, groups.isEmpty, let ticket = EpisodeSourceCollection.receipt,
+               let continued = await ticket.firstCountedNext(v, choice: choice, rank: rank) {
+                return admitted() ? continued : nil
+            }
             return (groups, rank(groups))
         }
         @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -8183,18 +8338,25 @@ struct iOSEpisodeStreams: View {
                                                 preserveChosenRelease: true,
                                                 desiredAudioLanguage: choice.audioLanguage,
                                                 qualityFloor: choice.resolution,
-                                                keepInstantSource: choice.keepsInstantSource, strictEpisode: true,
+                                                keepInstantSource: choice.keepsInstantSource, strictEpisode: true, episodeTitle: targetTitle,
                                                 providerPenalty: { ProviderHealth.penaltyActive(addonName: $0) },
                                                 debridCachedHashes: providers.hashes)
-                .filter { !SeriesSourceSticky.rejectedStreams.contains($0.id) }
+                .filter(allowEpisode)
         }
         guard let (groups, candidates) = await resolutionBudget.collectRanked(
             firstDeadline: firstDeadline,
             refindEnabled: { RemoteConfig.snapshot.isFeatureOn("refindSources", default: RemoteConfigDefaults.featureRefindSources) },
-            isCurrent: admitted, ifExhausted: {
-                EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
+            isCurrent: admitted, verifiedMemberRetry: EpisodeSourceCollection.receipt?.directNext?.rejected.isEmpty == false,
+            verifiedSelection: EpisodeSourceCollection.receipt?.directNext?.selectedByViewer == true,
+            reusesAnswer: { EpisodeSourceCollection.receipt?.reusesAnswer == true },
+            keptWithoutAsking: { EpisodeSourceCollection.receipt?.keptWithoutAsking == true },
+            returnToPrepared: { EpisodeSourceCollection.receipt?.returnToPrepared() == true },
+            isUnanswered: { EpisodeSourceCollection.receipt?.isUnanswered == true },
+            ifExhausted: {
+                guard let receipt = EpisodeSourceCollection.receipt else { return nil }
+                return await receipt.recoverNext(v, from: receipt.previousMeta, choice: choice, rank: rank)
             }, collect: rankedSources
-        ) else { return nil }
+        ), admitted() else { return nil }
         DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
         let targetSeason = v.season ?? season
         // PRESENCE, not truthiness: the display helper cannot tell absence from an explicit E0.
@@ -8203,6 +8365,8 @@ struct iOSEpisodeStreams: View {
             ? DebridEpisode(season: targetSeason, episode: targetEpisode ?? 0) : nil
         guard let selected = await iOSResolveRankedEpisodeCandidate(
             candidates, episode: episodeHint, providers: providers, requireInstant: choice.keepsInstantSource,
+            continuePeer: choice.watchedClass == .peerToPeer,
+            watchedCacheService: EpisodeSourceCollection.receipt?.directNext?.currentCachedService,
             waitForLocalUsenetNode: true, deadline: resolutionBudget.candidateDeadline,
             stillCurrent: admitted
         ) else { return nil }
@@ -8480,7 +8644,7 @@ struct iOSEpisodeStreams: View {
                 input: url,
                 headers: best.requestHeaders,
                 mode: preparedMode,
-                startAtSeconds: resolvedResume,
+                startAtSeconds: request.resumeOnNext ? resolvedResume : 0,
                 ownerIdentity: owner,
                 initialAudioLanguages: PlayerAutomaticCaptionChoice.preparedAudio(pm, episodeAudio: choice.audioLanguage)
             ) {
@@ -9173,7 +9337,16 @@ struct iOSSourceList: View {
         if isSuspended {
             return AnyView(Color.clear.frame(height: 1))
         }
-        return AnyView(sourceListBody.privatePlaybackPrompt($privateOffer))
+        return AnyView(sourceListBody
+            .preference(key: DetailTrailerCoverKey.self, value: coversDetailTrailer)
+            .privatePlaybackPrompt($privateOffer))
+    }
+
+    private var coversDetailTrailer: Bool {
+        #if (os(iOS) && VORTX_ENGINE_SERVER) || (os(macOS) && !VORTX_NO_EMBEDDED_SERVER)
+        if repairChoice != nil { return true }
+        #endif
+        return privateOffer != nil || showExternalPlayerError
     }
 
     /// "Re-find sources" control: re-query the add-ons fresh so expired sources are replaced. Rendered by

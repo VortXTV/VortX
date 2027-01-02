@@ -82,8 +82,8 @@ struct UserProfile {
 }
 
 extension FocusedItemModel {
-    func settle() async { await pending?.value }
-    var focusWork: Task<Void, Never>? { pending }
+    func settle() async { while pending != nil { try? await Task.sleep(for: .milliseconds(5)) } }
+    var focusWork: DispatchWorkItem? { pending }
     var metadataCompletion: Task<Void, Never>? { pendingEnrichment }
     static func addresses(_ hero: FocusedHero, access: TVArtworkAccess) -> [String] {
         metaURLs(for: hero, access: access).compactMap(\.host)
@@ -214,6 +214,19 @@ extension FocusedItemModel {
                          "both grids must wait for the selected card and cancel on user movement")
         }
         print("PASS typed poster return, page growth, removal, duplicate, interrupted layout, tab reset and viewer change")
+    }
+
+    /// The backdrop title comes before Home's own wait, so a busy launch must not hold it back either.
+    @MainActor static func busyPool() async {
+        let pool = await BusyTaskPool()
+        let model = FocusedItemModel()
+        await pool.wait(for: { model.hero != nil }) {
+            model.focus(FocusedHero(id: "busy", type: "movie", title: "busy", backdrop: "https://art.invalid/busy", metaLine: "", overview: "current"))
+        }
+        precondition(pool.isFull)
+        precondition(model.hero?.id == "busy", "a full task pool cannot delay the focused title")
+        pool.release()
+        print("PASS the focused title shows on time while the shared task pool is full")
     }
 
     @MainActor static func sharedHeroRequests() async throws {
@@ -366,6 +379,44 @@ extension FocusedItemModel {
             preconditionFailure("missing artwork started an image")
         }
 
+        // The small copy of a 4K picture comes first and goes when the original is there.
+        let large = request("large", pixels: 3840)
+        var sizes: [Int] = []
+        let arriving = Gate()
+        let slow = Task {
+            await frame.load(large, draft: "https://art.invalid/small", isCurrent: { true }) { url, size in
+                sizes.append(size)
+                return url.hasSuffix("small") ? "small" : await arriving.wait()
+            }
+        }
+        await arriving.untilWaiting()
+        precondition(sizes == [1280, 3840] && frame.display(for: large)?.image == "small"
+                     && frame.display(for: large)?.dimmed == false)
+        arriving.release("large")
+        await slow.value
+        precondition(frame.display(for: large)?.image == "large")
+        sizes = []
+        await frame.load(large, draft: "https://art.invalid/small", isCurrent: { true }) { _, size in
+            sizes.append(size)
+            return "again"
+        }
+        precondition(sizes == [3840], "a picture on the page needs no small copy")
+        let offline = request("offline", pixels: 3840)
+        await frame.load(offline, draft: "https://art.invalid/small", isCurrent: { true }) { url, _ in
+            url.hasSuffix("small") ? "small" : nil
+        }
+        precondition(frame.display(for: offline)?.image == "small", "without the original its small copy stays")
+        await frame.load(large, draft: "https://art.invalid/small", isCurrent: { true }) { _, _ in nil }
+        precondition(frame.display(for: offline) == nil && frame.display(for: large) == nil,
+                     "another title's picture never stays")
+        var granted = true
+        await frame.load(large, draft: "https://art.invalid/small", isCurrent: { granted }) { url, _ in
+            precondition(url.hasSuffix("small"), "a revoked grant starts no second request")
+            granted = false
+            return "small"
+        }
+        precondition(frame.display(for: large) == nil)
+
         let model = FocusedItemModel()
         func hero(_ id: String) -> FocusedHero {
             FocusedHero(id: id, type: "movie", title: id, backdrop: "https://art.invalid/\(id)", metaLine: "", overview: "current")
@@ -376,6 +427,25 @@ extension FocusedItemModel {
         try JSONEncoder().encode([oldHero.id: oldHero]).write(to: disk)
         model.seedIfEmpty(hero("same"))
         precondition(model.hero == hero("same"), "legacy disk art, logo and synopsis have no current grant")
+        precondition(model.showsSeed)
+        model.focus(hero("same"))
+        precondition(!model.showsSeed, "a card that takes focus owns even the title Home picked")
+        var titles: [String?] = []
+        model.onHeroIDChange = { [unowned model] in
+            precondition(model.showsReel == ($0?.id == "reel"), "the owner is known before the title changes")
+            titles.append($0?.id)
+        }
+        model.present(hero("reel"))
+        precondition(model.showsReel && !model.showsSeed && model.hero == hero("reel"), "Home moved on by itself")
+        model.focus(hero("same"))
+        precondition(!model.showsReel && model.hero == hero("reel"), "a card takes the page back as soon as it has focus")
+        try await Task.sleep(for: .milliseconds(200))
+        precondition(model.hero == hero("same"))
+        model.present(hero("reel"))
+        model.resetFocus()
+        precondition(!model.showsReel && titles == ["reel", "same", "reel", nil])
+        model.onHeroIDChange = nil
+        model.seedIfEmpty(hero("same"))
         precondition(FocusedItemModel.cachedHero(for: "same") == nil)
         model.resetFocus()
         let registry = CoreBridge.shared
@@ -436,6 +506,7 @@ extension FocusedItemModel {
         URLSession.shared.response = nil
         URLSession.shared.identity = ""
         try await sharedHeroRequests()
+        await busyPool()
         model.seedIfEmpty(hero("same"))
         precondition(model.hero == hero("same"))
         note(replacement, "B")
@@ -497,7 +568,7 @@ extension FocusedItemModel {
         model.focus(hero("B"))
         let pendingB = model.focusWork
         model.focus(hero("B"))
-        guard pendingB != nil, pendingB == model.focusWork else {
+        guard pendingB != nil, pendingB === model.focusWork else {
             print("FAIL repeated focus restarted the dwell for the very same card")
             exit(1)
         }

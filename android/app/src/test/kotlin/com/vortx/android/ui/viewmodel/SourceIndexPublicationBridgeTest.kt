@@ -12,6 +12,7 @@ import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
 import com.vortx.android.player.PlayerSourceSwitchCommitGate
 import com.vortx.android.singularity.SourceIndexClient
+import com.vortx.android.sources.SourcePinOrigin
 import com.vortx.android.sources.SourcePrefsSnapshot
 import com.vortx.android.sources.SourceRequestFence
 import com.vortx.android.ui.UiState
@@ -34,6 +35,50 @@ class SourceIndexPublicationBridgeTest {
     private val ordinary = group("ordinary-1", "Configured add-on", "https://addon.invalid/manifest.json")
     private val ordinaryNamedSingularity = group("own-1", "Singularity", "https://own-addon.invalid/manifest.json")
     private val pooled = group("pooled-1", "Singularity", SourceIndexClient.GROUP_ID)
+
+    @Test fun resumeRequiresTheSameLivePublicationAndRowEvenIfAnOldAssemblyStillShowsIt() {
+        var enabled = true
+        val bridge = SourceIndexPublicationBridge { enabled }
+        val fence = SourceRequestFence("profile")
+        val request = fence.begin("profile", "episode")
+        val installed = ordinary.copy(streams = listOf(ordinary.streams.single().copy(nativePlaybackToken = "direct")))
+        val rows = bridge.accept(request, "mix", listOf(installed, pooled))
+        fun allows(group: StreamGroup) = bridge.permitsResume(request, "mix", rows, group.streams.single())
+        assertTrue(allows(installed))
+        assertTrue(allows(pooled))
+        enabled = false
+        assertFalse(allows(pooled))
+        assertTrue(allows(installed))
+        enabled = true
+        assertFalse(allows(pooled))
+        bridge.accept(request, "mix", listOf(pooled))
+        assertFalse(allows(installed))
+        assertFalse(allows(pooled))
+        bridge.accept(request, "fresh", rows)
+        assertFalse(allows(installed))
+        assertFalse(allows(pooled))
+        val replacement = fence.begin("other", request.targetId)
+        bridge.accept(replacement, "mix", rows)
+        assertFalse(allows(installed))
+        assertFalse(allows(pooled))
+        bridge.clear()
+        assertFalse(bridge.permitsResume(replacement, "mix", rows, installed.streams.single()))
+    }
+
+    @Test fun staleContributorRowsAndRevokedPoolOriginsCannotResumeUnderAnAddonLabel() {
+        val request = SourceRequestFence("profile").begin("profile", "epoch")
+        val bridge = SourceIndexPublicationBridge()
+        val legacy = pooled.copy(base = "", pinOrigin = SourcePinOrigin.local(SourceIndexClient.GROUP_ID))
+        val rows = listOf(ordinary, ordinaryNamedSingularity, legacy)
+        bridge.accept(request, "epoch", rows)
+        bridge.revoke("epoch")
+        assertEquals(listOf(ordinary, ordinaryNamedSingularity), bridge.visibleGroups(request, rows))
+        assertFalse(bridge.permitsResume(request, "epoch", rows, legacy.streams.single()))
+        assertTrue(bridge.permitsResume(request, "epoch", rows, ordinaryNamedSingularity.streams.single()))
+        bridge.accept(request, "epoch", emptyList())
+        assertFalse(bridge.permitsResume(request, "epoch", rows, ordinary.streams.single()))
+        assertFalse(bridge.permitsResume(request, "epoch", rows, ordinaryNamedSingularity.streams.single()))
+    }
 
     @Test fun emptyAssemblyFromBeforeAReplyCannotClearItsRowsOrItsQualityMenu() {
         val bridge = SourceIndexPublicationBridge()

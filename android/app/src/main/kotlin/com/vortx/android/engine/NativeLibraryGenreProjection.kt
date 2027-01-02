@@ -1,7 +1,7 @@
 package com.vortx.android.engine
 
 import com.vortx.android.iptv.liveAliases
-import com.vortx.android.iptv.liveEvidence
+import com.vortx.android.iptv.liveTitleEvidence
 import com.vortx.android.model.LibraryGenreFacts
 import com.vortx.android.model.MediaType
 import com.vortx.android.model.MetaDetail
@@ -13,7 +13,7 @@ import org.json.JSONObject
 internal fun nativeSavedLibraryItem(row: JSONObject): MetaItem {
     require(row.getString("kind") == "standard")
     return MetaItem(row.getString("id"), MediaType.fromId(row.getString("type")), row.getString("name"),
-        liveEvidence = row.liveEvidence(), liveAliases = row.liveAliases(),
+        liveEvidence = row.liveTitleEvidence(), liveAliases = row.liveAliases(),
         poster = if (row.isNull("poster") || !row.has("poster")) null else row.getString("poster"),
         genres = LibraryGenreFacts.publicArray(row.opt("genres")))
 }

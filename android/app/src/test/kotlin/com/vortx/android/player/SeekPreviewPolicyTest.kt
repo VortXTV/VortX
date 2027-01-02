@@ -4,6 +4,8 @@ import com.vortx.android.skip.SegmentCandidate
 import com.vortx.android.skip.SegmentResolver
 import com.vortx.android.skip.SkipSegment
 import com.vortx.android.skip.SkipTimeline
+import com.vortx.android.model.MediaRef
+import com.vortx.android.model.Playable
 import com.vortx.android.model.TrackPreferencesStore
 import com.vortx.android.sources.TrackViewer
 import com.vortx.android.sources.trackViewerScope
@@ -18,7 +20,7 @@ import org.junit.Test
 
 class SeekPreviewPolicyTest {
     @Test fun onlySupportedChoicesSurviveStorage() {
-        assertEquals(250, SeekPreviewSettings().delayMs)
+        assertEquals(0, SeekPreviewSettings().delayMs)
         assertEquals(10_000L, SeekPreviewSettings().density.everyMs)
         for (density in PreviewDensity.entries) for (delay in SeekPreviewSettings.delays) {
             val options = SeekPreviewSettings(density, delay)
@@ -59,12 +61,77 @@ class SeekPreviewPolicyTest {
         }
     }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun deliberateScrubsReadAvailableFramesImmediatelyAndRespectAnExplicitDelay() = runTest {
+        val current = shield.copy(spoilerSafe = false)
+        val defaults = SeekPreviewSettings.decode(null)
+        val frame = defaults.readAt(12_045, current, { 5_000L }) { "cached" }
+        assertEquals("cached", frame)
+        assertEquals(0L, testScheduler.currentTime)
+        val delayed = SeekPreviewSettings.decode("STANDARD:250")
+        assertEquals("cached", delayed.readAt(12_045, current, { 5_000L }) { "cached" })
+        assertEquals(250L, testScheduler.currentTime)
+        assertNull(defaults.readAt(30_075, current, { 5_000L }) { error("restricted scene") })
+    }
+
+    @Test fun sameLoadKeepsItsFirstDurationAndSheetOwnerThroughJitter() {
+        val source = PlayerPlaybackSessionKey(7, Playable(url = "unused", title = "HDR"), 1)
+        val engine = Any()
+        val viewer = Any()
+        val first = PreviewTimeline(source, engine, viewer, 17, 3_601_000)
+        for (ms in listOf(3_601_001L, 3_602_000, 3_603_499, 3_598_500, 3_601_000)) {
+            assertTrue(first.ownsClock(17, ms))
+            val same = first.follow(source.copy(), engine, viewer, 17, ms)
+            assertSame(first, same)
+            assertEquals(3_601_000L, same.durationMs)
+        }
+        for ((ref, window) in listOf(
+            MediaRef(isSeries = false, imdb = "tt1234567") to 300_000L,
+            MediaRef(isSeries = true, imdb = "tt1234567", season = 1, episode = 3) to 150_000L,
+        )) {
+            val original = source.copy(playable = source.playable.copy(mediaRef = ref))
+            val anchor = PreviewTimeline(original, engine, viewer, 17, 3_601_000)
+            for (delta in listOf(-window, window)) {
+                val edge = anchor.durationMs + delta
+                val same = anchor.follow(original, engine, viewer, 17, edge)
+                assertSame(anchor, same)
+                // Corrections must not slide the anchor and admit a different edit.
+                val outside = edge + (if (delta < 0L) -1L else 1L)
+                assertFalse(same.ownsClock(17, outside))
+                assertNotSame(anchor, same.follow(original, engine, viewer, 17, outside))
+            }
+            assertSame(anchor, anchor.follow(original, engine, viewer, 17, 0))
+            assertNotSame(anchor, anchor.follow(original, engine, Any(), 17, 0))
+            assertNotSame(anchor, anchor.follow(original, engine, viewer, 18, 0))
+            val waiting = PreviewTimeline(original, engine, viewer, 17, 0)
+            assertNotSame(waiting, waiting.follow(original, engine, viewer, 17, 90_000))
+        }
+        assertFalse(first.ownsClock(17, 0))
+        assertFalse(first.ownsClock(18, 3_601_000))
+    }
+
+    @Test fun equalDurationCannotCarryASheetAcrossViewerSourceOrLoadChanges() {
+        val source = PlayerPlaybackSessionKey(7, Playable(url = "unused", title = "HDR"), 1)
+        val engine = Any()
+        val viewer = Any()
+        val initial = PreviewTimeline(source, engine, viewer, 17, 3_601_000)
+        val replacements = listOf(
+            initial.follow(source, engine, Any(), 17, 3_601_000),
+            initial.follow(source, Any(), viewer, 17, 3_601_000),
+            initial.follow(source, engine, viewer, 18, 3_601_000),
+            initial.follow(source.copy(revision = 2), engine, viewer, 17, 3_601_000),
+            initial.follow(source.copy(outerSessionId = 8), engine, viewer, 17, 3_601_000),
+            initial.follow(source.copy(playable = source.playable.copy()), engine, viewer, 17, 3_601_000),
+        )
+        for (next in replacements) assertNotSame(initial, next)
+    }
+
     @Test fun previewsNeverUseAnotherLoadEvenWithAnIdenticalUrlAndDuration() {
         val frame = byteArrayOf(1, 2, 3)
         val session = LocalTrickplayFrameCache()
         val next = LocalTrickplayFrameCache()
         assertTrue(session.store(24_000, frame))
-        assertSame(frame, session.previewAt(25_000, shield, 55_000, PreviewDensity.DENSE))
+        assertSame(frame, session.previewAt(25_000, shield, 55_000, PreviewDensity.DENSE)?.jpeg)
         assertNull(next.previewAt(25_000, shield, 55_000, PreviewDensity.DENSE))
         assertNull(session.previewAt(23_999, shield, 55_000, PreviewDensity.DENSE))
         assertNull(session.previewAt(24_000, shield, 24_000, PreviewDensity.OFF))
@@ -72,7 +139,7 @@ class SeekPreviewPolicyTest {
         assertNull(session.previewAt(34_000, shield, 55_000, PreviewDensity.LIGHT))
         assertTrue(session.store(50_000, frame))
         assertNull(session.previewAt(63_000, shield, 76_000, PreviewDensity.STANDARD))
-        assertSame(frame, session.previewAt(63_000, shield, 76_000, PreviewDensity.LIGHT))
+        assertSame(frame, session.previewAt(63_000, shield, 76_000, PreviewDensity.LIGHT)?.jpeg)
         assertNull(session.previewAt(73_000, shield, 76_000, PreviewDensity.LIGHT))
         assertTrue(session.store(29_200, frame))
         assertNull("A revised scene can cover the capture margin",

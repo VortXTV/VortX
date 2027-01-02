@@ -9,6 +9,9 @@ object CardRatingStore {
     private val cache = CardRatingCache(read = VortXRatingsClient::ratings)
 
     suspend fun ratings(id: String, type: String): MdbListRatings? = cache.ratings(id, type)
+
+    /** In-player browsing must never queue a request or await an in-flight card. */
+    internal fun cached(id: String, type: String): MdbListRatings? = cache.cached(id, type)
 }
 
 internal class CardRatingCache(
@@ -19,6 +22,10 @@ internal class CardRatingCache(
     private data class Entry(val scores: MdbListRatings?, val expiresAt: Long)
     private val cache = LinkedHashMap<Route, Entry>(64, 0.75f, true)
     private val inflight = mutableMapOf<Route, CompletableDeferred<Entry?>>()
+
+    fun cached(id: String, type: String): MdbListRatings? = synchronized(cache) {
+        cache[Route(id, type)]?.takeIf { clock() < it.expiresAt }?.scores
+    }
 
     suspend fun ratings(id: String, type: String): MdbListRatings? {
         val route = Route(id, type)

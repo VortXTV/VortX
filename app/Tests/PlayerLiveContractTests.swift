@@ -390,6 +390,12 @@ enum PlayerLiveContractTests {
     }
 
     private static func testMidPlaybackStallPolicy() {
+        for paused in [false, true] {
+            check("stall policy: durationless trailer follows play intent, paused=\(paused)",
+                  PlayerMidPlaybackStallPolicy.shouldObserve(hasStartedPlaying: true, isPaused: paused,
+                    loadFailed: false, isLive: false, duration: 0, buffering: true,
+                    isTrailer: true) == !paused)
+        }
         check("stall policy: unresolved resume owns recovery instead of reloading an optimistic UI position",
               !PlayerMidPlaybackStallPolicy.shouldObserve(hasStartedPlaying: true, isPaused: false,
                 loadFailed: false, isLive: false, duration: 2_893, buffering: false,
@@ -3194,6 +3200,39 @@ enum PlayerLiveContractTests {
               DVPlaybackPolicy.frameRate(classified: 0, assetTrack: 0) == nil)
         check("display: a known asset rate is used when no classified rate exists",
               DVPlaybackPolicy.frameRate(classified: 0, assetTrack: 24) == 24)
+        testDisplayRateTable()
+    }
+
+    private static func testDisplayRateTable() {
+        let film = 24_000.0 / 1_001, ntsc = 30_000.0 / 1_001, ntscDouble = 60_000.0 / 1_001
+        let rows: [(file: Double, display: Double?)] = [
+            // Every rate the television has is asked for as it is.
+            (film, film), (24, 24), (25, 25), (ntsc, ntsc), (30, 30), (50, 50), (ntscDouble, ntscDouble), (60, 60),
+            // Shortened and measured forms of those rates.
+            (23.97, film), (23.976, film), (23.976216, film), (23.98, film), (Double(Float(film)), film),
+            (24.000024, 24), (25.0001, 25), (29.97, ntsc), (29.970030, ntsc), (30.003, 30), (50.001, 50),
+            (59.94, ntscDouble), (59.952, ntscDouble), (59.988, 60),
+            // Rates without a mode of their own.
+            (48_000.0 / 1_001, ntscDouble), (47.952, ntscDouble), (47.95, ntscDouble), (48, 60), (100, 50),
+            (120_000.0 / 1_001, ntscDouble), (119.88, ntscDouble), (120, 60),
+            // Between 23.976 and 24 neither is proven, and an average of uneven frame times is no rate at all.
+            (23.985, 23.985), (23.99, 23.99), (24.01, 24.01), (23.81, 23.81), (27.3, 27.3), (23.5, 23.5),
+            (20, 20), (62.5, 62.5), (90, 90), (130, 130),
+            // Nothing to ask for.
+            (0, nil), (-24, nil), (.nan, nil), (.infinity, nil), (-.infinity, nil), (130.01, nil), (240, nil), (90_000, nil),
+        ]
+        for row in rows {
+            let asked = DVPlaybackPolicy.displayRate(for: row.file)
+            check("display rate: \(row.file) asks for \(row.display.map { "\($0)" } ?? "nothing"), got \(asked.map { "\($0)" } ?? "nothing")",
+                  asked == row.display)
+        }
+        check("display rate: asking for the answer again changes nothing",
+              rows.compactMap(\.display).allSatisfy { DVPlaybackPolicy.displayRate(for: $0) == $0 })
+        // No file rate may sit close enough to 23.976 and 24 to be claimed by both.
+        check("display rate: 23.976 and 24 never trade places", stride(from: 23.9, through: 24.1, by: 0.0001).allSatisfy {
+            guard let asked = DVPlaybackPolicy.displayRate(for: $0) else { return false }
+            return asked == $0 || asked == (abs($0 - film) < abs($0 - 24) ? film : 24)
+        })
     }
 
     private static func testSelectionRefreshLifecycle() {

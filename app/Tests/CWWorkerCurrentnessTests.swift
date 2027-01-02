@@ -79,6 +79,7 @@ final class VortxNativeCoreFacade: Sendable {
     let sourceID = UUID()
     let isAvailable = true
     let registryBinding: RegistryBinding?
+    var viewerBinding: RegistryBinding? { registryBinding }
     let watchlistBinding: WatchlistBinding?
     init(binding: PlaybackMutationOwnershipPolicy.NativeBinding, account: UUID) {
         let scope = VortxAccountScope(account: binding.credential.namespace, ownerProfileID: binding.profileID.uuidString)
@@ -120,6 +121,9 @@ final class CoreBridge: Sendable {
     }
     var legacyTarget: PlaybackMutationTarget? { get { state.value.legacyTarget } set { state.update { $0.legacyTarget = newValue } } }
     var beforeTarget: (@Sendable () -> Void)? { get { state.value.beforeTarget } set { state.update { $0.beforeTarget = newValue } } }
+    // A sync of the same viewer keeps this answer; the fixtures here have no sync running.
+    func captureNativeViewerTarget() -> PlaybackMutationTarget { captureNativePlaybackTarget() }
+    func nativeViewerTargetIsCurrent(_ target: PlaybackMutationTarget) -> Bool { nativePlaybackTargetIsCurrent(target) }
     func captureNativePlaybackTarget() -> PlaybackMutationTarget {
         state.update { $0.native ? .native($0.nativeBinding) : ($0.legacyTarget ?? .overlay(profileID: UUID())) }
     }

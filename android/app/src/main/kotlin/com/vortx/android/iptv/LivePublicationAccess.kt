@@ -4,6 +4,30 @@ import com.vortx.android.engine.OHJson
 import com.vortx.android.home.GroupPreview
 import org.json.JSONObject
 
+private val imdbSeriesId = Regex("""tt[0-9]{6,10}""")
+
+// Only a title can describe an episode calendar. Never apply this exception
+// to a publication envelope, an individual video or a stream.
+internal fun JSONObject.episodeCalendarHints(): JSONObject? {
+    if (opt("type") != "series") return null
+    val hints = optJSONObject("behaviorHints") ?: return null
+    if (hints.opt("hasScheduledVideos") != true || !isNull("season") || !isNull("episode")) return null
+    if (GroupPreview.hintKeys.any { it != "behaviorHints" && !isNull(it) }) return null
+    val id = (opt("id") ?: opt("_id") ?: opt("metaId")) as? String ?: return null
+    if (!imdbSeriesId.matches(id) || has("_id") && opt("_id") != id || has("metaId") && opt("metaId") != id)
+        return null
+    for (field in listOf("defaultVideoId", "featuredVideoId", "default_video_id", "featured_video_id"))
+        if (!isNull(field) || !hints.isNull(field)) return null
+    // Catalogues can include videos on a preview. A schedule there still
+    // identifies live content even when the title has an episode calendar.
+    if (!isNull("videos")) {
+        val videos = optJSONArray("videos") ?: return null
+        if (videos.length() > 10_000 || (0 until videos.length()).any { videos.optJSONObject(it)?.liveEvidence() != false })
+            return null
+    }
+    return hints
+}
+
 /** Provider denials survive projection. Unknown credentials, playback URLs and person data never enter a card. */
 internal object LivePublicationAccess {
     private val denied = LiveAccessFlags.restrictions + setOf("adult", "isadult", "sensitive", "issensitive",
@@ -14,7 +38,14 @@ internal object LivePublicationAccess {
     private val license = setOf("drm", "drminfo", "drmlicense", "widevine", "licenseurl", "keysystem",
         "contentprotection", "copyprotection", "clearkey", "keyid")
 
-    fun permits(item: JSONObject, onDemand: Boolean, depth: Int = 0, previewRegion: Boolean = false): Boolean {
+    fun permits(item: JSONObject, onDemand: Boolean, depth: Int = 0, previewRegion: Boolean = false) =
+        permits(item, onDemand, depth, previewRegion, null)
+
+    fun permitsTitle(item: JSONObject, previewRegion: Boolean = false) =
+        permits(item, true, 0, previewRegion, item.episodeCalendarHints())
+
+    private fun permits(item: JSONObject, onDemand: Boolean, depth: Int,
+                        previewRegion: Boolean, calendar: JSONObject?): Boolean {
         if (depth > 4) return false
         for (field in item.keys()) {
             val name = GroupPreview.fieldName(field)
@@ -24,17 +55,18 @@ internal object LivePublicationAccess {
                 in license -> return false
                 // A movie preview retains the full market list. Other rows have no region evaluator.
                 in territories -> if (!previewRegion) return false
-                in schedule -> if (onDemand && item.opt(field) != false) return false
+                in schedule -> if (onDemand && item.opt(field) != false &&
+                    !(item === calendar && field == "hasScheduledVideos")) return false
                 in containers -> if (!permits(item.optJSONObject(field) ?: return false, onDemand, depth + 1,
-                    previewRegion && depth == 0 && field in GroupPreview.hintKeys)) return false
+                    previewRegion && depth == 0 && field in GroupPreview.hintKeys, calendar)) return false
             }
         }
         return true
     }
 
     fun catalogItem(item: JSONObject, live: Boolean): Boolean {
-        if (!permits(item, !live, previewRegion = !live)) return false
-        if (!live) return item.opt("name") is String
+        if (!live) return item.opt("name") is String && permitsTitle(item, previewRegion = true)
+        if (!permits(item, false)) return false
         val id = (item.opt("id") ?: item.opt("_id")) as? String ?: return false
         return !item.has("_id") || item.opt("_id") == id
     }

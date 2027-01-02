@@ -50,7 +50,16 @@ struct VortXAetherFeatures: Sendable {
     static let scrubKey = "vortx.aether.scrubStills"
     static let curves = "DolbyVisionFelCurves"
     static let dual = "DualLayerDolbyVision"
+    static let automaticLayout = "auto"
     static let layouts = ["5.1.2", "5.1.4", "7.1.2", "7.1.4", "9.1.6"]
+
+    var defaultPicture: String { hasCurves ? Self.curves : "off" }
+    // A device can switch between kits without losing the viewer's original choice.
+    func resolvedPicture(_ saved: String?) -> String {
+        guard let saved else { return defaultPicture }
+        return saved == Self.dual && !hasDualLayer ? defaultPicture : saved
+    }
+    static let defaultScrubStills = true
 
     let hasCurves: Bool
     let hasDualLayer: Bool
@@ -71,7 +80,7 @@ struct VortXAetherFeatures: Sendable {
         dtsX = spatialAudio && names.contains("DTSXObjectAudio")
     }
 
-    // A kit that gains a decoder must obtain a fresh opt-in before rendering that codec.
+    // A manual room configuration belongs to that specific combination of decoders.
     var audioKey: String { "vortx.aether.layout." + (trueHD ? "truehd" : "") + (dtsX ? "dtsx" : "") }
     var audioTitle: String? {
         if trueHD && dtsX { return "TrueHD Atmos and DTS:X" }
@@ -102,6 +111,10 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     @objc optional func requestScrubImage(at seconds: Double, current: @escaping () -> Bool,
                                          completion: @escaping (VortXAetherBridgeImage) -> Void)
 
+    /// Background stills need explicit support for decoder release and pressure limits.
+    @objc optional func requestPlaybackStill(at seconds: Double, current: @escaping () -> Bool,
+                                           completion: @escaping (VortXAetherBridgeImage) -> Void)
+
     /// The view the engine presents into. Host it full screen; the engine swaps its layer per session.
     var view: VortXAetherBridgeView { get }
 
@@ -131,6 +144,13 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     @objc optional func authoriseNextLoad(_ current: @escaping () -> Bool)
     /// One admitted retry can carry the viewer's requested offset into the opening options.
     @objc optional func prepareAudioDelayForNextLoad(_ read: @escaping () -> Double)
+    /// One physical load only. Older kits retain their existing language selection.
+    @objc optional func prepareAudioLanguagesForNextLoad(_ languages: [String])
+    @objc optional func prepareVODForNextLoad(_ bytes: NSNumber?, seconds: NSNumber?, disc: Bool, dolbyVision: Bool, dualDisk: Bool)
+    @objc optional func installEngineLog(_ receive: @escaping @Sendable (String) -> Void)
+    @objc optional var ownsAudioSessionActivation: Bool { get }
+    /// Only for an admitted return from background. Check authority again before resuming.
+    @objc optional func restoreForegroundVideo(current: @escaping (Bool) -> Bool)
     /// The delay in the session's options. Some output routes cannot apply it immediately.
     @objc optional var requestedAudioDelaySeconds: Double { get }
 
@@ -209,4 +229,14 @@ public protocol VortXAetherBridging: NSObjectProtocol {
     var audioDelivery: String { get }
     var videoRoute: String { get }
     var isDolbyVisionPresented: Bool { get }
+}
+
+// Only primitive values cross the late-loaded Objective-C boundary. This describes one
+// on-demand load, and is absent for restricted connections, live and local playback.
+public struct VortXAetherCacheHint: Sendable {
+    let bytes: Int64?
+    let seconds: Double?
+    let disc: Bool
+    let dolbyVision: Bool
+    let dualDisk: Bool
 }

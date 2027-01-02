@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapRegionDecoder
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -11,8 +12,12 @@ import android.graphics.Rect
 import android.util.Log
 import com.vortx.android.config.RemoteConfig
 import com.vortx.android.config.RemoteConfigDefaults
+import com.vortx.android.moat.MoatConsent
 import com.vortx.android.net.VortXEdgeAuth
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -25,6 +30,56 @@ import java.util.UUID
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.sqrt
+
+internal fun previewWindowSeconds(isSeries: Boolean): Int = if (isSeries) 150 else 300
+
+internal class PreviewMetadata(val status: Int, val bytes: ByteArray? = null) {
+    val missing: Boolean get() = status == 404
+}
+
+/** Probe only the signed metadata index. Only a full wave of 404s allows another probe.
+ * Keep the exact playback key for publication and uploads, whichever index supplied the bytes. */
+internal suspend fun nearestPreviewMetadata(
+    request: TrickplayPublication.Request, exact: String, active: () -> Boolean,
+    fetch: suspend (String) -> PreviewMetadata,
+): ByteArray? {
+    val ref = request.source.identity
+    val imdb = ref.imdb ?: return null
+    val center = request.durationBucket
+    fun at(seconds: Int) = CommunityTrickplay.contentKey(imdb, ref.season, ref.episode, seconds.toDouble())
+    if (!active() || ref.tmdb != null || center !in 10..604_800 || at(center) != exact) return null
+    val direct = fetch(exact)
+    if (!active()) return null
+    if (!direct.missing) return if (direct.status == 200) direct.bytes else null
+
+    val steps = buildList {
+        for (delta in 10..previewWindowSeconds(ref.isSeries) step 10) {
+            if (center > delta) add(center - delta)
+            if (center <= 604_800 - delta) add(center + delta)
+        }
+    }
+    for (wave in steps.chunked(6)) {
+        if (!active()) return null
+        val replies = coroutineScope {
+            wave.map { seconds ->
+                async {
+                    if (!active()) return@async PreviewMetadata(0)
+                    try {
+                        fetch(requireNotNull(at(seconds)))
+                    } catch (_: IOException) {
+                        PreviewMetadata(0)
+                    }
+                }
+            }.awaitAll()
+        }
+        // awaitAll preserves input order, including when the more distant hit finished first.
+        if (!active()) return null
+        // An unrelated failure must not discard a hit already fetched by this wave.
+        replies.firstOrNull { it.status == 200 }?.let { return it.bytes }
+        if (replies.any { !it.missing }) return null
+    }
+    return null
+}
 
 /** Cancels active trickplay network I/O by disconnecting every request registered to this work item. */
 internal class CommunityTrickplayRequestControl(private val allowed: () -> Boolean = { true }) {
@@ -53,19 +108,14 @@ internal class CommunityTrickplayRequestControl(private val allowed: () -> Boole
 
 /**
  * Community client. [TrickplaySession] uses [buildAndUpload] only with a separate profile grant.
- * The existing title, episode and duration-bucket key does not distinguish every release. A matching
- * index therefore cannot establish the identity of a seek preview for the mounted file.
+ * A timed sheet is a seek hint for one programme. It is never evidence of an exact release.
  */
 object CommunityTrickplay {
 
     private const val TAG = "trickplay"
 
-    /**
-     * The trickplay edge base. Baked default `https://trickplay.vortx.tv` == Apple's shipping value
-     * (`RemoteConfigDefaults.endpointTrickplay`); Android has no remote-config dial yet. `trickplay.vortx.tv`
-     * is a [VortXEdgeAuth] gated host, so [sign] stamps the `/tp/<key>` GET + POST.
-     */
-    private const val BASE_URL = "https://trickplay.vortx.tv"
+    // Only the configured, signed preview service may receive a lookup.
+    private const val BASE_URL = RemoteConfigDefaults.ENDPOINT_TRICKPLAY
 
     /**
      * The user-setting key, byte-for-byte Apple's `CommunityTrickplay.settingKey`. Same key on the same
@@ -84,10 +134,10 @@ object CommunityTrickplay {
 
     /** The existing backed-up choice now authorizes downloads only, including on older restores. */
     fun isEnabled(context: Context): Boolean {
-        if (!available()) return false
+        if (!available() || !MoatConsent.contributeAndConsume(context)) return false
         val prefs = context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
         if (!prefs.contains(SETTING_KEY)) return true
-        return prefs.getBoolean(SETTING_KEY, true)
+        return try { prefs.getBoolean(SETTING_KEY, true) } catch (_: ClassCastException) { false }
     }
 
     /** RemoteConfig fleet kill-switch key, byte-for-byte Apple's `features.communityTrickplay`. */
@@ -112,7 +162,7 @@ object CommunityTrickplay {
     internal fun observeEnabled(context: Context, onChanged: (Boolean) -> Unit): AutoCloseable {
         val prefs = context.applicationContext.getSharedPreferences(SETTINGS_FILE, Context.MODE_PRIVATE)
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == null || key == SETTING_KEY) onChanged(isEnabled(context))
+            if (key == null || key == SETTING_KEY || key == MoatConsent.KEY) onChanged(isEnabled(context))
         }
         prefs.registerOnSharedPreferenceChangeListener(listener)
         return AutoCloseable { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
@@ -187,9 +237,7 @@ object CommunityTrickplay {
         if (bucket <= 0) return null
         val raw = "$imdbId:${season ?: 0}:${episode ?: 0}:$bucket"
         val digest = MessageDigest.getInstance("SHA-1").digest(raw.toByteArray(Charsets.UTF_8))
-        val sb = StringBuilder(digest.size * 2)
-        for (b in digest) sb.append("%02x".format(b.toInt() and 0xFF))
-        return sb.toString()
+        return digest.toHexString()
     }
 
     // MARK: - TMDB-keyed plays -> IMDb identity (delegated to the reusable resolver)
@@ -209,199 +257,90 @@ object CommunityTrickplay {
     /** Delegates to [TmdbImdbResolver.cachedImdbId]. */
     fun cachedImdbId(rawId: String): String? = TmdbImdbResolver.cachedImdbId(rawId)
 
-    // MARK: - Fetch-first (L1 community layer)
-
-    /**
-     * A community sprite-sheet ready to crop. [bitmap] is the decoded sheet; [tileW]/[tileH] are the
-     * per-tile size; [intervalS] the seconds between tiles. Mirrors Apple `CommunityTrickplay.Sheet`.
-     */
-    data class Sheet(
-        val bitmap: Bitmap,
-        val tileW: Int,
-        val tileH: Int,
-        val intervalS: Double,
-        val frameCount: Int,
-        val cols: Int,
-        /** null is legacy metadata with no VTT; empty is an advertised VTT with no valid coverage. */
-        val cues: List<TrickplayTimelineCue>?,
-    ) {
-        /** The cropped tile covering [time]. Parsed VTT gaps and both outer bounds return null. */
-        fun crop(time: Double): Bitmap? {
-            val cue = TrickplayTimeline.cue(
-                time = time,
-                parsedCues = cues,
-                frameCount = frameCount,
-                legacyInterval = intervalS,
-                cols = cols,
-                tileW = tileW,
-                tileH = tileH,
-            )
-            return cropCue(cue)
-        }
-
-        /** Approximate resident-sheet fallback. The cue retains its actual capture interval. */
-        fun nearestCrop(time: Double): Bitmap? = cropCue(TrickplayTimeline.nearestCue(
-            time = time,
-            parsedCues = cues,
-            frameCount = frameCount,
-            legacyInterval = intervalS,
-            cols = cols,
-            tileW = tileW,
-            tileH = tileH,
-        ))
-
-        private fun cropCue(cue: TrickplayTimelineCue?): Bitmap? {
-            cue ?: return null
-            if (cue.x < 0 || cue.y < 0 || cue.x + cue.width > bitmap.width ||
-                cue.y + cue.height > bitmap.height
-            ) {
-                return null
+    /** Keep a bounded compressed sprite. Decode only the selected rectangle, even on low-RAM TVs. */
+    internal class Sheet(private val bytes: ByteArray, private val cues: List<TrickplayTimelineCue>) {
+        @Suppress("DEPRECATION") // API 26 through 30 require the shareable parameter.
+        fun crop(target: Long, shield: com.vortx.android.player.PreviewShield): Bitmap? {
+            val cue = coveredPreview(cues, target, shield) ?: return null
+            return try {
+                val decoder = BitmapRegionDecoder.newInstance(bytes, 0, bytes.size, false)
+                try {
+                    val bounds = Rect(cue.x, cue.y, cue.x + cue.width, cue.y + cue.height)
+                    decoder.decodeRegion(bounds, null)
+                } finally {
+                    decoder.recycle()
+                }
+            } catch (_: IOException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
             }
-            return runCatching {
-                Bitmap.createBitmap(bitmap, cue.x, cue.y, cue.width, cue.height)
-            }.getOrNull()
         }
     }
 
-    /**
-     * GET the community set for [key] and, on a hit, download + decode the sprite. Returns null on any miss
-     * / error (404, offline, decode failure) so the caller falls back to local generation. Never throws.
-     * Mirrors Apple `CommunityTrickplay.fetch`.
-     */
+    private fun download(
+        url: URL, limit: Int, control: CommunityTrickplayRequestControl, onStatus: (Int) -> Unit = {},
+    ): ByteArray? {
+        if (!control.isActive()) return null
+        val connection = url.openConnection() as HttpURLConnection
+        try {
+            connection.instanceFollowRedirects = false
+            connection.connectTimeout = 4_000
+            connection.readTimeout = 4_000
+            connection.useCaches = false
+            connection.requestMethod = "GET"
+            control.register(connection)
+            if (!control.isActive()) return null
+            VortXEdgeAuth.sign(connection)
+            if (!control.isActive()) return null
+            val status = connection.responseCode
+            onStatus(status)
+            if (status != 200 || !control.isActive()) return null
+            return connection.inputStream.use {
+                TrickplayDownloadInput.read(it, limit, connection.contentLengthLong, control::isActive)
+            }
+        } finally {
+            control.unregister(connection)
+            connection.disconnect()
+        }
+    }
+
+    /** No redirect, interval guess, unrelated host or unindexed image can supply a scrub. */
     internal suspend fun fetch(
         key: String,
+        request: TrickplayPublication.Request,
         requestControl: CommunityTrickplayRequestControl,
     ): Sheet? = withContext(Dispatchers.IO) {
-        if (!requestControl.isActive()) return@withContext null
-        var metaConn: HttpURLConnection? = null
-        var spriteConn: HttpURLConnection? = null
-        var vttConn: HttpURLConnection? = null
+        if (!requestControl.isActive() || !key.matches(Regex("[0-9a-f]{40}")) ||
+            RemoteConfig.current().trickplayEndpoint.trimEnd('/') != BASE_URL) return@withContext null
         try {
-            // 1) Signed metadata GET off the gated trickplay host.
-            metaConn = (URL("$BASE_URL/tp/$key").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 8_000
-                readTimeout = 8_000
-                useCaches = false
-                setRequestProperty("accept", "application/json")
-            }
-            requestControl.register(metaConn)
-            if (!requestControl.isActive()) return@withContext null
-            VortXEdgeAuth.sign(metaConn)
-            if (!requestControl.isActive() || metaConn.responseCode != 200 || !requestControl.isActive()) {
-                return@withContext null
-            }
-            val metadataLength = metaConn.contentLengthLong
-            val text = metaConn.inputStream.use {
-                TrickplayDownloadInput.read(it, MAX_METADATA_BYTES, metadataLength, requestControl::isActive)
-            }?.toString(Charsets.UTF_8) ?: return@withContext null
-            if (!requestControl.isActive()) return@withContext null
-            val meta = runCatching { JSONObject(text) }.getOrNull() ?: return@withContext null
-
-            val spriteUrl = meta.optString("sprite", "")
-            val tileW = meta.optInt("tile_w", 0)
-            val tileH = meta.optInt("tile_h", 0)
-            val intervalS = meta.optDouble("interval_s", 0.0)
-            val frameCount = meta.optInt("frame_count", 0)
-            val cols = meta.optInt("cols", 0)
-            if (frameCount <= 0 || cols <= 0 || tileW <= 0 || tileH <= 0 ||
-                !intervalS.isFinite() || intervalS <= 0.0 || spriteUrl.isEmpty()
-            ) {
-                return@withContext null
-            }
-
-            val vttAdvertised = meta.has("vtt") && !meta.isNull("vtt")
-            val rawVtt: String? = if (vttAdvertised) {
-                val vttUrl = meta.optString("vtt", "")
-                // A declared VTT must establish real coverage. If it is unavailable or invalid, retain an
-                // empty index so crop falls through instead of inventing uniform timestamps.
-                runCatching {
-                    if (vttUrl.isBlank()) {
-                        null
-                    } else {
-                        vttConn = (URL(vttUrl).openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            connectTimeout = 8_000
-                            readTimeout = 8_000
-                            useCaches = false
-                        }
-                        vttConn?.let(requestControl::register)
-                        if (!requestControl.isActive()) return@runCatching null
-                        val connection = vttConn
-                        if (connection != null && connection.responseCode == 200 && requestControl.isActive()) {
-                            connection.inputStream.use {
-                                TrickplayDownloadInput.read(it, MAX_VTT_BYTES, connection.contentLengthLong, requestControl::isActive)
-                            }?.toString(Charsets.UTF_8)
-                        } else {
-                            null
-                        }
-                    }
-                }.getOrNull()
-            } else null
-            val cues = TrickplayTimeline.fetchedCues(
-                advertised = vttAdvertised,
-                rawVtt = rawVtt,
-                frameCount = frameCount,
-                cols = cols,
-                tileW = tileW,
-                tileH = tileH,
-            )
-
-            // 2) The sprite is on the R2 public asset host, NOT a gated *.vortx.tv service host, so it stays
-            // UNSIGNED (that route is exempt), matching Apple.
-            spriteConn = (URL(spriteUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 12_000
-                readTimeout = 12_000
-                useCaches = false
-            }
-            requestControl.register(spriteConn)
-            if (!requestControl.isActive()) return@withContext null
-            if (spriteConn.responseCode != 200 || !requestControl.isActive()) return@withContext null
-            val spriteLength = spriteConn.contentLengthLong
-            val bytes = spriteConn.inputStream.use {
-                TrickplayDownloadInput.read(it, MAX_BYTES, spriteLength, requestControl::isActive)
+            val bytes = nearestPreviewMetadata(request, key, requestControl::isActive) { candidate ->
+                var status = 0
+                val body = download(URL("$BASE_URL/tp/$candidate"), MAX_METADATA_BYTES, requestControl) { status = it }
+                PreviewMetadata(status, body)
             } ?: return@withContext null
-            if (!requestControl.isActive()) return@withContext null
-            // Compressed bytes alone do not bound allocation. Probe dimensions without pixels, then
-            // require room for the declared grid and the shared producers' finite sheet budget.
+            val meta = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull() ?: return@withContext null
+            val sprite = previewAsset(meta.optString("sprite"), sprite = true) ?: return@withContext null
+            val vtt = previewAsset(meta.optString("vtt"), sprite = false) ?: return@withContext null
+            val tileW = meta.optInt("tile_w")
+            val tileH = meta.optInt("tile_h")
+            val interval = meta.optDouble("interval_s")
+            val frameCount = meta.optInt("frame_count")
+            val cols = meta.optInt("cols")
+            if (!interval.isFinite() || interval <= 0 || frameCount !in 1..MAX_FRAMES || cols !in 1..frameCount ||
+                tileW !in 1..480 || tileH !in 1..480) return@withContext null
+            val index = download(vtt, MAX_VTT_BYTES, requestControl) ?: return@withContext null
+            val cues = TrickplayTimeline.parseVtt(index.toString(Charsets.UTF_8), frameCount, cols, tileW, tileH)
+                ?: return@withContext null
+            val jpeg = download(sprite, MAX_BYTES, requestControl) ?: return@withContext null
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            try {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            } catch (_: OutOfMemoryError) {
-                return@withContext null
-            }
-            if (!TrickplaySpriteGeometry.permits(bounds.outWidth, bounds.outHeight, frameCount, cols, tileW, tileH) ||
-                !requestControl.isActive()
-            ) return@withContext null
-            val bitmap = try {
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            } catch (_: OutOfMemoryError) {
-                null
-            } ?: return@withContext null
-            if (!requestControl.isActive()) {
-                bitmap.recycle()
-                return@withContext null
-            }
-
-            Sheet(
-                bitmap = bitmap,
-                tileW = tileW,
-                tileH = tileH,
-                intervalS = intervalS,
-                frameCount = frameCount,
-                cols = cols,
-                cues = cues,
-            )
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, bounds)
+            if (bounds.outMimeType != "image/jpeg" ||
+                !TrickplaySpriteGeometry.permits(bounds.outWidth, bounds.outHeight, frameCount, cols, tileW, tileH) ||
+                !requestControl.isActive()) return@withContext null
+            Sheet(jpeg, cues)
         } catch (_: IOException) {
             null
-        } finally {
-            metaConn?.let(requestControl::unregister)
-            spriteConn?.let(requestControl::unregister)
-            vttConn?.let(requestControl::unregister)
-            metaConn?.disconnect()
-            spriteConn?.disconnect()
-            vttConn?.disconnect()
         }
     }
 

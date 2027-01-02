@@ -76,7 +76,10 @@ enum TrackSelector {
             let preferred = result.flatMap { bestAudio([$0], languages: p.audioLanguages) } != nil
             return (result, preferred)
         }
-        if let track = bestAudio(eligible, languages: p.audioLanguages) { return (track, true) }
+        if let track = bestAudio(eligible, languages: p.audioLanguages) {
+            // The language heard so far is still foreign to a viewer who does not list it.
+            return (track, p.viewerAudioLanguages.map { bestAudio([track], languages: $0) != nil } ?? true)
+        }
         // An English fallback still counts as foreign for the subtitle policy.
         return (bestAudio(eligible, languages: ["en"]), false)
     }
