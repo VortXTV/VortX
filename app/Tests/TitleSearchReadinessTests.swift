@@ -38,7 +38,7 @@ import Foundation
     let nativeFacadeLock = NSLock()
     let searchPublication = CoreSearchPublicationFence()
     static let searchLoadRangeEnd = 15
-    var searchLoaded = false, searchIsLoading = false, titleSearchRetry = false, enginePublicationBlocked = false
+    var searchLoaded = false, searchUnloadIssued = false, searchIsLoading = false, titleSearchRetry = false, enginePublicationBlocked = false
     var searchPageOptions = [Int](), searchSuggestions = [String]()
     var searchResults = [CoreMeta](), boardRows = [Row]()
     var library: Library?

@@ -80,6 +80,23 @@ enum TVSearchCollectionsTests {
         search.query = "from"
         search.core.searchResults = try [meta(id: "From", type: "series"), meta(id: "Far From Home", type: "movie")]
         expect(search.sectionSnapshot().map { $0.0 } == ["Series", "Movies"], "exact series appears before substring movies")
+        // The owner's own search: nine films of the show filled the only row above the fold.
+        let films = ["Demon Slayer: Kimetsu No Yaiba Infinity Castle", "Demon Slayer: Kimetsu no Yaiba - The Movie: Mugen Train"]
+        let shows = ["Demon Slayer: Kimetsu no Yaiba", "Demon Slayer: Pillar Training"]
+        search.core.searchResults = try films.map { try meta(id: $0, type: "movie") } + shows.map { try meta(id: $0, type: "series") }
+        for (query, first) in [("demon slayer", "Series"), ("demon sl", "Series"), ("kimetsu no yaiba", "Series"),
+                               ("demon slayer anime", "Series"), ("demon slayer mugen train", "Movies"),
+                               ("demon slayer: kimetsu no yaiba - the movie: mugen train", "Movies")] {
+            search.query = query
+            expect(search.sectionSnapshot().first?.0 == first, "\(query) opens with \(first)")
+        }
+        search.query = "spider"
+        search.core.searchResults = try [meta(id: "Spider-Man: No Way Home", type: "movie"), meta(id: "Spider-Man", type: "movie"),
+                                         meta(id: "Spider-Man", type: "series")]
+        expect(search.sectionSnapshot().first?.0 == "Movies", "a film with the same whole name keeps the films first")
+        search.query = "avengers"
+        search.core.searchResults = try [meta(id: "Avengers: Endgame", type: "movie"), meta(id: "Avengers Assemble", type: "series")]
+        expect(search.sectionSnapshot().first?.0 == "Movies", "a show the films do not belong to never leads")
         search.core.searchResults = []
         search.query = " \n "
         expect(!search.isTyping && search.matchingCollections.isEmpty, "whitespace clears the collection rail")

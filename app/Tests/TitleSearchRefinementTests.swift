@@ -48,6 +48,12 @@ enum TitleSearchRefinementTests {
         var fixtureSingle = LiveTitleMatches(query: "fol")
         fixtureSingle.includeSaved(savedMovie)
         expect(fixtureSingle.items.first?.name == "Fólk", "diacritic-insensitive local card")
+        // The shape in which film catalogues send every show.
+        let scheduled = try card("tt9335498", "Demon Slayer", type: "series",
+                                 ["behaviorHints": ["defaultVideoId": NSNull(), "hasScheduledVideos": true] as [String: Any]])
+        var typedShow = LiveTitleMatches(query: "demon")
+        typedShow.include(scheduled)
+        expect(typedShow.items.map(\.id) == ["tt9335498"], "a show appears while typing, not only films")
         var blank = LiveTitleMatches(query: " ")
         blank.include(beginning)
         expect(blank.items.isEmpty, "clearing never shows old titles")

@@ -46,6 +46,7 @@ struct CoreCWItem: Decodable, Identifiable, Sendable {
     /// Retain only positive evidence, never a provider's whole hint object.
     struct LiveFlag: Decodable, Equatable, Sendable {
         let marked: Bool
+        private var onlySchedule = false
         var defaultVideoId, featuredVideoId: String?
         private enum Video: String, CodingKey { case defaultVideoId, featuredVideoId }
         private enum Key: String, CodingKey, CaseIterable {
@@ -56,17 +57,26 @@ struct CoreCWItem: Decodable, Identifiable, Sendable {
                 let video = try? decoder.container(keyedBy: Video.self)
                 defaultVideoId = try? video?.decode(String.self, forKey: .defaultVideoId)
                 featuredVideoId = try? video?.decode(String.self, forKey: .featuredVideoId)
-                marked = Key.allCases.contains { (try? hints.decode(Bool.self, forKey: $0)) == true }
+                let raised = Key.allCases.filter { (try? hints.decode(Bool.self, forKey: $0)) == true }
+                marked = !raised.isEmpty
+                onlySchedule = raised == [.hasScheduledVideos] && defaultVideoId == nil && featuredVideoId == nil
             } else {
                 marked = (try? decoder.singleValueContainer().decode(Bool.self)) == true
             }
+        }
+
+        /// Film catalogues raise the schedule hint on every series, finished ones too.
+        /// Alone on an IMDb series it is an episode calendar, never a channel.
+        func marksLive(type: String, id: String) -> Bool {
+            marked && !(onlySchedule && type == "series" && id.hasPrefix("tt") && (8...12).contains(id.utf8.count)
+                && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) })
         }
     }
 
     var live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints: CoreCWItem.LiveFlag?
     var indicatesLive: Bool {
-        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints]
-            .contains { $0?.marked == true }
+        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos]
+            .contains { $0?.marked == true } || behaviorHints?.marksLive(type: type, id: id) == true
     }
 
     enum CodingKeys: String, CodingKey {
@@ -743,8 +753,14 @@ struct CoreMeta: Decodable, Identifiable, Sendable {
     }
     var hasScheduledVideos: ScheduleFlag?
     var snakeLiveFlag: PreviewFact<Bool>?
+    /// Film catalogues raise the schedule hint on every series, finished ones too. Alone on an
+    /// IMDb series it is an episode calendar. The title page still checks each listed episode.
+    private var isEpisodeCalendar: Bool {
+        type == "series" && behaviorHints?.defaultVideoId == nil && behaviorHints?.featuredVideoId == nil &&
+            id.hasPrefix("tt") && (8...12).contains(id.utf8.count) && id.utf8.dropFirst(2).allSatisfy { (48...57).contains($0) }
+    }
     var indicatesLive: Bool {
-        hasScheduledVideos?.value == true || behaviorHints?.hasScheduledVideos == true ||
+        hasScheduledVideos?.value == true || (behaviorHints?.hasScheduledVideos == true && !isEpisodeCalendar) ||
             behaviorHints?.indicatesLive == true || previewLive?.value == true ||
             previewIsLive?.value == true || snakeLiveFlag?.value == true || previewScheduled?.value == true ||
             previewIsScheduled?.value == true || previewSnakeIsScheduled?.value == true || previewSnakeSchedule?.value == true
@@ -1083,8 +1099,8 @@ struct CoreSearchSuggestion: Decodable, Identifiable {
     let releaseInfo: String?
     var live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints: CoreCWItem.LiveFlag?
     var indicatesLive: Bool {
-        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos, behaviorHints]
-            .contains { $0?.marked == true }
+        [live, isLive, is_live, scheduled, isScheduled, is_scheduled, hasScheduledVideos, has_scheduled_videos]
+            .contains { $0?.marked == true } || behaviorHints?.marksLive(type: type, id: id) == true
     }
 }
 

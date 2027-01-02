@@ -353,8 +353,11 @@ private struct TVSearchContent: View {
         let grouped = Dictionary(grouping: core.searchResults, by: { TVSearchResultGroup(type: $0.type) })
         var order = TVSearchResultGroup.allCases
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let first = core.searchResults.first, first.type == "series",
-           first.name.compare(term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame {
+        let first = core.searchResults.first
+        let exact = first?.name.compare(term, options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]) == .orderedSame
+        // Only the first row fits below the keyboard, so the show has to be in it.
+        if exact ? first?.type == "series" : SearchRowOrder.showLeads((grouped[.series] ?? []).map(\.name),
+                                                                       over: (grouped[.movies] ?? []).map(\.name), for: term) {
             order.removeAll { $0 == .series }
             order.insert(.series, at: 0)
         }

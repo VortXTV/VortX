@@ -1,5 +1,27 @@
 import Foundation
 
+/// Which kind of title a search page shows first when no name matches exactly.
+enum SearchRowOrder {
+    /// A show and the films made from it share the start of their names. Part of that name means
+    /// the show, so its row must not wait below a row of films ("Demon Slayer"). A film that
+    /// carries the show's whole name itself keeps the films first ("Spider-Man").
+    static func showLeads(_ shows: [String], over films: [String], for query: String) -> Bool {
+        let term = words(query), films = films.map(words)
+        guard let film = films.first, !term.isEmpty, film != term, !shows.isEmpty else { return false }
+        if term.count > 1, let kind = term.last, ["anime", "series"].contains(kind) { return true }
+        let typed = term.joined(separator: " ")
+        return shows.prefix(3).map(words).contains { show in
+            !show.isEmpty && show.count < film.count && film.starts(with: show)
+                && show.joined(separator: " ").contains(typed) && !films.contains(show)
+        }
+    }
+
+    private static func words(_ text: String) -> [String] {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+            .split { !$0.isLetter && !$0.isNumber }.map(String.init)
+    }
+}
+
 /// Titles the current viewer can already see. Keep this local and bounded while
 /// the provider search is debounced, then retain the provider's richer card.
 struct LiveTitleMatches {
