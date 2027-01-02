@@ -89,23 +89,36 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         keptWithoutAsking: () -> Bool = { false },
         returnToPrepared: () -> Bool = { false },
         isUnanswered: () -> Bool = { false },
-        ifExhausted: () -> (groups: Groups, candidates: [Candidate])? = { nil },
+        ifExhausted: @MainActor () async -> (groups: Groups, candidates: [Candidate])? = { nil },
         collect: (TimeInterval, Bool) async -> (groups: Groups, candidates: [Candidate])?
     ) async -> (groups: Groups, candidates: [Candidate])? {
         guard !Task.isCancelled, isCurrent(),
               let first = await collect(firstDeadline, false),
               !Task.isCancelled, isCurrent() else { return nil }
         guard first.candidates.isEmpty else { return first }
+        // The shared order may suspend. A profile, source or episode change
+        // during selection retires the answer, including any held alternatives.
+        func lastChoice(_ empty: (groups: Groups, candidates: [Candidate])) async
+            -> (groups: Groups, candidates: [Candidate])? {
+            guard !Task.isCancelled, isCurrent() else { return nil }
+            guard now() < candidateDeadline else { return empty }
+            let choice = await ifExhausted()
+            guard !Task.isCancelled, isCurrent() else { return nil }
+            return now() < candidateDeadline ? choice ?? empty : empty
+        }
         // Only the transferred attempt can use the remaining copies. The
         // failed address/file is already excluded.
         if (origin == .languageRecovery || origin == .sourceRecovery), verifiedMemberRetry, now() < candidateDeadline {
             // What is only a last resort waits until the add-on was asked.
-            if !keptWithoutAsking(), let rest = ifExhausted() { return rest }
+            if !keptWithoutAsking() {
+                guard let rest = await lastChoice(first) else { return nil }
+                if !rest.candidates.isEmpty { return rest }
+            }
             // The add-on's new answer had nothing that fits. Rows kept from preparation go on.
             func keptRows(after answer: (groups: Groups, candidates: [Candidate])) async -> (groups: Groups, candidates: [Candidate])? {
                 guard returnToPrepared() else { return answer }
                 guard let kept = await collect(candidateDeadline, false), !Task.isCancelled, isCurrent() else { return nil }
-                return kept.candidates.isEmpty ? ifExhausted() ?? answer : kept
+                return kept.candidates.isEmpty ? await lastChoice(answer) : kept
             }
             // Ask the add-on when nothing of an earlier answer fits, and once more when it was silent: it often goes on
             // with its search and answers the second question at once. It gets the time it needs.
@@ -114,12 +127,13 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
                 let current = now()
                 let deadline = min(current + max(firstDeadline - startedAt, Self.slowAnswerSeconds),
                                    candidateDeadline - Self.fallbackSeconds)
-                guard deadline > current else { return ifExhausted() ?? answer }
+                guard deadline > current else { return await lastChoice(answer) }
                 questions += 1
                 guard let fresh = await collect(deadline, true),
                       !Task.isCancelled, isCurrent() else { return nil }
                 guard fresh.candidates.isEmpty, now() < candidateDeadline else { return fresh }
-                if let rest = ifExhausted() { return rest }
+                guard let rest = await lastChoice(fresh) else { return nil }
+                if !rest.candidates.isEmpty { return rest }
                 answer = fresh
             }
             return await keptRows(after: answer)
@@ -127,14 +141,14 @@ struct EpisodeResolutionBudget: Equatable, Sendable {
         guard origin == .automatic || (verifiedSelection && (origin == .manual || origin == .retry)) else { return first }
         // The alternate only reads the final listing. Never use the initial reply when
         // a refresh was requested but could not complete inside this attempt's budget.
-        guard refindEnabled() else { return now() < candidateDeadline ? ifExhausted() ?? first : first }
+        guard refindEnabled() else { return await lastChoice(first) }
         let current = now()
         let deadline = min(current + (firstDeadline - startedAt), candidateDeadline - Self.fallbackSeconds)
         guard deadline > current else { return first }
         guard let fresh = await collect(deadline, true),
               !Task.isCancelled, isCurrent() else { return nil }
         guard fresh.candidates.isEmpty, now() < candidateDeadline else { return fresh }
-        return ifExhausted() ?? fresh
+        return await lastChoice(fresh)
     }
 
     /// Preserve the real 35s first local NNTP phase after 20s contributor settlement. When

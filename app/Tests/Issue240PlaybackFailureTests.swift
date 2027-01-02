@@ -222,6 +222,16 @@ enum Issue240PlaybackFailureTests {
               && recovery.contains("request.target.index(in: rows)")
               && recovery.components(separatedBy: "autoPlayOnAppear: false").count == 3
               && recovery.components(separatedBy: "suppressPreferenceAutoPlay: true").count == 3)
+        check("only a current, unissued successor can open its source picker after all releases fail",
+              [player, tv].allSatisfy { source in
+                  let next = section(source, from: "private func showExhaustedEpisodeSources()", to: "private func showFailedEpisodeSources(")
+                  return next.contains("watchPartyScenePhase == .active, allowsWholeEpisodeChoices")
+                      && next.contains("pendingAdvance == nil, let request = failedEpisodeSources")
+                      && next.contains("request.target.video.id == failedEpisodeResolution")
+                      && next.contains("request.target.video.id != curMeta?.videoId")
+                      && next.contains("showFailedEpisodeSources(request)")
+                      && source.components(separatedBy: "showExhaustedEpisodeSources()").count >= 4
+              })
         check("retry and ordinary Back stay independent of the exact player exit",
               [player, tv].allSatisfy {
                   $0.contains("failedEpisodeSources?.id == request.id")

@@ -181,8 +181,15 @@ struct EpisodeSourceProvider: Equatable, Sendable {
     }
     // One selection belongs to a single pending reply. Changing the episode,
     // exclusions, issued file, or accepted groups invalidates its duplicate checks.
+    var previousMeta: PlaybackMeta?
+    private(set) var nextRevision: UInt = 0
+    var offeredNext: (choice: SeriesSourceSticky.Snapshot, row: CoreStream, kids: Bool)?
     var directNext: DirectNext? {
-        didSet { checkedMembers = nil }
+        didSet {
+            checkedMembers = nil
+            offeredNext = nil
+            nextRevision &+= 1
+        }
     }
     var checkedMembers: (choice: SeriesSourceSticky.Snapshot, rows: [CoreStream])?
     func watchedReply(seriesID: String, requiringFresh: Bool = false) -> CoreStreamSourceGroup? {

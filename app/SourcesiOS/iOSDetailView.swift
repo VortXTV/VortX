@@ -237,10 +237,10 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
         returnToPrepared: { EpisodeSourceCollection.receipt?.returnToPrepared() == true },
         isUnanswered: { EpisodeSourceCollection.receipt?.isUnanswered == true },
         ifExhausted: {
-            guard preserveChosenRelease else { return nil }
-            return EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
+            guard preserveChosenRelease, let receipt = EpisodeSourceCollection.receipt else { return nil }
+            return await receipt.recoverNext(v, from: receipt.previousMeta, choice: choice, rank: rank)
         }, collect: rankedSources
-    ) else { return nil }
+    ), admitted() else { return nil }
     DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
     let targetSeason = v.season ?? defaultSeason
     // PRESENCE, not truthiness: `episodeNumber` is the DISPLAY helper (`episode ?? 0`), so using it here
@@ -8333,9 +8333,10 @@ struct iOSEpisodeStreams: View {
             returnToPrepared: { EpisodeSourceCollection.receipt?.returnToPrepared() == true },
             isUnanswered: { EpisodeSourceCollection.receipt?.isUnanswered == true },
             ifExhausted: {
-                EpisodeSourceCollection.receipt?.recoverDirectNext(v, choice: choice, rank: rank)
+                guard let receipt = EpisodeSourceCollection.receipt else { return nil }
+                return await receipt.recoverNext(v, from: receipt.previousMeta, choice: choice, rank: rank)
             }, collect: rankedSources
-        ) else { return nil }
+        ), admitted() else { return nil }
         DiagnosticsLog.log("binge", "episode resolve sources settled origin=\(resolutionBudget.origin.rawValue) candidates=\(candidates.count) elapsed=\(Int(resolutionBudget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s")
         let targetSeason = v.season ?? season
         // PRESENCE, not truthiness: the display helper cannot tell absence from an explicit E0.

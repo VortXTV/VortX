@@ -2,9 +2,135 @@ import Foundation
 
 // Exercise the actual cold receipt after the strict pass and any refind have settled.
 @MainActor enum EpisodeContinuationTests {
+    /// A full watched answer can name the old release but have no file from it for this episode.
+    private static func offeredNext(_ check: (Bool, String) -> Void) async {
+        let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
+        let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        let video = CoreVideo(id: "next", title: "A New Story", released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
+        let meta = PlaybackMeta(libraryId: "series", videoId: video.id, type: "series", name: "Example", poster: nil, season: 1, episode: 2)
+        let source = PlaybackMeta(libraryId: "series", videoId: "first", type: "series", name: meta.name, poster: nil, season: 1, episode: 1)
+        let provider = EpisodeSourceProvider(source: .init(base: base, name: addon), videoID: video.id, streamID: video.id,
+                                             metadataID: nil, matchesWatchedInstallation: true)
+        let rows: [AppleManualEpisodeNavigationCandidate] = [.init(id: "first", season: 1, episode: 1), .init(id: "next", season: 1, episode: 2)]
+        func file(_ group: String, _ key: String, title: String = "Example", episode: Int = 2, audio: String = ".English",
+                  team: String = "Second", label: String = "⚡ 1080p", height: Int = 1080, host: String = "cdn.example.org",
+                  path: String? = nil, torrent: Bool = false) -> CoreStream {
+            let name = "\(title).S01E0\(episode).A.New.Story.\(height)p.WEB-DL.AV1\(audio)-\(team).mkv"
+            var fields: [String: Any] = ["name": label, "behaviorHints": ["filename": name, "bingeGroup": group, "videoSize": 745537536]]
+            if torrent { fields["infoHash"] = String(repeating: "a", count: 40) }
+            else { fields["url"] = "https://\(host)/" + (path ?? "stream/\(key)/play.mkv") }
+            return try! JSONDecoder().decode(CoreStream.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        let current = file("watched", "current", episode: 1, team: "First")
+        func snapshot(_ mounted: CoreStream, heard: String?) -> SeriesSourceSticky.Snapshot {
+            let source = StreamRanking.episodeFile(mounted)
+            return .init(seriesKey: meta.libraryId, profile: profile, addon: addon,
+                bingeGroup: mounted.behaviorHints?.bingeGroup, audioLanguage: heard, resolution: 1080, watchedClass: .instant,
+                installation: PlaybackInstallation.token(for: base, profile: profile), measuredResolution: 1080,
+                displayedHeight: 1080, sourceGrade: source.grade?.rawValue, releaseTeamKey: source.teamKey)
+        }
+        let exact = file("watched", "exact", audio: ".MULTi", team: "First")
+        let wrongTitle = file("watched", "wrong", title: "Another Show", team: "First")
+        let wrongEpisode = file("watched", "wrong", episode: 3, team: "First")
+        let stale = file("watched", "expired", team: "First", path: "stream/expired/play.mkv?exp=1")
+        let clip = file("watched", "extra", audio: ".English.Sample", team: "First")
+        let missing = file("watched", "missing", team: "First", label: "⬇ Uncached 1080p")
+        let dead = file("watched", "dead", team: "First")
+        let heard = file("other", "second"), unknown = file("plain", "third", audio: "", team: "Third")
+        let foreign = file("other", "french", audio: ".French")
+        let offHost = file("other", "away", host: "mirror.example.org")
+        let distractors = (0..<139).map { file("else\($0)", "else\($0)", episode: 3, team: "Else\($0)") }
+        let preferred = snapshot(current, heard: "en")
+        func receipt(_ streams: [CoreStream], mounted: CoreStream = current, language: String? = "en",
+                     panel: Bool = false, deadline: TimeInterval = .infinity) -> EpisodeSourceReceipt {
+            let r = EpisodeSourceReceipt(videoID: video.id, owner: owner)
+            if panel {
+                r.expectSelectedEpisode(from: source, rows: rows, current: mounted, url: mounted.playableURL,
+                                        exhausted: [], choice: snapshot(mounted, heard: language))
+            } else {
+                r.expectDirectNext(from: source, route: .init(after: 0, rows: rows), rows: rows,
+                                   current: mounted, url: mounted.playableURL, exhausted: [], audio: language)
+            }
+            r.acceptWatched(.init(id: base, addon: addon, streams: streams), seriesID: meta.libraryId, provider: provider, deadline: deadline)
+            return r
+        }
+        func pick(_ reply: EpisodeSourceReceipt, choice: SeriesSourceSticky.Snapshot = preferred, excluding: CoreStream? = nil) async -> CoreStream? {
+            await reply.recoverNext(video, from: source, choice: choice) { groups in
+                StreamRanking.rankedCandidates(groups, continuity: nil, binge: choice.bingeGroup, pin: SourcePinStore.pin,
+                    sticky: choice.source, stickyAuthoritative: false, preserveChosenRelease: true, desiredAudioLanguage: choice.audioLanguage,
+                    qualityFloor: choice.resolution, keepInstantSource: true, strictEpisode: true).filter { $0 != excluding }
+            }?.candidates.first
+        }
+        func issue(_ reply: EpisodeSourceReceipt, _ row: CoreStream, choice: SeriesSourceSticky.Snapshot = preferred,
+                   origin: String = base, prepared: Bool = false) -> Bool {
+            reply.admitsMemberForPlayback(row, url: row.playableURL!, base: origin, meta: meta, choice: choice,
+                                          resolved: false, prepared: prepared)
+        }
+        for (i, blocked) in [wrongTitle, wrongEpisode, stale, clip, missing, dead].enumerated() {
+            let list = [blocked] + distractors.prefix(114) + [unknown, heard]
+            let reply = receipt(Array(list), panel: i % 2 == 1)
+            if blocked == dead { reply.directNext?.rejected = [.init(cause: .unavailable,
+                location: EpisodeSourceReceipt.DirectNext.refusal(of: dead).location, filename: nil, videoHash: nil)] }
+            check(await pick(reply) == heard, "117 rows, blocked watched member \(i): take the heard language")
+            check(!issue(reply, unknown) && !issue(reply, heard, origin: base + "/other") && !issue(reply, heard, prepared: true),
+                  "the fallback belongs to one row, one installation and one cold attempt")
+            check(issue(reply, heard) && !issue(reply, heard) && reply.confirmsIssuedResolution(heard, url: heard.playableURL!, meta: meta),
+                  "117 rows, blocked watched member \(i): issue only once")
+        }
+        for options in [[heard, unknown], [unknown, heard], [foreign, unknown]] {
+            let input = [stale, wrongEpisode] + distractors + options
+            let reply = receipt(input)
+            DiagnosticsLog.lines = []
+            let early = owner.automaticGroups(reply.groups ?? [], choice: preferred, season: 1, episode: 2,
+                watching: current, preparingFrom: source, checkingAudioFor: meta.name)
+            check(early.isEmpty && DiagnosticsLog.lines.contains(
+                "episode selection directOnly=true input=143 installation=143 eligible=0 release=141 link=1 episode=1"),
+                "143 rows: only the final watched reply can authorize another team")
+            check(await pick(reply) == (options.contains(heard) ? heard : unknown), "143 rows: heard before unknown, even in reverse order")
+        }
+        check(await pick(receipt([heard, exact])) == exact, "a usable mixed watched release keeps priority")
+        check(await pick(receipt([heard, exact]), excluding: exact) == heard, "the caller ruled out the last watched member")
+        let anonymous = snapshot(current, heard: nil)
+        await TrackPreferences.$audioLanguagesOverride.withValue(["en"]) {
+            let unmarked = receipt([wrongTitle, foreign, unknown], language: nil, panel: true)
+            check(await pick(unmarked, choice: anonymous) == unknown, "unknown heard language keeps another label last")
+            check(issue(unmarked, unknown, choice: anonymous), "an unknown heard language survives handoff")
+            check(await pick(receipt([wrongTitle, foreign], language: nil), choice: anonymous) == foreign,
+                  "unknown heard language may use a labelled last resort")
+        }
+        check(await pick(receipt([wrongTitle, foreign])) == nil, "known other language from another team cannot take over")
+        check(await pick(receipt([wrongTitle, file("other", "torrent", torrent: true)])) == nil, "no raw torrent fallback")
+        check(await pick(receipt([wrongTitle, file("other", "wrong", title: "Other")])) == nil, "no other series")
+        check(await pick(receipt([wrongTitle, file("other", "low", height: 720)])) == nil, "no smaller picture")
+        check(await pick(receipt([wrongTitle, file("other", "bad", path: "play/wrong/Example.S01E03.mkv")])) == nil, "no contrary link")
+        check(await pick(receipt([wrongTitle, file("other", "bad", path: "play/bad?url=https://else.invalid")])) == nil, "no indirect link")
+        check(await pick(receipt([wrongTitle, file("other", "bad", host: "127.0.0.1")])) == nil, "no private host")
+        check(await pick(receipt([wrongTitle, heard], deadline: 0)) == nil, "a spent reply has no fallback")
+        let replaced = receipt([wrongTitle, heard])
+        _ = await pick(replaced)
+        replaced.accept(replaced.groups ?? [], videoID: video.id)
+        check(!issue(replaced, heard), "the source panel cannot restore the old grant")
+        let pending = receipt([wrongTitle, offHost])
+        check(await pick(pending) == offHost, "the same add-on can supply a different public host")
+        ProfileStore.kids = true
+        check(!issue(pending, offHost), "changing to a child after ranking loses permission")
+        check(await pick(receipt([wrongTitle, offHost])) == nil, "a child cannot change host and team")
+        check(await pick(receipt([wrongTitle, offHost, unknown])) == unknown, "a child may stay on the playing host")
+        ProfileStore.kids = false
+        let pin = SourcePin(installation: PlaybackInstallation.pinToken(for: base, profile: profile), addon: addon,
+                            quality: "1080p", flavor: "", bingeGroup: "watched")
+        let changed = receipt([wrongTitle, heard])
+        _ = await pick(changed)
+        SourcePinStore.pin = .init(pin: pin, scope: .entry, profile: profile)
+        check(!issue(changed, heard) && !issue(changed, unknown), "pin changes still apply at issue")
+        check(await pick(receipt([wrongTitle, heard])) == nil, "a pin cannot be crossed")
+        SourcePinStore.pin = nil
+    }
+
     /// One opening after another until a file plays, as both players do it: receipt, search, selection and last check.
     /// Only the add-on is a stand-in. It gives `answers` in turn and then repeats the last one. Nil is no answer in time.
     static func ladder(_ check: (Bool, String) -> Void) async {
+        await offeredNext(check)
         let base = "https://provider.example.org/configuration", addon = "Provider", profile = UUID().uuidString
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
         let video = CoreVideo(id: "next", title: nil, released: nil, overview: nil, thumbnail: nil, season: 1, episode: 2)
@@ -1093,7 +1219,7 @@ import Foundation
         check(recover(receipt([candidate, same])) == [same], "same release with provisional audio has priority")
         check(recover(receipt([candidate, noTeam])) == [noTeam], "a proven release can lack a team name")
         check(recover(receipt([candidate, same]), excluding: same).isEmpty,
-              "a refused same-release file cannot authorize a different release")
+              "the strict pass leaves another release to the shared final order")
         for marker in ["French", "VFF", "🇪🇸"] {
             let alternate = row("2160p.WEB-DL." + marker, release: "watched")
             let request = receipt([candidate, alternate])

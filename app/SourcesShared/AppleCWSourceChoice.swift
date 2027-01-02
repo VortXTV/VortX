@@ -626,3 +626,11 @@ extension AppleCWSourceChoice {
         }
     }
 }
+
+extension AppleCWSourceChoice {
+    /// A fresh episode reply may supply an immediate link, never a new provider job.
+    nonisolated func next(after playing: CoreStream, in group: CoreStreamSourceGroup, isKids: Bool) async -> CoreStream? {
+        let listed = await copies(of: playing, in: [group], isKids: isKids)
+        return await Self.reading(self, .init(groups: listed, isComplete: false, waits: false, opensTorrents: false)).pick
+    }
+}

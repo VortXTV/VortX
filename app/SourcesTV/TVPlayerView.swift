@@ -9263,11 +9263,22 @@ struct TVPlayerView: View {
             episodeGeneration: episodeSwitchGeneration, sourceGeneration: sourceSwitchGeneration)
     }
 
+    /// Only an exhausted, unissued episode may leave automatically. A stale
+    /// request or unavailable presenter keeps the normal recovery controls.
+    private func showExhaustedEpisodeSources() {
+        guard watchPartyScenePhase == .active, allowsWholeEpisodeChoices,
+              pendingAdvance == nil, let request = failedEpisodeSources,
+              request.target.video.id == failedEpisodeResolutionTarget?.id,
+              request.target.video.id != curMeta?.videoId else { return }
+        showFailedEpisodeSources(request)
+    }
+
     private func showFailedEpisodeSources(_ request: FailedEpisodeSources) {
         guard loadFailed, !leftPlayback, failedEpisodeSources?.id == request.id,
               request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
               chooseEpisodeSources?(request) == true else { return }
         // The presenting host waits for this player to close before opening the exact episode.
+        DiagnosticsLog.log("binge", "episode chooser accepted after resolution failure")
         leavePlayback()
     }
 
@@ -16883,6 +16894,7 @@ struct TVPlayerView: View {
                 "episode resolve deadline reached before player admission for \(VXProbeRedaction.identityToken(owner.videoID)) origin=\(budget.origin.rawValue) elapsed=\(Int(budget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s"
             )
             presentTerminalLoadFailure()
+            showExhaustedEpisodeSources()
         }
     }
 
@@ -17193,6 +17205,7 @@ struct TVPlayerView: View {
         let choice = continuityChoice
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let handoff = EpisodeSourceReceipt(videoID: v.id, owner: sourceOwner)
+        handoff.previousMeta = sourceMeta
         let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,
                                                           ref: curDebridRef, providers: debridProviders)
         let currentCachedService = verifiedCurrentHash == nil ? nil : curDebridRef?.service
@@ -17234,6 +17247,7 @@ struct TVPlayerView: View {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))
             loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
+            showExhaustedEpisodeSources()
             return false
         }
         failedEpisodeResolutionTarget = v
@@ -17372,6 +17386,7 @@ struct TVPlayerView: View {
                 switchingEpisode = false; reconnecting = false
                 loadErrorMsg = "That episode resolved to the current episode's file."
                 presentTerminalLoadFailure()
+                showExhaustedEpisodeSources()
                 return false
             }
             episodeResolutionTask = Task { @MainActor in
@@ -17616,9 +17631,9 @@ struct TVPlayerView: View {
                 reusesAnswer: { handoff.reusesAnswer },
                 keptWithoutAsking: { handoff.keptWithoutAsking }, returnToPrepared: { handoff.returnToPrepared() },
                 isUnanswered: { handoff.isUnanswered },
-                ifExhausted: { handoff.recoverDirectNext(v, choice: choice, rank: rank) },
+                ifExhausted: { await handoff.recoverNext(v, from: sourceMeta, choice: choice, rank: rank) },
                 collect: rankedSources
-            ) else { return }
+            ), admitted() else { return }
             resolution: do {
                     let hint = episodeHint(for: newMeta)
                     var selected: (stream: CoreStream, url: URL, ref: DebridPlaybackRef?)?
@@ -17686,6 +17701,7 @@ struct TVPlayerView: View {
                         switchingEpisode = false; reconnecting = false
                         loadErrorMsg = "That episode resolved to the current episode's file."
                         presentTerminalLoadFailure()
+                        showExhaustedEpisodeSources()
                         return
                     }
                     let resolvedResume: Double
@@ -17791,6 +17807,7 @@ struct TVPlayerView: View {
             // (An advance whose ISSUED load then fails keeps its pendingAdvance, so the error overlay's
             // Retry reloads the incoming URL and a success still commits the right episode.)
             presentTerminalLoadFailure()
+            showExhaustedEpisodeSources()
             switchingEpisode = false   // fallback resolve gave up: re-arm so the user can retry
         }
         return true

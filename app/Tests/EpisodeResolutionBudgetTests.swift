@@ -78,7 +78,7 @@ import Foundation
             precondition(source.components(separatedBy: "resolutionBudget.collectRanked(").count - 1 == expected)
             precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
             precondition(source.components(separatedBy: "ifExhausted: {").count - 1 == expected)
-            precondition(source.components(separatedBy: "recoverDirectNext(v, choice: choice, rank: rank)").count - 1 == expected)
+            precondition(source.components(separatedBy: "recoverNext(v, from:").count - 1 == expected)
             precondition(source.components(separatedBy: "reusesAnswer: {").count - 1 == expected)
             precondition(source.components(separatedBy: "keptWithoutAsking: {").count - 1 == expected)
             precondition(source.components(separatedBy: "returnToPrepared: {").count - 1 == expected)
@@ -139,6 +139,22 @@ import Foundation
                 precondition(refind == (listing == 2))
                 if refind && retire { active = false }
                 return (listing, strict == listing ? ["strict"] : [])
+            }
+        }
+        for origin in [EpisodeResolutionBudget.Origin.automatic, .manual, .sourceRecovery, .languageRecovery] {
+            let budget = EpisodeResolutionBudget(episodeID: "episode2", origin: origin, now: 100)
+            for expired in [false, true] {
+                var clock: TimeInterval = 120
+                var owned = true
+                let found: Pick? = await budget.collectRanked(firstDeadline: 125, refindEnabled: { false },
+                    isCurrent: { owned }, now: { clock }, verifiedMemberRetry: true, verifiedSelection: true,
+                    ifExhausted: {
+                        await Task.yield()
+                        if expired { clock = budget.candidateDeadline } else { owned = false }
+                        return (1, ["too late"])
+                    }) { _, _ in (1, []) }
+                precondition(expired ? found?.candidates.isEmpty == true : found == nil,
+                             "suspended alternate cannot override owner or deadline")
             }
         }
         let final = await recovery(auto)

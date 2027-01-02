@@ -13429,6 +13429,7 @@ struct PlayerScreen: View {
                 "episode resolve deadline reached before player admission for \(VXProbeRedaction.identityToken(owner.videoID)) origin=\(budget.origin.rawValue) elapsed=\(Int(budget.elapsed(at: ProcessInfo.processInfo.systemUptime)))s"
             )
             presentTerminalLoadFailure()
+            showExhaustedEpisodeSources()
         }
     }
 
@@ -13721,6 +13722,7 @@ struct PlayerScreen: View {
         let choice = seriesStickyKey.map { SeriesSourceSticky.currentSnapshot(for: $0) }
         let sourceOwner = EpisodeSourceOwner(core: core, account: account)
         let sourceReceipt = EpisodeSourceReceipt(videoID: videoId, owner: sourceOwner)
+        sourceReceipt.previousMeta = sourceMeta
         let verifiedCurrentHash = EpisodeCacheWitness.hash(for: currentStream, url: curURL,
                                                           ref: curDebridRef, providers: sourceCache?.providerSnapshot)
         let currentCachedService = verifiedCurrentHash == nil ? nil : curDebridRef?.service
@@ -13763,6 +13765,7 @@ struct PlayerScreen: View {
             DiagnosticsLog.log("binge", "episode advance declined reason=" + (ownsRelease ? "successor" : "release missing=\(missingReleaseEvidence)"))
             loadErrorMsg = "Choose a source for this episode."
             presentTerminalLoadFailure()
+            showExhaustedEpisodeSources()
             return false
         }
         // Keep this through nil results, duplicate outgoing files and rejected player commands.
@@ -13948,6 +13951,7 @@ struct PlayerScreen: View {
                     failedEpisodeResolutionID = videoId
                     loadErrorMsg = "No source with your selected audio language could be played. Choose another source or audio language."
                     presentTerminalLoadFailure()
+                    showExhaustedEpisodeSources()
                     return
                 }
                 if pendingAdvance?.terminal == true {
@@ -13971,6 +13975,7 @@ struct PlayerScreen: View {
                 failedEpisodeResolutionID = videoId
                 loadErrorMsg = sourceReceipt.qualityFailure ?? "Couldn't load that episode. Retry to find its sources again."
                 presentTerminalLoadFailure()
+                showExhaustedEpisodeSources()
                 return
             }
             guard EpisodePlaybackIdentity.canIssueEpisodeSwitch(
@@ -14001,6 +14006,7 @@ struct PlayerScreen: View {
                 if es.meta.videoId != curMeta?.videoId {
                     loadErrorMsg = "That episode resolved to the current episode's file."
                     presentTerminalLoadFailure()
+                    showExhaustedEpisodeSources()
                 } else {
                     failedEpisodeResolutionID = nil
                     if isOpening { startLoadTimeout() } else { resumeDeadLinkSearch() }
@@ -14286,11 +14292,22 @@ struct PlayerScreen: View {
             episodeGeneration: episodeSwitchGeneration, sourceGeneration: sourceSwitchGeneration)
     }
 
+    /// Only an exhausted, unissued episode may leave automatically. A stale
+    /// request or unavailable presenter keeps the normal recovery controls.
+    private func showExhaustedEpisodeSources() {
+        guard watchPartyScenePhase == .active, allowsWholeEpisodeChoices,
+              pendingAdvance == nil, let request = failedEpisodeSources,
+              request.target.video.id == failedEpisodeResolutionID,
+              request.target.video.id != curMeta?.videoId else { return }
+        showFailedEpisodeSources(request)
+    }
+
     private func showFailedEpisodeSources(_ request: FailedEpisodeSources) {
         guard loadFailed, !playbackExited, failedEpisodeSources?.id == request.id,
               request.admits(episode: episodeSwitchGeneration, source: sourceSwitchGeneration),
               chooseEpisodeSources?(request) == true else { return }
         // The presenting host waits for this player to close before opening the exact episode.
+        DiagnosticsLog.log("binge", "episode chooser accepted after resolution failure")
         leavePlayback()
     }
 
