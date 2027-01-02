@@ -1273,17 +1273,19 @@ private struct HomeHeroTrailerLayer: View {
         if block(hero, generation: generation) == nil {
             note("home preview armed origin=\(origin) delay=\(settling.components.seconds)")
         }
-        wait(for: hero, generation: generation)
+        wait(settling, for: hero, generation: generation)
     }
 
-    private func wait(for hero: FocusedHero, generation: UUID) {
+    private func wait(_ delay: Duration, for hero: FocusedHero, generation: UUID) {
         let started = ContinuousClock.now
-        pending = timer(settling) { [weak self] in
+        pending = timer(delay) { [weak self] in
             guard let self else { return }
             if let block = self.block(hero, generation: generation) {
                 self.note(blocked: block)
-                // Closing a dialog reports nothing, so look again after another full delay.
-                if block == .covered { self.wait(for: hero, generation: generation) }
+                // Closing a dialog reports nothing, so look again after another full delay, and never without one.
+                if block == .covered {
+                    self.wait(max(self.timing.beforeRequest(homeTV: true), .seconds(1)), for: hero, generation: generation)
+                }
                 return
             }
             let waited = String(format: "%.2f", (ContinuousClock.now - started) / .seconds(1))

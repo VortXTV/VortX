@@ -80,10 +80,12 @@ struct TrailerRequest {
 @MainActor final class ManualTimer {
     private var now = Duration.zero
     private var waits: [(deadline: Duration, work: DispatchWorkItem)] = []
+    private(set) var started = 0
     var pendingSleeps: Int { waits.filter { !$0.work.isCancelled }.count }
 
     func start(after delay: Duration, _ action: @escaping @MainActor () -> Void) -> DispatchWorkItem {
         let work = DispatchWorkItem { MainActor.assumeIsolated(action) }
+        started += 1
         waits.append((now + delay, work))
         return work
     }
@@ -315,8 +317,10 @@ struct TrailerRequest {
         dialog = true
         model.focusMoved()
         precondition(!previews("chained"))
-        clock.advance(by: .seconds(1))
+        let asked = clock.started
+        for _ in 0..<100 { clock.advance(by: .milliseconds(10)) }
         precondition(!previews("chained"), "a dialog ends it")
+        precondition(clock.started - asked <= 2, "an open dialog is looked at once a second, not on every turn of the main queue")
         dialog = false
         clock.advance(by: .seconds(1))
         precondition(previews("chained"))
