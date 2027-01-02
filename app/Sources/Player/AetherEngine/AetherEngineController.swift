@@ -329,7 +329,9 @@ final class AetherEngineController: NSObject, PlayerEngine {
             case .failed: audioCaptions = nil; trace?.retire("failed"); scheduleTerminal(error: message ?? "AetherEngine stopped")
             case .loading:
                 motionOrigin = nil
-                retireRefill()
+                // A same-mount audio rebuild can inherit our pause. Keep its
+                // bounded poll alive to restore play outside this callback.
+                if refill?.held != true { retireRefill() }
                 audioCaptions?.phase = .loading; trace?.retire("reload")
             case .idle, .seeking: motionOrigin = nil
             }

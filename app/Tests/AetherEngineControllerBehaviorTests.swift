@@ -306,7 +306,7 @@ enum SubtitleFileFetcher {
               && stallDisplay.properties.filter { $0 == MPVProperty.pause }.count == 2,
               "an explicit pause takes ownership of an already held player")
 
-        let sessions = (0..<11).map { refillSource(hint: $0 != 0) }
+        let sessions = (0..<14).map { refillSource(hint: $0 != 0) }
         sessions[1].1.permitted = false
         sessions[2].1.playbackReadings = [:]
         sessions[3].1.sample(594, ahead: 1)
@@ -322,12 +322,26 @@ enum SubtitleFileFetcher {
         sessions[8].0.stop()
         sessions[9].1.permitted = false
         sessions[10].1.mounted = false
+        // The SDK can keep the same mount while rebuilding its audio path.
+        for (_, player, _) in sessions[11...] {
+            player.notifying = true
+            player.onState?(.loading, nil)
+            player.onState?(.paused, nil)
+            player.notifying = false
+        }
+        sessions[12].0.pause()
+        sessions[13].1.mounted = false
         for (_, player, _) in sessions { player.sample(100, ahead: 8) }
         try? await Task.sleep(for: .milliseconds(180))
         check(sessions[4...8].allSatisfy { $0.1.plays == 0 } && sessions[10].1.plays == 0,
               "EOF, error, revocation, same-token replacement and stop retire a hold without a late play")
         check(sessions[9].1.plays == 1 && !sessions[9].1.isPaused,
               "a newly shared session receives the playing intent without waiting for more packets")
+        check(sessions[11].1.plays == 1 && !sessions[11].1.isPaused && !sessions[11].1.reentered
+              && sessions[11].2.buffers == [true, false],
+              "a same-mount reload while held restores play once, outside the state callback")
+        check(sessions[12...].allSatisfy { $0.1.plays == 0 && $0.1.isPaused },
+              "a viewer pause or removal during that reload still wins")
         withExtendedLifetime(warm) {}
     }
     static func main() async {
