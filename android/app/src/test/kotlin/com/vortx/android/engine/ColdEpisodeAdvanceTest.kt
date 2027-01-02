@@ -2677,6 +2677,77 @@ class ColdEpisodeAdvanceTest {
         }
     }
 
+    @Test fun onlyTheCurrentPlayerCanTryOtherGroupsAfterTheWatchedReleaseIsExhausted() = runBlocking {
+        val viewer = ContinueWatchingOwner("p", "slot", "account", true, 8L)
+        val base = "https://addon.invalid/manifest.json"
+        val pinOrigin = SourcePinOrigin.installed("p", listOf(org.json.JSONObject().put("transportUrl", base))).getValue(base)
+        fun context(ep: Episode) = PlaybackContext(PlaybackContext.Owner("p", true), detail.id, ep.id,
+            detail.type.id, ep.season, ep.episode, detail.name, null,
+            PlaybackContext.Provenance(null, null, false, null, null), viewer.revision)
+        fun row(id: String, episode: Int = 2, team: String = "NTb", release: String = "watched"): StreamSource {
+            val name = "Test.Series.S01E0$episode.1080p.WEB-DL.DDP5.1.AV1-$team.mkv"
+            return watched.copy(id = id, title = "1080p", description = name, filename = name,
+                url = "https://media.invalid/play/$id/$name", nativePlaybackToken = id, bingeGroup = release,
+                videoSize = 1_400_000_000L)
+        }
+        val origin = row("first", 1)
+        val playing = video.copy(url = origin.url!!, playbackContext = context(first))
+        val proof = requireNotNull(WatchedRelease.capture(origin, playing, 1080, "en", 2L))
+        val live = EpisodePlaybackAccess(providerOwner = viewer, mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
+        val copies = (1..116).map { row("alt$it", team = "FLUX", release = "group$it") }
+        val wanted = copies.first()
+        val pinned = copies[5]
+        val pin = ResolvedPin(SourcePin(pinned.addon, "1080p", "WEB", pinned.bingeGroup, pinOrigin.token("p")),
+            SourcePinScope.ENTRY, "p")
+        fun order(rows: List<StreamSource>, mode: String = "auto", open: EpisodePlaybackAccess? = live,
+                  reading: SourcePrefsSnapshot = prefs, bound: ResolvedPin? = null, visible: List<StreamSource> = rows,
+                  failed: (StreamSource) -> Boolean = { false }): List<StreamSource> {
+            val reply = group(*rows.toTypedArray()).copy(pinOrigin = pinOrigin)
+            val panel = if (mode == "panel") ManualEpisodeTarget(next) { true } else null
+            return proof.freshEpisode(listOf(reply), listOf(reply.copy(streams = visible)), detail, next,
+                reading, false, releases, panel, open, deliberate = mode == "next", pin = bound,
+                failed = failed).flatMap { it.streams }
+        }
+        val original = row("original")
+        val wrong = row("wrong", 3)
+        for (mode in listOf("auto", "next", "panel")) {
+            for (invalid in listOf(wrong, original.copy(description = "Other Show S01E02.mkv"),
+                original.copy(url = original.url + "?episode=3"), original.copy(title = "Trailer"),
+                original.copy(title = "Not cached"))) {
+                assertEquals("$mode ${invalid.id}", wanted, order(listOf(invalid) + copies, mode).firstOrNull())
+            }
+            assertEquals(wanted, order(copies, mode).firstOrNull())
+            assertEquals(pinned, order(copies, mode, bound = pin).firstOrNull())
+            assertEquals(original, order(copies + original, mode, bound = pin).firstOrNull())
+            assertEquals(pinned, order(copies + original, mode, bound = pin) { it == original }.firstOrNull())
+        }
+        val attempts = mutableListOf<StreamSource>()
+        val chosen = BingeCandidates.firstVerified(order(copies + original + row("second")),
+            { item, result -> proof.matchesResolvedEpisode(result, item, next, detail, viewer, live) }) { item ->
+            attempts += item
+            if (item == wanted) Result.success(Playable(item.url!!, "x", playbackContext = context(next)))
+            else Result.failure(IllegalStateException("dead"))
+        }
+        assertEquals(listOf(original, row("second"), wanted), attempts)
+        assertEquals(wanted, chosen?.first)
+        assertTrue(order(listOf(wanted), open = null).isEmpty())
+        assertTrue(order(listOf(wanted), open = EpisodePlaybackAccess(providerOwner = viewer.copy(revision = 9L))).isEmpty())
+        assertTrue(order(listOf(wanted), visible = emptyList()).isEmpty())
+        assertTrue(order(listOf(wanted.copy(title = "French"))).isEmpty())
+        assertTrue(order(listOf(wanted.copy(title = "French")), reading = prefs.copy(
+            preferredAudioOnly = true, audioLanguages = listOf("en"))).isEmpty())
+        val kids = prefs.copy(isKids = true)
+        assertEquals(wanted, order(listOf(wanted), reading = kids).singleOrNull())
+        assertTrue(order(listOf(wanted.copy(url = wanted.url!!.replace("media.invalid", "other.invalid"))),
+            reading = kids).isEmpty())
+        for ((index, denied) in listOf(wanted.copy(sourceInstallation = SourceInstallation()),
+            wanted.copy(url = wanted.url + "?episode=3"), wanted.copy(title = "Not cached"),
+            wanted.copy(url = null, isTorrent = true, infoHash = "a".repeat(40), fileIdx = 0),
+            wanted.copy(filename = wanted.filename!!.replace("1080p", "720p")),
+            wanted.copy(description = "Other Show S01E02.mkv"), wanted.copy(videoSize = 10_000_000L)).withIndex())
+            assertTrue("excluded row $index", order(listOf(denied)).isEmpty())
+    }
+
     @Test fun aFixedGroupMayUseAQualifiedSiblingAfterTheWatchedTeamButNeverBefore() {
         val teams = listOf("Group", "Others", "Third", "Fourth", "Fifth", "Sixth")
         fun code(n: Int, size: Int): String {

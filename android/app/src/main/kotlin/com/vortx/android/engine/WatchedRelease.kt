@@ -1171,6 +1171,15 @@ internal class WatchedRelease private constructor(
         val reportedHeight = source.memberHeight()
         val languageFamily = if (fixed) source.languageFamily(mountedAudio) else null
         val missingOrigin = source.bingeGroup.isNullOrBlank()
+        // Only the current player can exhaust a release. An add-on's other groups
+        // never grant a background read, a new provider request or a peer route.
+        val viewer = open?.providerOwner
+        val otherGroups = hashSetOf<StreamSource>()
+        val canChangeGroup = witnessed && !absolute && viewer != null && playedContext != null &&
+            playedContext.owner.profileId == viewer.profileId && playedContext.owner.usesEngineHistory == viewer.usesEngineHistory &&
+            playedContext.nativeSessionRevision == viewer.revision && mountedEpisode(detail) == origin &&
+            played.ordinaryDelivery() && played.port == 443 && edition.team != null && edition.grade != null &&
+            edition.height != null && torBoxEdition == null && bracketPack == null
         val changedDelivery = hashSetOf<StreamSource>()
         val independent = if (stableDirectGroup && !prefs.isKids && series.sameSeries(catalogue) &&
             source.filename == previous && !anonymous) source.independentEdition() else null
@@ -1215,7 +1224,8 @@ internal class WatchedRelease private constructor(
             val languageChange = changedFile && languageFamily != null &&
                 (row.bingeGroup == languageFamily || row.bingeGroup.startsWith("$languageFamily|"))
             val rotating = changedFile && !languageChange
-            val paired = rotating && (family == null || row.fileFamily() != family)
+            val separate = rotating && (family == null || row.fileFamily() != family)
+            val paired = separate && numbered != null && numbered == row.numberedFile()
             val indexedPair = bracketPack != null && !missing && !changedFile && row.bracketPack() == bracketPack &&
                 played.encodedPathSegments[2] == link?.encodedPathSegments?.getOrNull(2)
             if (row.addon != source.addon || row.nativePlaybackToken.isNullOrBlank() || !stable && row.stableGroup() ||
@@ -1223,7 +1233,7 @@ internal class WatchedRelease private constructor(
                     (numbered == null || link == null || !played.sameIndexedPack(row, link, numbered))) ||
                 !missing && !changedFile && stable && !source.stableGroup() && family == null && !indexedPair ||
                 rotating && row.bingeGroup.equals(source.bingeGroup, ignoreCase = true) ||
-                paired && (numbered == null || numbered != row.numberedFile()) || !row.groupAllows(prefs)) return@filter false
+                separate && !paired && !canChangeGroup || !row.groupAllows(prefs)) return@filter false
             val audio = if (mayUseOtherMain && fixed && !changedFile) row.fileAudioEvidence(wantedAudio, next.title) else row
             val voice = audio.episodeAudio(stable, wantedAudio, next.title, mayUseOtherMain) ?: return@filter false
             val badge = row.deliveryService(stable)
@@ -1348,14 +1358,25 @@ internal class WatchedRelease private constructor(
             if (named || link?.namesEpisode(expected) == true ||
                 listOfNotNull(row.title, row.description).any { episodeFileClaim(it, expected) == true }) identified.add(row)
             else if (repeatedList) return@filter false
+            val otherGroup = separate && !paired || rotating && file.team != edition.team
+            if (otherGroup) {
+                if (!canChangeGroup || !named || row.filename != member || !member.isVideoMember() ||
+                    row.isTorrent || row.isUsenet || row.requestHeaders.isNotEmpty() || link == null ||
+                    !link.ordinaryDelivery() || link.port != 443 || prefs.isKids && link.host != played.host ||
+                    file.team == null || file.grade != edition.grade || file.height == null || voice != wantedAudio ||
+                    !sameSeriesName(source, row) || !sameService(source, row) || StreamRanking.reportsCacheMiss(row) ||
+                    member.junkMember() || declaredExtra || supplement(row, next.title)) return@filter false
+                otherGroups.add(row)
+            }
             if (prefs.isKids && (!named || link == null ||
-                changedFile && (!languageChange || voice != wantedAudio ||
+                changedFile && !otherGroup && (!languageChange || voice != wantedAudio ||
                     file.team == null || file.grade == null) ||
                 link.host != played.host && (file.team == null || file.grade == null) ||
                 StreamRanking.junkClass(row.title.lowercase()) != null ||
                 link.port != played.port || link.scheme != played.scheme || file.grade != edition.grade ||
-                file.team != edition.team && (changedFile || link.host != played.host || file.grade == null ||
-                    file.height != edition.height || languageFamily == null || row.languageFamily(voice) != languageFamily ||
+                file.team != edition.team && (link.host != played.host || file.grade == null ||
+                    file.height != edition.height || !otherGroup && (changedFile || languageFamily == null ||
+                        row.languageFamily(voice) != languageFamily) ||
                     !witnessed || !played.ordinaryDelivery() || !link.ordinaryDelivery() || row.requestHeaders.isNotEmpty() ||
                     row.filename != member || voice != wantedAudio || !sameSeriesName(source, row) ||
                     declaredExtra || supplement(row, next.title)))) return@filter false
@@ -1370,8 +1391,8 @@ internal class WatchedRelease private constructor(
             val relatedWeb = stable && edition.grade == webDownload && file.grade == webRip
             // A verified language suffix may appear or disappear without changing the
             // fixed family. A different team must still prove the same series and grade.
-            val alternate = open != null && (fixed && !missing || tappedPeer) &&
-                (!changedFile || languageChange && sameSeriesName(source, row) && !supplement(row, next.title) && !declaredExtra) &&
+            val alternate = open != null && (fixed && !missing || tappedPeer || otherGroup) &&
+                (!changedFile || otherGroup || languageChange && sameSeriesName(source, row) && !supplement(row, next.title) && !declaredExtra) &&
                 otherTeam && named && !anonymous && row !in otherAudio && !member.junkMember() &&
                 (edition.grade != null && file.grade != null && file.grade >= edition.grade ||
                     (edition.grade == null || file.grade == null) && file.height == edition.height &&
@@ -1501,6 +1522,7 @@ internal class WatchedRelease private constructor(
         val order = memberOrder<StreamSource>(
             clip = { it in extras && (it in shorts || it in competing || supplement(it, next.title)) },
             short = { it in extras },
+            unavailable = { it in otherGroups },
             preference = { row -> when {
                 row in otherAudio && row !in uncertainAudio -> 4
                 keepOrder || pin != null || rotating && edition.team == null -> 0
@@ -1509,7 +1531,7 @@ internal class WatchedRelease private constructor(
             } },
         ).thenBy { it in learnedNames }
             .thenBy { it in uncertainVersion }.thenByDescending {
-            if (rotating) StreamRanking.pinBonus(it, group.pinOrigin, pin) else 0
+            if (rotating || it in otherGroups) StreamRanking.pinBonus(it, group.pinOrigin, pin) else 0
         }.thenBy { it in otherAudio }.thenBy {
             when (it) {
                 in alternates -> 4
@@ -1550,7 +1572,10 @@ internal class WatchedRelease private constructor(
             // an apparent sample or a weak, unfamiliar listing for the live choice.
             if (open == null && (row in extras || row in translatedHeading && row !in exact ||
                     sizes[row]?.let { it in 1L until 100_000_000L && it <= watched / 4 } == true)) return@filter false
-            if (row in alternates && paths.size >= BingeCandidates.LIMIT || row !in shown || failed(row)) return@filter false
+            if (row in otherGroups && (row in extras ||
+                    sizes[row]?.let { it in 1L until 100_000_000L && it <= watched / 4 } == true)) return@filter false
+            if ((row in alternates || row in otherGroups) && paths.size >= BingeCandidates.LIMIT ||
+                row !in shown || failed(row)) return@filter false
             val link = row.url?.toHttpUrlOrNull() ?: return@filter false
             val token = row.nativePlaybackToken ?: return@filter false
             val path = link.pathSegments.dropLastWhile(String::isEmpty)
@@ -1584,7 +1609,7 @@ internal class WatchedRelease private constructor(
             orderedFiles else orderedFiles.filterNot { it in changedDelivery }
         if (deliveries.isEmpty()) return cloudOnly()
         val admitted = preferPicture(deliveries, StreamRanking.episodePicture(previous), prefs, pin != null) { row ->
-            if (row !in exact || row in extras || row in uncertainVersion || row in translatedHeading || row in variants) null
+            if (row !in exact || row in extras || row in otherGroups || row in uncertainVersion || row in translatedHeading || row in variants) null
             else if (row in otherAudio) 3 else languageRanks[row]
         }
         if (cloud.isNotEmpty()) {
