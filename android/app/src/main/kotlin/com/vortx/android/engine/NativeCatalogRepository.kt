@@ -2,6 +2,7 @@ package com.vortx.android.engine
 
 import com.vortx.android.iptv.liveAliases
 import com.vortx.android.iptv.liveEvidence
+import com.vortx.android.iptv.liveTitleEvidence
 import com.vortx.android.home.HomeWatchHistory
 import com.vortx.android.home.HomeWatchOptions
 import com.vortx.android.home.HomeCatalogueSource
@@ -154,7 +155,7 @@ internal fun nativeContinueWatchingItem(item: JSONObject, saved: List<MetaItem>)
         ?: if (item.optStringOrNull("videoId")?.let { it != id } == true) MediaType.SERIES else MediaType.MOVIE
     val offset = item.getLong("offsetMs"); val duration = item.getLong("durationMs")
     return MetaItem(id, type, item.getString("name"), poster = item.optStringOrNull("poster") ?: matches.singleOrNull()?.poster,
-        liveEvidence = item.liveEvidence() || matches.singleOrNull()?.liveEvidence == true,
+        liveEvidence = item.liveTitleEvidence() || matches.singleOrNull()?.liveEvidence == true,
         liveAliases = item.liveAliases() + matches.singleOrNull()?.liveAliases.orEmpty(),
         progress = if (duration > 0) (offset.toFloat() / duration).coerceIn(0f, 1f) else 0f, resumeSeconds = offset / 1000.0,
         preferredEpisode = continueWatchingEpisodeFromVideoIdentity(type, item.optStringOrNull("videoId"))
@@ -1487,7 +1488,7 @@ internal class NativeCatalogRepository(
                     ?: if (item.optStringOrNull("videoId")?.let { it != id } == true) MediaType.SERIES else MediaType.MOVIE
                 val offset = item.getLong("offsetMs"); val duration = item.getLong("durationMs")
                 MetaItem(id, type, item.getString("name"), poster = item.optStringOrNull("poster") ?: matches.singleOrNull()?.poster,
-                    liveEvidence = item.liveEvidence() || matches.singleOrNull()?.liveEvidence == true,
+                    liveEvidence = item.liveTitleEvidence() || matches.singleOrNull()?.liveEvidence == true,
                     liveAliases = item.liveAliases() + matches.singleOrNull()?.liveAliases.orEmpty(),
                     watched = item.getBoolean("watched"), resumeSeconds = offset / 1000.0,
                     progress = if (duration > 0) (offset.toFloat() / duration).coerceIn(0f, 1f) else 0f)
@@ -1805,7 +1806,7 @@ internal class NativeCatalogRepository(
             }
             val matches = library(read).getJSONArray("items").objects().mapNotNull { row ->
                 if (row.opt("kind") != "standard" || !SearchTitleFacts.visible(row) ||
-                    row.opt("type") != "movie" && row.opt("type") != "series" || row.liveEvidence() ||
+                    row.opt("type") != "movie" && row.opt("type") != "series" || row.liveTitleEvidence() ||
                     (row.opt("id") as? String).isNullOrBlank() || (row.opt("name") as? String).isNullOrBlank()) return@mapNotNull null
                 val facts = SearchTitleFacts.read(row, null, null, saved = true)
                 if (needle !in normalizeForSuggestion(row.getString("name")) &&

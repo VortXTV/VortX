@@ -1,6 +1,7 @@
 package com.vortx.android.engine
 
 import com.vortx.android.iptv.liveEvidence
+import com.vortx.android.iptv.liveTitleEvidence
 import com.vortx.android.iptv.liveAliases
 import com.vortx.android.iptv.guideDigest
 import com.vortx.android.home.GroupPreview
@@ -342,7 +343,7 @@ internal object EngineState {
             val duration = state?.optDouble("duration", 0.0) ?: 0.0
             val clockedRewind = activity != null && timeOffset == 0.0 && duration.isFinite() && duration > 0 && preferredEpisode != null
             val item = MetaItem(
-                liveEvidence = obj.liveEvidence(),
+                liveEvidence = obj.liveTitleEvidence(),
                 liveAliases = obj.liveAliases(),
                 id = obj.optString("_id").ifEmpty { obj.optString("id") },
                 type = type,
@@ -620,11 +621,11 @@ internal object EngineState {
             // A series can contain both open and restricted episodes. Check the chosen row separately.
             queueBlocked = when {
                 metaObj.opt("id") !is String || metaObj.opt("type") != type.id -> true
-                type == MediaType.SERIES -> !LivePublicationAccess.permits(metaObj, onDemand = true)
+                type == MediaType.SERIES -> !LivePublicationAccess.permitsTitle(metaObj)
                 else -> !LivePublicationAccess.metadata(metaObj)
             },
             liveAliases = metaObj.liveAliases(),
-            liveEvidence = metaObj.liveEvidence() || metaObj.optJSONArray("videos")?.let { videos ->
+            liveEvidence = metaObj.liveTitleEvidence() || metaObj.optJSONArray("videos")?.let { videos ->
                 (0 until videos.length()).any { videos.optJSONObject(it)?.liveEvidence() == true }
             } == true,
             id = metaObj.optString("id"),
@@ -998,7 +999,7 @@ internal object EngineState {
         searchDenied = searchDenied,
         liveSource = source,
         liveAliases = obj.liveAliases(),
-        liveEvidence = obj.liveEvidence(),
+        liveEvidence = obj.liveTitleEvidence(),
         liveScheduleDisabled = LiveTypes.contains(obj.optString("type")) && LiveGuidePolicy.scheduleDisabled(obj),
         providerNumbers = listOf(obj.opt("channelNumber"), obj.opt("tvg-chno")).mapNotNull { field ->
             when (field) {
@@ -1034,7 +1035,7 @@ internal object EngineState {
     private fun parseLibraryItem(obj: JSONObject): MetaItem {
         val state = obj.optJSONObject("state")
         return MetaItem(
-            liveEvidence = obj.liveEvidence(),
+            liveEvidence = obj.liveTitleEvidence(),
             liveAliases = obj.liveAliases(),
             id = obj.optString("_id").ifEmpty { obj.optString("id") },
             type = MediaType.fromId(obj.optString("type", "movie")),
