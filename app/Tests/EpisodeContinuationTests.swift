@@ -210,7 +210,7 @@ import Foundation
                 "behaviorHints": ["filename": name, "bingeGroup": "watched", "videoSize": 745537536]]))
         }
         func play(_ old: String, _ choices: [String], _ expected: String?, panel: Bool,
-                  from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2)) async {
+                  from: (Int, Int) = (7, 1), to: (Int, Int) = (7, 2), requests: Int? = nil) async {
             let playing = file("before", old), title = "Example Chronicles"
             let source = PlaybackMeta(libraryId: "series", videoId: "first", type: "series", name: title,
                                       poster: nil, season: from.0, episode: from.1)
@@ -248,7 +248,27 @@ import Foundation
             }
             var candidates = rank(owner.automaticGroups([group], choice: choice, season: to.0, episode: to.1,
                 directOnly: false, cold: ticket, checkingAudioFor: title))
-            if candidates.isEmpty {
+            if let requests {
+                let now = ProcessInfo.processInfo.systemUptime
+                let budget = EpisodeResolutionBudget(episodeID: video.id, origin: panel ? .manual : .automatic, now: now)
+                var calls = 0
+                let result = await budget.collectRanked(firstDeadline: now + 50, refindEnabled: { true },
+                    isCurrent: { true }, now: { now + 30 }, verifiedSelection: panel,
+                    ifExhausted: { await ticket.recoverNext(video, from: source, choice: choice, rank: rank) }
+                ) { deadline, refind -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? in
+                    calls += 1
+                    if refind {
+                        // The second listing uses the rest of the time for fetching. The first deadline has passed.
+                        ticket.acceptWatched(group, seriesID: meta.libraryId, provider: provider, deadline: now - 1)
+                        _ = ticket.acceptSilence(seriesID: meta.libraryId, provider: provider, retryDeadline: deadline)
+                    } else if candidates.isEmpty, let continued = await ticket.firstCountedNext(video, choice: choice, rank: rank) {
+                        return continued
+                    }
+                    return ([group], candidates)
+                }
+                candidates = result?.candidates ?? []
+                check(calls == requests, "listing requests \(calls) expected \(requests) after \(old) for \(expected ?? "-")")
+            } else if candidates.isEmpty {
                 candidates = await ticket.recoverNext(video, from: source, choice: choice, rank: rank)?.candidates ?? []
             }
             let picked = candidates.first {
@@ -256,6 +276,32 @@ import Foundation
                                                resolved: false, prepared: false)
             }?.behaviorHints?.filename
             check(picked == expected, "count \(panel ? "panel" : "auto") \(old) expected \(expected ?? "-") got \(picked ?? "-")")
+        }
+        for panel in [false, true] {
+            let old = "Example.Chronicles.S02E03.1080p.WEB-TeamOne.mkv"
+            let other = "Example.Chronicles.S02E04.1080p.WEB-TeamTwo.mkv"
+            let daily = "Example.Chronicles.2024.12.06.1080p.WEB-TeamOne.mkv"
+            await play("Example.Chronicles.2024.12.05.1080p.WEB-TeamOne.mkv", [daily], daily,
+                       panel: panel, from: (10, 40), to: (10, 41))
+            let weekly = "Example Chronicles 12 12 2024 1080p.mkv"
+            await play("Example Chronicles 05 12 2024 1080p.mkv", [weekly], weekly,
+                       panel: panel, from: (10, 40), to: (10, 41))
+            let part = "Example.Chronicles.Part.2.1080p.WEB-TeamOne.mkv"
+            await play("Example.Chronicles.Part.1.1080p.WEB-TeamOne.mkv", [part], part,
+                       panel: panel, from: (1, 1), to: (1, 2))
+            let numbered = "Example.Chronicles.143.1080p.WEB-TeamOne.mkv"
+            let same = "Example.Chronicles.144.1080p.WEB-TeamOne.mkv"
+            let spare = "Example.Chronicles.144.1080p.WEB-TeamTwo.mkv"
+            await play(numbered, [spare, same], same, panel: panel, requests: 1)
+            let simple = "Example Chronicles - 30.mkv"
+            await play("Example Chronicles - 29.mkv", [simple], simple, panel: panel, requests: 1)
+            await play(numbered, [spare], spare, panel: panel, requests: 2)
+            await play(numbered, ["Another.Show.144.1080p.WEB-TeamOne.mkv"], nil, panel: panel, requests: 2)
+            for tag in ["S02.Featurette", "S00.Special", "S01", "Season.2.Complete"] {
+                let extra = "Example.Chronicles." + tag + ".1080p.WEB-TeamOne.mkv"
+                await play(old, [extra, other], other, panel: panel, from: (2, 3), to: (2, 4))
+                await play(old, [extra], nil, panel: panel, from: (2, 3), to: (2, 4))
+            }
         }
         for suffix in ["1080p.WEBRip.AV1.10bit.Opus.2.0-TeamOne.mkv", "1080p.BluRay.x265.10bit.AAC.2.0-TeamOne.mkv"] {
             for shape in ["Example.Chronicles.#.", "Example.Chronicles.E#.", "Example.Chronicles.S07E#.",

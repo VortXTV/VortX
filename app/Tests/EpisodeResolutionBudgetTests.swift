@@ -78,6 +78,7 @@ import Foundation
             precondition(source.components(separatedBy: "resolutionBudget.collectRanked(").count - 1 == expected)
             precondition(source.components(separatedBy: "refind: refind, isCurrent: admitted").count - 1 == expected)
             precondition(source.components(separatedBy: "ifExhausted: {").count - 1 == expected)
+            precondition(source.components(separatedBy: "firstCountedNext(v, choice:").count - 1 == expected)
             precondition(source.components(separatedBy: "recoverNext(v, from:").count - 1 == expected)
             precondition(source.components(separatedBy: "reusesAnswer: {").count - 1 == expected)
             precondition(source.components(separatedBy: "keptWithoutAsking: {").count - 1 == expected)

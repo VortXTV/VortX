@@ -2279,6 +2279,23 @@ extension WatchedRelease {
         return proxy || url.pathExtension.isEmpty || ["mkv", "mp4", "webm", "m4v", "mov", "m3u8"].contains(url.pathExtension.lowercased())
     }
 
+    /// A whole season, a special or a featurette names no episode, so nothing tells that it is the next one.
+    private static func carriesNumber(_ name: String?, of show: String, following previous: String?) -> Bool {
+        if CWInstalledSource.label(name) != nil || CWInstalledSource.runningNumber(name) != nil
+            || CWInstalledSource.looseNumber(name) != nil || CWInstalledSource.plainNumber(name, of: show) != nil {
+            return true
+        }
+        // Some series use air dates or "Part 2" throughout. Require that convention in both names.
+        guard let name, let previous else { return false }
+        for format in [#"(?i)\bpart[ ._-]*[0-9]{1,4}\b"#,
+                       #"(?<![0-9])(?:(?:19|20)[0-9]{2}[ ._-][01][0-9][ ._-][0-3][0-9]|[0-3][0-9][ ._-][01][0-9][ ._-](?:19|20)[0-9]{2})(?![0-9])"#] {
+            if let now = name.range(of: format, options: .regularExpression),
+               let old = previous.range(of: format, options: .regularExpression),
+               name[now].filter(\.isNumber) != previous[old].filter(\.isNumber) { return true }
+        }
+        return false
+    }
+
     fileprivate func offeredMembers(_ group: CoreStreamSourceGroup, target: EpisodeSourceReceipt.DirectNext,
                                     pin: ResolvedPin?, chooser: AppleCWSourceChoice) async -> [CoreStream] {
         let current = target.current
@@ -2299,7 +2316,8 @@ extension WatchedRelease {
                   let label = chooser.reading(of: row), permitsOffer(row, url: url, target: target, fileEpisode: label.episode),
                   !StreamRanking.isEpisodeSupplement(row, watched: current.behaviorHints?.videoSize ?? 0, episodeTitle: episodeTitle),
                   let member = Self.memberLeaf(row),
-                  !target.crossesGap || Self.confirmsEpisode(row, season: target.season, episode: target.episode)
+                  (!target.crossesGap && Self.carriesNumber(row.behaviorHints?.filename, of: target.title, following: watchedName))
+                    || Self.confirmsEpisode(row, season: target.season, episode: target.episode)
             else { return false }
             let file = DebridFile(id: 0, name: member, shortName: "", size: 0, mimetype: nil)
             guard file.isVideo, !file.isSample else { return false }
@@ -2702,8 +2720,20 @@ extension EpisodeSourceReceipt {
         return await offered(video, from: source, choice: choice, prepared: nil, rank: rank)
     }
 
+    /// Give a proven continuation in the add-on's first listing the same priority
+    /// as a catalogue match. Other teams still wait for the normal retry.
+    func firstCountedNext(_ video: CoreVideo, choice: SeriesSourceSticky.Snapshot?,
+                          rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async
+        -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+        guard let target = directNext, target.followsFileCount, target.rejected.isEmpty,
+              target.issuedFreshResolution == nil, !reusesAnswer, !isUnanswered else { return nil }
+        return await offered(video, from: previousMeta, choice: choice, prepared: nil,
+                             requireWatchedCount: true, rank: rank)
+    }
+
     private func offered(_ video: CoreVideo, from source: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?,
-                         prepared: PreparedNext?, rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async
+                         prepared: PreparedNext?, requireWatchedCount: Bool = false,
+                         rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
         guard let target = directNext, let choice, choice.seriesKey == target.seriesID, SeriesSourceSticky.admits(choice),
               let source, source.libraryId == target.seriesID, source.videoId != videoID, source.name == target.title,
@@ -2745,6 +2775,7 @@ extension EpisodeSourceReceipt {
         let allowed = rank([group(rows)])
         guard !allowed.isEmpty else { return nil }
         guard let pick = await chooser.next(after: playing, in: group(allowed), isKids: kids), current(),
+              !requireWatchedCount || chooser.continuesWatchedCount(pick),
               rows.contains(pick), rank([group([pick])]).contains(pick), proof.passesPlaybackFilters(pick),
               let label = chooser.reading(of: pick), let url = EpisodePreparationSelection(pick)?.url,
               proof.permitsOffer(pick, url: url, target: target, fileEpisode: label.episode) else { return nil }

@@ -914,6 +914,13 @@ struct CWInstalledSource: Sendable {
             episode == nil ? AppleCWCard.acceptsMedia(row, episode: nil) : reading(of: row) != nil
         }
 
+        /// A release counting through multiple seasons must actually name its next number.
+        func followsCount(_ row: CoreStream) -> Bool {
+            if isOwnLabel(row) { return true }
+            guard let count else { return false }
+            return number(in: row.behaviorHints?.filename) == count + step
+        }
+
         /// The row carries the watched file's way of numbering and not the catalogue's.
         func isOwnLabel(_ row: CoreStream) -> Bool {
             labels(of: row).first.map { $0 != episode } ?? false

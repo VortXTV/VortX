@@ -569,6 +569,16 @@ struct AppleCWSourceChoice: Sendable {
     }
 
     /// By which season and number a chosen row has to be checked after the choice. See `EpisodeCount.reading`.
+    func continuesWatchedCount(_ row: CoreStream) -> Bool {
+        guard count.followsCount(row) else { return false }
+        if isTeam(row) { return true }
+        // A broad binge group may contain several releases. It is enough on its
+        // own only for plain numbered names without release details.
+        return watched.team == nil && watchedFile.flatMap(CWInstalledSource.technicalEnding) == nil
+            && row.behaviorHints?.filename.flatMap(CWInstalledSource.technicalEnding) == nil
+            && watched.isWatchedRelease(row)
+    }
+
     func reading(of row: CoreStream) -> AppleCWSeriesEpisode? { count.reading(of: row) }
     func accepts(_ row: CoreStream) -> Bool { count.accepts(row) }
 }

@@ -17679,6 +17679,9 @@ struct TVPlayerView: View {
                                                              in: debridProviders, service: handoff.directNext?.currentCachedService),
                                                          directOnly: false, cold: handoff,
                                                          checkingAudioFor: m.name, recordingPeerCache: true, allowing: allowEpisode)
+                if !refind, groups.isEmpty, let continued = await handoff.firstCountedNext(v, choice: choice, rank: rank) {
+                    return admitted() ? continued : nil
+                }
                 return (groups, rank(groups))
             }
             @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {

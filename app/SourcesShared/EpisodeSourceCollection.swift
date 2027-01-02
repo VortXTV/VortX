@@ -300,7 +300,17 @@ struct EpisodeSourceProvider: Equatable, Sendable {
 
     /// The add-on sent nothing in time. Rows kept from preparation go on, when there are any.
     /// `provider` is nil when more than one installation could have given them.
-    func acceptSilence(seriesID: String, provider: EpisodeSourceProvider?) -> CoreStreamSourceGroup? {
+    func acceptSilence(seriesID: String, provider: EpisodeSourceProvider?, retryDeadline: TimeInterval? = nil) -> CoreStreamSourceGroup? {
+        // The listing deadline on the first answer can expire during the second request.
+        // Keep its whole inventory for the last eight seconds reserved for opening a file.
+        if let retryDeadline, let provider, let first = pending, first.seriesID == seriesID, first.provider == provider,
+           provider.matchesWatchedInstallation == true, provider.streamID == videoID, provider.source.base == first.group.id,
+           owner.isCurrent, !reusesAnswer, directNext?.rejected.isEmpty == true, directNext?.issuedFreshResolution == nil,
+           ProcessInfo.processInfo.systemUptime < retryDeadline + 8 {
+            acceptWatched(first.group, seriesID: seriesID, provider: provider, deadline: retryDeadline + 8)
+            isUnanswered = true
+            return first.group
+        }
         let kept = provider.flatMap { preparedReply(seriesID: seriesID, provider: $0, unanswered: true) }
         if kept == nil { accept([], videoID: videoID) }
         isUnanswered = true
@@ -577,8 +587,9 @@ enum EpisodeSourceCollection {
                     await reads?.stop()
                     guard !Task.isCancelled, isCurrent(), handoff?.owner.isCurrent != false else { return nil }
                     let isOnly = exactProviders.filter { $0.source.base == watched.source.base }.count == 1
-                    if let kept = handoff?.acceptSilence(seriesID: seriesID, provider: isOnly ? watched : nil) {
-                        DiagnosticsLog.log("binge", "no new answer in time, staying with the prepared one")
+                    if let kept = handoff?.acceptSilence(seriesID: seriesID, provider: isOnly ? watched : nil,
+                                                         retryDeadline: refind ? deadline : nil) {
+                        DiagnosticsLog.log("binge", "no new answer in time, keeping the previous listing")
                         return displayGroups([kept])
                     }
                 }

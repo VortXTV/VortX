@@ -211,6 +211,10 @@ func iOSResolveEpisodeStream(videoId: String, in videos: [CoreVideo], seriesId: 
                                           directOnly: false, cold: EpisodeSourceCollection.receipt,
                                           checkingAudioFor: seriesName, recordingPeerCache: true, allowing: allowEpisode)
             : settledGroups
+        if !refind, preserveChosenRelease, groups.isEmpty, let ticket = EpisodeSourceCollection.receipt,
+           let continued = await ticket.firstCountedNext(v, choice: choice, rank: rank) {
+            return admitted() ? continued : nil
+        }
         return (groups, rank(groups))
     }
     @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
@@ -8322,6 +8326,10 @@ struct iOSEpisodeStreams: View {
                                                         in: providers, service: EpisodeSourceCollection.receipt?.directNext?.currentCachedService),
                                                     directOnly: false, cold: EpisodeSourceCollection.receipt,
                                                     checkingAudioFor: meta.name, recordingPeerCache: true, allowing: allowEpisode)
+            if !refind, groups.isEmpty, let ticket = EpisodeSourceCollection.receipt,
+               let continued = await ticket.firstCountedNext(v, choice: choice, rank: rank) {
+                return admitted() ? continued : nil
+            }
             return (groups, rank(groups))
         }
         @MainActor func rank(_ groups: [CoreStreamSourceGroup]) -> [CoreStream] {
