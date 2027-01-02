@@ -5346,7 +5346,7 @@ async function playStream(stream: Stream, choice: PlayHow | "best" | "refound" |
     if (!frameChecks?.valid() || frameChecks.title !== meta?.name || !episode || !groupsAtPlay ||
         member() !== memberAtPlay || !evidence.current(explicit || interrupted)) return null;
     const source = episodeSource(groupsAtPlay, evidence.row, audio, episode, requested, evidence, watched ?? minimum,
-      action, meta?.name, meta?.id, allowDifferentAudio(), !episodeChecks);
+      action, meta?.name, meta?.id, allowDifferentAudio(), !episodeChecks, kids);
     if (!episodeChecks) {
       if (action === "retry") return null;
       // An explicit label is still required. Try this narrower proof only

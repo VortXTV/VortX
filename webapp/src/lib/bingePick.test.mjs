@@ -2816,6 +2816,33 @@ test("compact HDTV chapters and day-first dates keep catalogue coordinates", () 
   }
 });
 
+test("an alternate cached copy can change source grade but cannot fall below the decoded picture", () => {
+  const make = (episode, height, tail, group) => {
+    const filename = "Harbour.S01E0" + episode + "." + height + "p." + tail + ".mkv";
+    const hash = group.charAt(0).repeat(40);
+    return { name:"[TB+] Torrentio\n1080p", url:"https://media.invalid/resolve/torbox/config/" + hash + "/null/" + episode + "/" + filename,
+      behaviorHints:{ filename, bingeGroup:group, videoSize:711000000 + episode } };
+  };
+  for (const height of [720,1080]) {
+    const from = chapter(1), next = chapter(2), first = make(1, height, "BluRay.H264-Team", "edition");
+    const source = episodeSource([fixtureGroup([first])], first, "en", from, next,
+      { width:height === 720 ? 1280 : 1920, height, language:"en" }, null, "next", "Harbour", "tt7");
+    assert.ok(source);
+    const pick = rows => episodeSiblings([group("a", ...rows)], source, next, 0, [], EMPTY_RELEASES, "", [fixtureGroup(rows)]);
+    for (const [size, tail] of [[height,"WEBRip.x265-Other"], [height,"HDTV.x264"], [height,"WEB-DL"],
+      [height,"GERMAN.DL.x264-Other"], [height,"MULTi.x264-Other"], [2160,"WEB-DL.H.265-Other"]]) {
+      const other = make(2, size, tail, "backup");
+      assert.deepEqual(pick([other]), [other], tail);
+      const preferred = make(2, height, "BluRay.H264-Team", "edition");
+      assert.deepEqual(pick([other, preferred]), [preferred]);
+      assert.deepEqual(pick([{ ...other, url:other.url.replace("config/", "different/") }]), []);
+    }
+    for (const [size, tail] of [[height,"French.WEB-DL-Other"], [height,"Featurette.WEB-DL-Other"],
+      [height,"Sample.WEB-DL-Other"], [height === 720 ? 480 : 720,"WEB-DL-Other"]])
+      assert.deepEqual(pick([make(2,size,tail,"backup")]), [], tail);
+  }
+});
+
 test("a running count keeps a season or featurette out of the way of a verified alternate", () => {
   const next = chapter(4,2), from = chapter(3,2);
   const make = (stem, team = "Crew", release = "edition") => {
@@ -2839,6 +2866,53 @@ test("a running count keeps a season or featurette out of the way of a verified 
     }
   }
   assert.deepEqual(failures, []);
+});
+
+test("resolver coordinates follow the catalogue while a measured file keeps its running count", () => {
+  const from = chapter(1, 7), next = chapter(2, 7);
+  noteEpisodeNumbers("tt7", [from, next], [from, next]);
+  const layouts = [
+    (h,i,n) => "/resolve/torbox/encodedkey/" + h + "/null/" + i,
+    (h,i,n) => "/config/playback/" + h + "/0/" + i + "/7/" + n,
+    (h,i,n) => "/streaming_provider/config/playback/torbox/" + h + "/7/" + n,
+    (h,i,n) => "/stremio/torz/config/_/strem/tt7:7:" + n + "/tb/" + h + "/" + i,
+    (h,i) => "/api/v1/debrid/playback/" + h + "/" + h,
+    h => "/play/" + h,
+  ];
+  for (const [index, layout] of layouts.entries()) {
+    const make = (number, episode, path = episode, options = {}) => {
+      const filename = "Harbour." + number + ".1080p." + (options.tail ?? "WEB-DL.AV1-Crew") + ".mkv";
+      const hash = String(options.selector ?? episode).repeat(40);
+      return { name:index === 4 ? "⚡ 1080p" : "[TB+] Torrentio\n1080p", description:"📄 " + filename + "\n💾 678.5 MB",
+        url:"https://cdn.invalid" + layout(hash, 20 + (options.selector ?? episode), path) + "/" + encodeURIComponent(filename),
+        behaviorHints:{ filename, videoSize:711000000 + episode, bingeGroup:options.release ?? "edition" } };
+    };
+    const first = make("143", 1), right = make("144", 2);
+    const pick = (rows, settings = {}, action = "next") => advanceChoice(first, rows, { from, next, settings, action });
+    const reserve = make("S07E02", 2, 2, { selector:4, release:"backup", tail:"BluRay.x265-Other" });
+    for (const action of ["next", "drawer"]) {
+      assert.deepEqual(pick([first, make("145", 2, 2, { selector:3 }), right], {}, action), [right], String(index));
+      assert.deepEqual(pick([reserve], {}, action), [reserve], String(index));
+      assert.deepEqual(pick([reserve, right], {}, action), [right], String(index));
+    }
+    for (const wrong of [first, make("145", 2), make("143", 2), { ...right, url:first.url },
+      { ...right, url:right.url.replace("cdn.invalid", "elsewhere.invalid") },
+      JSON.parse(JSON.stringify(right).replaceAll("Harbour", "Rival")),
+      { ...right, behaviorHints:{ ...right.behaviorHints, filename:first.behaviorHints.filename } },
+      { ...reserve, name:"Uncached 1080p" }, { ...reserve, infoHash:"c".repeat(40), fileIdx:1 },
+      { ...reserve, url:reserve.url.replace("cdn.invalid", "elsewhere.invalid") },
+      make("S07E03", 2, 2, { release:"backup" }), make("S08E02", 2, 2, { release:"backup" }),
+      make("S07E02", 2, 2, { release:"backup", tail:"FRENCH.WEB-DL.AV1-Other" })])
+      assert.deepEqual(pick([wrong]), [], String(index));
+    if (index >= 1 && index <= 3) assert.deepEqual(pick([make("144", 2, 3)]), []);
+    if (index >= 4) assert.deepEqual(pick([make("144", 2, 2, { selector:1 })]), []);
+    assert.deepEqual(pick([reserve], { hideWords:"bluray" }), []);
+    assert.deepEqual(pick([reserve], { preferredAudioOnly:true }), []);
+    assert.deepEqual(advanceChoice(first, [reserve], { from, next, original:[fixtureGroup([reserve], "other")] }), []);
+    const child = episodeSource([fixtureGroup([first])], first, "en", from, next,
+      { width:1920, height:1080, language:"en" }, null, "next", "Harbour", "tt7", true, false, true);
+    assert.equal(child?.member?.(reserve, next, undefined, "advance"), undefined);
+  }
 });
 
 test("the watched file identifies a running count for the adjacent episode", () => {
