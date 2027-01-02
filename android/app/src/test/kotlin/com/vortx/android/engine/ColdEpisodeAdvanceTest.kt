@@ -3305,6 +3305,22 @@ class ColdEpisodeAdvanceTest {
         assertFalse(rejected(3840, 2160))
     }
 
+    @Test fun bracketedHeightIntroducesATeamButTrackLabelsDoNot() {
+        assertEquals("teamone", WatchedRelease.endingTeam("Show - 029 [1080p]-TeamOne.mkv"))
+        assertEquals("ntb", WatchedRelease.endingTeam("Show - 029 [720P]-NTb.mp4"))
+        for (tail in listOf("[1080p]", "[1080p][ABCD1234]", "[1080p] [ENG]", "[Subtitles]-TeamOne",
+            "[AAC]-TeamOne", "[2020]-TeamOne")) {
+            assertNull(tail, WatchedRelease.endingTeam("Show - 029 $tail.mkv"))
+        }
+        assertNull(WatchedRelease.endingTeam("Show - 029 [1080p]-TeamOne.srt"))
+        assertEquals("subsplease", WatchedRelease.endingTeam("Show - 029 [1080p]-SubsPlease.mkv"))
+        assertEquals("horriblesubs", WatchedRelease.endingTeam("Show - 029 [1080p]-HorribleSubs.mkv"))
+        for (tag in listOf("Dolby", "Stereo", "PGS", "EnglishSubs", "HardSub", "SubEng", "ENG", "English", "Japanese", "MultiSubs", "Subtitles", "EngSub", "SDH",
+            "DualAudio", "Audio", "AAC", "DDP", "TrueHD", "Commentary", "Dubbed", "AV1", "HDR10", "ABCD1234")) {
+            assertNull(tag, WatchedRelease.endingTeam("Show - 029 [1080p]-$tag.mkv"))
+        }
+    }
+
     @Test fun onlyTheMountedNeighbourCanTeachAnotherCountForTheRequestedEpisode() {
         val viewer = ContinueWatchingOwner("p", "slot", "account", true, 8L)
         val live = EpisodePlaybackAccess(providerOwner = viewer, mainAudio = PlaybackAudioIntent("en", PlaybackAudioIntent.Role.MAIN))
@@ -3370,6 +3386,14 @@ class ColdEpisodeAdvanceTest {
             assertNull(choose(seen, row(good.filename!!.replace(".mkv", ".$suffix.mkv"))))
         for (n in listOf(2021, 720, 1080, 2160)) assertNull(choose(row("Naruto.Shippuden.$n.1080p.mkv"),
             row("Naruto.Shippuden.${n + 1}.1080p.mkv")))
+        fun bracketed(n: Int, team: String) = row("Naruto Shippuden - $n [1080p]-$team.mkv")
+        val watchedTeam = bracketed(143, "TeamOne")
+        val otherTeam = bracketed(144, "TeamTwo")
+        val sameTeam = bracketed(144, "TEAMONE")
+        for (mode in listOf("next", "panel", "auto")) {
+            assertEquals(sameTeam, choose(watchedTeam, otherTeam, sameTeam, mode = mode))
+            assertEquals(otherTeam, choose(watchedTeam, bracketed(145, "TeamOne"), otherTeam, mode = mode))
+        }
         for (tail in listOf("WEBRip.AV1.10bit.Opus.2.0", "BluRay.x265.10bit.AAC.2.0")) {
             fun file(label: String, team: String = "TeamOne") =
                 row("Naruto.Shippuden.$label.1080p.$tail-$team.mkv")

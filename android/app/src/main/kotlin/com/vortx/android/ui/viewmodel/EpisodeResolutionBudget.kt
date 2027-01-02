@@ -11,6 +11,7 @@ import com.vortx.android.model.Episode
 import com.vortx.android.model.SourceInstallation
 import com.vortx.android.model.StreamGroup
 import com.vortx.android.model.StreamSource
+import com.vortx.android.player.NextEpisodePreloadPolicy
 import com.vortx.android.player.warm.SourceWarmer
 
 /** Only the exact watched installation can settle ahead of the other stream requests.
@@ -46,15 +47,16 @@ internal class EpisodeResolutionBudget(
         const val OUTER_MS = 65_000L
         const val SOURCE_MS = 20_000L
         const val CANDIDATE_MS = 35_000L
-        // A cold advance (nothing prepared) waits at most this long for the remembered add-on, so at least
-        // 35 s of the 65 s stay for resolving and starting the pick. Background preparation keeps its own
-        // longer window (NextEpisodePreloadPolicy.selectionWindowMs).
+        // The normal cold lookup and the wait for a pending preparation reserve at least 35 s for
+        // resolving and starting playback. A verified direct advance can use the watched read's full window.
         const val WANTED_ADDON_SOURCE_MS = 25_000L
     }
 
     private val started = nowMs()
     fun remainingMs(): Long = (outerMs - (nowMs() - started).coerceAtLeast(0L)).coerceAtLeast(0L)
-    fun sourceRemainingMs(): Long = minOf(remainingMs(), (sourceMs - (nowMs() - started).coerceAtLeast(0L)).coerceAtLeast(0L))
+    fun sourceRemainingMs(): Long = sourceRemainingMs(sourceMs)
+    private fun sourceRemainingMs(window: Long): Long =
+        minOf(remainingMs(), (window - (nowMs() - started).coerceAtLeast(0L)).coerceAtLeast(0L))
     suspend fun <T> source(block: suspend () -> T): T? = withTimeoutOrNull(sourceRemainingMs()) { block() }
     suspend fun <T> candidate(discard: (T) -> Unit = {}, block: suspend () -> T): T? =
         ownedTimeout(minOf(candidateMs, remainingMs()), discard, block)
@@ -67,11 +69,15 @@ internal class EpisodeResolutionBudget(
         isCurrent: () -> Boolean,
         refresh: () -> Boolean,
         afterFreshMiss: (() -> List<T>)? = null,
+        watchedDirect: Boolean = false,
         collect: suspend (remaining: () -> Long) -> List<T>,
     ): List<T>? {
         currentCoroutineContext().ensureActive()
         if (!isCurrent()) return null
-        val first = collect(::sourceRemainingMs)
+        // A native watched lookup asks again at 25 s without cancelling the original. A refresh
+        // here would kill both reads. Keep their shared deadline inside the same outer budget.
+        val firstWindow = if (advance && watchedDirect) NextEpisodePreloadPolicy.WANTED_ADDON_ATTEMPT_TIMEOUT_MS else sourceMs
+        val first = collect { sourceRemainingMs(firstWindow) }
         currentCoroutineContext().ensureActive()
         if (!isCurrent()) return null
         if (!advance || first.isNotEmpty()) return first

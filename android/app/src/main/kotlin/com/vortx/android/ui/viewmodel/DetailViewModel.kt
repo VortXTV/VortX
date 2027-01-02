@@ -2324,13 +2324,14 @@ class DetailViewModel(
                 prepared.playable.matchesDirectEpisode(prepared.source, next, detail, mount.owner)
         }
 
-        fun readyForAdvance(update: StreamLoadUpdate, episode: Episode, ctx: SourceListModel.Context): Boolean {
+        fun readyForAdvance(update: StreamLoadUpdate, episode: Episode, ctx: SourceListModel.Context,
+                            live: EpisodePlaybackAccess? = null): Boolean {
             // Title matching can fall back across groups. Wait for its full input in that mode.
             if (episode.id != target || ctx.titleMatchThreshold != 0 || ctx.prefs.isKids) return false
             return update.readyForAdvance(episode, proof.source.sourceInstallation) { groups ->
                 if (proof.stableDirectGroup) {
                     val detail = (_meta.value as? UiState.Success)?.data ?: return@readyForAdvance null
-                    completeCandidates(groups, ctx, detail, episode).firstOrNull()
+                    completeCandidates(groups, ctx, detail, episode, live).firstOrNull()
                 } else {
                     val matching = eligible(groups)
                     SourceListModel.displayGroups(matching, ctx).singleOrNull()?.streams?.singleOrNull()
@@ -5124,8 +5125,13 @@ class DetailViewModel(
             fun refused(candidate: StreamSource) = if (recovered == null)
                 !permitsPick(candidate) || selection?.accepts(candidate) == false
                 else recovered?.none { it === candidate } != false || freshCandidates().none { it === candidate }
+            val liveDirect = open.takeIf {
+                (automatic || advance) && !prefs.isKids && selection?.proof?.stableDirectGroup == true &&
+                    selection.proof.source.sourceInstallation != null && selection.canCheckComplete
+            }
             val ranked = budget.collectRanked(
                 advance = selection != null,
+                watchedDirect = liveDirect != null,
                 afterFreshMiss = { freshCandidates().also { recovered = it } },
                 isCurrent = ::ownsTarget,
                 refresh = {
@@ -5145,7 +5151,7 @@ class DetailViewModel(
                     awaitEpisodeSourceSettlement(sourceSettlement, request) { partial ->
                         val ctx = lastCtx
                         selection != null && ctx != null && ctx.requestGeneration == request.generation &&
-                            ownsTarget() && selection.readyForAdvance(partial, target, ctx)
+                            ownsTarget() && selection.readyForAdvance(partial, target, ctx, liveDirect)
                     }
                 }
                 if (!ownsTarget()) return@collectRanked emptyList()

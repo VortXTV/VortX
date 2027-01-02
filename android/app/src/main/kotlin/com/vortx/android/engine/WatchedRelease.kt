@@ -2534,13 +2534,20 @@ internal class WatchedRelease private constructor(
         }
 
         private val countLabel = Regex("""(?i)(?:^|[ ._-])(?:(?:s([0-9]{1,3})[ ._-]*e|e(?:p(?:isode)?)?[ ._-]*))?([0-9]{1,4})(?=$|[ ._(-])""")
-        // A terminal credit behind depth and audio is an ordering hint only.
+        // A terminal credit after a codec or bracketed height is an ordering hint only.
         // It cannot veto a different copy or validate an episode.
         private const val soundTag = """(?:aac|(?:e-?)?ac-?3|ddp?a?|dts(?:-?(?:hd|x))?|truehd|flac|opus|atmos|ma)(?:[ ._]?[1-9][ ._][0-2])?"""
         private val countedCredit = Regex(
-            """(?i)(?<![a-z0-9])(?:[xh][ ._]?26[45]|hevc|avc|av1)(?:[ ._](?:(?:8|10|12)[ ._-]?bit|$soundTag|[1-9][ ._][0-2])){0,5}""" +
+            """(?i)(?:\[(?:2160|1440|1080|720|576|540|480|360|240)p]|""" +
+                """(?<![a-z0-9])(?:[xh][ ._]?26[45]|hevc|avc|av1)(?:[ ._](?:(?:8|10|12)[ ._-]?bit|$soundTag|[1-9][ ._][0-2])){0,5})""" +
                 """-([a-z][a-z0-9]{2,23})\.(?:mkv|mp4|m4v|webm|mov)$""")
+        private val trackTag = Regex(
+            """(?:$soundTag|mp3|l?pcm|dolby(?:digital(?:plus)?|atmos|vision)?|dovi|stereo|mono|commentary|""" +
+                """ass|pgs|srt|forced|foreign|(?:hard|soft|dual|multi)?(?:audio|dub(?:s|bed)?|sub(?:s|bed|titles?)?))""")
+        private val trackQualifier = Regex("""^(?:subs?|dubs?)|(?:audio|dub(?:s|bed)?|sub(?:s|bed|titles?)?)$""")
         internal fun endingTeam(name: String?) = name?.let { countedCredit.find(it)?.groupValues?.get(1)?.lowercase() }
+            ?.takeUnless { StreamRanking.nonTeamTag(it) || ambiguous.matches(it) || revision.matches(it) ||
+                packTechnical.matches(it) || trackTag.matches(it) || tagLanguage(trackQualifier.replace(it, "")) != null }
 
         private val countCredit = Regex("""^\[([\p{L}\p{N}_.-]{2,24})][ _]+""")
         private val countAfterTitle = Regex("""(?i)[ ._-]+[\[(]?(?:[0-9]{3,4}p|(?:web|bluray|av1|x26[45])\b)""")
