@@ -15493,6 +15493,7 @@ struct TVPlayerView: View {
                     guard segment == manualTitleSkip else { return }
                     AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
                     closePanel()
+                    if advancePastClosingCredits(segment, automatic: false) { return }
                     issueSeek(to: segment.end, reason: "skip")
                     currentTime = segment.end
                     updateCurrentSkip(at: segment.end)
@@ -15624,6 +15625,7 @@ struct TVPlayerView: View {
                     time
                 )
             )
+            if advancePastClosingCredits(skip, automatic: true) { return }
             issueSeek(to: target, reason: "automatic-skip")
             currentTime = target
             skipPillFocusedCancel = false
@@ -15752,6 +15754,7 @@ struct TVPlayerView: View {
                                         pending: skipTimingPending) == segment else { return }
         AutoSkipCountdownPolicy.complete(state: &autoSkipCountdown, segment: segment)
         skipPillFocusedCancel = false
+        if advancePastClosingCredits(segment, automatic: false) { return }
         issueSeek(to: segment.end, reason: "skip")
         currentTime = segment.end
     }
@@ -16376,6 +16379,25 @@ struct TVPlayerView: View {
 
     private var episodeEndAutoplay: Bool {
         episodeEndPreferences.autoplay && !episodeSourceUnavailable && ownsEpisodeEnd
+    }
+
+    // Skip Credits can point past the last video sample. Use the existing episode handoff
+    // instead of asking the decoder to open a stream for a fraction of the last second.
+    private func advancePastClosingCredits(_ segment: SkipSegment, automatic: Bool) -> Bool {
+        guard segment.endsEpisode(duration: duration), segment.contains(currentTime),
+              allowsWholeEpisodeChoices, !sleepAtEpisodeEnd, !playbackDeadlineClock.isPaused,
+              !skipTimingPending, !skipTimeline.holdsAdvance(at: currentTime), !upNextSuppressed,
+              watchPartyScenePhase == .active, episodeEndAutoplay, !showPlaybackProblem,
+              subtitleTiming.earTool == nil, let owner = coordinator.player?.activeLoadToken,
+              callbackBelongsToCommittedMedia(owner), assetSanityAttempt.isAccepted(owner: owner),
+              automaticHistoryDuration(owner: owner) != nil, !holdsSeekProgress(owner),
+              let target = automaticEpisodeRoute.target, target != curMeta?.videoId,
+              episodeHasAired(target) else { return false }
+        if !automatic && !automaticEpisodeRoute.skipsEpisodes {
+            return requestManualEpisodeNavigation(.next)
+        }
+        guard hasNextEpisode, hasAiredNextEpisode else { return false }
+        return autoAdvanceDecision() || stillWatching
     }
 
     private var activeEndCredits: SkipSegment? {

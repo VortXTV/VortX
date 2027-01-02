@@ -33,6 +33,7 @@ enum AutoSkipCountdownPolicyTests {
         seekOutsideInvalidatesPendingDecision()
         targetEndIsClampedToDuration()
         onlyFiredCreditsCanAdvanceAtEOF()
+        onlyClosingCreditsMayBypassTheLastSeek()
         sourceRebindRetainsMediaMemoryButNewMediaResetsIt()
         staleButtonOwnershipCannotAffectAnIdenticalSegment()
         settingsMigrationPreservesExplicitOffAndDefaultsNewInstallsOn()
@@ -291,6 +292,20 @@ enum AutoSkipCountdownPolicyTests {
             check(target == 100, "automatic target is clamped to the media duration")
         } else {
             check(false, "automatic target is clamped to the media duration")
+        }
+    }
+
+    private static func onlyClosingCreditsMayBypassTheLastSeek() {
+        let credits = SkipSegment(kind: .credits, start: 3400, end: 3437)
+        check(credits.endsEpisode(duration: 3438.464), "Bedroom skip targets the next episode")
+        check(credits.endsEpisode(duration: 3447), "ten seconds of tail is inclusive")
+        check(!credits.endsEpisode(duration: 3447.001), "do not skip a longer post-credit scene")
+        check(!credits.endsEpisode(duration: .nan), "do not advance on unknown duration")
+        check(!SkipSegment(kind: .credits, start: 3400,
+            end: 3437, manualOnly: true).endsEpisode(duration: 3438), "manual-only cues remain seeks")
+        for kind in [SkipSegment.Kind.intro, .recap, .preview] {
+            check(!SkipSegment(kind: kind, start: 3400,
+                end: 3437).endsEpisode(duration: 3438), "non-credit cue remains a seek")
         }
     }
 

@@ -48,6 +48,14 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
     var currentTime = 20.0, duration = 1400.0, autoSkipDelaySeconds = 0.0
     var episodeSwitchGeneration = 0, sourceSwitchGeneration = 0
     var seeks = [Double]()
+    var hasNext = false
+    var advances = [Bool]()
+
+    func advancePastClosingCredits(_ segment: SkipSegment, automatic: Bool) -> Bool {
+        guard hasNext, segment.endsEpisode(duration: duration) else { return false }
+        advances.append(automatic)
+        return true
+    }
 
     func issueSeek(to destination: Double, reason: String) {
         AutoSkipCountdownPolicy.invalidatePending(state: &autoSkipCountdown)
@@ -381,6 +389,29 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
         check(player.seeks.isEmpty && player.currentSkip != nil, "title-only markers always wait for a tap")
         if let current = player.currentSkip { player.makeTap(current)() }
         check(player.seeks == [78.125], "visible manual credits button stops at the first story")
+        let closingCue = SkipSegment(kind: .credits, start: 3400, end: 3437)
+        for auto in [false, true] {
+            let closing = SkipTransitionPlayer()
+            closing.duration = 3438.464
+            closing.currentTime = 3406
+            closing.hasNext = true
+            closing.autoSkipDelaySeconds = auto ? 2 : 0
+            closing.show(closingCue)
+            if auto {
+                for position in 3407...3410 { closing.sample(Double(position)) }
+            } else {
+                closing.makeTap(closingCue)()
+            }
+            check(closing.advances == [auto] && closing.seeks.isEmpty,
+                  "closing credits hand off once without a tail seek, automatic=\(auto)")
+        }
+        let finalEpisode = SkipTransitionPlayer()
+        finalEpisode.duration = 3438.464
+        finalEpisode.currentTime = 3406
+        finalEpisode.show(closingCue)
+        finalEpisode.makeTap(closingCue)()
+        check(finalEpisode.advances.isEmpty && finalEpisode.seeks == [3437],
+              "no next episode leaves the final seek in charge")
         let lateCredits = SkipTransitionPlayer()
         lateCredits.autoSkipDelaySeconds = 2
         lateCredits.skipTimingPending = true

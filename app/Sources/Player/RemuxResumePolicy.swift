@@ -234,6 +234,12 @@ enum RemuxResumePolicy {
             > pendingRetargetToleranceSeconds
     }
 
+    static func ownsSeekMount(_ mountTarget: Double?, target: Double) -> Bool {
+        guard let mountTarget, mountTarget.isFinite, target.isFinite else { return false }
+        return !pendingMountNeedsRetarget(
+            requestedSourceSeconds: target, mountedSourceRequestSeconds: mountTarget)
+    }
+
     /// Decide whether a source-time seek can stay inside the mounted AVPlayer item or needs a new remux.
     ///
     /// A forward-only HLS item cannot serve bytes before its achieved origin or after its produced edge.
@@ -249,7 +255,9 @@ enum RemuxResumePolicy {
         authoritativeSourceDurationSeconds: Double? = nil,
         playerDurationSeconds: Double = 0,
         servedStartPlayerSeconds: Double? = nil,
-        producedEdgePlayerSeconds: Double
+        producedEdgePlayerSeconds: Double,
+        finalized: Bool = false,
+        restoringMountTarget: Double? = nil
     ) -> MountedSeekAction {
         guard sourceSeconds.isFinite else { return .seekPlayer(0) }
 
@@ -262,6 +270,20 @@ enum RemuxResumePolicy {
         }
 
         let playerTarget = sourceTarget - origin
+        // A completed playlist can end slightly before the container clock. Reopening it for
+        // the missing fraction of a second can only reproduce the same last keyframe. Likewise
+        // a restore already owns one remount for its exact target, even during publication.
+        let restoring = ownsSeekMount(restoringMountTarget, target: sourceSeconds)
+        if producedEdgePlayerSeconds.isFinite, producedEdgePlayerSeconds > 0 {
+            let floor = max(0, servedStartPlayerSeconds ?? 0)
+            if floor < producedEdgePlayerSeconds {
+                if (finalized || restoring) && playerTarget >= producedEdgePlayerSeconds {
+                    // Seek inside the final sample, never to the exclusive end of a range.
+                    return .seekPlayer(max(floor, producedEdgePlayerSeconds - 0.25))
+                }
+                if restoring && playerTarget < floor { return .seekPlayer(floor) }
+            }
+        }
         if playerTarget < 0 {
             return .remountAtSource(sourceTarget)
         }
