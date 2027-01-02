@@ -277,7 +277,12 @@ enum RemuxResumePolicy {
         if producedEdgePlayerSeconds.isFinite, producedEdgePlayerSeconds > 0 {
             let floor = max(0, servedStartPlayerSeconds ?? 0)
             if floor < producedEdgePlayerSeconds {
-                if (finalized || restoring) && playerTarget >= producedEdgePlayerSeconds {
+                // ENDLIST can also describe a cleanly truncated input. Trust it only
+                // at the actual tail, otherwise the requested time needs a fresh mount.
+                let completeTail = finalized && (authoritativeSourceDurationSeconds.map {
+                    !$0.isFinite || $0 <= 0 || abs($0 - (origin + producedEdgePlayerSeconds)) <= 10
+                } ?? true)
+                if (completeTail || restoring) && playerTarget >= producedEdgePlayerSeconds {
                     // Seek inside the final sample, never to the exclusive end of a range.
                     return .seekPlayer(max(floor, producedEdgePlayerSeconds - 0.25))
                 }

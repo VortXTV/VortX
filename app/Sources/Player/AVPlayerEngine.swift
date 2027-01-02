@@ -1142,6 +1142,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
     // Keep the identity of a replacement until its owned seek settles. Ready clears the
     // pending mount before admission, which must not recursively start that same mount.
     private var restoringSeekMountTarget: Double?
+    private var retriedMountedLanding = false
     /// Whether the forward-only remux is mounted for the CURRENT item (either delivery). A mounted origin can
     /// begin part-way through the source, but later seeks remain bounded to the bytes produced from that point.
     var isRemuxMounted: Bool { remuxLoader != nil || remuxHLSServer != nil || remuxRemoteMount != nil }
@@ -1512,12 +1513,25 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             seekItem?.cancelPendingSeeks()
             DiagnosticsLog.log("avplayer", "seek completion deadline: aborting owned seek and restoring requested target")
             let repairSourceSeconds = recoveryRepair?.sourceSeconds ?? sourceSeconds
+            if self.retryMountedLanding(repairSourceSeconds) { return }
             if !self.remountForSeek(sourceSeconds: repairSourceSeconds), let loadToken {
                 // A direct asset cannot use the remux seek replacement. Expose a failure instead of
                 // leaving the chrome frozen or manufacturing an EOF that would advance the episode.
                 self.emitUnfinishedSeekFailure(sourceSeconds: repairSourceSeconds, loadToken: loadToken)
             }
         }
+    }
+
+    /// An interrupted landing on the replacement can be transient. Give the
+    /// mounted item one fresh seek transaction without reopening the producer.
+    private func retryMountedLanding(_ seconds: Double) -> Bool {
+        guard !retriedMountedLanding, isRemuxMounted, item?.status == .readyToPlay,
+              nativeMediaAdmission?() != false,
+              RemuxResumePolicy.ownsSeekMount(restoringSeekMountTarget, target: seconds) else { return false }
+        retriedMountedLanding = true
+        DiagnosticsLog.log("avplayer", "retrying interrupted seek on existing mount")
+        seek(to: seconds, recoveryTicket: nil)
+        return true
     }
 
     /// Invalidating the failed native request must not discard its destination before the chrome
@@ -3156,7 +3170,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
             playerDurationSeconds: item?.duration.seconds ?? 0,
             servedStartPlayerSeconds: mountedWindow.servedStart,
             producedEdgePlayerSeconds: mountedWindow.producedEdge,
-            finalized: currentRemuxItemEndDecision() == .contentEOF,
+            finalized: remuxHLSServer?.hasServedFinalVideoWindow(endingAt: mountedWindow.producedEdge) == true,
             restoringMountTarget: restoringSeekMountTarget) {
         case .seekPlayer:
             return false
@@ -3451,7 +3465,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                 playerDurationSeconds: dur,
                 servedStartPlayerSeconds: mountedWindow.servedStart,
                 producedEdgePlayerSeconds: mountedWindow.producedEdge,
-                finalized: currentRemuxItemEndDecision() == .contentEOF,
+                finalized: remuxHLSServer?.hasServedFinalVideoWindow(endingAt: mountedWindow.producedEdge) == true,
                 restoringMountTarget: restoringSeekMountTarget) {
             case .seekPlayer(let playerSeconds):
                 clamped = playerSeconds
@@ -3572,6 +3586,7 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
                     seekItem?.cancelPendingSeeks()
                     DiagnosticsLog.log("avplayer", "seek completion interrupted: restoring requested target")
                     let repairSourceSeconds = recoveryRepair?.sourceSeconds ?? sourceSeconds
+                    if self.retryMountedLanding(repairSourceSeconds) { return }
                     if !self.remountForSeek(sourceSeconds: repairSourceSeconds), let seekLoadToken {
                         self.emitUnfinishedSeekFailure(sourceSeconds: repairSourceSeconds, loadToken: seekLoadToken)
                     }
@@ -4133,7 +4148,10 @@ final class AVPlayerEngineController: NSObject, ObservableObject, PlayerEngine {
         selectionIntent.bind(generation: itemGeneration, mountIdentity: playbackMountIdentity)
         pendingMediaSelectionIntent = selectionIntent
         pendingPlaybackIntent = nil
-        if let target = remuxSeekRemountTarget { restoringSeekMountTarget = target }
+        if let target = remuxSeekRemountTarget {
+            restoringSeekMountTarget = target
+            retriedMountedLanding = false
+        }
         remuxSeekRemountTarget = nil
 
         // Input-seek admission may accept an origin slightly after the requested source timestamp. A recovery
