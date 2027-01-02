@@ -128,11 +128,14 @@ struct SeekPreviewWindow: Equatable, Sendable {
     // omits a hidden scene, so those timelines can use only edition-bound images.
     var hasHiddenScenes = false
 
+    // Read tolerance only. The local file identity, capture clock and upload key stay exact.
+    static func readTolerance(episode: Bool) -> Int { episode ? 150 : 300 }
+
     /// Compare against the first accepted measurement, never the previous tick.
-    static func matchesDuration(_ seconds: Double?, anchor: Double?) -> Bool {
+    static func matchesDuration(_ seconds: Double?, anchor: Double?, episode: Bool) -> Bool {
         guard let seconds, let anchor, seconds.isFinite, anchor.isFinite,
               seconds > 0, anchor > 0, seconds <= 604_800, anchor <= 604_800 else { return false }
-        return abs(seconds.rounded() - anchor.rounded()) <= 2
+        return abs(seconds.rounded() - anchor.rounded()) <= Double(readTolerance(episode: episode))
     }
 
     func sameSceneRules(as other: Self) -> Bool {

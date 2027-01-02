@@ -199,6 +199,10 @@ enum PreviewState { case hidden, loading, ready, unavailable }
     func acceptsCapture(_ v: SeekPreviewVisit) -> Bool { accept(v, time: 16) }
     var fetching: Bool { savedPreviewTask != nil }
     var hasFrames: Bool { savedFrames != nil }
+    var foundBucket: Int? { savedFrames?.readBucket }
+    func nearby(_ v: SeekPreviewVisit, at t: Double) -> Bool {
+        savedFrames?.nearbyCrop(at: t, in: v.window, episode: communityEpisode != nil) != nil
+    }
     var uploadedForCurrentKey: Bool { communityExistingFrameCount > 0 }
     func shouldSkipCapture(_ t: Double, _ v: SeekPreviewVisit) -> Bool { savedPreviewCovers(t, visit: v) }
 '''
@@ -230,10 +234,13 @@ actor FakeNet {
     var operations = [String]()
     var buckets = [String]()
     var kind = "good"
+    var available: [String: Int] = [:]
+    func supply(_ candidates: [String: Int]) { available = candidates }
     private var gate: CheckedContinuation<Void, Never>?
     func reset(_ kind: String = "good") {
         precondition(gate == nil)
         self.kind = kind
+        available = [:]
         operations = []
         buckets = []
     }
@@ -255,9 +262,14 @@ actor FakeNet {
             buckets.append(url.lastPathComponent)
             if tag == "held" || (tag == "heldMiss" && buckets.count == 1) {
                 await withCheckedContinuation { gate = $0 }
-                if tag == "heldMiss" { return (Data(), 404) }
+                if tag == "heldMiss" { return (Data(), 503) }
             }
             if tag == "404" { return (Data(), 404) }
+            if tag == "limited" { return (Data(), 429) }
+            if tag == "near" {
+                guard let wait = available[url.lastPathComponent] else { return (Data(), 404) }
+                if wait > 0 { try? await Task.sleep(for: .milliseconds(wait)) }
+            }
             let s = tag == "badSprite" ? "other.invalid" : "worker.invalid"
             let v = tag == "badIndex" ? "other.invalid" : "worker.invalid"
             var json: [String: Any] = [
@@ -496,14 +508,63 @@ import Foundation
                         sourceGeneration: live.sourceGeneration + (change == 1 ? 1 : 0),
                         episodeGeneration: live.episodeGeneration + (change == 0 ? 1 : 0))
                 case 3: other.localFile = "different"
-                case 4: other.window = .init(duration: 2965, pending: false, protected: [])
+                case 4: other.window = .init(duration: 3111, pending: false, protected: [])
                 default: other.edition = .init(localFingerprint: "other-edition")
                 }
                 check(t.visibleImage(at: 14, for: other) == nil, "render revalidates the whole visit")
             }
             check(await net.count() == 3, "scrubbing never fetches the sheet again")
         }
-        for shift in [-2.49, -0.001, 0.001, 2.49] {
+        // The nearest *length*, not the fastest server reply, wins. Only one sprite
+        // and one VTT may be requested, regardless of the number of metadata hits.
+        for series in [true, false] {
+            let meta = series ? m : PlaybackMeta(libraryId: "tt1000021", videoId: "tt1000021",
+                type: "movie", name: "Synthetic", poster: nil, season: nil, episode: nil)
+            let radius = series ? 150 : 300
+            let center = 3580
+            func key(_ length: Int) -> String {
+                CommunityTrickplay.contentKey(imdbId: meta.libraryId, season: meta.season,
+                    episode: meta.episode, duration: Double(length))!
+            }
+            let item = timed(Double(center) + 0.29)
+            for offset in [-radius, radius, -10, 10, radius + 10] {
+                await net.reset("near")
+                var choices = [key(center + offset): 5]
+                if abs(offset) == 10 { choices[key(center - 20)] = 0 }
+                await net.supply(choices)
+                let store = Store()
+                store.prime(meta, item); store.run(meta, item); await settle(store)
+                let keys = await net.buckets
+                let ops = await net.operations
+                check(keys.first == key(center) && keys.count == Set(keys).count,
+                      "exact step first and no duplicate probes")
+                if abs(offset) <= radius {
+                    check(store.foundBucket == center + offset && store.move(item, to: 16),
+                          "nearest allowed length is usable on the original clock")
+                    check(!store.uploadedForCurrentKey && store.communityKey == key(center),
+                          "a neighbour cannot satisfy or redirect a local upload")
+                    check(ops.count == keys.count + 2 && keys.count <= 1 + 6 * ((abs(offset) + 29) / 30),
+                          "bounded batches request only the winning assets")
+                } else {
+                    let expected = Set(stride(from: center - radius, through: center + radius, by: 10).map(key))
+                    check(!store.hasFrames && Set(keys) == expected && ops.count == keys.count,
+                          "a miss stops exactly at each title's boundary")
+                }
+                FixtureClock.now += 1_000
+                store.run(meta, item); await settle(store)
+                check(await net.count() == ops.count, "both hits and confirmed misses are remembered")
+            }
+        }
+        await net.reset("near")
+        await net.supply([CommunityTrickplay.contentKey(imdbId: m.libraryId, season: 1, episode: 1, duration: 100)!: 0])
+        let longer = timed(180)
+        let tail = Store()
+        tail.prime(m, longer); tail.run(m, longer); await settle(tail)
+        check(tail.nearby(longer, at: 175) && !tail.shouldSkipCapture(175, longer), "a short sheet's last image is a placeholder only")
+        var blockedTail = longer
+        blockedTail.window = .init(duration: 180, pending: false, protected: [142..<160])
+        check(!tail.nearby(blockedTail, at: 175), "a saved tail cannot bridge a protected scene")
+        for shift in [-2.49, -0.001, 0.001, 2.49, 5.0, 150.49] {
             await net.reset("held")
             let t = Store(); t.prime(m, v)
             let moved = timed(100 + shift)
@@ -520,11 +581,11 @@ import Foundation
             await settle(t)
             check(await net.count() == 3 && t.move(moved, to: 16) && t.shouldSkipCapture(16, moved),
                   "duration jitter reuses one saved sheet across in-flight metadata and preview \(shift)")
-            check(t.uploadedForCurrentKey == (shift >= 0), "display reuse cannot populate a different upload bucket")
+            check(t.uploadedForCurrentKey == (CommunityTrickplay.durationBucket(100 + shift) == 100), "display reuse cannot populate a different upload bucket")
             t.configureCommunity(imdbId: m.libraryId, season: m.season, episode: m.episode, duration: 100)
             t.run(m, moved)
             check(await net.count() == 3 && t.hasFrames && t.uploadedForCurrentKey, "clock returns to the original bucket without re-fetch")
-            let further = timed(shift < 0 ? 97.49 : 102.51)
+            let further = timed(250.51)
             check(!t.shouldSkipCapture(16, further), "successive small changes cannot move the anchor \(shift)")
             t.captureDurations.observe(further.window.duration, source: v.owner.source)
             check(!t.shouldSkipCapture(16, moved), "native duration outside the bound cannot suppress a new capture")
@@ -546,7 +607,7 @@ import Foundation
         await settle(retry)
         check(await net.buckets == [firstKey, secondKey] && firstKey != secondKey && retry.uploadedForCurrentKey,
               "a quiet retry after a miss reads the new measured bucket")
-        check(!retry.shouldSkipCapture(16, timed(97.49)), "a successful retry keeps the first clock as its anchor")
+        check(!retry.shouldSkipCapture(16, timed(250.51)), "a successful retry keeps the first clock as its anchor")
         for disallow in ["profile", "latest", "disabled", "hidden", "provisional", "mapping", "duration", "badVideo", "badSeason", "pending"] {
             await net.reset()
             let test = Store()
@@ -560,7 +621,7 @@ import Foundation
             test.prime(meta, a, real: disallow != "provisional")
             if disallow == "profile" { test.viewer = .init(viewer: .init(stamp: "other")) }
             if disallow == "latest" { test.target = nil }
-            if disallow == "duration" { test.captureDurations.observe(102.51, source: a.owner.source) }
+            if disallow == "duration" { test.captureDurations.observe(250.51, source: a.owner.source) }
             if disallow == "disabled" { Flags.shared.withLock { $0.enabled = false } }
             test.run(meta, a)
             await settle(test)
@@ -568,7 +629,7 @@ import Foundation
             check(count == 0 && !test.hasFrames, "deny before network \(disallow) calls=\(count)")
             Flags.shared.withLock { $0.enabled = true }
         }
-        for kind in ["badSprite", "badIndex", "404", "noIndex", "malformed", "gap"] {
+        for kind in ["badSprite", "badIndex", "limited", "noIndex", "malformed", "gap"] {
             await net.reset(kind)
             let t = Store(); t.prime(m, v); t.run(m, v); await settle(t)
             if kind == "gap" {
@@ -602,7 +663,7 @@ import Foundation
             case "endpoint": Flags.shared.withLock { $0.endpoint = "https://different.invalid" }
             case "hidden": t.target = hidden
             case "owner": t.target = next
-            case "duration": t.captureDurations.observe(97.49, source: v.owner.source)
+            case "duration": t.captureDurations.observe(250.51, source: v.owner.source)
             default: break
             }
             await net.release()

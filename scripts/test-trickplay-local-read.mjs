@@ -127,6 +127,7 @@ extension SeekPreviewOptions {
     var fetching: Bool { hostedTask != nil }
     var savedPreviewTask: Task<Void, Never>?
     var savedFrameToken: Int?
+    var communityEpisode: Int? = 1
     var canReadSavedPreviews: Bool { false }
     func displaySavedPreview(at time: Double) -> Bool { false }
     func displayNearbySavedPreview(at time: Double) -> Bool { false }

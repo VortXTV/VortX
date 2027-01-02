@@ -190,9 +190,17 @@ private enum TrickplayLocalReadCancellationTests {
                "late sheet renders the last tile only")
         move(3)
         expect(value(host.visibleImage(at: 3)) == 40, "completed hosted sheet remains reusable")
-        host.observeNativeCaptureDuration(57.49, source: claim.source)
-        expect(host.hostedDuration(57.49, for: claim.source) == nil && host.visibleImage(at: 3) == nil,
-               "a later tick one second from the previous must still honor the original ±2 boundary")
+        visit.window = .init(duration: 165, pending: false, protected: [])
+        host.observeNativeCaptureDuration(165, source: claim.source)
+        move(155)
+        expect(value(host.visibleImage(at: 155)) == 210, "hosted tail reuses the last picture without stretching")
+        move(3)
+        host.observeNativeCaptureDuration(210.49, source: claim.source)
+        expect(host.hostedDuration(210.49, for: claim.source) == 60 && host.visibleImage(at: 3) != nil,
+               "a valid episode window retains the same sheet")
+        host.observeNativeCaptureDuration(210.51, source: claim.source)
+        expect(host.hostedDuration(210.51, for: claim.source) == nil && host.visibleImage(at: 3) == nil,
+               "successive changes cannot walk the original episode anchor")
         host.clear()
 
         for mode in ["hide", "source", "scene", "grant", "stale", "duration", "settling"] {
@@ -229,7 +237,7 @@ private enum TrickplayLocalReadCancellationTests {
             case "stale": visible = false
             case "duration":
                 player.observeNativeCaptureDuration(62, source: original)
-                player.observeNativeCaptureDuration(62.5, source: original)
+                player.observeNativeCaptureDuration(210.5, source: original)
             default:
                 player.options.delay = .long
                 target.options = player.options
@@ -540,6 +548,10 @@ private enum TrickplayLocalReadCancellationTests {
         expect(retry.begin(now: 152), "second retry starts at its deadline")
         retry.finish(now: 153, succeeded: false)
         expect(!retry.begin(now: 10_000), "three attempts cap per-key failed requests")
+        retry.reset()
+        expect(retry.begin(now: 153), "admit a fresh visit")
+        retry.finish(now: 153, succeeded: false, missing: true)
+        expect(!retry.begin(now: 10_000), "a definitive miss is final for this playback")
         retry.reset()
         expect(retry.begin(now: 154), "new exact key resets admission")
         retry.finish(now: 155, succeeded: true)

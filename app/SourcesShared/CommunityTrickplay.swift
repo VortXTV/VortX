@@ -792,6 +792,7 @@ enum CommunityTrickplay {
         let cols: Int
         /// nil means legacy metadata had no VTT; advertised VTT metadata is retained only after full validation.
         let cues: [TrickplayTimelineCue]?
+        let readBucket: Int
 
         /// A community cue can fill an ordinary scrub gap. It never identifies
         /// the mounted release and never enters the local capture or upload path.
@@ -818,12 +819,18 @@ enum CommunityTrickplay {
 
         /// A sparse sheet can show a nearby frame without claiming that the
         /// requested instant was captured. Never cross an excluded segment.
-        func nearbyCrop(at time: Double, in window: SeekPreviewWindow) -> ScrubImage? {
+        func nearbyCrop(at time: Double, in window: SeekPreviewWindow, episode: Bool) -> ScrubImage? {
             guard let cues, !window.hasHiddenScenes, window.permitsCapture(at: time) else { return nil }
             for cue in TrickplayTimeline.adjacentSamples(to: time, in: cues) {
-                guard abs(cue.start - time) <= SeekPreviewWindow.localRadius,
-                      window.permitsSharedFrame(at: cue.start, start: cue.start, end: cue.end),
-                      window.permits(min(cue.start, time), through: max(cue.end, time.nextUp)) else { continue }
+                // Reuse a shorter cut's final tile at the tail. Never stretch cue times,
+                // bridge a protected range or extrapolate the end of a partial capture.
+                let tail = time >= cue.end && cue.end == cues.last?.end
+                    && abs(cue.end - Double(readBucket)) <= SeekPreviewWindow.localRadius
+                    && time - cue.end <= Double(SeekPreviewWindow.readTolerance(episode: episode))
+                let end = min(window.duration, cue.end)
+                guard abs(cue.start - time) <= SeekPreviewWindow.localRadius || tail,
+                      window.permitsSharedFrame(at: cue.start, start: cue.start, end: end),
+                      window.permits(min(cue.start, time), through: max(end, time.nextUp)) else { continue }
                 return crop(cue)
             }
             return nil
@@ -867,10 +874,11 @@ enum CommunityTrickplay {
     /// Finite, transport-free categories suitable for diagnostics and UI state. In particular, never carry a
     /// URL, HTTP payload, request key, or thrown error out of the fetch layer.
     enum FetchUnavailableReason: Sendable {
-        case metadataUnavailable, metadataInvalid, spriteUnavailable, advertisedIndexInvalid
+        case missing, metadataUnavailable, metadataInvalid, spriteUnavailable, advertisedIndexInvalid
 
         var diagnosticCode: String {
             switch self {
+            case .missing: return "not-found"
             case .metadataUnavailable: return "metadata-unavailable"
             case .metadataInvalid: return "metadata-invalid"
             case .spriteUnavailable: return "sprite-unavailable"
@@ -996,21 +1004,74 @@ enum CommunityTrickplay {
         }
     }
 
+    /// A missing exact key permits bounded metadata probes. Never amplify a transport
+    /// error or a rate limit. Only the chosen response can start a sprite/index download.
+    private static func nearbyMetadata(imdb: String, season: Int?, episode: Int?, bucket: Int,
+                                       endpoint: URL, current: @escaping @MainActor @Sendable () -> Bool)
+        async -> (FetchStatus, Int) {
+        let limit = SeekPreviewWindow.readTolerance(episode: episode != nil)
+        for base in stride(from: 10, through: limit, by: 30) {
+            guard !Task.isCancelled, isEnabled, await current() else { return (.cancelled, bucket) }
+            let offsets = stride(from: base, through: min(limit, base + 20), by: 10)
+                .flatMap { [-$0, $0] }.filter { (10...604_800).contains(bucket + $0) }
+            let result = await withTaskGroup(of: (Int, FetchStatus).self) { group in
+                for offset in offsets {
+                    let length = bucket + offset
+                    guard let key = contentKey(imdbId: imdb, season: season, episode: episode,
+                                               duration: Double(length)) else { continue }
+                    let url = endpoint.appendingPathComponent("tp").appendingPathComponent(key)
+                    group.addTask {
+                        guard !Task.isCancelled, isEnabled, await current() else { return (offset, .cancelled) }
+                        return (offset, await fetchMetadata(at: url, rejectRedirects: true))
+                    }
+                }
+                var replies: [Int: FetchStatus] = [:]
+                for await (offset, status) in group {
+                    replies[offset] = status
+                    // Once all nearer keys have answered, slow outer probes need not delay a hit.
+                    for candidate in offsets {
+                        guard let reply = replies[candidate] else { break }
+                        if case .response(_, 404) = reply { continue }
+                        if case .response(_, 200) = reply {
+                            group.cancelAll()
+                            return (reply, bucket + candidate)
+                        }
+                    }
+                }
+                return (replies.values.first {
+                    if case .response(_, 404) = $0 { return false }
+                    return true
+                } ?? .response(data: Data(), statusCode: 404), bucket)
+            }
+            if case .response(_, 404) = result.0 { continue }
+            return result
+        }
+        return (.response(data: Data(), statusCode: 404), bucket)
+    }
+
     /// GET the community set for `key` and, on a hit, download + decode the sprite and advertised index.
     /// Every failure is reduced to a finite redacted reason so callers never receive raw transport details.
-    static func fetch(key: String, endpoint: URL,
-                      current: @MainActor @Sendable () -> Bool) async -> FetchResult {
+    static func fetch(key: String, endpoint: URL, imdb: String, season: Int?, episode: Int?, bucket: Int,
+                      current: @escaping @MainActor @Sendable () -> Bool) async -> FetchResult {
         guard !Task.isCancelled, await current() else { return .cancelled }
         guard isEnabled else { return .unavailable(.metadataUnavailable) }
         guard !Task.isCancelled, endpoint.absoluteString == baseURL, endpoint.scheme == "https",
+              (10...604_800).contains(bucket),
+              contentKey(imdbId: imdb, season: season, episode: episode, duration: Double(bucket)) == key,
               key.utf8.count == 40, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               let url = URL(string: "\(baseURL)/tp/\(key)") else {
             return Task.isCancelled ? .cancelled : .unavailable(.metadataUnavailable)
         }
-        let metadata = await fetchMetadata(at: url, rejectRedirects: true)
+        var metadata = await fetchMetadata(at: url, rejectRedirects: true)
+        var readBucket = bucket
+        if case .response(_, 404) = metadata {
+            (metadata, readBucket) = await nearbyMetadata(imdb: imdb, season: season, episode: episode,
+                                                           bucket: bucket, endpoint: endpoint, current: current)
+        }
         let data: Data
         switch metadata {
         case .cancelled: return .cancelled
+        case .response(_, 404): return .unavailable(.missing)
         case .unavailable: return .unavailable(.metadataUnavailable)
         case .response(let body, 200):
             data = body
@@ -1075,7 +1136,7 @@ enum CommunityTrickplay {
         let cues = parsed
         return .hit(Sheet(cgImage: cg, tileW: meta.tile_w, tileH: meta.tile_h,
                           intervalS: meta.interval_s, frameCount: meta.frame_count, cols: meta.cols,
-                          cues: cues))
+                          cues: cues, readBucket: readBucket))
     }
 
     // MARK: - Upload-after-generate (sprite-sheet build + POST)

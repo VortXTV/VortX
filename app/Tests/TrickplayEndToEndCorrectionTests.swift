@@ -680,15 +680,18 @@ private enum TrickplayEndToEndCorrectionTests {
         let memoryAt = show.range(of: "if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }")!.lowerBound
         let warmPath = show[show.range(of: "private func displayReadyPreview(")!.lowerBound...]
         expect(warmPath.range(of: "Self.localFrameCache.exactMemoryImage(")!.lowerBound
-                < warmPath.range(of: "return displaySavedPreview(at: time)")!.lowerBound
+                < warmPath.range(of: "return true")!.lowerBound
+                && memoryAt < show.range(of: "if !displaySavedPreview(at: time)")!.lowerBound
+                && show.range(of: "if !displaySavedPreview(at: time)")!.lowerBound < show.range(of: "imageAsync")!.lowerBound
                 && show.range(of: "cancelPendingLocalRead()")!.lowerBound < memoryAt
                 && show.contains("self.pendingLocalReadLease === lease")
                 && clear.contains("cancelPendingLocalRead()") && clear.contains("delayGate.cancel()"),
                "a newer warm preview or hidden scrub must retire the old lease and delay")
-        expect(store.contains("CommunityTrickplay.fetch(key: key, endpoint: endpoint, current: stillCurrent)")
+        expect(store.contains("CommunityTrickplay.fetch(key: key, endpoint: endpoint,")
+                && store.contains("bucket: readBucket, current: stillCurrent)")
                 && store.contains("metadata.matchesPreviewTimeline") && store.contains("!visit.window.hasHiddenScenes")
                 && store.contains("let measured = captureDurations.duration(for: owner.source)")
-                && store.contains("SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured)")
+                && store.contains("SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured, episode: communityEpisode != nil)")
                 && store.contains("claim.matches(now, measured: self.captureDurations.duration(for: owner.source))")
                 && store.contains("savedVisit.matches(visit, measured: captureDurations.duration(for: visit.owner.source))")
                 && store.contains("self.savedVisit == claim, self.savedEpoch == epoch")
@@ -705,8 +708,8 @@ private enum TrickplayEndToEndCorrectionTests {
                 && store.contains("self.showHostedCrop(at: latest)")
                 && store.contains("if end <= window.duration { return window.permits(start, through: end) }")
                 && store.contains("!window.hasHiddenScenes && end == last.end")
-                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor)")
-                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: window.duration)")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor, episode: communityEpisode != nil)")
+                && store.contains("SeekPreviewWindow.matchesDuration(end, anchor: window.duration, episode: communityEpisode != nil)")
                 && store.contains("window.permits(start, through: window.duration)"),
                "hosted completion must recheck the claim, position, viewer and protected cue boundaries")
         expect(clear.contains("showToken &+= 1") && clear.contains("activeScrubTime = nil")

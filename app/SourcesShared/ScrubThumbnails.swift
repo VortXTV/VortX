@@ -209,11 +209,11 @@ final class ScrubThumbnailsStore: ObservableObject {
               next.window.permits(time), let measured = captureDurations.duration(for: next.owner.source)
         else { return false }
         let sameFile = visit?.owner == next.owner && visit?.edition == next.edition && visit?.localFile == next.localFile
-        let sameDuration = SeekPreviewWindow.matchesDuration(measured, anchor: displayDurationAnchor)
-            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: displayDurationAnchor)
+        let sameDuration = SeekPreviewWindow.matchesDuration(measured, anchor: displayDurationAnchor, episode: communityEpisode != nil)
+            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: displayDurationAnchor, episode: communityEpisode != nil)
         // A capture must still match the attributed native callback exactly.
         guard measured == next.window.duration || (display && (!sameFile || sameDuration)
-            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: measured)) else { return false }
+            && SeekPreviewWindow.matchesDuration(next.window.duration, anchor: measured, episode: communityEpisode != nil)) else { return false }
         if !sameFile || !sameDuration {
             // A remux seek swaps AVPlayerItems under one logical load. Retire
             // all callbacks and upload evidence, but keep this file's local tiles.
@@ -263,11 +263,12 @@ final class ScrubThumbnailsStore: ObservableObject {
                         current: @escaping @MainActor () -> SeekPreviewVisit?, show: @escaping @MainActor () -> Void) {
         guard let visit, accept(visit, time: time, display: true),
               let anchor = displayDurationAnchor else { clear(); return }
+        let episode = communityEpisode != nil
         schedulePreview(time: time, in: visit.window, delay: options.delayMilliseconds, current: {
             guard let now = current(), now.owner == visit.owner, now.options == visit.options,
                   now.edition == visit.edition, now.localFile == visit.localFile,
                   now.window.sameSceneRules(as: visit.window), now.window.permits(time) else { return false }
-            return SeekPreviewWindow.matchesDuration(now.window.duration, anchor: anchor)
+            return SeekPreviewWindow.matchesDuration(now.window.duration, anchor: anchor, episode: episode)
         }, show: show)
     }
 
@@ -275,8 +276,8 @@ final class ScrubThumbnailsStore: ObservableObject {
     /// Source, scene and permission checks still run at each transfer boundary.
     func hostedDuration(_ current: Double?, for source: TrickplayCaptureSource) -> Double? {
         guard visit?.owner.source == source, let anchor = displayDurationAnchor,
-              SeekPreviewWindow.matchesDuration(current, anchor: anchor),
-              SeekPreviewWindow.matchesDuration(captureDurations.duration(for: source), anchor: anchor)
+              SeekPreviewWindow.matchesDuration(current, anchor: anchor, episode: communityEpisode != nil),
+              SeekPreviewWindow.matchesDuration(captureDurations.duration(for: source), anchor: anchor, episode: communityEpisode != nil)
         else { return nil }
         return anchor
     }
@@ -334,9 +335,9 @@ final class ScrubThumbnailsStore: ObservableObject {
         func matches(_ visit: SeekPreviewVisit, measured: Double?) -> Bool {
             viewer == visit.owner.viewer && session == visit.owner.session
                 && episode == visit.owner.episodeGeneration && source == visit.owner.sourceGeneration
-                && SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: durationAnchor)
-                && SeekPreviewWindow.matchesDuration(measured, anchor: durationAnchor)
-                && SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured)
+                && SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: durationAnchor, episode: number != nil)
+                && SeekPreviewWindow.matchesDuration(measured, anchor: durationAnchor, episode: number != nil)
+                && SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured, episode: number != nil)
         }
     }
     private var savedVisit: SavedVisit?
@@ -348,7 +349,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     private var communityExistingFrameCount: Int {
         // A display may outlive a bucket transition. Its frames aren't evidence
         // that the newly keyed upload already exists.
-        let existing = savedVisit?.key == communityKey ? savedFrames?.frameCount : nil
+        let existing = savedFrames?.readBucket == communityDurationBucket ? savedFrames?.frameCount : nil
         return max(uploadPolicy.progressiveStoredFrameCount ?? 0, existing ?? 0)
     }
 
@@ -385,7 +386,7 @@ final class ScrubThumbnailsStore: ObservableObject {
               communitySeason == metadata.season, communityEpisode == metadata.episode,
               metadata.matchesPreviewTimeline, let imdb = CommunityTrickplay.cachedIMDbID(for: metadata.libraryId) ?? (metadata.libraryId.hasPrefix("tt") ? metadata.libraryId : nil),
               imdb == communityImdb, let measured = captureDurations.duration(for: owner.source),
-              SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured)
+              SeekPreviewWindow.matchesDuration(visit.window.duration, anchor: measured, episode: communityEpisode != nil)
         else { retireSavedPreviews(); return }
         // Read against the first admitted clock. Jitter can straddle the Worker's
         // ten-second bucket, but must never walk the anchor or authorize an upload.
@@ -407,6 +408,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         savedVisit = claim
         let epoch = savedEpoch
         let key = claim.key
+        let readBucket = communityDurationBucket
         VXProbe.log("tp", "saved preview lookup started")
         savedPreviewTask = Task(priority: .utility) { @MainActor [weak self] in
             let stillCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
@@ -417,22 +419,26 @@ final class ScrubThumbnailsStore: ObservableObject {
                       !now.window.hasHiddenScenes else { return false }
                 return true
             }
-            let result = await CommunityTrickplay.fetch(key: key, endpoint: endpoint, current: stillCurrent)
+            let result = await CommunityTrickplay.fetch(key: key, endpoint: endpoint,
+                imdb: claim.imdb, season: claim.season, episode: claim.number,
+                bucket: readBucket, current: stillCurrent)
             guard !Task.isCancelled, let self, self.savedVisit == claim, self.savedEpoch == epoch else { return }
             savedPreviewTask = nil
             guard stillCurrent() else { retireSavedPreviews(); return }
+            var missing = false
             switch result {
             case .hit(let sheet):
                 savedFrames = sheet
-                VXProbe.log("tp", "saved preview hit frames=\(sheet.frameCount)")
+                VXProbe.log("tp", "saved preview hit frames=\(sheet.frameCount) offset=\(sheet.readBucket - readBucket)s")
                 if image == nil, let time = activeScrubTime, !displaySavedPreview(at: time) {
                     _ = displayNearbySavedPreview(at: time)
                 }
             case .unavailable(let reason):
+                if case .missing = reason { missing = true }
                 VXProbe.log("tp", "saved preview miss reason=\(reason.diagnosticCode)")
             case .cancelled: break
             }
-            savedFetch.finish(now: ProcessInfo.processInfo.systemUptime, succeeded: savedFrames != nil)
+            savedFetch.finish(now: ProcessInfo.processInfo.systemUptime, succeeded: savedFrames != nil, missing: missing)
             if image == nil, activeScrubTime != nil, pendingLocalReadToken == nil {
                 previewState = previewStateForRemoteState()
             }
@@ -450,8 +456,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         guard let visit, previewCurrent?() == true, activeScrubTime == time,
               savedPreviewCovers(time, visit: visit), let frame = savedFrames?.crop(at: time)
         else { return false }
-        cancelPendingLocalRead()
-        pendingLocalReadToken = nil
+        // A disk frame from this exact file may still replace the shared tile.
         savedFrameToken = showToken
         image = frame
         previewState = .ready
@@ -464,7 +469,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         guard let visit, let savedVisit, let savedFrames, activeScrubTime == time,
               previewCurrent?() == true, canReadSavedPreviews,
               savedVisit.matches(visit, measured: captureDurations.duration(for: visit.owner.source)),
-              let frame = savedFrames.nearbyCrop(at: time, in: visit.window) else { return false }
+              let frame = savedFrames.nearbyCrop(at: time, in: visit.window, episode: savedVisit.number != nil) else { return false }
         savedFrameToken = showToken
         image = frame
         previewState = .ready
@@ -616,7 +621,7 @@ final class ScrubThumbnailsStore: ObservableObject {
         VXProbe.log("tp", "community \(rekeying ? "re-keyed" : "keyed"): \(VXProbeRedaction.identityToken(key)) (imdb=\(VXProbeRedaction.identityToken(imdbId)) real=\(isRealDuration ? "yes" : "no"))")
         if !isRealDuration || !canReadSavedPreviews || communityImdb != imdbId
             || communitySeason != season || communityEpisode != episode
-            || !SeekPreviewWindow.matchesDuration(duration, anchor: savedVisit?.durationAnchor) {
+            || !SeekPreviewWindow.matchesDuration(duration, anchor: savedVisit?.durationAnchor, episode: episode != nil) {
             retireSavedPreviews()
         }
         communityKey = key
@@ -655,7 +660,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             show(time: time)
             return
         }
-        guard time < claim.preview.duration else { show(time: time); return }
+        guard previewWindow?.permits(time) == true else { clear(); return }
         if hostedClaim != claim {
             retireHostedPreview()
             guard hostedAttempts < 3 else { show(time: time); return }
@@ -740,19 +745,22 @@ final class ScrubThumbnailsStore: ObservableObject {
     private func showHostedCrop(at time: Double) -> Bool {
         guard let window = previewWindow, window.permits(time), previewCurrent?() == true,
               let sheet = hostedSheet, let last = sheet.index.cues.last,
-              let crop = sheet.crop(at: time, permitting: { start, end in
+              time < last.end || (!window.hasHiddenScenes
+                  && SeekPreviewWindow.matchesDuration(last.end, anchor: window.duration, episode: communityEpisode != nil)
+                  && window.permits(last.start, through: time.nextUp) && window.permitsCapture(at: time)),
+              let crop = sheet.crop(at: min(time, last.end.nextDown), permitting: { start, end in
                   if end <= window.duration { return window.permits(start, through: end) }
                   // An admitted final cue may slightly overrun the player's
                   // measured end. Never relax a hidden scene boundary.
                   return !window.hasHiddenScenes && end == last.end
-                      && SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor)
-                      && SeekPreviewWindow.matchesDuration(end, anchor: window.duration)
+                      && SeekPreviewWindow.matchesDuration(end, anchor: displayDurationAnchor, episode: communityEpisode != nil)
+                      && SeekPreviewWindow.matchesDuration(end, anchor: window.duration, episode: communityEpisode != nil)
                       && window.permits(start, through: window.duration)
               }) else { return false }
+        // Local frames, including an exact-file read still on disk, win at this position.
+        if image != nil && savedFrameToken != showToken && hostedFrameToken != showToken { return true }
         delayGate.cancel()
-        cancelPendingLocalRead()
-        pendingLocalReadToken = nil
-        showToken &+= 1
+        savedFrameToken = nil
         hostedFrameToken = showToken
         activeScrubTime = time
         #if canImport(AppKit)
@@ -783,10 +791,12 @@ final class ScrubThumbnailsStore: ObservableObject {
         if displayReadyPreview(at: time, keys: keys, allowed: allowed) { return }
         // Show a warm approximate frame immediately, but continue the off-main lookup. A pair of new
         // captures must not conceal the prior session's fuller disk cache across the whole seek bar.
-        if let placeholder = Self.localFrameCache.placeholder(for: keys, time: time, allowed: allowed) {
-            image = placeholder; previewState = .ready
-        } else if !displayNearbySavedPreview(at: time) {
-            previewState = .loading
+        if !displaySavedPreview(at: time) {
+            if let placeholder = Self.localFrameCache.placeholder(for: keys, time: time, allowed: allowed) {
+                image = placeholder; previewState = .ready
+            } else if !displayNearbySavedPreview(at: time) {
+                previewState = .loading
+            }
         }
         // Cache miss: read + decode off the main thread, then assign on the MainActor if still current.
         let token = showToken
@@ -807,6 +817,7 @@ final class ScrubThumbnailsStore: ObservableObject {
             self.pendingLocalReadToken = nil
             self.pendingLocalReadLease = nil
             if let resolved {
+                self.hostedFrameToken = nil
                 self.savedFrameToken = nil
                 self.image = resolved; self.previewState = .ready
             } else if self.image == nil {
@@ -838,7 +849,7 @@ final class ScrubThumbnailsStore: ObservableObject {
                 }
             }
         }
-        return displaySavedPreview(at: time)
+        return false
     }
 
     private var scopedFrameKey: String?
@@ -880,7 +891,7 @@ final class ScrubThumbnailsStore: ObservableObject {
               current.owner == visit.owner, current.options == visit.options,
               current.edition == visit.edition, current.localFile == visit.localFile,
               current.window.sameSceneRules(as: visit.window), current.window.permits(time),
-              SeekPreviewWindow.matchesDuration(current.window.duration, anchor: anchor)
+              SeekPreviewWindow.matchesDuration(current.window.duration, anchor: anchor, episode: communityEpisode != nil)
         else { return nil }
         return admittedImage(at: time)
     }
@@ -979,7 +990,7 @@ final class ScrubThumbnailsStore: ObservableObject {
     func observeNativeCaptureDuration(_ seconds: Double, source: TrickplayCaptureSource) {
         if let visit, visit.owner.source != source || visit.window.duration != seconds {
             captureCurrent = nil
-            if visit.owner.source != source || !SeekPreviewWindow.matchesDuration(seconds, anchor: displayDurationAnchor) {
+            if visit.owner.source != source || !SeekPreviewWindow.matchesDuration(seconds, anchor: displayDurationAnchor, episode: communityEpisode != nil) {
                 clear()
                 retireHostedPreview()
             }
