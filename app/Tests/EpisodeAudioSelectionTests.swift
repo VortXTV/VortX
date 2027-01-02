@@ -22,7 +22,7 @@ extension SeriesSourceSticky {
 extension PlaybackSettings { @TaskLocal static var directLinksOnly = false }
 extension SourcePreferences {
     static var shared: Self.Type { Self.self }
-    static var titleMatchThreshold: Int { 90 }
+    nonisolated(unsafe) static var titleMatchThreshold = 90
 }
 @MainActor enum SourcePinStore {
     static var shared: Self.Type { Self.self }

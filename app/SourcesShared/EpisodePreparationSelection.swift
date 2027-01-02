@@ -2380,11 +2380,13 @@ extension WatchedRelease {
                                 && mounted.host.map(SourceIndexContract.isPublicPooledHost) == true))),
               !CWInstalledSource.namesAnotherEpisode(row, than: (target.season, target.episode), after: .init(
                 name: current.name, description: current.description, url: mounted, episode: target.watchedEpisode,
-                title: episodeTitle)),
+                title: episodeTitle, show: target.title)),
               Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: sameHost, watching: current),
               Self.matchesEpisode(row, season: target.season, episode: target.episode),
               Self.memberLeaf(row) == nil || (Self.confirmsEpisode(row, season: target.season, episode: target.episode)
-                                                && StreamRanking.perFileSeries(row, title: target.title, required: true)),
+                                                && (StreamRanking.witnessedSeries(row, watching: current, title: target.title)
+                                                    || StreamRanking.perFileSeries(row, title: target.title, required: true,
+                                                        watchedYear: CWInstalledSource.seriesYear(current.behaviorHints?.filename)))),
               !StreamRanking.isEpisodeSupplement(row, watched: current.behaviorHints?.videoSize ?? 0, episodeTitle: episodeTitle),
               AppleCWCard.meetsHistoryFloor(row, floor: floor, remembered: StreamRanking.watchedPictureHeight(current) == nil),
               SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description, row.name],
@@ -3459,7 +3461,7 @@ extension EpisodeSourceOwner {
             if let current, WatchedRelease.memberLeaf(row) == nil, WatchedRelease.memberLeaf(current) == nil,
                CWInstalledSource.namesAnotherEpisode(row, than: (numbers.season, numbers.episode), after: .init(
                 name: current.name, description: current.description, url: current.playableURL,
-                episode: from, title: name)) { return false }
+                episode: from, title: name, show: title)) { return false }
             return cold?.directNext?.permitsRetry(row) != false && cold?.mayReopen(row, proof: proof) != false
         }
         let ordinary = proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in

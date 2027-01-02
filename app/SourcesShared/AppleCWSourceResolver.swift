@@ -1125,7 +1125,7 @@ struct CWInstalledSource: Sendable {
     }
 
     /// The link that was watched, for an add-on that gives no file names.
-    struct WatchedLink { let name: String?, description: String?, url: URL?, episode: Int?, title: String? }
+    struct WatchedLink { let name: String?, description: String?, url: URL?, episode: Int?, title: String?, show: String? }
 
     /// Some add-ons answer with the whole season, the last list or extras. A row that says "Episode 5" or "Teaser", an
     /// address that counts along with the episodes and stands at another one, or the address of the watched file is not
@@ -1152,10 +1152,27 @@ struct CWInstalledSource: Sendable {
             url.path.range(of: addressEpisode, options: .regularExpression).flatMap { Int(url.path[$0].reversed().prefix(while: \.isNumber).reversed().map(String.init).joined()) }
         }
         guard counts(spelled(next), from: spelled(last)) else { return true }
+        if let file = fileField(next) {
+            let before = fileField(last)
+            guard counts(Self.label(file)?.number, from: Self.label(before)?.number) else { return true }
+            if let show = watched.show.map(SourceTitleMatch.normalized), !show.isEmpty,
+               let own = StreamRanking.numberedTitle(file), own != before.flatMap(StreamRanking.numberedTitle) {
+                let names = [own, show].map { $0.hasPrefix("the ") ? String($0.dropFirst(4)) : $0 }
+                // "Show US" and "Show 2019" go on from the plain name.
+                if !names[0].hasPrefix(names[1]), !names[1].hasPrefix(names[0]) { return true }
+            }
+        }
         let changed = zip(last.pathComponents, next.pathComponents).filter { $0 != $1 }.map { [$0, $1].map { Int($0.split(separator: ".").first ?? "") } }
         guard let from = watched.episode, last.pathComponents.count == next.pathComponents.count,
               changed.allSatisfy({ !$0.contains(nil) }) else { return false }
         return changed.contains { $0[0] == from && $0[1] != target.episode && $0[1] != target.season }
+    }
+
+    /// "get?file=Show.S01E03.mkv" spells out the file that a row without a name hands over.
+    private static func fileField(_ url: URL) -> String? {
+        (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).lazy
+            .compactMap { $0.value?.split(separator: "/").last.map(String.init) }
+            .first { label($0) != nil && DebridFile(id: 0, name: $0, shortName: "", size: 0, mimetype: nil).isVideo }
     }
 
     /// A group that is not the watched one may say what its row leaves out: a lower picture or another language.
@@ -1243,7 +1260,7 @@ struct CWInstalledSource: Sendable {
                     if Self.groupNamesOther(row, than: saved.bingeGroup, heard: step?.language, floor: floor)
                         || Self.namesAnotherEpisode(row, than: (wanted.season, wanted.episode), after: .init(
                             name: watched.name, description: watched.description, url: URL(string: saved.url),
-                            episode: saved.episode, title: step?.titles.dropFirst().first)) { return false }
+                            episode: saved.episode, title: step?.titles.dropFirst().first, show: title.title)) { return false }
                 }
                 guard saved?.playedRelease?.repeatsFile(release) != true, continuesCount(row), keepsYear(row),
                       !named || Self.isNumbered(row.behaviorHints?.filename, after: title.title)
@@ -1375,6 +1392,7 @@ struct CWInstalledSource: Sendable {
                 ?? bestOfWatched(same) ?? bestHeaded(offered.filter {
                     eligible($0, remembered: unlabelled && $0.behaviorHints?.filename == nil)
                 }, ofAnyTeam)
+                ?? bestHeaded(offered.filter(spelled), ofAnyTeam)
                 ?? bestOfWatched(withoutExtras(answer.filter {
                     !continuing.admits($0, cached: cached)
                         && continuing.admits($0, cached: cached, inAnyLanguage: true)

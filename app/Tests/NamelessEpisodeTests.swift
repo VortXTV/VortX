@@ -79,6 +79,18 @@ extension EpisodeAudioSelectionTests {
             add("the watched address", hd, [row("1080p English", "a/8f3c.mp4")], plays: nil)
             add("the watched address, signed again", row("1080p English", "a/x.mp4?token=1&expires=9999999999"),
                 [row("1080p English", "a/x.mp4?token=2&expires=9999999998")], plays: nil)
+            // A name may stand only in a field of the address, and a file may add a country or a year to the name of the show.
+            add("another show in a field of the address", hd, [row("1080p English", "get/91bd?file=Mountain.S01E03.mp4")], plays: nil)
+            add("another episode in a field of the address", row("1080p English", "get/8f3c?file=Example.S01E02.mp4"),
+                [row("1080p English", "get/91bd?file=Example.S01E05.mp4")], plays: nil)
+            add("the episode in a field of the address", hd, [row("1080p English", "get/91bd?file=Example.US.S01E03.mp4")], plays: 0)
+            add("a translated name in a field of the address", row("1080p English", "get/8f3c?name=Beispiel.S01E02.mp4"),
+                [row("1080p English", "get/91bd?name=Beispiel.S01E03.mp4")], plays: 0)
+            func short(_ name: String, _ url: String) -> CoreStream { row("1080p English", url, file: name + ".1080p.mp4") }
+            let american = short("Example.US.S01E02", "a/8f3c.mp4")
+            add("the same country", american, [short("Example.UK.S01E03", "b/1x.mp4"), short("Example.US.S01E03", "b/2x.mp4")], plays: 1)
+            add("only another country", american, [short("Example.UK.S01E03", "a/91bd.mp4")], plays: nil)
+            add("only another year", short("Example.2019.S01E02", "a/8f3c.mp4"), [short("Example.2005.S01E03", "a/91bd.mp4")], plays: nil)
             add("only a torrent", hd, [row("1080p English", "", hash: String(repeating: "a", count: 40))], plays: nil)
             add("this device's own server", hd, [row("1080p English", "http://127.0.0.1:8080/a/91bd.mp4")], plays: nil, card: false)
             add("a home server after a public one", hd, [row("1080p English", "http://192.168.1.20:8080/a/91bd.mp4")], plays: nil, card: false)
@@ -120,6 +132,9 @@ extension EpisodeAudioSelectionTests {
         let base = "https://provider.example.org/configuration", addon = "Addon", profile = UUID().uuidString
         let token = PlaybackInstallation.token(for: base, profile: profile)!
         let owner = EpisodeSourceOwner(installed: [(base, addon)])
+        // The filter for titles is off unless the viewer turns it on, so it cannot be what keeps another show out.
+        SourcePreferences.titleMatchThreshold = 0
+        defer { SourcePreferences.titleMatchThreshold = 90 }
         for item in namelessCases() {
             func meta(_ at: (Int, Int)) -> PlaybackMeta {
                 .init(libraryId: "tt100", videoId: "tt100:\(at.0):\(at.1)", type: "series", name: "Example", poster: nil, season: at.0, episode: at.1)
