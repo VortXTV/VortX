@@ -4574,8 +4574,16 @@ internal class WatchedRelease private constructor(
                 return "$name S${season}E$episode"
             }
             if (seasonHeading.matches(folder) || folder.equals("Downloads", true)) return folder
-            if (seasonList.containsMatchIn(folder) || episodeBatch.containsMatchIn(folder))
-                return folder.collectionHeading(member)?.takeUnless { it == folder }
+            if (seasonList.containsMatchIn(folder) || episodeBatch.containsMatchIn(folder)) {
+                val heading = folder.substringBefore('/')
+                if (heading != folder) {
+                    val nested = seasonHeading.matchEntire(folder.substringAfter('/').trim()) ?: return null
+                    val marker = episodeMarker.findAll(member).singleOrNull() ?: return null
+                    val season = packNumbers.find(marker.value)?.value?.toInt() ?: return null
+                    if (nested.groups[2] != null || nested.groupValues[1].toInt() != season) return null
+                }
+                return heading.collectionHeading(member)?.takeUnless { it == heading }
+            }
             // The range end in S02E01-E10 is not a release team. Its title,
             // endpoints and remaining claims are checked again in coversMember.
             val range = packTitle.find(folder)
