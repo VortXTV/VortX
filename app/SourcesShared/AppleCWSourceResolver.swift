@@ -1093,6 +1093,79 @@ struct CWInstalledSource: Sendable {
         }
     }
 
+    /// Rows without a file name are one episode from several servers, in several pictures or languages. The row that
+    /// reads most like the watched one, line by line and then word by word, goes first, then any at its height, then the
+    /// next height above it. Rows that are equally close keep the add-on's order.
+    static func likeWatched(_ rows: [CoreStream], name: String?, description: String?, height: Int?) -> [CoreStream] {
+        func lines(_ texts: [String?]) -> Set<String> {
+            Set(texts.compactMap { $0 }.flatMap { $0.split(whereSeparator: \.isNewline) }.map {
+                $0.lowercased().replacingOccurrences(of: changesPerEpisode, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+            }.filter { !$0.isEmpty })
+        }
+        let level = rows.filter { StreamRanking.watchedPictureHeight($0) == height }
+        guard !level.isEmpty else {
+            let nearest = rows.compactMap { StreamRanking.watchedPictureHeight($0) }.min()
+            return nearest.map { nearest in rows.filter { StreamRanking.watchedPictureHeight($0) == nearest } } ?? rows
+        }
+        func words(_ lines: Set<String>) -> Set<Substring> {
+            Set(lines.flatMap { $0.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) })
+        }
+        func closeness<Part>(_ own: Set<Part>, to watched: Set<Part>) -> [Int] {
+            let same = own.intersection(watched).count
+            return same == 0 ? [0, 0] : [same, same - own.count]
+        }
+        let watched = lines([name, description])
+        let close = level.map { row in
+            let own = lines([row.name, row.description])
+            return closeness(own, to: watched) + closeness(words(own), to: words(watched))
+        }
+        guard let best = close.max(by: { $0.lexicographicallyPrecedes($1) }) else { return level }
+        return zip(level, close).filter { $0.1 == best }.map(\.0)
+    }
+
+    /// The link that was watched, for an add-on that gives no file names.
+    struct WatchedLink { let name: String?, description: String?, url: URL?, episode: Int?, title: String? }
+
+    /// Some add-ons answer with the whole season, the last list or extras. A row that says "Episode 5" or "Teaser", an
+    /// address that counts along with the episodes and stands at another one, or the address of the watched file is not
+    /// the wanted episode. A count of the add-on's own goes on from the watched row.
+    static func namesAnotherEpisode(_ row: CoreStream, than target: (season: Int, episode: Int), after watched: WatchedLink) -> Bool {
+        func label(_ texts: [String?]) -> Int? {
+            texts.compactMap { $0 }.lazy.compactMap { text in
+                text.range(of: plainEpisode, options: .regularExpression).flatMap { Int(text[$0].filter(\.isNumber)) }
+            }.first
+        }
+        if let own = label([row.name, row.description]), own != target.episode {
+            guard let before = label([watched.name, watched.description]), let from = watched.episode, before != from,
+                  own - before == target.episode - from else { return true }
+        }
+        func namesClip(_ texts: [String?]) -> Bool {
+            texts.contains { $0?.range(of: clipWords + #"|(?i)(?<![a-z0-9])(?:sample|clip)(?![a-z0-9])"#, options: .regularExpression) != nil }
+        }
+        if namesClip([row.name, row.description]), !namesClip([watched.name, watched.description, watched.title]) { return true }
+        guard let last = watched.url, let next = row.url.flatMap(URL.init(string:)) else { return false }
+        if last.host == next.host, last.path == next.path, !next.pathExtension.isEmpty { return true }
+        let changed = zip(last.pathComponents, next.pathComponents).filter { $0 != $1 }.map { [$0, $1].map { Int($0.split(separator: ".").first ?? "") } }
+        guard let from = watched.episode, last.pathComponents.count == next.pathComponents.count,
+              changed.allSatisfy({ !$0.contains(nil) }) else { return false }
+        return changed.contains { $0[0] == from && $0[1] != target.episode && $0[1] != target.season }
+    }
+
+    /// A group that is not the watched one may say what its row leaves out: a lower picture or another language.
+    static func groupNamesOther(_ row: CoreStream, than watched: String?, heard: String?, floor: Int) -> Bool {
+        guard let own = row.behaviorHints?.bingeGroup, own != watched else { return false }
+        if let height = StreamRanking.watchedPictureHeight(own), height < floor { return true }
+        guard let language = StreamRanking.singleEpisodeAudio(in: [own]),
+              let wanted = heard.flatMap({ TrackLanguage($0)?.base }) ?? StreamRanking.singleEpisodeAudio(in: [watched]) else { return false }
+        return language != wanted
+    }
+
+    private static let plainEpisode = #"(?i)(?<![\p{L}\p{N}])(?:[eé]p[ií]s[oó]d(?:e|io)|folge|odcinek|b[oö]l[uü]m|cap[ií]tulo|aflevering|avsnitt|afsnit|эпизод|серия|ep|e)[ ._#-]{0,3}[0-9]{1,4}(?![\p{L}\p{N}])"#
+
+    /// The episode number and the size differ from one episode to the next, although the line is the same.
+    private static let changesPerEpisode = #"(?<![a-z0-9])(?:s[0-9]{1,4}[ ._-]*e[0-9]{1,4}|[0-9]{1,3}x[0-9]{1,4}|(?:ep?|episode)[ ._-]*[0-9]{1,4}|[0-9]+(?:[.,][0-9]+)?[ ]?[kmgt]i?b)(?![a-z0-9])"#
+
     /// The year that belongs to the name of the show, in front of the episode number.
     static func seriesYear(_ filename: String?) -> Int? {
         filename.flatMap { SourceTitleMatch.year(from: StreamRanking.numberedTitle($0)) }
@@ -1155,6 +1228,14 @@ struct CWInstalledSource: Sendable {
                   SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description, row.name],
                                           target: title, threshold: threshold) else { return false }
             if target.seconds == nil {
+                if let saved, let watched = saved.sourceRow, watched.filename == nil, row.behaviorHints?.filename == nil,
+                   let wanted = target.episode {
+                    let step = continuing ?? edition
+                    if Self.groupNamesOther(row, than: saved.bingeGroup, heard: step?.language, floor: floor)
+                        || Self.namesAnotherEpisode(row, than: (wanted.season, wanted.episode), after: .init(
+                            name: watched.name, description: watched.description, url: URL(string: saved.url),
+                            episode: saved.episode, title: step?.titles.dropFirst().first)) { return false }
+                }
                 guard saved?.playedRelease?.repeatsFile(release) != true, continuesCount(row), keepsYear(row),
                       !named || Self.isNumbered(row.behaviorHints?.filename, after: title.title)
                           || StreamRanking.perFileSeries(row, title: title.title, required: false, watchedYear: watchedYear) else { return false }
@@ -1217,6 +1298,14 @@ struct CWInstalledSource: Sendable {
             }
             return ([chosen] + copies).min { distance($0) < distance($1) }
         }
+        // A watched row without a file name says only what its own lines say.
+        let bare = target.seconds == nil && saved?.sourceRow != nil && watchedName == nil
+        func likeWatchedRow(_ rows: [CoreStream]) -> [CoreStream] {
+            guard bare, pin == nil, !SourcePreferences.reading.useAddonOrder,
+                  rows.allSatisfy({ $0.behaviorHints?.filename == nil }) else { return rows }
+            return Self.likeWatched(rows, name: saved?.sourceRow?.name, description: saved?.sourceRow?.description,
+                                    height: watchedFile.flatMap { StreamRanking.watchedPictureHeight($0) })
+        }
         // A line above the file name can say that it belongs to another show, country or year. An older record does
         // not hold the text of the watched file, so there a translated heading only comes after a plain one.
         func bestHeaded(_ rows: [CoreStream], _ best: ([CoreStream]) -> CoreStream?) -> CoreStream? {
@@ -1238,8 +1327,10 @@ struct CWInstalledSource: Sendable {
             // release, and neither does a series name that the last file spelled the same way.
             let offered = withoutExtras(answer.filter { continuing.admits($0, cached: cached) })
             let same = offered.filter { continuing.release != nil && $0.behaviorHints?.bingeGroup == continuing.release }
-            func ranked(_ rows: [CoreStream]) -> CoreStream? {
-                nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
+            let unlabelled = bare && saved?.qualityText.flatMap(StreamRanking.knownResolution) == nil
+            func ranked(_ offered: [CoreStream]) -> CoreStream? {
+                let rows = likeWatchedRow(offered)
+                return nearestCopy(of: StreamRanking.best([.init(id: group.id, addon: group.addon, streams: rows)],
                                                    continuity: saved?.qualityText, binge: continuing.release,
                                                    pin: pin, episodeTitle: episodeTitle, debridCachedHashes: cached),
                             in: rows, heard: continuing.language)
@@ -1272,7 +1363,9 @@ struct CWInstalledSource: Sendable {
                 return bestHeard(alike, continuing.language, ranked) ?? ranked(rows)
             }
             return heard(named) ?? heard(own.filter { StreamRanking.episodeFile($0).height == floor })
-                ?? bestOfWatched(same) ?? bestHeaded(offered.filter { eligible($0, remembered: false) }, ofAnyTeam)
+                ?? bestOfWatched(same) ?? bestHeaded(offered.filter {
+                    eligible($0, remembered: unlabelled && $0.behaviorHints?.filename == nil)
+                }, ofAnyTeam)
                 ?? bestOfWatched(withoutExtras(answer.filter {
                     !continuing.admits($0, cached: cached)
                         && continuing.admits($0, cached: cached, inAnyLanguage: true)
@@ -1322,8 +1415,9 @@ struct CWInstalledSource: Sendable {
             guard target.seconds == nil else { return ranked(groups) }
             // Every group here is the installed add-on's one answer.
             return bestHeaded(groups.flatMap(\.streams)) { rows in
-                bestHeard(rows, watched.language) { rows in
-                    nearestCopy(of: ranked([.init(id: group.id, addon: group.addon, streams: rows)]),
+                bestHeard(rows, watched.language) { offered in
+                    let rows = likeWatchedRow(offered)
+                    return nearestCopy(of: ranked([.init(id: group.id, addon: group.addon, streams: rows)]),
                                 in: rows, heard: watched.language)
                 }
             }

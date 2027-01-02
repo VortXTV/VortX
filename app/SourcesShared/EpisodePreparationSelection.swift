@@ -50,16 +50,21 @@ struct WatchedRelease: Sendable {
     private let installedPeer: Bool
     private let sameAddonName: Bool
     private let groupAudioMismatch: Bool
+    /// The mounted link has no group and no file name that tells its release. Nothing about the release can be compared, so only the watched
+    /// add-on's own answer for the wanted episode can go on from it.
+    let knowsOnlyAnswers: Bool
 
     init?(installed: [(base: String, name: String)], profile: String, installation: String?, addon: String?,
           release: String?, language: String?, resolution: Int?, measured: Int?, instant: Bool?,
           sourceGrade: String? = nil, releaseTeamKey: String? = nil, numberedFileKey: String? = nil,
-          allowMissingAudio: Bool = false, watching current: CoreStream? = nil, seriesTitle: String? = nil,
-          episodeTitle: String? = nil) {
+          allowMissingAudio: Bool = false, watching current: CoreStream? = nil, mounted: CoreStream? = nil,
+          seriesTitle: String? = nil, episodeTitle: String? = nil) {
         let known = language.flatMap { TrackLanguage($0) == nil ? nil : $0 }
         let release = Self.group(release)
-        guard !release.isEmpty || (allowMissingAudio && instant == true && installation != nil &&
-            releaseTeamKey?.isEmpty == false && sourceGrade.flatMap(StreamRanking.SourceGrade.init(rawValue:)) != nil),
+        let identified = !release.isEmpty || (releaseTeamKey?.isEmpty == false
+            && sourceGrade.flatMap(StreamRanking.SourceGrade.init(rawValue:)) != nil)
+        guard identified || (current ?? mounted).map(Self.givesNoRelease) == true,
+              !release.isEmpty || (allowMissingAudio && instant == true && installation != nil),
               let addon, !addon.isEmpty, instant != nil,
               let measured, measured > 0 else { return nil }
         if known == nil {
@@ -84,6 +89,7 @@ struct WatchedRelease: Sendable {
         self.addon = match.1
         self.release = release
         self.language = known ?? "und"
+        knowsOnlyAnswers = !identified
         groupAudioMismatch = Self.groupNamesOtherAudio(release, language: known)
         self.seriesTitle = seriesTitle
         self.episodeTitle = episodeTitle
@@ -103,9 +109,16 @@ struct WatchedRelease: Sendable {
         return raw
     }
 
+    private static func givesNoRelease(_ row: CoreStream) -> Bool {
+        guard group(row.behaviorHints?.bingeGroup).isEmpty, EpisodePreparationSelection(row) != nil else { return false }
+        let file = memberLeaf(row) == nil ? nil : StreamRanking.episodeFile(row)
+        return file?.teamKey == nil || file?.grade == nil
+    }
+
     func ownsCurrent(_ current: CoreStream) -> Bool {
         guard release == Self.group(current.behaviorHints?.bingeGroup) else { return false }
         if !release.isEmpty { return true }
+        if knowsOnlyAnswers { return installedInstant && sameAddonName && Self.givesNoRelease(current) }
         let file = StreamRanking.episodeFile(current)
         return installedInstant && sameAddonName && teamKey != nil && file.teamKey == teamKey &&
             grade != nil && file.grade == grade && (file.height ?? 0) >= floor &&
@@ -784,6 +797,13 @@ struct WatchedRelease: Sendable {
             }
         }
         return match
+    }
+
+    /// This device's own server and link-local addresses are never an add-on's file host.
+    private static func ownDevice(_ host: String) -> Bool {
+        let host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
+        return host == "localhost" || host.hasSuffix(".localhost") || host == "::1" || host == "::" || host.hasPrefix("fe80:")
+            || ["127.", "169.254.", "0."].contains(where: host.hasPrefix)
     }
 
     private static func homeHost(_ host: String) -> Bool {
@@ -2023,7 +2043,7 @@ extension WatchedRelease {
         let publicHost = SourceIndexContract.isPublicPooledHost(host)
         let continuingHTTP = previous.scheme?.lowercased() == "http" && publicHost
             && previous.host.map(SourceIndexContract.isPublicPooledHost) == true
-        guard publicHost || (sameOrigin && Self.homeHost(host)),
+        guard publicHost || (sameOrigin && !Self.ownDevice(host)),
               url.scheme?.lowercased() == "https" || sameOrigin || continuingHTTP,
               url.port.map({ (1...65535).contains($0) }) != false,
               let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
@@ -2087,7 +2107,7 @@ extension WatchedRelease {
                 guard leaf.utf8.allSatisfy({ (48...57).contains($0) }), !parts.percentEncodedPath.hasSuffix("/"),
                       leaf.count > 4 ? name != nil : number == target.episode else { return nil }
             }
-        } else if StreamRanking.perFileURLLabel(row) == nil { return nil }
+        }
         return live
     }
 
@@ -2171,6 +2191,20 @@ extension WatchedRelease {
                 return nil
             })
             let destinations = Set(copies.compactMap { $0.row.playableURL.map(Self.mediaPath) })
+            // Nobody named these rows, but the add-on sent them for this episode and each one passed the checks above.
+            // Several servers, pictures or languages are then a choice and no contradiction.
+            let service = StreamRanking.perFileService(current, addon: "")
+            let choices = name == nil && hashes.isEmpty && fresh?.id == group.id && Self.memberLeaf(current) == nil
+                && !Self.repeats(current, in: group)
+                ? copies.filter { StreamRanking.perFileService($0.row, addon: "") == service } : []
+            if !choices.isEmpty {
+                let heard = choices.filter { !$0.delivery.otherAudio }
+                let usable = heard.isEmpty ? choices : heard
+                let like = CWInstalledSource.likeWatched(usable.map(\.row), name: current.name, description: current.description,
+                                                         height: StreamRanking.watchedPictureHeight(current)).first
+                if let row = usable.first(where: { $0.row == like }) { verified.append(row) }
+                continue
+            }
             if name == nil {
                 let anonymous = group.streams.filter { $0.behaviorHints?.bingeGroup == release && Self.memberLeaf($0) == nil }
                 guard anonymous.count == copies.count else { continue }
@@ -2319,6 +2353,70 @@ extension WatchedRelease {
                name[now].filter(\.isNumber) != previous[old].filter(\.isNumber) { return true }
         }
         return false
+    }
+
+    /// An answer that holds the running address again is the last episode's list, so its rows say nothing of this one.
+    private static func repeats(_ current: CoreStream, in group: CoreStreamSourceGroup) -> Bool {
+        guard let mounted = EpisodePreparationSelection(current)?.url else { return true }
+        return group.streams.contains { EpisodePreparationSelection($0).map { mediaPath($0.url) } == mediaPath(mounted) }
+    }
+
+    fileprivate func goesOnWithAnswers(_ current: CoreStream, to row: CoreStream) -> Bool {
+        knowsOnlyAnswers || (Self.memberLeaf(current) == nil && Self.memberLeaf(row) == nil)
+    }
+
+    /// The watched link had no file name that tells its release, and no group or one that is gone. The same add-on answered
+    /// for exactly this episode, so its row is believed unless it names another episode, show or language, a lower picture,
+    /// or an extra.
+    @MainActor fileprivate func answers(_ row: CoreStream, url: URL, target: EpisodeSourceReceipt.DirectNext) -> Bool {
+        let current = target.current
+        guard goesOnWithAnswers(current, to: row), ownsCurrent(current), target.audio == observedAudio,
+              !CWInstalledSource.groupNamesOther(row, than: current.behaviorHints?.bingeGroup, heard: confirmedLanguage, floor: floor),
+              let mounted = EpisodePreparationSelection(current)?.url, EpisodePreparationSelection(row)?.url == url,
+              [row.name, row.description, row.behaviorHints?.filename, row.url].allSatisfy({ ($0?.utf8.count ?? 0) <= 4096 }),
+              row.archive == nil, row.mediaServerLinkedFile != true,
+              !StreamRanking.deniesInstant(row, StreamRanking.signature(row)),
+              Self.permitsPlaybackQuery(url, live: true), target.permitsRetry(row) else { return false }
+        let sameHost = url.scheme == mounted.scheme && url.host == mounted.host && url.port == mounted.port
+        guard let host = url.host, !Self.ownDevice(host),
+              sameHost || (!ProfileStore.activeIsKids() && SourceIndexContract.isPublicPooledHost(host)
+                            && (url.scheme == "https" || (mounted.scheme == "http"
+                                && mounted.host.map(SourceIndexContract.isPublicPooledHost) == true))),
+              !CWInstalledSource.namesAnotherEpisode(row, than: (target.season, target.episode), after: .init(
+                name: current.name, description: current.description, url: mounted, episode: target.watchedEpisode,
+                title: episodeTitle)),
+              Self.permitsDirectMember(row, url: url, tags: StreamRanking.perFileTags(row), exact: sameHost, watching: current),
+              Self.matchesEpisode(row, season: target.season, episode: target.episode),
+              Self.memberLeaf(row) == nil || (Self.confirmsEpisode(row, season: target.season, episode: target.episode)
+                                                && StreamRanking.perFileSeries(row, title: target.title, required: true)),
+              !StreamRanking.isEpisodeSupplement(row, watched: current.behaviorHints?.videoSize ?? 0, episodeTitle: episodeTitle),
+              AppleCWCard.meetsHistoryFloor(row, floor: floor, remembered: StreamRanking.watchedPictureHeight(current) == nil),
+              SourceTitleMatch.passes(texts: [row.behaviorHints?.filename, row.description, row.name],
+                                      target: .init(title: target.title, season: target.season, episode: target.episode),
+                                      threshold: SourcePreferences.shared.titleMatchThreshold),
+              StreamRanking.permitsEpisodeHeadings(row, title: target.title, watchedFilename: nil, watching: current)
+        else { return false }
+        return CWInstalledSource.Continuity(release: nil, language: confirmedLanguage,
+                                            titles: [target.title, target.episodeTitle].compactMap { $0 })
+            .admits(row, cached: []) && passesPlaybackFilters(row)
+    }
+
+    @MainActor fileprivate func answer(in group: CoreStreamSourceGroup, target: EpisodeSourceReceipt.DirectNext,
+                                       pin: ResolvedPin?, rank: ([CoreStreamSourceGroup]) -> [CoreStream]) -> CoreStream? {
+        guard let mounted = EpisodePreparationSelection(target.current)?.url, target.excluded.contains(mounted),
+              group.addon == addon, PlaybackInstallation.token(for: group.id, profile: profile) == installation,
+              !Self.repeats(target.current, in: group) else { return nil }
+        let rows = group.streams.filter { row in
+            guard let url = EpisodePreparationSelection(row)?.url, answers(row, url: url, target: target) else { return false }
+            return pin.map { SourcePinStore.matches(row, addon: addon, groupID: group.id, pin: $0) } ?? true
+        }
+        let ranked = rank([.init(id: group.id, addon: group.addon, streams: rows)])
+        if pin != nil || SourcePreferences.reading.useAddonOrder { return ranked.first }
+        let allowed = rows.filter(ranked.contains)
+        let heard = allowed.filter { StreamRanking.episodeAudioPriority($0, desired: confirmedLanguage) > 0 }
+        return CWInstalledSource.likeWatched(heard.isEmpty ? allowed : heard, name: target.current.name,
+                                             description: target.current.description,
+                                             height: StreamRanking.watchedPictureHeight(target.current)).first
     }
 
     fileprivate func offeredMembers(_ group: CoreStreamSourceGroup, target: EpisodeSourceReceipt.DirectNext,
@@ -2606,7 +2704,7 @@ extension EpisodeSourceReceipt {
                                 current: current, excluded: exhausted.union([url]), audio: TrackLanguage(audio ?? "")?.base ?? "und",
                                 watchedURL: url, numberedCurrent: WatchedRelease.confirmsEpisode(current, meta: meta),
                                 currentCachedService: currentService, followsFileCount: Self.usesFileCount(current, meta),
-                                opensSeason: episode == 1 && meta.season != season)
+                                opensSeason: episode == 1 && meta.season != season, watchedEpisode: meta.episode)
         directNext?.episodeTitle = episodeTitle
     }
 
@@ -2644,7 +2742,8 @@ extension EpisodeSourceReceipt {
                                 currentCachedService: currentService, selectedByViewer: true,
                                 followsFileCount: Self.usesFileCount(current, meta),
                                 crossesGap: meta.season != target.season && !follows,
-                                opensSeason: target.episode == 1 && meta.season != target.season && follows)
+                                opensSeason: target.episode == 1 && meta.season != target.season && follows,
+                                watchedEpisode: meta.episode)
         directNext?.episodeTitle = episodeTitle
     }
 
@@ -2761,10 +2860,11 @@ extension EpisodeSourceReceipt {
     func firstCountedNext(_ video: CoreVideo, choice: SeriesSourceSticky.Snapshot?,
                           rank: ([CoreStreamSourceGroup]) -> [CoreStream]) async
         -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
-        guard let target = directNext, target.followsFileCount, target.rejected.isEmpty,
+        guard let target = directNext, target.rejected.isEmpty,
+              target.followsFileCount || owner.watchedRelease(choice, watching: target.current)?.knowsOnlyAnswers == true,
               target.issuedFreshResolution == nil, !reusesAnswer, !isUnanswered else { return nil }
         return await offered(video, from: previousMeta, choice: choice, prepared: nil,
-                             requireWatchedCount: true, rank: rank)
+                             requireWatchedCount: target.followsFileCount, rank: rank)
     }
 
     private func offered(_ video: CoreVideo, from source: PlaybackMeta?, choice: SeriesSourceSticky.Snapshot?,
@@ -2797,6 +2897,14 @@ extension EpisodeSourceReceipt {
             .init(id: reply.id, addon: reply.addon, streams: rows)
         }
         let playing = target.current
+        func answered() -> (groups: [CoreStreamSourceGroup], candidates: [CoreStream])? {
+            guard prepared == nil, let pick = proof.answer(in: reply, target: target, pin: pin, rank: rank), current() else { return nil }
+            DiagnosticsLog.log("binge", "continuing with the add-on's own answer rows=\(reply.streams.count)")
+            directNext?.ranked = [pick]
+            offeredNext = (choice, pick, (target.season, target.episode), kids, nil)
+            return ([group([pick])], [pick])
+        }
+        if proof.knowsOnlyAnswers { return answered() }
         let file = StreamRanking.episodeFile(playing)
         var saved = LastStreamStore.Entry(videoId: source.videoId, url: playing.url ?? "", title: source.name,
             season: source.season, episode: source.episode, name: source.name, type: "series",
@@ -2807,7 +2915,8 @@ extension EpisodeSourceReceipt {
         let chooser = AppleCWSourceChoice(episode: .init(id: video.id, season: target.season, episode: target.episode),
             resumes: false, saved: saved, watched: watched, remembers: true, floor: proof.floor, pin: pin)
         let rows = await proof.offeredMembers(reply, target: target, pin: pin, chooser: chooser)
-        guard current(), !rows.isEmpty else { return nil }
+        guard current() else { return nil }
+        guard !rows.isEmpty else { return requireWatchedCount ? nil : answered() }
         let allowed = rank([group(rows)])
         guard !allowed.isEmpty else { return nil }
         guard let pick = await chooser.next(after: playing, in: group(allowed), isKids: kids), current(),
@@ -2973,7 +3082,7 @@ extension EpisodeSourceReceipt {
                           choice: SeriesSourceSticky.Snapshot?) -> Bool {
         guard let target = directNext, target.ranked.contains(row), meta.libraryId == target.seriesID,
               meta.videoId == videoID, meta.season == target.season, meta.episode == target.episode,
-              let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice, seriesTitle: target.title, episodeTitle: target.episodeTitle), let base,
+              let choice, choice.seriesKey == target.seriesID, let proof = owner.watchedRelease(choice, mounted: target.current, seriesTitle: target.title, episodeTitle: target.episodeTitle), let base,
               proof.ownsCurrent(target.current), proof.observedAudio == target.audio,
               PlaybackInstallation.token(for: base, profile: proof.profile) == proof.installation, mayReopen(row, proof: proof),
               EpisodePreparationSelection(row)?.url == url else { return false }
@@ -2981,7 +3090,9 @@ extension EpisodeSourceReceipt {
             guard target.issuedFreshResolution == nil, offered.row == row, offered.choice == choice,
                   offered.kids == ProfileStore.activeIsKids(), SeriesSourceSticky.admits(choice),
                   target.title == meta.name, !answeredFromPreparation,
-                  proof.permitsOffer(row, url: url, target: target, fileEpisode: offered.label.episode), proof.passesPlaybackFilters(row) else { return false }
+                  proof.goesOnWithAnswers(target.current, to: row) ? proof.answers(row, url: url, target: target)
+                      : proof.permitsOffer(row, url: url, target: target, fileEpisode: offered.label.episode),
+                  proof.passesPlaybackFilters(row) else { return false }
             if let held = offered.held {
                 guard held.isFresh, held.row == row, held.current == target.current, held.base == base, Self.lastingFile(row)
                 else { return false }
@@ -3125,7 +3236,8 @@ extension EpisodeSourceReceipt {
                               watchedURL: target.watchedURL, numberedCurrent: target.numberedCurrent,
                               currentCachedService: target.currentCachedService,
                               selectedByViewer: target.selectedByViewer, followsFileCount: target.followsFileCount,
-                              crossesGap: target.crossesGap, opensSeason: target.opensSeason)
+                              crossesGap: target.crossesGap, opensSeason: target.opensSeason,
+                              watchedEpisode: target.watchedEpisode)
         let retry = MemberRetry()
         retry.unspent = self
         retry.pending = (videoID, owner, choice, next)
@@ -3139,7 +3251,7 @@ extension EpisodeSourceReceipt {
         retry.pending = nil
         defer { retry.unspent = nil }
         guard directNext == nil, pending.videoID == videoID, pending.choice == choice,
-              pending.owner.isCurrent, owner.watchedRelease(choice) != nil else { return false }
+              pending.owner.isCurrent, owner.watchedRelease(choice, mounted: pending.target.current) != nil else { return false }
         directNext = pending.target
         if let prior = retry.unspent { inheritRemaining(from: prior) }
         return true
@@ -3174,7 +3286,8 @@ extension EpisodeSourceOwner {
     }
 
     /// `heard` stands in for the remembered language when the file that plays only has another one.
-    func watchedRelease(_ choice: SeriesSourceSticky.Snapshot?, watching current: CoreStream? = nil,
+    /// `mounted` is only needed for a link without a group and a file name, of which the record alone says nothing.
+    func watchedRelease(_ choice: SeriesSourceSticky.Snapshot?, watching current: CoreStream? = nil, mounted: CoreStream? = nil,
                         seriesTitle: String? = nil, episodeTitle: String? = nil, heard: String? = nil) -> WatchedRelease? {
         guard let choice, isCurrent, SeriesSourceSticky.admits(choice),
               (choice.measuredResolution ?? 0) > 0, (choice.displayedHeight ?? 0) > 0 else { return nil }
@@ -3183,7 +3296,7 @@ extension EpisodeSourceOwner {
                               resolution: choice.resolution, measured: choice.measuredResolution,
                               instant: choice.watchedClass.map { $0 == .instant },
                               sourceGrade: choice.sourceGrade, releaseTeamKey: choice.releaseTeamKey,
-                              numberedFileKey: choice.numberedFileKey, allowMissingAudio: true, watching: current,
+                              numberedFileKey: choice.numberedFileKey, allowMissingAudio: true, watching: current, mounted: mounted,
                               seriesTitle: seriesTitle, episodeTitle: episodeTitle)
     }
 
@@ -3235,6 +3348,7 @@ extension EpisodeSourceOwner {
             DiagnosticsLog.log("binge", "episode selection declined reason=watchedRelease")
             return []
         }
+        if proof.knowsOnlyAnswers { return [] }
         guard let numbers = EpisodePlaybackIdentity.provenEpisodeNumbers(season: season, episode: episode) else {
             DiagnosticsLog.log("binge", "episode selection declined reason=episodeIdentity")
             return []
@@ -3315,6 +3429,7 @@ extension EpisodeSourceOwner {
         }
         let target = title.map { SourceTitleMatch.Target(title: $0, season: numbers.season, episode: numbers.episode) }
         let series = current.flatMap { source in title.map { StreamRanking.WatchedSeries(watching: source, title: $0) } }
+        let from = pending?.watchedEpisode ?? origin?.episode
         cold?.checkedMembers = nil
         var filtered = false
         // A supplemental clip can share the watched team's release. Look across
@@ -3345,6 +3460,10 @@ extension EpisodeSourceOwner {
                 return false
             }
             if isClip(row) { return false }
+            if let current, WatchedRelease.memberLeaf(row) == nil, WatchedRelease.memberLeaf(current) == nil,
+               CWInstalledSource.namesAnotherEpisode(row, than: (numbers.season, numbers.episode), after: .init(
+                name: current.name, description: current.description, url: current.playableURL,
+                episode: from, title: name)) { return false }
             return cold?.directNext?.permitsRetry(row) != false && cold?.mayReopen(row, proof: proof) != false
         }
         let ordinary = proof.groups(groups, cachedHashes: cachedHashes, directOnly: directOnly, advancing: true, audioCheck: target, report: { counts in

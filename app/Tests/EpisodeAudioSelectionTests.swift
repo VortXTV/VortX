@@ -346,6 +346,7 @@ extension SourcePreferences {
             selectedLanguage: "fr") == .mismatch, "last resort is never carried to the next file")
         witnessedDeliveryChecks(check)
         watchedPeerChecks(check)
+        await namelessChecks(check)
         EpisodeContinuationTests.run(check)
         await EpisodeContinuationTests.ladder(check)
         if failures > 0 { print("FAIL \(failures) assertions"); exit(1) }
@@ -1318,7 +1319,7 @@ extension EpisodeAudioSelectionTests {
             return row(2, path: "play", leaf: leaf, extra: ["behaviorHints": hints])
         }
         let linkA = unknown("opaqueA"), linkB = unknown("opaqueB")
-        check(picked(live(linkA, siblings: [linkB])).isEmpty, "two unknown handles alone do not identify a file")
+        check(picked(live(linkA, siblings: [linkB])) == [linkA], "two unknown handles for the wanted episode are a choice, not a contradiction")
         let onRoute = row(1, path: "play", leaf: "opaque0")
         let noName = unknown("opaque0")
         for watched in [onRoute, noName] {
@@ -1342,8 +1343,8 @@ extension EpisodeAudioSelectionTests {
         for bad in [handle("other", 2, label: "[TB+] 4K"), handle("other", 2, label: "Server 1080p"),
                     handle("other", 2, host: "https://new.example.org"), handle("other", 2, path: "other"),
                     handle("other", 3), handle("other", 2, label: "[RD+] [TB+] 4K")] {
-            check(picked(live(firstHandle, watching: mounted, siblings: [bad])).isEmpty,
-                  "conflicting or unverified handles never become mirrors")
+            check(picked(live(firstHandle, watching: mounted, siblings: [bad])) == [firstHandle],
+                  "another server, picture, service or episode beside it does not hide the handle like the watched one")
         }
         let copyA = unknown("opaqueA", digest: "0123456789abcdef"), copyB = unknown("opaqueB", digest: "0123456789abcdef")
         let mirrors = live(copyA, siblings: [copyB])

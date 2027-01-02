@@ -1394,10 +1394,11 @@ import Foundation
                     opaque("?token=1", path: "http://cdn.example.org/resolve/abc/2"),
                     opaque("?token=1", path: "https://cdn.example.org/resolve/abc/3"),
                     opaque("?token=1", path: "https://127.0.0.1/resolve/abc/2"),
-                    opaque("?token=1", path: "https://cdn.example.org/proxy/abc/2"),
-                    opaque("?token=1", path: "https://cdn.example.org/file.mkv")] {
+                    opaque("?token=1", path: "https://cdn.example.org/proxy/abc/2")] {
             check(!admits(receipt([bad]), bad), "reject a stale, malformed, foreign or unrelated resolver")
         }
+        let signed = opaque("?token=1", path: "https://cdn.example.org/file.mkv")
+        check(admits(receipt([signed]), signed), "a fresh named file plays once from a signed address without a name or an end")
         let replaced = receipt([fresh])
         replaced.accept([.init(id: base, addon: addon, streams: [fresh])], videoID: video.id)
         check(!admits(replaced, fresh), "display inventory cannot replace the original watched resolution receipt")

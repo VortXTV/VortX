@@ -592,6 +592,7 @@ struct TVPlayerView: View {
         guard let choice = incomingEpisodeChoice, SeriesSourceSticky.admits(choice),
               choice.installation == mountedInstallation,
               let release = sourceOwner.watchedRelease(choice, watching: pendingAdvance?.selectionReceipt?.directNext?.current,
+                                                       mounted: currentStream,
                                                        episodeTitle: pendingAdvance?.selectionReceipt?.directNext?.episodeTitle,
                                                        heard: copyLanguage) else {
             coordinator.player?.pause()

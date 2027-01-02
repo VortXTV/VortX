@@ -1539,7 +1539,7 @@ enum StreamRanking {
 
     private static let severalLanguages = #"multi(?:lang|audio)?|dual(?:audio)?"#
 
-    private static func singleEpisodeAudio(in fields: [String?]) -> String? {
+    static func singleEpisodeAudio(in fields: [String?]) -> String? {
         let languages = episodeAudioLanguages(in: fields)
         return languages.count == 1 ? languages.first : nil
     }
