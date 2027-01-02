@@ -155,6 +155,7 @@ private enum DiagnosticsLog { static func log(_ topic: String, _ message: String
     var skipTimingPending = false, hasUncommittedIssuedMedia = false, persistenceBlockedForExit = false
     var leftPlayback = false, playbackExited = false, isAetherEngineActive = false
     var exitAcceptedLoadToken: Int?, exitAcceptedHistoryDuration: Double?, pendingAetherSeekProgressOwner: Int?
+    var completedEpisodeLoad: PlayerLoadToken?, markedWatched = false
     var lastReported = 0.0, enginePlayerVideoId: String? = "episode"
     let playbackSessionID = UUID(), playbackQueueToken: Int? = 1
     let firstFrameCover = Cover(), localTrickplayCaptureBreaker = Cover(), firstFrameCoverMedia = 1
