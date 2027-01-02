@@ -16408,7 +16408,14 @@ struct TVPlayerView: View {
         guard manual || (hasNextEpisode && hasAiredNextEpisode) else { return false }
         // Skipping the final credits replaces EOF. Complete the outgoing session before
         // a prompt, failed lookup or next load can take ownership of the player.
-        guard completedEpisodeLoad != owner else { return true }
+        if completedEpisodeLoad == owner {
+            // A failed lookup can leave the same credits on screen. Retry only
+            // a new tap, without completing or scrobbling the episode again.
+            if manual && !switchingEpisode && pendingAdvance == nil && pendingManualEpisodeNavigation == nil {
+                _ = requestManualEpisodeNavigation(.next)
+            }
+            return true
+        }
         completedEpisodeLoad = owner
         if !markedWatched {
             markedWatched = true

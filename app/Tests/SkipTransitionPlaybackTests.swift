@@ -85,6 +85,8 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
     var playbackMutationTarget = 1, engineWritesOpen = true, enginePlayerVideoId = "one"
     var events = [String]()
     var nextAccepted = true
+    var switchingEpisode = false
+    var pendingAdvance: Int?, pendingManualEpisodeNavigation: Int?
     func callbackBelongsToCommittedMedia(_ owner: Int) -> Bool { owner == 7 }
     func isAccepted(owner: Int) -> Bool { owner == 7 }
     func automaticHistoryDuration(owner: Int) -> Double? { duration }
@@ -99,6 +101,7 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
     func advanceToAiredEpisode(_ target: String) -> Bool { advance(true) }
     func advance(_ automatic: Bool) -> Bool {
         advances.append(automatic)
+        switchingEpisode = nextAccepted
         events.append("handoff")
         return nextAccepted
     }
@@ -470,7 +473,21 @@ func withAnimation(_ animation: Animation? = nil, _ operation: () -> Void) { ope
                       player.events == ["watched", "finished", "handoff"],
                       "complete before a prompt or rejected switch, manual=\(manual), accepted=\(accepted)")
                 _ = player.advancePastClosingCredits(cue, automatic: !manual)
-                check(player.events.count == 3, "a second tick does not finish this episode twice")
+                let retry = manual && !accepted
+                check(player.events == ["watched", "finished", "handoff"] + (retry ? ["handoff"] : []),
+                      "only a rejected manual handoff retries and never completes twice")
+                player.switchingEpisode = false
+                player.pendingAdvance = 1
+                player.nextAccepted = true
+                let before = player.events
+                _ = player.advancePastClosingCredits(cue, automatic: false)
+                player.pendingAdvance = nil
+                player.pendingManualEpisodeNavigation = 1
+                _ = player.advancePastClosingCredits(cue, automatic: false)
+                check(player.events == before, "a pending lookup or inventory request owns the handoff")
+                player.pendingManualEpisodeNavigation = nil
+                _ = player.advancePastClosingCredits(cue, automatic: false)
+                check(player.events == before + ["handoff"], "tap retries a failed accepted handoff once")
             }
         }
         let finalEpisode = SkipTransitionPlayer()
