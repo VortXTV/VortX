@@ -171,11 +171,13 @@ struct RailHeader: View {
     let title: String
     var body: some View { Text(title) }
 }
+struct HomeWatchHistory: Sendable {}
 struct ExternalWatchlistRow: View {
     let eyebrow: String
     let title: String
     let items: [MetaPreview]
     var focusModel: FocusedItemModel? = nil
+    var watchHistory = HomeWatchHistory()
     var body: some View { Text(title) }
 }
 #endif
